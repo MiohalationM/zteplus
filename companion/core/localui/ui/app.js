@@ -143,11 +143,11 @@
     var vaultNotice = $("vault-storage-notice");
     if (vaultNotice) {
       vaultNotice.textContent = isAndroid
-        ? "自动冷备与手动冷备均保存在软件内部存储中，无需额外权限；卸载 App 会一并清除，建议点「导出」另存到手机下载目录或网盘。"
-        : "自动冷备与手动冷备保存在独立数据目录（软件升级/重装不丢失），也可以随时点「导出」另存一份。";
+        ? "配置备份保存在软件内部存储中，无需额外权限；卸载 App 会一并清除，建议点「导出」另存到手机下载目录或网盘。"
+        : "备份保存在独立数据目录（软件升级/重装不丢失）。同一台路由器有一份备份留底即可，多台电脑同时连入互不影响；也可随时点「导出」另存。";
     }
     if (isAndroid && $("storage-note")) {
-      $("storage-note").textContent = "自动冷备与手动冷备均保存在软件内部存储中，无需额外权限；卸载 App 会一并清除，建议点「导出」另存到手机下载目录或网盘。";
+      $("storage-note").textContent = "配置备份保存在软件内部存储中，无需额外权限；卸载 App 会一并清除，建议点「导出」另存到手机下载目录或网盘。";
     }
   }
 
@@ -869,7 +869,7 @@
           var desc = "将卸载 ZTEPlus、" +
             (delPreSSH ? "强制移除全部 SSH 固化（含已有/未知归属）" : "移除本工具创建的 SSH 固化") +
             "并关闭 Telnet。" +
-            (cfgBin ? ("随后会回灌所选冷备文件（" + cfgBin + "）并重启路由器。") : "当前宽带拨号与 Wi-Fi 配置保留不变。") +
+            (cfgBin ? ("随后会导入所选原厂备份文件（" + cfgBin + "）覆盖网络设置并重启路由器。") : "当前宽带拨号与 Wi-Fi 配置保留不变。") +
             "本机已保存的冷备与私钥会继续保留，不会自动删除。";
           return confirmThen(
             "彻底恢复原厂",
@@ -1050,7 +1050,7 @@
     if (state.discovered && state.discovered.config_bins) {
       renderChips("chips-restoreConfig", "restoreConfig", state.discovered.config_bins);
     }
-    appendLog("已选用冷备用于还原：" + (item.dir_name || item.rel_path));
+    appendLog("已选用原厂备份用于恢复配置：" + (item.dir_name || item.rel_path));
     var card = $("card-restore");
     if (card && card.scrollIntoView) {
       card.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1061,8 +1061,8 @@
     if (!item || !item.rel_path || state.busy) { return; }
     var label = item.dir_name || item.rel_path;
     confirmDialog(
-      "删除已保存的原厂冷备",
-      "确认删除冷备「" + label + "」？删除后无法找回；如果尚未另存到其他位置，建议先点「导出」备份一份。",
+      "删除已保存的配置备份",
+      "确认删除备份「" + label + "」？删除后无法找回；如果尚未另存到其他位置，建议先点「导出」备份一份。",
       true
     ).then(function (confirmed) {
       if (!confirmed) { return; }
@@ -1075,13 +1075,13 @@
         })
         .then(function (res) {
           if (!res || !res.ok) {
-            throw new Error((res && res.error) || "删除冷备失败");
+            throw new Error((res && res.error) || "删除备份失败");
           }
           var input = $("restoreConfig");
           if (input && item.config_bin_path && input.value.trim() === item.config_bin_path) {
             input.value = "";
           }
-          appendLog("已删除原厂冷备：" + label);
+          appendLog("已删除配置备份：" + label);
           return Promise.all([refreshBackups(), refreshFiles(), discoverLocal(false)]);
         })
         .catch(function (err) {
@@ -1108,7 +1108,7 @@
     if (!count) {
       var empty = document.createElement("li");
       empty.className = "muted vault-empty";
-      empty.textContent = "暂无已保存的原厂冷备；首次连接路由器或点击「立即备份配置」后会自动保存至此。";
+      empty.textContent = "暂无已保存的配置备份；首次连接路由器或点击「立即备份配置」后会自动保存至此。";
       list.appendChild(empty);
       return;
     }
@@ -1133,6 +1133,19 @@
       badge.textContent = it.verified ? "已校验" : "未校验";
       head.appendChild(badge);
 
+      if (it.clean_stock === true) {
+        var cleanTag = document.createElement("span");
+        cleanTag.className = "tag ok";
+        cleanTag.textContent = "纯净原厂";
+        head.appendChild(cleanTag);
+      } else if (it.clean_stock === false) {
+        var snapTag = document.createElement("span");
+        snapTag.className = "tag warn";
+        snapTag.textContent = "当前快照";
+        snapTag.title = "路由器已含插件或已开 Telnet，仅作当前配置留底；恢复原厂时可不选文件直接保留当前上网设置";
+        head.appendChild(snapTag);
+      }
+
       var sz = document.createElement("span");
       sz.className = "muted vault-item-size";
       sz.textContent = formatBytes(it.size_bytes);
@@ -1144,6 +1157,9 @@
       if (it.model) { metaParts.push(it.model); }
       if (it.firmware) { metaParts.push(it.firmware); }
       if (it.host) { metaParts.push(it.host); }
+      if (it.clean_stock === false) {
+        metaParts.push("含已装插件/非出厂态（仅作留底，不用于导入覆盖原厂）");
+      }
       if (metaParts.length) {
         var meta = document.createElement("div");
         meta.className = "muted vault-item-meta";
@@ -1171,11 +1187,11 @@
         actions.appendChild(exp);
       }
 
-      if (it.config_bin_path) {
+      if (it.config_bin_path && it.clean_stock !== false) {
         var useBtn = document.createElement("button");
         useBtn.type = "button";
         useBtn.className = "ghost tiny";
-        useBtn.textContent = "用于还原";
+        useBtn.textContent = "用于恢复配置";
         useBtn.addEventListener("click", function () { selectBackupForRestore(it); });
         actions.appendChild(useBtn);
       }

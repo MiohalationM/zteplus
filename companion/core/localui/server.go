@@ -880,14 +880,23 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	existingBackupDir, existingBackupAt, hasBackup := findExistingVerifiedBackup(effectiveWD, host)
 	if autoBackup && !hasBackup {
 		EnsureDataDirNotice(effectiveWD)
-		workflow.Emit(emit, workflow.StepBackup, workflow.TotalSteps, "首次连接自动冷备原厂配置", host, workflow.LevelInfo, 92)
+		autoTitle := "首次连接自动备份路由器配置"
+		if res.ZTEPlus.Installed || res.ZTEPlus.ConsoleOpen || res.SSH.Open {
+			autoTitle = "首次连接自动保存当前配置快照"
+		}
+		workflow.Emit(emit, workflow.StepBackup, workflow.TotalSteps, autoTitle, host, workflow.LevelInfo, 92)
 		bk, bkErr := workflow.BackupStock(r.Context(), req, s.deps, emit)
 		if bkErr != nil {
-			workflow.Emit(emit, workflow.StepBackup, workflow.TotalSteps, "自动冷备未完成（可稍后手动备份）", workflow.Redact(bkErr.Error()), workflow.LevelWarn, 98)
+			workflow.Emit(emit, workflow.StepBackup, workflow.TotalSteps, "自动备份未完成（可稍后手动备份）", workflow.Redact(bkErr.Error()), workflow.LevelWarn, 98)
 		} else if bk != nil {
 			autoBackupRes = bk
 			existingBackupDir = bk.Dir
 			existingBackupAt = time.Now().UTC().Format(time.RFC3339)
+			if !bk.CleanStock {
+				workflow.Emit(emit, workflow.StepBackup, workflow.TotalSteps,
+					"已保存当前配置快照（非出厂纯净版）",
+					"路由器已安装插件，仅作本机配置留底，不影响其他设备使用", workflow.LevelInfo, 98)
+			}
 		}
 	}
 

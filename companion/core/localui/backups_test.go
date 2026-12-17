@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"zteplus-companion/core/workflow"
+	"zteplus-companion/core/ztecfg"
 )
 
 func seedBackupDir(t *testing.T, workDir, name string, payload []byte, m workflow.Manifest, writeManifest bool) string {
@@ -259,13 +260,16 @@ func TestUIContainsColdBackupVaultAndEmbeddedDropbearCopy(t *testing.T) {
 	html := string(htmlBytes)
 	for _, want := range []string{
 		"card-backup-vault",
-		"软件内已保存的原厂冷备",
+		"本机已保存的配置备份",
 		"vault-storage-notice",
 		"已内置 Dropbear 2026.94（留空自动使用，无需配置）",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html missing %q", want)
 		}
+	}
+	if strings.Contains(html, "回灌") {
+		t.Errorf("index.html should not contain jargon word 回灌")
 	}
 
 	jsBytes, err := uiFiles.ReadFile("ui/app.js")
@@ -275,12 +279,157 @@ func TestUIContainsColdBackupVaultAndEmbeddedDropbearCopy(t *testing.T) {
 	js := string(jsBytes)
 	for _, want := range []string{
 		"/api/backups",
-		"自动冷备与手动冷备均保存在软件内部存储中，无需额外权限",
-		"自动冷备与手动冷备保存在独立数据目录（软件升级/重装不丢失）",
-		"用于还原",
+		"配置备份保存在软件内部存储中，无需额外权限",
+		"备份保存在独立数据目录（软件升级/重装不丢失）",
+		"用于恢复配置",
+		"纯净原厂",
+		"当前快照",
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing %q", want)
+		}
+	}
+	if strings.Contains(js, "回灌") {
+		t.Errorf("app.js should not contain jargon word 回灌")
+	}
+}
+
+func TestDiscoverSSHKeysOnlyScansManagedWorkDir(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	// Place a personal key in ~/.ssh that must NEVER be scanned automatically.
+	homeSSH := filepath.Join(fakeHome, ".ssh")
+	if err := os.MkdirAll(homeSSH, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	personalKey := filepath.Join(homeSSH, "id_ed25519")
+	fakeKeyBody := []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n")
+	if err := os.WriteFile(personalKey, fakeKeyBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Place a managed key inside workDir/keys and another inside workDir/uploads.
+	wd := t.TempDir()
+	managedKey := filepath.Join(wd, "keys", "zteplus_ed25519")
+	uploadedKey := filepath.Join(wd, "uploads", "imported_key")
+	if err := os.MkdirAll(filepath.Dir(managedKey), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(uploadedKey), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(managedKey, fakeKeyBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(uploadedKey, fakeKeyBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := discoverLocalResources(wd, "", filepath.Join(wd, "profile"), "", "darwin")
+	if rep.DefaultKey != managedKey {
+		t.Fatalf("DefaultKey = %q, want %q", rep.DefaultKey, managedKey)
+	}
+	foundManaged := false
+	foundUploaded := false
+	for _, k := range rep.SSHKeys {
+		if strings.EqualFold(k.Path, personalKey) {
+			t.Fatalf("discoverLocalResources leaked personal ~/.ssh key: %+v", rep.SSHKeys)
+		}
+		if strings.EqualFold(k.Path, managedKey) {
+			foundManaged = true
+		}
+		if strings.EqualFold(k.Path, uploadedKey) {
+			foundUploaded = true
+		}
+	}
+	if !foundManaged || !foundUploaded {
+		t.Fatalf("expected managed and uploaded keys, got: %+v", rep.SSHKeys)
+	}
+}
+
+func TestListBackupsAndDiscoverClassifyCleanStockVsSnapshot(t *testing.T) {
+	wd := t.TempDir()
+	profile, ok := ztecfg.ProfileByID("be5100")
+	if !ok {
+		t.Fatal("default be5100 profile missing")
+	}
+	kp := profile.Keys[0]
+
+	encode := func(xmlStr string) []byte {
+		blob, err := ztecfg.Encode([]byte(xmlStr), kp, 65536)
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		return blob
+	}
+
+	cleanXML := `<DB><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/><DM name="Lan_Enable" val="0"/><DM name="Wan_Enable" val="0"/></Row></Tbl><Tbl name="PluginInfo" RowCount="1"><Row No="0"><DM name="ID" val="uu"/></Row></Tbl></DB>`
+	dirtyXML := `<DB><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/><DM name="Lan_Enable" val="0"/><DM name="Wan_Enable" val="0"/></Row></Tbl><Tbl name="PluginInfo" RowCount="2"><Row No="0"><DM name="ID" val="uu"/></Row><Row No="1"><DM name="ID" val="zteplus"/></Row></Tbl></DB>`
+
+	cleanDir := filepath.Join(wd, "backups", "20261218-010000-stock")
+	dirtyDir := filepath.Join(wd, "backups", "20261218-020000-snapshot")
+	legacyDirtyDir := filepath.Join(wd, "backups", "20261218-015000-stock")
+	for _, d := range []string{cleanDir, dirtyDir, legacyDirtyDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeEntry := func(dir string, blob []byte, cleanPtr *bool, flags []string, ts time.Time) {
+		cfgPath := filepath.Join(dir, "config.bin")
+		if err := os.WriteFile(cfgPath, blob, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sum, sz, err := workflow.FileDigest(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := workflow.WriteManifest(dir, workflow.Manifest{
+			CreatedAt:   ts,
+			Host:        "192.168.5.1",
+			ProfileID:   "be5100",
+			CleanStock:  cleanPtr,
+			ConfigFlags: flags,
+			Files:       []workflow.ManifestEntry{{Path: "config.bin", Size: sz, SHA256: sum}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tTrue, tFalse := true, false
+	writeEntry(cleanDir, encode(cleanXML), &tTrue, nil, time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC))
+	writeEntry(dirtyDir, encode(dirtyXML), &tFalse, []string{"zteplus"}, time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC))
+	// Legacy manifest without CleanStock field: ListBackups must inspect XML on demand.
+	writeEntry(legacyDirtyDir, encode(dirtyXML), nil, nil, time.Date(2026, 12, 18, 1, 50, 0, 0, time.UTC))
+
+	items, err := ListBackups(wd)
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("len(items) = %d, want 3", len(items))
+	}
+	byID := map[string]BackupEntry{}
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+	if got := byID["20261218-010000-stock"]; got.CleanStock == nil || !*got.CleanStock {
+		t.Fatalf("clean stock backup misclassified: %+v", got)
+	}
+	if got := byID["20261218-020000-snapshot"]; got.CleanStock == nil || *got.CleanStock || len(got.ConfigFlags) == 0 {
+		t.Fatalf("snapshot backup misclassified: %+v", got)
+	}
+	if got := byID["20261218-015000-stock"]; got.CleanStock == nil || *got.CleanStock || len(got.ConfigFlags) == 0 {
+		t.Fatalf("legacy dirty backup was not lazily classified as non-clean: %+v", got)
+	}
+
+	// discoverLocalResources must exclude manifest-marked snapshots from restore chips.
+	rep := discoverLocalResources(wd, "", filepath.Join(wd, "profile"), "", "darwin")
+	for _, cb := range rep.ConfigBins {
+		if strings.Contains(cb.Path, "20261218-020000-snapshot") {
+			t.Fatalf("non-clean snapshot should not appear in restore ConfigBins chips: %+v", rep.ConfigBins)
 		}
 	}
 }

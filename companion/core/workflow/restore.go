@@ -194,7 +194,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 		}
 		if hasManifest {
 			if err := VerifyManifest(cfgDir); err != nil {
-				return nil, fmt.Errorf("workflow: 备份目录校验清单验证失败，拒绝回灌: %w", err)
+				return nil, fmt.Errorf("workflow: 备份目录校验清单验证失败，已取消导入配置备份: %w", err)
 			}
 			baseName := filepath.Base(opts.ConfigBinPath)
 			listedInManifest := false
@@ -209,7 +209,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 					}
 					if listedInManifest {
 						if mh := strings.TrimSpace(m.Host); mh != "" && !strings.EqualFold(mh, req.HostOrDefault()) {
-							return nil, fmt.Errorf("workflow: 备份清单记录的主机为 %s，与当前目标路由器 %s 不一致，拒绝回灌", mh, req.HostOrDefault())
+							return nil, fmt.Errorf("workflow: 备份清单记录的主机为 %s，与当前目标路由器 %s 不一致，已取消导入配置备份", mh, req.HostOrDefault())
 						}
 					}
 				}
@@ -234,18 +234,18 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			return nil, fmt.Errorf("workflow: %s 解码后的 XML 无效: %w", opts.ConfigBinPath, xmlErr)
 		}
 		if telErr := checkConfigBinTelnetClosed(container.XML, profile); telErr != nil {
-			return nil, fmt.Errorf("workflow: %s 为开启 Telnet 后导出的备份（%v），不符合彻底还原目标，拒绝回灌", opts.ConfigBinPath, telErr)
+			return nil, fmt.Errorf("workflow: %s 为开启 Telnet 后导出的备份（%v），非纯净原厂备份；如需保留当前网络设置，请留空不选文件直接执行彻底恢复原厂", opts.ConfigBinPath, telErr)
 		}
 		hasZTEPlus, hasSSH32, plugErr := inspectConfigBinPlugins(container.XML)
 		if plugErr != nil {
 			return nil, fmt.Errorf("workflow: 解析 %s 中的 PluginInfo 失败: %w", opts.ConfigBinPath, plugErr)
 		}
 		if hasZTEPlus {
-			return nil, fmt.Errorf("workflow: %s 的 PluginInfo 中包含 zteplus 插件行（并非安装前的干净原厂备份），拒绝回灌", opts.ConfigBinPath)
+			return nil, fmt.Errorf("workflow: %s 为安装 ZTEPlus 后的配置快照（含 zteplus 插件行，非纯净原厂备份）；无需选文件即可直接彻底恢复原厂并保留当前网络设置", opts.ConfigBinPath)
 		}
 		configHasSSH32Row = hasSSH32
 		if configHasSSH32Row && !opts.KeepSSH && opts.DeletePreExistingSSH {
-			return nil, fmt.Errorf("workflow: %s 的 PluginInfo 中包含 ssh32 插件行（未保留 SSH 且非干净原厂备份），拒绝回灌", opts.ConfigBinPath)
+			return nil, fmt.Errorf("workflow: %s 包含 ssh32 插件行（非纯净原厂备份），已取消导入配置备份；如需移除全部 SSH 请留空不选文件直接彻底恢复原厂", opts.ConfigBinPath)
 		}
 		if req.WebPassword == "" {
 			return nil, fmt.Errorf("workflow: 恢复 config.bin 需要原厂管理员密码")
@@ -320,7 +320,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 	// Reject config.bin containing ssh32 when we are not keeping SSH, BEFORE
 	// executing any stop/flush/delete commands.
 	if opts.Tier == RestoreFull && opts.RestoreConfigBin && configHasSSH32Row && !keepSSH {
-		return nil, fmt.Errorf("workflow: %s 的 PluginInfo 中包含 ssh32 插件行（未保留 SSH 且非干净原厂备份），拒绝回灌", opts.ConfigBinPath)
+		return nil, fmt.Errorf("workflow: %s 包含 ssh32 插件行（非纯净原厂备份），已取消导入配置备份；如需彻底恢复原厂请留空不选文件直接执行", opts.ConfigBinPath)
 	}
 
 	// Pre-check PluginInfo StartCMD ownership BEFORE stopping daemons, purging
@@ -433,24 +433,24 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			// disables Telnet before rebooting. Keep SSH & Telnet rescue channels
 			// completely intact until UploadConfig is accepted so a rejected
 			// upload never strands the router without rescue access.
-			Emit(emit, StepUpload, TotalSteps, "回灌原厂 config.bin", opts.ConfigBinPath, LevelInfo, 80)
+			Emit(emit, StepUpload, TotalSteps, "导入原厂配置备份", opts.ConfigBinPath, LevelInfo, 80)
 			if err := webClient.UploadConfig(ctx, configBlob); err != nil {
 				res.Partial = true
 				res.SSHKept = true
 				res.TelnetClosed = false
-				warn := "回灌原厂 config.bin 被拒绝，已保留 SSH 救援通道：" + safeErr(err)
+				warn := "导入原厂配置备份被拒绝，已保留 SSH 救援通道：" + safeErr(err)
 				res.Warnings = append(res.Warnings, warn)
-				Emit(emit, StepUpload, TotalSteps, "回灌被拒绝（已保留 SSH 救援通道）", safeErr(err), LevelWarn, 85)
-				return res, fmt.Errorf("workflow: 回灌被拒绝（已保留 SSH 救援通道）: %w", err)
+				Emit(emit, StepUpload, TotalSteps, "导入配置备份被拒绝（已保留 SSH 救援通道）", safeErr(err), LevelWarn, 85)
+				return res, fmt.Errorf("workflow: 导入配置备份被拒绝（已保留 SSH 救援通道）: %w", err)
 			}
-			res.Executed = append(res.Executed, "回灌原厂 config.bin")
+			res.Executed = append(res.Executed, "导入原厂配置备份")
 
 			if keepSSH {
 				if keepWarn != "" {
 					res.Warnings = append(res.Warnings, keepWarn)
 				}
 				if !configHasSSH32Row {
-					res.Warnings = append(res.Warnings, "回灌的原厂 config.bin 不含 ssh32 自启行，重启后仅保留 /Plugin/ssh32 目录文件，SSH 不会自启")
+					res.Warnings = append(res.Warnings, "导入的原厂 config.bin 不含 ssh32 自启行，重启后仅保留 /Plugin/ssh32 目录文件，SSH 不会自启")
 				}
 				Emit(emit, StepSSH, TotalSteps, keepTitle, keepWarn, LevelWarn, 88)
 			} else {
@@ -458,7 +458,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 				// accepted; surface any failure as a partial warning (SSH may drop as reboot begins).
 				if rmSSHErr := run("删除 ssh32 目录", "rm -rf "+SSH32Dir+" "+SSH32AppDir+" && sync"); rmSSHErr != nil {
 					res.Partial = true
-					warn := "回灌后清理 ssh32 目录失败（路由器可能已开始重启，若重启后仍有残留请按需复查）：" + safeErr(rmSSHErr)
+					warn := "导入配置后清理 ssh32 目录失败（路由器可能已开始重启，若重启后仍有残留请按需复查）：" + safeErr(rmSSHErr)
 					res.Warnings = append(res.Warnings, warn)
 					Emit(emit, StepSSH, TotalSteps, "清理 ssh32 目录未确认完成", safeErr(rmSSHErr), LevelWarn, 88)
 				} else {
@@ -480,7 +480,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			} else {
 				res.TelnetClosed = false
 				res.Partial = true
-				warn := fmt.Sprintf("路由器重启后实测 Telnet 端口（:%d）仍处于开放状态，请检查回灌配置并手动关闭 Telnet", TelnetPort)
+				warn := fmt.Sprintf("路由器重启后实测 Telnet 端口（:%d）仍处于开放状态，请检查导入的配置备份并手动关闭 Telnet", TelnetPort)
 				res.Warnings = append(res.Warnings, warn)
 				Emit(emit, StepTelnet, TotalSteps, "重启后 Telnet 端口仍开放", warn, LevelWarn, 96)
 			}
@@ -593,6 +593,24 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 	Emit(emit, StepDone, TotalSteps, "恢复完成",
 		fmt.Sprintf("%s 档 · 执行 %d 步", opts.Tier, len(res.Executed)), LevelDone, 100)
 	return res, nil
+}
+
+// InspectConfigBinState classifies whether a decoded config.bin XML represents
+// a clean stock backup (no zteplus/ssh32 PluginInfo rows and Telnet disabled)
+// or a post-install/dirty snapshot, returning human-friendly flag tags.
+func InspectConfigBinState(xmlDoc []byte, profile ztecfg.DeviceProfile) (cleanStock bool, flags []string) {
+	if hasZTEPlus, hasSSH32, err := inspectConfigBinPlugins(xmlDoc); err == nil {
+		if hasZTEPlus {
+			flags = append(flags, "zteplus")
+		}
+		if hasSSH32 {
+			flags = append(flags, "ssh32")
+		}
+	}
+	if checkConfigBinTelnetClosed(xmlDoc, profile) != nil {
+		flags = append(flags, "telnet_open")
+	}
+	return len(flags) == 0, flags
 }
 
 func extractXMLTable(xmlDoc []byte, tableName string) string {

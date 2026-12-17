@@ -64,7 +64,7 @@
         </label>
         <label class="check">
           <input id="autoBackup" type="checkbox" checked>
-          <span>首次连接自动备份原厂配置</span>
+          <span>首次连接自动保存一份配置备份</span>
         </label>
       </div>
 
@@ -114,7 +114,7 @@
       <div id="ssh-key-banner" class="inline-banner warn" hidden>
         <div class="inline-banner-body">
           <strong>路由器已开启 SSH，请选择对应的本机私钥</strong>
-          <p class="muted">选中之前生成的私钥即可直接管理；若私钥已丢失，可直接重新开启 SSH 覆盖公钥。</p>
+          <p class="muted">选中本机备份目录中的私钥即可直接管理；若更换新电脑首次连入，可拷贝原电脑私钥，或直接点击「固化 / 修复 SSH」追加本机公钥（不会影响其他已连入设备）。</p>
           <div id="chips-sshKeyBanner" class="chips" hidden></div>
         </div>
         <button id="btn-pick-key-banner" type="button" class="primary small">选择私钥</button>
@@ -130,7 +130,7 @@
 
       <div class="actions">
         <button id="btn-inspect" class="ghost small" type="button">重新检测</button>
-        <button id="btn-status-vault" class="ghost small" type="button">原厂冷备 (<span id="status-vault-count">0</span>)</button>
+        <button id="btn-status-vault" class="ghost small" type="button">配置备份 (<span id="status-vault-count">0</span>)</button>
         <a id="btn-open-console" class="btn-link primary small" href="#" target="_blank" rel="noreferrer" hidden>打开 ZTEPlus 控制台 ↗</a>
         <button id="btn-quick-panel-pw" type="button" class="ghost small" hidden>重置面板密码</button>
         <button id="btn-forget-top" type="button" class="ghost small">清除已存密码</button>
@@ -202,7 +202,7 @@
           <span class="muted">需要单独开关 Telnet、重新生成密钥、查看冷备或恢复原厂？</span>
           <div class="row tight">
             <button type="button" data-action="backup" class="ghost small">备份配置</button>
-            <button id="btn-goto-vault" type="button" class="ghost small">已保存冷备</button>
+            <button id="btn-goto-vault" type="button" class="ghost small">已保存备份</button>
             <button id="btn-goto-restore" type="button" class="ghost small">恢复原厂</button>
             <button id="btn-goto-advanced" type="button" class="ghost small">打开高级工具 →</button>
           </div>
@@ -333,9 +333,9 @@
           <div class="action-grid">
             <article class="action" id="card-backup">
               <div class="action-head">
-                <h3>原厂配置备份</h3>
+                <h3>路由器配置备份</h3>
               </div>
-              <p class="muted">立即导出并校验当前路由器的原厂 config.bin，保存到本机备份目录。</p>
+              <p class="muted">立即导出并校验当前路由器的 config.bin 保存到本机（已装插件的路由器将保存为当前配置快照，仅作本机留底，不影响其他设备使用）。</p>
               <div class="row">
                 <button type="button" data-action="backup" class="primary small">立即备份配置</button>
               </div>
@@ -345,17 +345,17 @@
               <div class="action-head">
                 <h3>卸载与恢复原厂</h3>
               </div>
-              <p class="muted">默认保留宽带拨号与 Wi-Fi 配置；彻底还原时可选回灌原厂冷备 config.bin。</p>
+              <p class="muted">默认保留当前宽带拨号与 Wi-Fi 设置，无需备份文件即可彻底移除插件并恢复原厂；如需连同网络设置一并恢复到历史备份，再展开下方选择纯净原厂备份文件。</p>
               <label class="check">
                 <input id="deletePreExistingSSH" type="checkbox">
                 <span>同时移除已有/未知归属 SSH（谨慎）</span>
               </label>
               <details id="restore-config-details" class="adv">
-                <summary>彻底还原时回灌原厂 config.bin</summary>
+                <summary>高级：同时导入原厂备份覆盖网络设置（可选，会重启）</summary>
                 <div class="field compact">
-                  <span>本地 config.bin</span>
+                  <span>原厂配置备份（config.bin）</span>
                   <div class="input-row">
-                    <input id="restoreConfig" type="text" autocomplete="off" spellcheck="false" placeholder="留空则保留当前上网配置">
+                    <input id="restoreConfig" type="text" autocomplete="off" spellcheck="false" placeholder="留空即可（推荐：保留当前宽带与 Wi-Fi，不覆盖网络设置）">
                     <button type="button" class="ghost small" data-pick="file" data-purpose="config_bin" data-target="restoreConfig">浏览</button>
                   </div>
                   <div id="chips-restoreConfig" class="chips" hidden></div>
@@ -371,13 +371,13 @@
           <article class="action backup-vault-card" id="card-backup-vault">
             <div class="action-head">
               <div class="head-left">
-                <h3>软件内已保存的原厂冷备</h3>
+                <h3>本机已保存的配置备份</h3>
                 <span id="vault-count" class="tag neutral">0 份</span>
               </div>
               <button id="btn-refresh-vault" type="button" class="ghost tiny">刷新列表</button>
             </div>
-            <p id="vault-storage-notice" class="storage-note vault-notice">自动冷备与手动冷备保存在独立数据目录（软件升级/重装不丢失），也可以随时点「导出」另存一份。</p>
-            <ul id="vault-list" class="vault-list"><li class="muted vault-empty">暂无已保存的原厂冷备；首次连接路由器或点击「立即备份配置」后会自动保存至此。</li></ul>
+            <p id="vault-storage-notice" class="storage-note vault-notice">备份保存在独立数据目录（软件升级/重装不丢失）。同一台路由器有一份备份留底即可，多台电脑同时连入互不影响；也可随时点「导出」另存。</p>
+            <ul id="vault-list" class="vault-list"><li class="muted vault-empty">暂无已保存的配置备份；首次连接路由器或点击「立即备份配置」后会自动保存至此。</li></ul>
           </article>
         </div>
 

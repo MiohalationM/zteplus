@@ -36,10 +36,10 @@
 |---|:-:|---|
 | **体检** | ✅ | 探测 `:80` / `:23` / `:22` / `:9099`，读取型号、固件、`/Plugin` 剩余空间、NAND 坏块、4 项静默升级开关、`TelnetCfg`、`PluginInfo` 与相关进程 |
 | **冷备与软件内冷备库** | ✅ | 导出原厂 `config.bin`，解码 + 往返校验后写入 `backups/<时间戳>-stock/`（附 `manifest.sha256` 与 `device.json`）；四端界面内置「软件内已保存的原厂冷备」管理卡片，支持一键导出、用于还原与删除 |
-| **Telnet 开关** | ✅ | SSH 可用时走 `sendcmd` 即时生效；否则自动冷备 → 改写 → 往返校验 → 原厂 Web 回灌 → 等待重启 |
+| **Telnet 开关** | ✅ | SSH 可用时走 `sendcmd` 即时生效；否则自动备份 → 改写 → 往返校验 → 原厂 Web 导入配置 → 等待重启 |
 | **一键固化 SSH** | ✅ | 沿用或生成本机专属 Ed25519 密钥（可选重新生成并自动备份旧密钥），开箱即用内置 MIT **Dropbear 2026.94** 运行时，注册 `ssh32` 的 `PluginInfo` 行，**验证登录成功后**才锁定静默升级并关闭明文 Telnet |
 | **原厂自动升级** | ✅ | 可在 SSH 固化时自动关闭，也可随时单独关闭 4 项原厂后台静默升级开关 |
-| **两档恢复原厂** | ✅ | `standard` 卸载 ZTEPlus、清理 `ZTEPLUS_*` 防火墙链，**保留 SSH**；`full` 额外移除 `ssh32`、关闭 Telnet，可选回灌指定 `config.bin`（默认保留宽带与 Wi-Fi） |
+| **两档恢复原厂** | ✅ | `standard` 卸载 ZTEPlus、清理 `ZTEPLUS_*` 防火墙链，**保留 SSH**；`full` 额外移除 `ssh32`、关闭 Telnet（默认保留宽带与 Wi-Fi，可选导入纯净原厂 `config.bin` 覆盖网络设置） |
 | **可选安装 ZTEPlus** | 可选 | 固件 / 坏块 / 闪存预算三重门禁，上传二进制与生命周期脚本，注册 `zteplus` 行，验证 `:9099` 就绪 |
 | **重置面板密码** | 可选 | 忘记 `:9099` 控制台密码或登录被锁定时，通过 SSH 重设或清空密码并清除现有会话 |
 | **AI 调试与 MCP 桥接** | 可选 | 桌面端内置 `ctl` 诊断控制命令行与 `mcp` Stdio 桥接，合并暴露路由器 `/api/v1/mcp` 工具与 5 个本地工具（`companion_backups_list` / `companion_inspect` / `companion_backup_stock` / `companion_install` / `companion_restore_stock`），即使路由器尚未安装 ZTEPlus 或处于重启期也能离线初始化并执行本地工具 |
@@ -53,7 +53,7 @@ companion/
 ├── go.mod                        # 独立模块 module zteplus-companion（仅依赖 golang.org/x/crypto）
 ├── core/
 │   ├── ztecfg/                   # Type-4 config.bin 编解码、多机型 DeviceProfile 密钥表、TelnetCfg/PortControl 补丁、往返校验
-│   ├── webclient/                # 原厂 Web HTTP 客户端（加盐 SHA-256 登录、导出/回灌、重启等待）
+│   ├── webclient/                # 原厂 Web HTTP 客户端（加盐 SHA-256 登录、导出/导入配置、重启等待）
 │   ├── webadapter/               # webclient → workflow.WebAPI 适配器
 │   ├── telnet/                   # 纯 Go RFC 854 Telnet（IAC 协商、登录、哨兵命令执行、base64 上传）
 │   ├── sshclient/                # 纯 Go SSH（Ed25519 生成、双用户名回退、原子上传 + sha256sum 校验）
@@ -385,7 +385,7 @@ CGO_ENABLED=1 go test -race -count=1 ./...
 | 包 | 覆盖 |
 |---|---|
 | `core/ztecfg` | 真实 `config.bin` 夹具解码、`EncodeLike` 字节一致、往返校验、CRC/超限/篡改拒绝、`PortControl` 双表补丁、XML 转义、固件比较、Profile 注册表 |
-| `core/webclient` | 加盐 SHA-256 登录、token/Cookie 传播、multipart 导出/回灌帧、`IF_ERRORID != 0` 拒绝、重启等待、XML 解析 |
+| `core/webclient` | 加盐 SHA-256 登录、token/Cookie 传播、multipart 导出/导入帧、`IF_ERRORID != 0` 拒绝、重启等待、XML 解析 |
 | `core/telnet` | IAC WILL/WONT/DO/DONT 协商、分包序列、登录成功/失败、哨兵退出码解析、超时/取消、base64 上传 + sha256 校验 |
 | `core/sshclient` | 密钥生成/落盘/加载、公钥认证、用户名回退、错误密钥拒绝、host key 固定、`Run`、原子上传 + 校验、下载、取消 |
 | `core/workflow` | 全部工作流与安全拒绝：闪存不足、坏块、旧固件、`StartCMD` 漂移、SSH 探测失败时拒绝关 Telnet、写入前必先备份、内嵌脚本与 `src/zteplus/scripts/` 字节一致 |
@@ -399,7 +399,7 @@ CGO_ENABLED=1 go test -race -count=1 ./...
 ## 9. 已知限制
 
 - **压缩字节一致性**：Go 的 `compress/flate` 与 zlib level-9 不保证逐位相同，因此重编码使用 `EncodeLike`——**未改动的分块原样复用原始压缩帧**，只有真正变化的块才重新压缩。未改动的容器重编码后与原始字节完全一致；改动过的容器以「解码回逐字节等于新 XML」作为放行条件。
-- **`config.bin` 回灌会重启**：走原厂 Web 路径的 Telnet 切换与 `restore --restore-config` 都需要约 1–2 分钟重启窗口。
+- **导入 `config.bin` 会重启**：走原厂 Web 路径的 Telnet 切换与 `restore --restore-config` 都需要约 1–2 分钟重启窗口。
 - **明文 Telnet 默认关闭**：`SetupSSH` 成功后默认关闭；调试时用 `--keep-telnet` 或 UI 勾选保留。
 - **不提供 iOS 版本**：见文首说明。
 

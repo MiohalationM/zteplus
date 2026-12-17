@@ -99,7 +99,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	telnetEnable := fs.Bool("enable", true, "telnet 子命令：开启（默认）或关闭")
 	tier := fs.String("tier", "standard", "restore 子命令：standard | full")
 	confirmFull := fs.Bool("confirm-full", false, "restore 子命令：确认彻底还原")
-	restoreConfig := fs.String("restore-config", "", "restore 子命令：额外回灌的 config.bin 路径")
+	restoreConfig := fs.String("restore-config", "", "restore 子命令：可选导入原厂备份 config.bin 路径（留空则保留当前网络设置）")
 	deletePreExistingSSH := fs.Bool("delete-pre-existing-ssh", false, "restore 子命令：彻底还原时同时移除已有/未知归属的 ssh32（谨慎）")
 	zteplusXZ := fs.String("zteplus-xz", "", "install 子命令：本地 zteplus.xz")
 	coreXZ := fs.String("core-xz", "", "install 子命令：本地 meow-rs.xz")

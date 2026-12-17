@@ -1143,7 +1143,7 @@ func TestHandleRestoreReturnsPartialResultOnError(t *testing.T) {
 	if resp.OK {
 		t.Fatal("expected ok=false on rejected config.bin upload")
 	}
-	if !strings.Contains(resp.Error, "回灌被拒绝") {
+	if !strings.Contains(resp.Error, "导入配置备份被拒绝") {
 		t.Fatalf("unexpected error = %q", resp.Error)
 	}
 	if resp.Data == nil {

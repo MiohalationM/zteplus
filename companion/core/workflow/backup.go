@@ -15,7 +15,7 @@ import (
 
 // BackupResult describes a written cold backup.
 type BackupResult struct {
-	// Dir is the backup directory (<workDir>/backups/<timestamp>-stock).
+	// Dir is the backup directory (<workDir>/backups/<timestamp>-stock or -snapshot).
 	Dir string `json:"dir"`
 	// ConfigPath is the saved config.bin.
 	ConfigPath string `json:"config_path"`
@@ -29,6 +29,12 @@ type BackupResult struct {
 	DevicePath string `json:"device_path,omitempty"`
 	// Verified is true after VerifyManifest succeeded.
 	Verified bool `json:"verified"`
+	// CleanStock is true when the exported config.bin contains no ZTEPlus/ssh32
+	// plugin rows and has Telnet disabled (suitable for full stock config restore).
+	CleanStock bool `json:"clean_stock"`
+	// ConfigFlags lists non-clean markers found in the exported config.bin
+	// (e.g. "zteplus", "ssh32", "telnet_open").
+	ConfigFlags []string `json:"config_flags,omitempty"`
 	// Firmware / Model are the identity recorded in the manifest.
 	Firmware string `json:"firmware,omitempty"`
 	Model    string `json:"model,omitempty"`
@@ -48,15 +54,8 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 		return nil, fmt.Errorf("workflow: 备份原厂配置需要原厂管理员密码")
 	}
 	workDir := req.WorkDirOrDefault()
-	dir, err := uniqueBackupDir(workDir)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("workflow: 无法创建备份目录: %w", err)
-	}
 
-	Emit(emit, StepBackup, TotalSteps, "下载原厂配置", host, LevelInfo, 10)
+	Emit(emit, StepBackup, TotalSteps, "下载路由器配置", host, LevelInfo, 10)
 
 	web, webErr := deps.newWeb(req)
 	if webErr != nil {
@@ -86,6 +85,19 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 	Emit(emit, StepBackup, TotalSteps, "往返校验通过",
 		fmt.Sprintf("%s 分块 %d 字节", container.Key, container.ChunkSize), LevelInfo, 65)
 
+	cleanStock, configFlags := InspectConfigBinState(container.XML, profile)
+	dirSuffix := "stock"
+	if !cleanStock {
+		dirSuffix = "snapshot"
+	}
+	dir, err := uniqueBackupDirWithSuffix(workDir, dirSuffix)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("workflow: 无法创建备份目录: %w", err)
+	}
+
 	configPath := filepath.Join(dir, "config.bin")
 	if err := os.WriteFile(configPath, blob, 0o600); err != nil {
 		return nil, fmt.Errorf("workflow: 无法写入 config.bin: %w", err)
@@ -99,12 +111,22 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 		return nil, fmt.Errorf("workflow: config.bin 本地回读不一致")
 	}
 
+	cleanCopy := cleanStock
+	notes := []string{"纯净原厂配置备份（未含插件且 Telnet 关闭）", "config.bin 已通过解码与往返校验"}
+	if !cleanStock {
+		notes = []string{
+			"当前配置快照（检测到已安装插件或已开 Telnet，仅作当前状态留底；多设备同时连入互不影响）",
+			"config.bin 已通过解码与往返校验",
+		}
+	}
 	manifest := Manifest{
 		SchemaVersion: 1,
 		Host:          host,
 		ProfileID:     profile.ID,
 		Model:         profile.DisplayName,
-		Notes:         []string{"冷备于任何写入之前", "config.bin 已通过解码与往返校验"},
+		CleanStock:    &cleanCopy,
+		ConfigFlags:   configFlags,
+		Notes:         notes,
 	}
 	digest, size, err := FileDigest(configPath)
 	if err != nil {
@@ -173,25 +195,37 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 		return nil, fmt.Errorf("workflow: 备份自校验失败: %w", err)
 	}
 
-	Emit(emit, StepBackup, TotalSteps, "冷备完成", humanBytes(size), LevelDone, 100)
+	if cleanStock {
+		Emit(emit, StepBackup, TotalSteps, "纯净原厂配置备份完成", humanBytes(size), LevelDone, 100)
+	} else {
+		Emit(emit, StepBackup, TotalSteps, "当前配置快照已保存", humanBytes(size)+"（路由器已含插件/非出厂态，仅作本机留底）", LevelDone, 100)
+	}
 	return &BackupResult{
-		Dir:        dir,
-		ConfigPath: configPath,
-		SHA256:     digest,
-		Bytes:      int(size),
-		XMLBytes:   len(container.XML),
-		DevicePath: devicePath,
-		Verified:   true,
-		Firmware:   manifest.Firmware,
-		Model:      profile.DisplayName,
+		Dir:         dir,
+		ConfigPath:  configPath,
+		SHA256:      digest,
+		Bytes:       int(size),
+		XMLBytes:    len(container.XML),
+		DevicePath:  devicePath,
+		Verified:    true,
+		CleanStock:  cleanStock,
+		ConfigFlags: configFlags,
+		Firmware:    manifest.Firmware,
+		Model:       profile.DisplayName,
 	}, nil
 }
 
 // uniqueBackupDir returns <workDir>/backups/<timestamp>-stock, appending a
-// numeric suffix when a backup already exists for this second. It never reuses
-// an existing directory, so a cold backup can never overwrite an older one.
+// numeric suffix when a backup already exists for this second.
 func uniqueBackupDir(workDir string) (string, error) {
-	base := timestamp() + "-stock"
+	return uniqueBackupDirWithSuffix(workDir, "stock")
+}
+
+func uniqueBackupDirWithSuffix(workDir, suffix string) (string, error) {
+	if strings.TrimSpace(suffix) == "" {
+		suffix = "stock"
+	}
+	base := timestamp() + "-" + suffix
 	root := filepath.Join(workDir, "backups")
 	for attempt := 0; attempt < 1000; attempt++ {
 		name := base

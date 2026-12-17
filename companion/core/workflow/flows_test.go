@@ -324,7 +324,7 @@ func TestSetTelnetUploadRejectionPropagates(t *testing.T) {
 	if err == nil {
 		t.Fatal("SetTelnet ignored an upload rejection")
 	}
-	if !strings.Contains(err.Error(), "回灌被拒绝") {
+	if !strings.Contains(err.Error(), "导入配置备份被拒绝") {
 		t.Fatalf("error = %v", err)
 	}
 }
@@ -2380,7 +2380,7 @@ func TestAudit02RestoreFullConfigBinRejectionKeepsRescueAlive(t *testing.T) {
 		RestoreConfigBin: true,
 		ConfigBinPath:    binPath,
 	}, env.emit())
-	if err == nil || !strings.Contains(err.Error(), "回灌被拒绝（已保留 SSH 救援通道）") {
+	if err == nil || !strings.Contains(err.Error(), "导入配置备份被拒绝（已保留 SSH 救援通道）") {
 		t.Fatalf("err = %v, want rejected upload keeping SSH rescue channel", err)
 	}
 	if res == nil {

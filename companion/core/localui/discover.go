@@ -3,9 +3,12 @@ package localui
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"zteplus-companion/core/workflow"
 )
 
 // discoveredItem is a local key, package, or binary found automatically.
@@ -147,19 +150,14 @@ func discoverLocalResources(baseWorkDir, workDirOverride, profileDir, legacyDir,
 		})
 	}
 
-	// 1. Scan key directories: active workDir/keys first, then legacy ~/.zteplus-companion/keys,
-	// then uploads, exe/cwd roots and ~/.ssh (listed as selectable chips).
+	// 1. Scan ONLY ZTEPlus-managed key directories: active workDir/keys,
+	// uploaded keys in workDir/uploads, and legacy ~/.zteplus-companion/keys
+	// (when no custom work_dir override is active). Never scan ~/.ssh or
+	// unrelated host folders so personal SSH keys are never surfaced here;
+	// users who want an external key can pick it explicitly via the file picker.
 	keyDirs := []string{rep.KeysDir, filepath.Join(wd, "uploads")}
-	if hasLegacy {
+	if strings.TrimSpace(workDirOverride) == "" && hasLegacy {
 		keyDirs = append(keyDirs, filepath.Join(legacyDir, "keys"))
-	}
-	for _, r := range roots {
-		keyDirs = append(keyDirs, filepath.Join(r, "keys"))
-	}
-	if platform != "android" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			keyDirs = append(keyDirs, filepath.Join(home, ".ssh"))
-		}
 	}
 	// Prioritise ZTEPlus/BE5100 named keys first.
 	for _, dir := range keyDirs {
@@ -293,6 +291,13 @@ func discoverLocalResources(baseWorkDir, workDirOverride, profileDir, legacyDir,
 			}
 			cand := filepath.Join(bdir, e.Name(), "config.bin")
 			if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Size() > 72 {
+				// Skip post-install snapshots marked CleanStock=false from restore quick-pick chips.
+				if rawM, mErr := os.ReadFile(filepath.Join(bdir, e.Name(), "manifest.json")); mErr == nil {
+					var m workflow.Manifest
+					if json.Unmarshal(rawM, &m) == nil && m.CleanStock != nil && !*m.CleanStock {
+						continue
+					}
+				}
 				abs, _ := filepath.Abs(cand)
 				k := strings.ToLower(abs)
 				if !seenCfg[k] {

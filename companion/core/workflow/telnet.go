@@ -126,9 +126,9 @@ func setTelnet(ctx context.Context, req Request, deps Deps, enable bool, preBack
 	if err := web.Login(ctx, req.WebPassword); err != nil {
 		return nil, fmt.Errorf("workflow: 原厂 Web 登录失败: %w", err)
 	}
-	Emit(emit, StepUpload, TotalSteps, "回灌 config.bin", "", LevelInfo, 75)
+	Emit(emit, StepUpload, TotalSteps, "上传配置备份", "", LevelInfo, 75)
 	if err := web.UploadConfig(ctx, rebuilt); err != nil {
-		return nil, fmt.Errorf("workflow: 回灌被拒绝: %w", err)
+		return nil, fmt.Errorf("workflow: 导入配置备份被拒绝: %w", err)
 	}
 	Emit(emit, StepReboot, TotalSteps, "等待路由器重启", "约 1-2 分钟", LevelInfo, 85)
 	if err := web.WaitForReboot(ctx, WebPort, func(msg string) {
@@ -139,7 +139,7 @@ func setTelnet(ctx context.Context, req Request, deps Deps, enable bool, preBack
 	res.Rebooted = true
 	res.Verified = verifyTelnetPort(ctx, host, enable, deps)
 	Emit(emit, StepDone, TotalSteps, "Telnet 已切换",
-		fmt.Sprintf("Telnet %s（配置回灌）", stateWord(enable)), LevelDone, 100)
+		fmt.Sprintf("Telnet %s（导入配置重启生效）", stateWord(enable)), LevelDone, 100)
 	return res, nil
 }
 

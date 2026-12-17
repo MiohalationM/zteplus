@@ -12,23 +12,25 @@ import (
 	"time"
 
 	"zteplus-companion/core/workflow"
+	"zteplus-companion/core/ztecfg"
 )
 
-// BackupEntry describes one saved factory config.bin cold backup inside
-// <workDir>/backups/.
+// BackupEntry describes one saved config.bin backup inside <workDir>/backups/.
 type BackupEntry struct {
-	ID            string `json:"id"`
-	RelPath       string `json:"rel_path"`
-	DirName       string `json:"dir_name"`
-	Host          string `json:"host,omitempty"`
-	Model         string `json:"model,omitempty"`
-	Firmware      string `json:"firmware,omitempty"`
-	CreatedAt     string `json:"created_at"`
-	SizeBytes     int64  `json:"size_bytes"`
-	Verified      bool   `json:"verified"`
-	DownloadURL   string `json:"download_url"`
-	ConfigBinPath string `json:"config_bin_path"`
-	SHA256        string `json:"sha256,omitempty"`
+	ID            string   `json:"id"`
+	RelPath       string   `json:"rel_path"`
+	DirName       string   `json:"dir_name"`
+	Host          string   `json:"host,omitempty"`
+	Model         string   `json:"model,omitempty"`
+	Firmware      string   `json:"firmware,omitempty"`
+	CreatedAt     string   `json:"created_at"`
+	SizeBytes     int64    `json:"size_bytes"`
+	Verified      bool     `json:"verified"`
+	CleanStock    *bool    `json:"clean_stock,omitempty"`
+	ConfigFlags   []string `json:"config_flags,omitempty"`
+	DownloadURL   string   `json:"download_url"`
+	ConfigBinPath string   `json:"config_bin_path"`
+	SHA256        string   `json:"sha256,omitempty"`
 }
 
 // StorageMode returns "app_internal" on Android and "user_dir" on desktop
@@ -103,16 +105,20 @@ func ListBackups(workDir string) ([]BackupEntry, error) {
 			}
 
 			var (
-				host      string
-				model     string
-				firmware  string
-				sha       string
-				createdAt time.Time
+				host        string
+				profileID   string
+				model       string
+				firmware    string
+				sha         string
+				createdAt   time.Time
+				cleanStock  *bool
+				configFlags []string
 			)
 			if raw, readErr := os.ReadFile(filepath.Join(realCand, "manifest.json")); readErr == nil {
 				var m workflow.Manifest
 				if json.Unmarshal(raw, &m) == nil {
 					host = strings.TrimSpace(m.Host)
+					profileID = strings.TrimSpace(m.ProfileID)
 					model = strings.TrimSpace(m.Model)
 					if model == "" && m.ProfileID != "" {
 						model = profileNames[m.ProfileID]
@@ -121,11 +127,33 @@ func ListBackups(workDir string) ([]BackupEntry, error) {
 					if !m.CreatedAt.IsZero() {
 						createdAt = m.CreatedAt.UTC()
 					}
+					if m.CleanStock != nil {
+						v := *m.CleanStock
+						cleanStock = &v
+					}
+					if len(m.ConfigFlags) > 0 {
+						configFlags = append([]string(nil), m.ConfigFlags...)
+					}
 					for _, f := range m.Files {
 						if f.Path == "config.bin" {
 							sha = f.SHA256
 							break
 						}
+					}
+				}
+			}
+			// Backward compatibility for backups created before CleanStock was
+			// recorded in manifest.json: inspect small config.bin on demand.
+			if cleanStock == nil && cfgFi.Size() > 72 && cfgFi.Size() <= 2*1024*1024 {
+				if blob, rErr := os.ReadFile(realCfg); rErr == nil {
+					if container, decErr := ztecfg.DecodeAuto(blob); decErr == nil {
+						prof, ok := ztecfg.ProfileByID(profileID)
+						if !ok {
+							prof, _ = ztecfg.ProfileByID("be5100")
+						}
+						isClean, flags := workflow.InspectConfigBinState(container.XML, prof)
+						cleanStock = &isClean
+						configFlags = flags
 					}
 				}
 			}
@@ -155,6 +183,8 @@ func ListBackups(workDir string) ([]BackupEntry, error) {
 					CreatedAt:     createdAt.Format(time.RFC3339),
 					SizeBytes:     cfgFi.Size(),
 					Verified:      verified,
+					CleanStock:    cleanStock,
+					ConfigFlags:   configFlags,
 					DownloadURL:   "/api/backups/download?path=" + url.QueryEscape(name),
 					ConfigBinPath: realCfg,
 					SHA256:        sha,

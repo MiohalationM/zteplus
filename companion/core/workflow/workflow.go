@@ -267,6 +267,8 @@ type Manifest struct {
 	ProfileID     string          `json:"profile_id"`
 	Firmware      string          `json:"firmware,omitempty"`
 	Model         string          `json:"model,omitempty"`
+	CleanStock    *bool           `json:"clean_stock,omitempty"`
+	ConfigFlags   []string        `json:"config_flags,omitempty"`
 	Files         []ManifestEntry `json:"files"`
 	Notes         []string        `json:"notes,omitempty"`
 }

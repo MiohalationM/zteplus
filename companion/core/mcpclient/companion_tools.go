@@ -482,7 +482,7 @@ func previewRestoreStock(
 			warnings = append(warnings, "tier=full 实际执行时必须传入 confirm_full=true")
 		}
 	} else if restoreConfigBin {
-		warnings = append(warnings, "回灌原厂 config.bin 仅在 tier=full 时生效")
+		warnings = append(warnings, "导入原厂 config.bin 覆盖网络设置仅在 tier=full 时生效")
 	}
 
 	out := map[string]any{
@@ -518,9 +518,9 @@ func previewRestoreStock(
 		out["backup_xml_bytes"] = len(container.XML)
 		out["backup_key"] = container.Key
 		if tier == workflow.RestoreFull && restoreConfigBin {
-			steps = append(steps, fmt.Sprintf("通过原厂 Web 回灌已校验冷备 %s 并等待路由器重启（约 1-2 分钟）", filepath.Base(configBinPath)))
+			steps = append(steps, fmt.Sprintf("通过原厂 Web 导入已校验的原厂备份 %s 并等待路由器重启（约 1-2 分钟）", filepath.Base(configBinPath)))
 			if req.WebPassword == "" {
-				warnings = append(warnings, "回灌 config.bin 需要提供原厂管理员密码（web_password 或已保存凭据）")
+				warnings = append(warnings, "导入 config.bin 覆盖网络设置需要提供原厂管理员密码（web_password 或已保存凭据）")
 			}
 		}
 	}
