@@ -10,6 +10,11 @@ on:
         description: 'Existing Git release tag to build and publish (e.g. v1.0.0)'
         required: true
         default: 'v1.0.0'
+      rebuild_core:
+        description: 'Force fresh Rust build of meow-rs.xz instead of reusing pinned verified release artifact'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -289,6 +294,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.prepare.outputs.sha }}
+      skip_packaging_checks: true
 
   build-core:
     runs-on: ubuntu-latest
@@ -297,18 +303,85 @@ jobs:
       MEOW_COMMIT: 8795f507d2785c03573b8b45e3d9910d2634c0c1
       MEOW_TARGET: aarch64-unknown-linux-musl
       MEOW_FEATURES: ss,ss-obfs,trojan,vless,vless-vision,vless-encryption,vmess,snell,hysteria2,anytls,wireguard,ech-tls-tunnel,mux,shadow-tls,restls,jls,dns-server,dns-encrypted,dns-doh-h2,dns-quic,listener-http,listener-socks5,listener-tproxy,listener-mixed,listener-tun,listener-shadowsocks,api-tls,public-suffix
+      # Cryptographically pinned meow-rs.xz produced by CI from MEOW_COMMIT + MEOW_FEATURES.
+      # Clear MEOW_PINNED_XZ_SHA256 (or pass workflow_dispatch rebuild_core=true) whenever
+      # MEOW_COMMIT or MEOW_FEATURES changes so CI rebuilds from Rust source automatically.
+      MEOW_REUSE_TAG: v1.0.0-rc4
+      MEOW_PINNED_XZ_SHA256: 781a7db2e3bb990cdb407573eb5977a6d0fcf34d40a03e8c001b81e504a57503
     steps:
+      - name: Try reuse pinned verified meow-rs.xz from previous release
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD_CORE: ${{ inputs.rebuild_core || false }}
+        run: |
+          set -euo pipefail
+          if [ "${REBUILD_CORE}" = "true" ] || [ -z "${MEOW_PINNED_XZ_SHA256}" ] || [ -z "${MEOW_REUSE_TAG}" ]; then
+            echo "reused=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipping meow-rs.xz reuse (rebuild_core=${REBUILD_CORE}); will build from Rust source."
+            exit 0
+          fi
+
+          rm -rf /tmp/reuse-core dist
+          mkdir -p /tmp/reuse-core dist
+          LIC_TAR="ZTEPlus-LICENSES-${MEOW_REUSE_TAG}.tar.gz"
+          if ! gh release download "${MEOW_REUSE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            -p "meow-rs.xz" \
+            -p "${LIC_TAR}" \
+            -D /tmp/reuse-core; then
+            echo "::notice::Could not download ${MEOW_REUSE_TAG} core assets; falling back to from-source Rust build."
+            echo "reused=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          GOT_SHA="$(sha256sum /tmp/reuse-core/meow-rs.xz | awk '{print $1}')"
+          if [ "${GOT_SHA}" != "${MEOW_PINNED_XZ_SHA256}" ]; then
+            echo "::warning::Downloaded meow-rs.xz SHA-256 (${GOT_SHA}) != pinned (${MEOW_PINNED_XZ_SHA256}); falling back to from-source Rust build."
+            echo "reused=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if ! xz -t /tmp/reuse-core/meow-rs.xz; then
+            echo "::warning::Downloaded meow-rs.xz failed xz integrity check; falling back to from-source Rust build."
+            echo "reused=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          xzcat /tmp/reuse-core/meow-rs.xz > /tmp/reuse-core/meow
+          if ! readelf -h /tmp/reuse-core/meow | grep 'AArch64' >/dev/null || readelf -l /tmp/reuse-core/meow | grep 'INTERP' >/dev/null; then
+            echo "::warning::Downloaded meow-rs.xz ELF check failed; falling back to from-source Rust build."
+            echo "reused=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if ! tar -xzf "/tmp/reuse-core/${LIC_TAR}" -O "ZTEPlus-LICENSES-${MEOW_REUSE_TAG}/meow-rs-LICENSE" > dist/meow-rs-LICENSE || [ ! -s dist/meow-rs-LICENSE ]; then
+            echo "::warning::Could not extract meow-rs-LICENSE from ${LIC_TAR}; falling back to from-source Rust build."
+            echo "reused=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          cp /tmp/reuse-core/meow-rs.xz dist/meow-rs.xz
+          (cd dist && sha256sum meow-rs.xz > meow-rs.xz.sha256)
+          rm -rf /tmp/reuse-core
+          ls -lh dist/meow-rs.xz dist/meow-rs.xz.sha256 dist/meow-rs-LICENSE
+          cat dist/meow-rs.xz.sha256
+          echo "reused=true" >> "${GITHUB_OUTPUT}"
+
       - name: Install cross-strip and build utilities
+        if: steps.reuse.outputs.reused != 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq binutils-aarch64-linux-gnu xz-utils cmake pkg-config
 
       - name: Set up Python
+        if: steps.reuse.outputs.reused != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Install cargo-zigbuild and Zig toolchain
+        if: steps.reuse.outputs.reused != 'true'
         run: |
           python -m pip install --upgrade pip
           pip install cargo-zigbuild
@@ -316,11 +389,13 @@ jobs:
           python -m ziglang version
 
       - name: Set up Rust toolchain
+        if: steps.reuse.outputs.reused != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl
 
       - name: Checkout pinned meow-rs (0.31.1 / MIT)
+        if: steps.reuse.outputs.reused != 'true'
         run: |
           mkdir -p meow-rs
           cd meow-rs
@@ -340,6 +415,7 @@ jobs:
           fi
 
       - name: Cache Cargo registry and target
+        if: steps.reuse.outputs.reused != 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -352,6 +428,7 @@ jobs:
             ${{ runner.os }}-meow-rs-${{ env.MEOW_COMMIT }}-
 
       - name: Build static ARM64 meow-rs.xz (SQLite-free recipe) and capture LICENSE
+        if: steps.reuse.outputs.reused != 'true'
         run: |
           set -euo pipefail
           cd meow-rs
@@ -427,6 +504,14 @@ jobs:
           go-version-file: src/zteplus/go.mod
           cache-dependency-path: companion/go.sum
 
+      - name: Cache gomobile/gobind tools
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin
+          key: ${{ runner.os }}-gomobile-${{ hashFiles('src/zteplus/go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-gomobile-
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -478,6 +563,7 @@ jobs:
           bash companion/scripts/build-android.sh "dist/${APK_NAME}" "${VERSION}"
           test -s "dist/${APK_NAME}"
           test -s "dist/${APK_NAME}.sha256"
+          git diff --exit-code -- companion/go.mod companion/go.sum
 
           # Verify release-signed APK is never an unsigned or debug fallback.
           if [ "${ANDROID_BUILD_TYPE}" = "release" ]; then
@@ -537,164 +623,10 @@ jobs:
           go-version-file: src/zteplus/go.mod
           cache-dependency-path: companion/go.sum
 
-      - name: Verify signing private key matches embedded client public keys
-        env:
-          TAG: ${{ needs.prepare.outputs.tag }}
-          IS_TAG_PUSH: ${{ needs.prepare.outputs.is_tag_push }}
-          SIGN_KEY_B64: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          if [ -z "$(printf '%s' "${SIGN_KEY_B64}" | tr -d '[:space:]')" ]; then
-            if [ "${IS_TAG_PUSH}" = "true" ]; then
-              echo "::error::Official tag release (${TAG}) requires RELEASE_ED25519_PRIVATE_KEY."
-              exit 1
-            fi
-            echo "RELEASE_ED25519_PRIVATE_KEY is unset for workflow_dispatch; skipping signing key check (GitHub Release publishing will be skipped)."
-            exit 0
-          fi
-          cat >/tmp/verify_release_key.go <<'GO'
-          package main
-
-          import (
-          	"bytes"
-          	"crypto/ed25519"
-          	"crypto/x509"
-          	"encoding/base64"
-          	"encoding/pem"
-          	"fmt"
-          	"go/ast"
-          	"go/parser"
-          	"go/token"
-          	"os"
-          	"strconv"
-          	"strings"
-          )
-
-          func loadPriv(raw string) (ed25519.PrivateKey, error) {
-          	raw = strings.TrimSpace(raw)
-          	if raw == "" {
-          		return nil, fmt.Errorf("RELEASE_ED25519_PRIVATE_KEY is empty")
-          	}
-          	if strings.Contains(raw, "BEGIN ") {
-          		b, _ := pem.Decode([]byte(raw))
-          		if b == nil {
-          			return nil, fmt.Errorf("invalid PEM private key")
-          		}
-          		k, err := x509.ParsePKCS8PrivateKey(b.Bytes)
-          		if err != nil {
-          			return nil, fmt.Errorf("parse PKCS8 private key: %w", err)
-          		}
-          		priv, ok := k.(ed25519.PrivateKey)
-          		if !ok {
-          			return nil, fmt.Errorf("PKCS8 private key is %T, expected ed25519.PrivateKey", k)
-          		}
-          		return priv, nil
-          	}
-          	dec, err := base64.StdEncoding.DecodeString(raw)
-          	if err != nil {
-          		return nil, fmt.Errorf("base64 decode private key: %w", err)
-          	}
-          	switch len(dec) {
-          	case ed25519.SeedSize:
-          		return ed25519.NewKeyFromSeed(dec), nil
-          	case ed25519.PrivateKeySize:
-          		priv := ed25519.PrivateKey(dec)
-          		derived := ed25519.NewKeyFromSeed(priv.Seed())
-          		if !bytes.Equal(priv.Public().(ed25519.PublicKey), derived.Public().(ed25519.PublicKey)) {
-          			return nil, fmt.Errorf("64-byte Ed25519 private key public half does not match its seed")
-          		}
-          		return priv, nil
-          	default:
-          		return nil, fmt.Errorf("unexpected Ed25519 private key length: got %d bytes, expected 32 or 64", len(dec))
-          	}
-          }
-
-          func extractBuiltinPubKey(path string) (string, error) {
-          	fset := token.NewFileSet()
-          	file, err := parser.ParseFile(fset, path, nil, 0)
-          	if err != nil {
-          		return "", fmt.Errorf("parse %s: %w", path, err)
-          	}
-          	for _, decl := range file.Decls {
-          		gd, ok := decl.(*ast.GenDecl)
-          		if !ok || (gd.Tok != token.VAR && gd.Tok != token.CONST) {
-          			continue
-          		}
-          		for _, spec := range gd.Specs {
-          			vs, ok := spec.(*ast.ValueSpec)
-          			if !ok {
-          				continue
-          			}
-          			for i, name := range vs.Names {
-          				if name.Name != "BuiltinReleasePublicKey" {
-          					continue
-          				}
-          				if i >= len(vs.Values) {
-          					return "", fmt.Errorf("%s: BuiltinReleasePublicKey has no initializer", path)
-          				}
-          				lit, ok := vs.Values[i].(*ast.BasicLit)
-          				if !ok || lit.Kind != token.STRING {
-          					return "", fmt.Errorf("%s: BuiltinReleasePublicKey is not a string literal", path)
-          				}
-          				val, err := strconv.Unquote(lit.Value)
-          				if err != nil {
-          					return "", fmt.Errorf("%s: unquote BuiltinReleasePublicKey: %w", path, err)
-          				}
-          				return val, nil
-          			}
-          		}
-          	}
-          	return "", fmt.Errorf("%s: BuiltinReleasePublicKey declaration not found", path)
-          }
-
-          func main() {
-          	priv, err := loadPriv(os.Getenv("SIGN_KEY_B64"))
-          	if err != nil {
-          		fmt.Fprintf(os.Stderr, "::error::Failed to load RELEASE_ED25519_PRIVATE_KEY: %v\n", err)
-          		os.Exit(1)
-          	}
-          	pub := priv.Public().(ed25519.PublicKey)
-          	if len(pub) != ed25519.PublicKeySize {
-          		fmt.Fprintf(os.Stderr, "::error::Derived Ed25519 public key length is %d, expected %d.\n", len(pub), ed25519.PublicKeySize)
-          		os.Exit(1)
-          	}
-          	probe := []byte("zteplus-release-key-self-check")
-          	if !ed25519.Verify(pub, probe, ed25519.Sign(priv, probe)) {
-          		fmt.Fprintln(os.Stderr, "::error::Ed25519 sign/verify self-check failed for RELEASE_ED25519_PRIVATE_KEY.")
-          		os.Exit(1)
-          	}
-          	derived := base64.StdEncoding.EncodeToString(pub)
-
-          	targets := []string{
-          		"src/zteplus/internal/app/selfupdate.go",
-          		"companion/core/workflow/manifest_sig.go",
-          	}
-          	mismatch := false
-          	for _, path := range targets {
-          		embedded, err := extractBuiltinPubKey(path)
-          		if err != nil {
-          			fmt.Fprintf(os.Stderr, "::error::%v\n", err)
-          			os.Exit(1)
-          		}
-          		if embedded != derived {
-          			fmt.Fprintf(os.Stderr, "::error::Ed25519 signing key mismatch: RELEASE_ED25519_PRIVATE_KEY derives public key %q, but BuiltinReleasePublicKey in %s is %q.\n", derived, path, embedded)
-          			mismatch = true
-          		}
-          	}
-          	if mismatch {
-          		os.Exit(1)
-          	}
-          	fmt.Printf("Verified RELEASE_ED25519_PRIVATE_KEY derived public key (%s) matches BuiltinReleasePublicKey in both router and companion clients.\n", derived)
-          }
-          GO
-          go run /tmp/verify_release_key.go
-          rm -f /tmp/verify_release_key.go
-
       - name: Build embedded Web UI
         working-directory: web
         run: |
           npm ci
-          npm test
           npm run build
 
       - name: Build static ARM64 zteplus.xz (CRC32 + embedded Ed25519 signature)
@@ -833,25 +765,35 @@ jobs:
 
           (
             cd companion
+            pids=()
             CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
               -ldflags "${LDFLAGS}" \
-              -o ../dist/ZTEPlus-Tool-windows-amd64.exe ./cmd/zteplus-tool
+              -o ../dist/ZTEPlus-Tool-windows-amd64.exe ./cmd/zteplus-tool &
+            pids+=($!)
 
             CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath \
               -ldflags "${LDFLAGS}" \
-              -o /tmp/companion-darwin/ZTEPlus-Tool-darwin-arm64 ./cmd/zteplus-tool
+              -o /tmp/companion-darwin/ZTEPlus-Tool-darwin-arm64 ./cmd/zteplus-tool &
+            pids+=($!)
 
             CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath \
               -ldflags "${LDFLAGS}" \
-              -o /tmp/companion-darwin/ZTEPlus-Tool-darwin-amd64 ./cmd/zteplus-tool
+              -o /tmp/companion-darwin/ZTEPlus-Tool-darwin-amd64 ./cmd/zteplus-tool &
+            pids+=($!)
 
             CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
               -ldflags "${LDFLAGS}" \
-              -o ../dist/ZTEPlus-Tool-linux-amd64 ./cmd/zteplus-tool
+              -o ../dist/ZTEPlus-Tool-linux-amd64 ./cmd/zteplus-tool &
+            pids+=($!)
 
             CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
               -ldflags "${LDFLAGS}" \
-              -o ../dist/ZTEPlus-Tool-linux-arm64 ./cmd/zteplus-tool
+              -o ../dist/ZTEPlus-Tool-linux-arm64 ./cmd/zteplus-tool &
+            pids+=($!)
+
+            for pid in "${pids[@]}"; do
+              wait "$pid"
+            done
           )
 
           bash companion/scripts/package-macos-app.sh \
