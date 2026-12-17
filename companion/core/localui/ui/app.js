@@ -495,9 +495,27 @@
     }
     var telnetCardDesc = $("telnet-card-desc");
     if (telnetCardDesc) {
-      telnetCardDesc.textContent = telnetOpen
-        ? "当前局域网 Telnet（23 端口）处于开启状态；日常使用建议点击「关闭 Telnet」收口。"
-        : "当前局域网 Telnet（23 端口）已关闭；仅在首次解锁或临时排障时需要开启。";
+      if (telnetOpen) {
+        telnetCardDesc.textContent = "当前局域网 Telnet（23 端口）已开启；可随时免重启直接点击「关闭 Telnet」收口，不会断网。";
+      } else if (sshAuthed) {
+        telnetCardDesc.textContent = "当前局域网 Telnet（23 端口）已关闭；因 SSH 已连接，开关 Telnet 均可免重启即时生效。";
+      } else {
+        telnetCardDesc.textContent = "当前局域网 Telnet（23 端口）已关闭；无 SSH 时首次开启需写入配置并重启路由器（断网约 1–2 分钟）。";
+      }
+    }
+
+    var needsUnlockReboot = !sshAuthed && !telnetOpen;
+    var impactText = needsUnlockReboot
+      ? "⚠ 首次解锁将自动重启路由器一次（断网/断 Wi-Fi 约 1–2 分钟，期间请勿断电）"
+      : "✓ 管理通道已就绪，本次操作无需重启路由器（不会断网）";
+    var impactCls = "impact-note " + (needsUnlockReboot ? "warn" : "ok");
+    if ($("preset-full-impact")) {
+      $("preset-full-impact").textContent = impactText;
+      $("preset-full-impact").className = impactCls;
+    }
+    if ($("preset-ssh-impact")) {
+      $("preset-ssh-impact").textContent = impactText;
+      $("preset-ssh-impact").className = impactCls;
     }
 
     var sshLabel = sshAuthed
@@ -961,75 +979,149 @@
       return !!(d && d.zteplus && (d.zteplus.installed || d.zteplus.console_open));
     }
 
+    function confirmRebootIfNeeded(actionKind) {
+      var ins = state.lastInspect;
+      var sshAuthed = !!(ins && ins.ssh && ins.ssh.authenticated);
+      var telnetOpen = !!(ins && ins.telnet && ins.telnet.enabled);
+      if (sshAuthed || telnetOpen) {
+        return Promise.resolve(true);
+      }
+      if (actionKind === "install" && $("autoSsh") && !$("autoSsh").checked) {
+        return Promise.resolve(true);
+      }
+      var titleMap = {
+        "quick-full": "确认开始：一键安装 ZTEPlus 全套",
+        "install": "确认开始：安装 ZTEPlus",
+        "quick-ssh": "确认开始：仅开启 SSH",
+        "ssh": "确认开始：固化 / 修复 SSH",
+        "telnet-on": "确认开启局域网 Telnet",
+        "telnet-off": "确认关闭局域网 Telnet",
+      };
+      var title = titleMap[actionKind];
+      if (!title) {
+        return Promise.resolve(true);
+      }
+      var summary = actionKind === "telnet-off"
+        ? "当前未检测到活跃的 SSH 或 Telnet 通道（Telnet 可能已是关闭状态）。继续执行将通过原厂配置通道写入关闭设置并重启路由器。"
+        : "当前尚未建立 SSH 或 Telnet 通道，工具箱会先备份原厂配置，再开启临时调试入口以完成后续操作（宽带拨号与 Wi-Fi 配置保留不变）。";
+      var steps = [
+        {
+          key: "backup",
+          label: "自动备份并校验当前原厂配置",
+          status: "run",
+          detail: "保留全部宽带拨号与 Wi-Fi 设置，冷备永久保存在本机",
+        },
+        {
+          key: "reboot",
+          label: actionKind === "telnet-off" ? "写入关闭 Telnet 配置并重启路由器" : "开启临时调试通道并自动重启路由器",
+          status: "prereq",
+          detail: "期间 Wi-Fi 与宽带将断开约 1–2 分钟，工具箱全程显示安抚进度并自动等待上线",
+        },
+      ];
+      if (actionKind !== "telnet-on" && actionKind !== "telnet-off") {
+        steps.push({
+          key: "finish",
+          label: (actionKind === "quick-full" || actionKind === "install")
+            ? "重启上线后自动固化 SSH、关闭临时 Telnet 并安装 ZTEPlus"
+            : "重启上线后自动固化持久公钥 SSH 并关闭临时 Telnet",
+          status: "run",
+          detail: "全程自动完成，无需手动介入",
+        });
+      }
+      var syntheticPlan = {
+        channel: "telnet_reboot",
+        will_reboot: true,
+        estimated_duration: "约 1–2 分钟",
+        steps: steps,
+      };
+      return confirmDialog(title, summary, false, syntheticPlan, false, "确认并开始（会重启）");
+    }
+
     function execute() {
       switch (kind) {
-        case "quick-full": {
-          var ztePresent = isZTEPresent();
-          var resetCfg = ztePresent && $("quickResetConfig") && $("quickResetConfig").checked;
-          var cfgMode = resetCfg ? "reset" : (ztePresent ? "preserve" : "auto");
-          appendLog(ztePresent
-            ? (resetCfg ? "开始重置配置并修复 ZTEPlus…" : "开始保留配置修复 ZTEPlus…")
-            : "开始一键安装 ZTEPlus 全套…");
-          return post("/api/install", {
-            zteplus_xz: $("zteplusXz").value.trim(),
-            core_xz: $("coreXz").value.trim(),
-            core_name: "meow-rs",
-            config_mode: cfgMode,
-            mirror_mode: $("mirrorMode") ? $("mirrorMode").value : "auto",
-            mirror_prefix: $("mirrorPrefix") ? $("mirrorPrefix").value.trim() : "",
-            auto_ssh: true,
-            lock_upgrade: true,
-            keep_telnet: false,
-            force_key: false,
-            dropbear_path: $("dropbear").value.trim(),
+        case "quick-full":
+          return confirmRebootIfNeeded(kind).then(function (ok) {
+            if (!ok) { appendLog("一键安装 ZTEPlus：已取消"); return null; }
+            var ztePresent = isZTEPresent();
+            var resetCfg = ztePresent && $("quickResetConfig") && $("quickResetConfig").checked;
+            var cfgMode = resetCfg ? "reset" : (ztePresent ? "preserve" : "auto");
+            appendLog(ztePresent
+              ? (resetCfg ? "开始重置配置并修复 ZTEPlus…" : "开始保留配置修复 ZTEPlus…")
+              : "开始一键安装 ZTEPlus 全套…");
+            return post("/api/install", {
+              zteplus_xz: $("zteplusXz").value.trim(),
+              core_xz: $("coreXz").value.trim(),
+              core_name: "meow-rs",
+              config_mode: cfgMode,
+              mirror_mode: $("mirrorMode") ? $("mirrorMode").value : "auto",
+              mirror_prefix: $("mirrorPrefix") ? $("mirrorPrefix").value.trim() : "",
+              auto_ssh: true,
+              lock_upgrade: true,
+              keep_telnet: false,
+              force_key: false,
+              dropbear_path: $("dropbear").value.trim(),
+            });
           });
-        }
         case "quick-ssh":
-          appendLog("开始一键开启并固化 SSH…");
-          return post("/api/ssh", {
-            lock_upgrade: true,
-            keep_telnet: false,
-            force_key: false,
-            dropbear_path: $("dropbear").value.trim(),
+          return confirmRebootIfNeeded(kind).then(function (ok) {
+            if (!ok) { appendLog("仅开启 SSH：已取消"); return null; }
+            appendLog("开始一键开启并固化 SSH…");
+            return post("/api/ssh", {
+              lock_upgrade: true,
+              keep_telnet: false,
+              force_key: false,
+              dropbear_path: $("dropbear").value.trim(),
+            });
           });
         case "telnet-on":
-          appendLog("开启 LAN Telnet…");
-          return post("/api/telnet", { enable: true });
+          return confirmRebootIfNeeded(kind).then(function (ok) {
+            if (!ok) { appendLog("开启 LAN Telnet：已取消"); return null; }
+            appendLog("开启 LAN Telnet…");
+            return post("/api/telnet", { enable: true });
+          });
         case "telnet-off":
-          appendLog("关闭 Telnet…");
-          return post("/api/telnet", { enable: false });
+          return confirmRebootIfNeeded(kind).then(function (ok) {
+            if (!ok) { appendLog("关闭 Telnet：已取消"); return null; }
+            appendLog("关闭 Telnet…");
+            return post("/api/telnet", { enable: false });
+          });
         case "lock-upgrade":
           appendLog("正在关闭原厂自动升级开关…");
           return post("/api/lock-upgrade", {});
         case "ssh":
-          appendLog("开始固化 / 修复 SSH…");
-          return post("/api/ssh", {
-            lock_upgrade: $("lockUpgrade").checked,
-            keep_telnet: $("keepTelnet").checked,
-            force_key: $("forceKey").checked,
-            dropbear_path: $("dropbear").value.trim(),
+          return confirmRebootIfNeeded(kind).then(function (ok) {
+            if (!ok) { appendLog("固化 / 修复 SSH：已取消"); return null; }
+            appendLog("开始固化 / 修复 SSH…");
+            return post("/api/ssh", {
+              lock_upgrade: $("lockUpgrade").checked,
+              keep_telnet: $("keepTelnet").checked,
+              force_key: $("forceKey").checked,
+              dropbear_path: $("dropbear").value.trim(),
+            });
           });
-        case "install": {
-          var advPresent = isZTEPresent();
-          var advReset = advPresent && $("resetConfig") && $("resetConfig").checked;
-          var advMode = advReset ? "reset" : (advPresent ? "preserve" : "auto");
-          appendLog(advPresent
-            ? (advReset ? "开始重置配置并修复 ZTEPlus…" : "开始保留配置修复 ZTEPlus…")
-            : "开始安装 ZTEPlus…");
-          return post("/api/install", {
-            zteplus_xz: $("zteplusXz").value.trim(),
-            core_xz: $("coreXz").value.trim(),
-            core_name: "meow-rs",
-            config_mode: advMode,
-            mirror_mode: $("mirrorMode") ? $("mirrorMode").value : "auto",
-            mirror_prefix: $("mirrorPrefix") ? $("mirrorPrefix").value.trim() : "",
-            auto_ssh: $("autoSsh").checked,
-            lock_upgrade: $("lockUpgrade").checked,
-            keep_telnet: $("keepTelnet").checked,
-            force_key: $("forceKey").checked,
-            dropbear_path: $("dropbear").value.trim(),
+        case "install":
+          return confirmRebootIfNeeded(kind).then(function (ok) {
+            if (!ok) { appendLog("安装 ZTEPlus：已取消"); return null; }
+            var advPresent = isZTEPresent();
+            var advReset = advPresent && $("resetConfig") && $("resetConfig").checked;
+            var advMode = advReset ? "reset" : (advPresent ? "preserve" : "auto");
+            appendLog(advPresent
+              ? (advReset ? "开始重置配置并修复 ZTEPlus…" : "开始保留配置修复 ZTEPlus…")
+              : "开始安装 ZTEPlus…");
+            return post("/api/install", {
+              zteplus_xz: $("zteplusXz").value.trim(),
+              core_xz: $("coreXz").value.trim(),
+              core_name: "meow-rs",
+              config_mode: advMode,
+              mirror_mode: $("mirrorMode") ? $("mirrorMode").value : "auto",
+              mirror_prefix: $("mirrorPrefix") ? $("mirrorPrefix").value.trim() : "",
+              auto_ssh: $("autoSsh").checked,
+              lock_upgrade: $("lockUpgrade").checked,
+              keep_telnet: $("keepTelnet").checked,
+              force_key: $("forceKey").checked,
+              dropbear_path: $("dropbear").value.trim(),
+            });
           });
-        }
         case "backup":
           appendLog("开始备份原厂 config.bin…");
           return post("/api/backup", {});
@@ -1241,6 +1333,15 @@
     }
     box.appendChild(meta);
 
+    if (!plan.already_clean && plan.channel !== "none") {
+      var impact = document.createElement("div");
+      impact.className = "plan-impact " + (plan.will_reboot ? "warn" : "ok");
+      impact.textContent = plan.will_reboot
+        ? "⚠ 会重启路由器并短暂断网（约 1–2 分钟）：确认后期间 Wi-Fi 与宽带会中断，请勿给路由器断电；工具箱会全程显示安抚进度并自动等待上线复检。"
+        : "✓ 无需重启路由器，不会断网：操作期间 Wi-Fi 与宽带保持在线，通常 5–15 秒内完成。";
+      box.appendChild(impact);
+    }
+
     var steps = Array.isArray(plan.steps) ? plan.steps : [];
     if (steps.length) {
       var ul = document.createElement("ul");
@@ -1276,7 +1377,7 @@
     box.hidden = false;
   }
 
-  function confirmDialog(title, text, danger, plan, infoOnly, rebootOpt) {
+  function confirmDialog(title, text, danger, plan, infoOnly, okLabel) {
     var dialog = $("confirm-dialog");
     $("dialog-title").textContent = title;
     $("dialog-text").textContent = text;
@@ -1285,31 +1386,13 @@
     var okBtn = $("dialog-ok");
     if (cancelBtn) { cancelBtn.hidden = !!infoOnly; }
     if (okBtn) {
-      okBtn.textContent = infoOnly ? "知道了" : "确认";
+      var defaultLabel = infoOnly ? "知道了" : ((plan && plan.will_reboot) ? "确认执行（会重启）" : "确认执行");
+      okBtn.textContent = okLabel || defaultLabel;
       okBtn.className = infoOnly ? "primary small" : (danger ? "danger small" : "primary small");
-    }
-    var rbWrap = $("dialog-reboot-wrap");
-    var rbInput = $("dialogRebootAfter");
-    var onRbChange = null;
-    if (rbWrap && rbInput) {
-      if (rebootOpt && rebootOpt.show && !infoOnly) {
-        rbWrap.hidden = false;
-        rbInput.checked = !!rebootOpt.checked;
-        onRbChange = function () {
-          if (typeof rebootOpt.onChange === "function") {
-            rebootOpt.onChange(rbInput.checked);
-          }
-        };
-        rbInput.addEventListener("change", onRbChange);
-      } else {
-        rbWrap.hidden = true;
-      }
     }
     return new Promise(function (resolve) {
       function done() {
         dialog.removeEventListener("close", done);
-        if (rbInput && onRbChange) { rbInput.removeEventListener("change", onRbChange); }
-        if (rbWrap) { rbWrap.hidden = true; }
         renderPlanBox(null);
         resolve(dialog.returnValue === "ok");
       }
@@ -1318,10 +1401,10 @@
     });
   }
 
-  function confirmThen(title, text, body, danger, plan, rebootOpt) {
-    return confirmDialog(title, text, danger, plan, false, rebootOpt).then(function (confirmed) {
+  function confirmThen(title, text, body, danger, plan) {
+    return confirmDialog(title, text, danger, plan, false).then(function (confirmed) {
       if (confirmed) {
-        appendLog(title + "：已确认执行" + (body.reboot_after ? "（清理完成后将自动重启并等待上线）" : ""));
+        appendLog(title + "：已确认执行" + ((plan && plan.will_reboot) ? "（期间将自动重启路由器并等待上线）" : ""));
         return post("/api/restore", body);
       }
       appendLog(title + "：已取消");
@@ -1330,65 +1413,41 @@
   }
 
   function planAndConfirmRestore(title, fallbackText, body, danger) {
-    var offerReboot = body.tier === "full" && !body.restore_config;
-    if (offerReboot) {
+    if (body.tier === "full" && !body.restore_config) {
       body.reboot_after = true;
     }
-    function fetchPlan(rebootAfter) {
-      return post("/api/restore/plan", {
-        tier: body.tier,
-        restore_config: !!body.restore_config,
-        config_bin_path: body.config_bin_path || "",
-        delete_pre_existing_ssh: !!body.delete_pre_existing_ssh,
-        reboot_after: !!rebootAfter,
-      });
-    }
-    return fetchPlan(body.reboot_after).then(function (planRes) {
+    return post("/api/restore/plan", {
+      tier: body.tier,
+      restore_config: !!body.restore_config,
+      config_bin_path: body.config_bin_path || "",
+      delete_pre_existing_ssh: !!body.delete_pre_existing_ssh,
+      reboot_after: !!body.reboot_after,
+    }).then(function (planRes) {
       var plan = (planRes && planRes.ok && planRes.data) ? planRes.data : null;
       if (!plan) {
-        return confirmThen(title, fallbackText, body, danger, null, null);
+        return confirmThen(title, fallbackText, body, danger, null);
       }
       if (plan.already_clean) {
         var msg = plan.nothing_to_do_reason || plan.summary || "当前已是目标状态，无需执行。";
         appendLog("预检结果：" + msg);
-        return confirmDialog(title + "（无需执行）", msg, false, plan, true, null).then(function () {
+        return confirmDialog(title + "（无需执行）", msg, false, plan, true).then(function () {
           return null;
         });
       }
       if (plan.channel === "none") {
         var blockMsg = plan.summary || "当前暂不满足恢复前置条件，请先处理提示项后再试。";
         appendLog("预检提示：" + blockMsg);
-        return confirmDialog(title + "（需先处理前置项）", blockMsg, false, plan, true, null).then(function () {
+        return confirmDialog(title + "（需先处理前置项）", blockMsg, false, plan, true).then(function () {
           return null;
         });
       }
-      function formatSummary(p) {
-        var s = (p && p.summary) || fallbackText;
-        if (body.tier === "full" && !body.restore_config) {
-          s += "（宽带拨号、Wi-Fi 配置及本机备份/密钥均会保留）";
-        }
-        return s;
+      var summary = plan.summary || fallbackText;
+      if (body.tier === "full" && !body.restore_config) {
+        summary += "（宽带拨号、Wi-Fi 配置及本机备份/密钥均会保留）";
       }
-      var planSeq = 0;
-      var rebootOpt = offerReboot ? {
-        show: true,
-        checked: !!body.reboot_after,
-        onChange: function (checked) {
-          body.reboot_after = !!checked;
-          var seq = ++planSeq;
-          fetchPlan(body.reboot_after).then(function (nextRes) {
-            var dlg = $("confirm-dialog");
-            if (seq !== planSeq || !dlg || !dlg.open) { return; }
-            if (nextRes && nextRes.ok && nextRes.data) {
-              $("dialog-text").textContent = formatSummary(nextRes.data);
-              renderPlanBox(nextRes.data);
-            }
-          }).catch(function () { /* ignore */ });
-        },
-      } : null;
-      return confirmThen(title, formatSummary(plan), body, danger, plan, rebootOpt);
+      return confirmThen(title, summary, body, danger, plan);
     }).catch(function () {
-      return confirmThen(title, fallbackText, body, danger, null, null);
+      return confirmThen(title, fallbackText, body, danger, null);
     });
   }
 

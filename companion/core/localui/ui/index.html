@@ -208,6 +208,7 @@
               <li>安装并启动 ZTEPlus 控制台（:9099）</li>
             </ul>
             <div id="preset-pkg-note" class="preset-note"></div>
+            <div id="preset-full-impact" class="impact-note"></div>
             <label id="quick-reset-config-wrap" class="check" hidden>
               <input id="quickResetConfig" type="checkbox">
               <span>重置为默认配置（会清空现有控制台密码、代理与 DNS 设置）</span>
@@ -231,6 +232,7 @@
               <li>完成后自动关闭临时 Telnet，不安装面板</li>
             </ul>
             <div id="preset-key-note" class="preset-note"></div>
+            <div id="preset-ssh-impact" class="impact-note"></div>
             <div class="row preset-actions">
               <button id="btn-quick-ssh" type="button" data-action="quick-ssh" class="primary">仅开启 SSH</button>
             </div>
@@ -378,6 +380,7 @@
             <article class="action" id="card-panel-pw">
               <div class="action-head">
                 <h3>重置面板密码</h3>
+                <span class="tag ok">免重启</span>
               </div>
               <p class="muted">忘记控制台（:9099）密码或登录被锁定时，通过 SSH 重设或清空，已登录会话立即失效。</p>
               <div class="row">
@@ -393,6 +396,7 @@
             <article class="action" id="card-backup">
               <div class="action-head">
                 <h3>路由器配置备份</h3>
+                <span class="tag ok">免重启</span>
               </div>
               <p class="muted">立即导出并校验当前路由器的 config.bin 保存到本机（已装插件的路由器将保存为当前配置快照，仅作本机留底，不影响其他设备使用）。</p>
               <div class="row">
@@ -404,7 +408,7 @@
               <div class="action-head">
                 <h3>卸载与恢复原厂</h3>
               </div>
-              <p class="muted">默认保留当前宽带拨号与 Wi-Fi 设置，无需备份文件即可彻底移除插件并恢复原厂；若当前设备还没有 SSH 私钥，会自动用原厂管理密码开启临时通道完成清理并关闭。如需连同网络设置一并恢复到历史备份，再展开下方选择纯净原厂备份文件。</p>
+              <p class="muted">「仅卸载面板」保留 SSH、免重启不断网；「彻底恢复原厂」会彻底移除插件与 SSH、关闭 Telnet 并自动重启路由器（断网约 1–2 分钟），默认保留当前宽带拨号与 Wi-Fi 设置。如需连同网络设置一并覆盖为历史备份，再展开下方选择纯净原厂备份文件。</p>
               <label class="check">
                 <input id="deletePreExistingSSH" type="checkbox">
                 <span>同时移除已有/未知归属 SSH（谨慎）</span>
@@ -421,8 +425,8 @@
                 </div>
               </details>
               <div class="row tight-btns">
-                <button type="button" data-action="restore-standard" class="ghost small">仅卸载面板</button>
-                <button type="button" data-action="restore-full" class="danger small">彻底恢复原厂</button>
+                <button type="button" data-action="restore-standard" class="ghost small">仅卸载面板（免重启）</button>
+                <button type="button" data-action="restore-full" class="danger small">彻底恢复原厂（会重启）</button>
               </div>
             </article>
           </div>
@@ -538,10 +542,6 @@
     <h2 id="dialog-title">确认</h2>
     <p id="dialog-text" class="muted"></p>
     <div id="dialog-plan" class="plan-box" hidden></div>
-    <label id="dialog-reboot-wrap" class="check dialog-opt" hidden>
-      <input id="dialogRebootAfter" type="checkbox" checked>
-      <span>清理完成后自动帮我重启路由器并等待上线（推荐：彻底清空内存残留，期间网络短暂断开约 1–2 分钟）</span>
-    </label>
     <div class="row end">
       <button id="dialog-cancel" value="cancel" class="ghost small" type="submit">取消</button>
       <button id="dialog-ok" value="ok" class="danger small" type="submit">确认</button>
