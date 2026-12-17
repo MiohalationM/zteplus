@@ -31,23 +31,24 @@ type SSHFact struct {
 
 // InspectResult is the read-only report rendered by the UI.
 type InspectResult struct {
-	Host       string       `json:"host"`
-	ProfileID  string       `json:"profile_id"`
-	Model      string       `json:"model"`
-	Firmware   string       `json:"firmware"`
-	Hardware   string       `json:"hardware"`
-	Serial     string       `json:"serial,omitempty"`
-	WebOK      bool         `json:"web_ok"`
-	WebDetail  string       `json:"web_detail,omitempty"`
-	Ports      []PortState  `json:"ports"`
-	Telnet     TelnetFact   `json:"telnet"`
-	SSH        SSHSection   `json:"ssh"`
-	ZTEPlus    PluginFact   `json:"zteplus"`
-	PluginFree int64        `json:"plugin_free_bytes"`
-	BadBlocks  int          `json:"bad_blocks"`
-	Switches   []SwitchFact `json:"upgrade_switches"`
-	Warnings   []string     `json:"warnings"`
-	Facts      []SSHFact    `json:"facts"`
+	Host         string       `json:"host"`
+	ProfileID    string       `json:"profile_id"`
+	Model        string       `json:"model"`
+	Firmware     string       `json:"firmware"`
+	Hardware     string       `json:"hardware"`
+	Serial       string       `json:"serial,omitempty"`
+	WebOK        bool         `json:"web_ok"`
+	WebDetail    string       `json:"web_detail,omitempty"`
+	Ports        []PortState  `json:"ports"`
+	Telnet       TelnetFact   `json:"telnet"`
+	SSH          SSHSection   `json:"ssh"`
+	ZTEPlus      PluginFact   `json:"zteplus"`
+	PluginFree   int64        `json:"plugin_free_bytes"`
+	BadBlocks    int          `json:"bad_blocks"`
+	Switches     []SwitchFact `json:"upgrade_switches"`
+	Warnings     []string     `json:"warnings"`
+	NetworkHints []string     `json:"network_hints,omitempty"`
+	Facts        []SSHFact    `json:"facts"`
 }
 
 // TelnetFact reports Telnet state.
@@ -81,6 +82,8 @@ type PluginFact struct {
 	ConsoleOpen bool `json:"console_open"`
 	// Installed is true when /Plugin/zteplus exists.
 	Installed bool `json:"installed"`
+	// Version is the installed ZTEPlus version read from install-record.json when available.
+	Version string `json:"version,omitempty"`
 	// PluginInfoRow is the row number, or -1.
 	PluginInfoRow int `json:"plugininfo_row"`
 }
@@ -260,6 +263,10 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 		res.Warnings = append(res.Warnings, fmt.Sprintf("仍有 %d 项静默升级开关开启（一键固化 SSH 会关闭）", open))
 	}
 
+	if !res.WebOK || (res.ZTEPlus.Installed && !res.ZTEPlus.ConsoleOpen) {
+		res.NetworkHints = detectNetworkHintsFunc(host)
+	}
+
 	Emit(emit, StepDone, TotalSteps, "检测完成", fmt.Sprintf("%d 条提示", len(res.Warnings)), LevelDone, 100)
 	return res, nil
 }
@@ -343,6 +350,11 @@ func collectSSHFacts(ctx context.Context, tr Transport, res *InspectResult) {
 	// ZTEPlus install state.
 	if out, _, code, err := tr.Run(ctx, "test -e "+PkgDir+" && echo yes || echo no"); err == nil && code == 0 {
 		res.ZTEPlus.Installed = strings.TrimSpace(out) == "yes"
+	}
+	if res.ZTEPlus.Installed {
+		if rec, recErr := readRemoteInstallRecord(ctx, tr); recErr == nil && rec != nil {
+			res.ZTEPlus.Version = strings.TrimSpace(rec.Version)
+		}
 	}
 	if rows, err := readPluginInfoRows(ctx, tr); err == nil {
 		for _, row := range rows {

@@ -21,6 +21,8 @@ type savedProfile struct {
 	SSHHostKey        string            `json:"ssh_host_key,omitempty"`
 	SSHHostKeys       map[string]string `json:"ssh_host_keys,omitempty"`
 	Dropbear          string            `json:"dropbear,omitempty"`
+	MirrorMode        string            `json:"mirror_mode,omitempty"`
+	MirrorPrefix      string            `json:"mirror_prefix,omitempty"`
 	RememberPassword  bool              `json:"remember_password"`
 	AutoBackup        bool              `json:"auto_backup"`
 	ProtectedPassword string            `json:"protected_password,omitempty"`
@@ -99,6 +101,9 @@ type profileView struct {
 	SSHKeyPath       string `json:"ssh_key_path"`
 	SSHHostKey       string `json:"ssh_host_key,omitempty"`
 	Dropbear         string `json:"dropbear"`
+	MirrorMode       string `json:"mirror_mode,omitempty"`
+	MirrorPrefix     string `json:"mirror_prefix,omitempty"`
+	HasSavedProfile  bool   `json:"has_saved_profile"`
 	RememberPassword bool   `json:"remember_password"`
 	HasSavedPassword bool   `json:"has_saved_password"`
 	AutoBackup       bool   `json:"auto_backup"`

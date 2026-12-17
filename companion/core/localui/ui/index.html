@@ -16,11 +16,13 @@
     <span class="ver" id="version"></span>
   </div>
   <div class="topbar-right">
+    <span id="update-pill" class="tag info clickable" hidden title="发现新版本"></span>
     <span id="conn-pill" class="conn-pill" hidden>
       <span class="conn-dot" aria-hidden="true"></span>
       <span id="conn-host">192.168.5.1</span>
     </span>
     <button id="btn-switch-conn" type="button" class="ghost small" hidden>切换连接</button>
+    <button id="btn-diag" type="button" class="ghost small">排障报告</button>
     <button id="btn-help" type="button" class="ghost small">说明</button>
     <span class="hint">仅本机访问 · 127.0.0.1</span>
   </div>
@@ -47,6 +49,7 @@
       <label class="field">
         <span>路由器地址</span>
         <input id="gateHost" type="text" value="192.168.5.1" autocomplete="off" spellcheck="false" required>
+        <div id="gateway-chips" class="chips" hidden></div>
       </label>
 
       <label class="field">
@@ -89,6 +92,7 @@
       </details>
 
       <div id="gate-error" class="alert error" role="alert" hidden></div>
+      <div id="gate-hints" class="hint-list" hidden></div>
 
       <div class="gate-actions">
         <button id="btn-connect" type="submit" class="primary">连接路由器</button>
@@ -126,6 +130,35 @@
           <p id="ssh-hostkey-detail" class="muted">当前路由器提供的 SSH 主机指纹与本机已固定记录不一致。如路由器刚重刷或恢复原厂，可点击右侧重新信任当前主机指纹。</p>
         </div>
         <button id="btn-reset-hostkey" type="button" class="primary small">信任新主机指纹</button>
+      </div>
+
+      <div id="net-hints-banner" class="inline-banner info" hidden>
+        <div class="inline-banner-body">
+          <strong>检测到可能影响连接的网络环境提示</strong>
+          <ul id="net-hints-list" class="inline-hint-list"></ul>
+        </div>
+      </div>
+
+      <div id="update-banner" class="inline-banner info" hidden>
+        <div class="inline-banner-body">
+          <strong id="update-banner-title">发现新版本</strong>
+          <p id="update-banner-detail" class="muted"></p>
+        </div>
+        <div class="row tight">
+          <button id="btn-upgrade-router" type="button" class="primary small" hidden>平滑升级路由器端</button>
+          <a id="btn-release-page" class="btn-link ghost small" href="#" target="_blank" rel="noreferrer" hidden>查看更新 ↗</a>
+        </div>
+      </div>
+
+      <div id="ssh-cmd-bar" class="ssh-cmd-bar" hidden>
+        <div class="ssh-cmd-head">
+          <span>快捷 SSH 登录命令</span>
+          <div class="row tight">
+            <button id="btn-copy-ssh-cmd" type="button" class="ghost tiny">复制命令</button>
+            <button id="btn-write-ssh-cfg" type="button" class="ghost tiny">写入 ~/.ssh/config</button>
+          </div>
+        </div>
+        <code id="ssh-cmd-text" class="ssh-cmd-code"></code>
       </div>
 
       <div class="actions">
@@ -244,6 +277,14 @@
                   <div id="chips-dropbear" class="chips" hidden></div>
                 </div>
               </details>
+              <details class="adv" id="ssh-authkeys-details">
+                <summary>路由器已授权公钥（多设备管理）</summary>
+                <div class="authkeys-head">
+                  <span class="muted">查看或撤销已授权登录这台路由器的设备公钥（不能删除当前设备或最后一把钥匙）。</span>
+                  <button id="btn-refresh-authkeys" type="button" class="ghost tiny">读取列表</button>
+                </div>
+                <ul id="authkeys-list" class="authkeys-list"><li class="muted">展开后自动读取路由器上的公钥列表…</li></ul>
+              </details>
               <div class="row">
                 <button type="button" data-action="ssh" class="primary small">固化 / 修复 SSH</button>
               </div>
@@ -293,7 +334,19 @@
                 </label>
               </div>
               <details class="adv">
-                <summary>自定义本地安装包</summary>
+                <summary>在线下载源与本地安装包</summary>
+                <div class="field compact">
+                  <span>GitHub Releases 下载加速（自动验签，防篡改）</span>
+                  <select id="mirrorMode" class="select">
+                    <option value="auto">自动（直连优先，超时自动切国内加速源）</option>
+                    <option value="mirror">加速镜像优先（国内网络推荐，失败回退直连）</option>
+                    <option value="direct">仅 GitHub 官方直连</option>
+                  </select>
+                </div>
+                <div class="field compact">
+                  <span>自定义加速前缀（可选，仅支持加密 HTTPS 地址）</span>
+                  <input id="mirrorPrefix" type="text" autocomplete="off" spellcheck="false" placeholder="留空使用内置加速列表（可填自定义加速站前缀）">
+                </div>
                 <div class="field compact">
                   <span>zteplus.xz</span>
                   <div class="input-row">
@@ -374,7 +427,11 @@
                 <h3>本机已保存的配置备份</h3>
                 <span id="vault-count" class="tag neutral">0 份</span>
               </div>
-              <button id="btn-refresh-vault" type="button" class="ghost tiny">刷新列表</button>
+              <div class="row tight">
+                <a id="btn-export-migration" class="btn-link ghost tiny" href="/api/migration/export" download title="打包导出纯净原厂备份与本机 ZTEPlus 私钥，方便换设备导入">导出迁移包</a>
+                <button id="btn-import-migration" type="button" class="ghost tiny" title="导入其他设备导出的 ZTEPlus 迁移包 (.zip)">导入迁移包</button>
+                <button id="btn-refresh-vault" type="button" class="ghost tiny">刷新列表</button>
+              </div>
             </div>
             <p id="vault-storage-notice" class="storage-note vault-notice">备份保存在独立数据目录（软件升级/重装不丢失）。同一台路由器有一份备份留底即可，多台电脑同时连入互不影响；也可随时点「导出」另存。</p>
             <ul id="vault-list" class="vault-list"><li class="muted vault-empty">暂无已保存的配置备份；首次连接路由器或点击「立即备份配置」后会自动保存至此。</li></ul>
@@ -552,7 +609,24 @@
   </form>
 </dialog>
 
+<dialog id="diag-dialog">
+  <form method="dialog" class="dialog-body help-body">
+    <div class="card-head">
+      <h2>脱敏排障报告</h2>
+      <button value="close" class="ghost tiny" type="submit">关闭</button>
+    </div>
+    <p class="muted">已自动剔除原厂密码、SSH 私钥、config.bin 原文、设备序列号与本机用户名，可直接复制到 GitHub Issue 或新机型适配反馈中。</p>
+    <pre id="diag-preview" class="diag-preview">正在生成脱敏排障报告…</pre>
+    <div class="row end">
+      <button id="btn-copy-diag" type="button" class="primary small">复制报告</button>
+      <a id="btn-download-diag" class="btn-link ghost small" href="/api/diagnostics?download=1" download>下载 .md</a>
+      <button value="close" class="ghost small" type="submit">关闭</button>
+    </div>
+  </form>
+</dialog>
+
 <input id="file-upload-input" type="file" hidden>
+<input id="migration-upload-input" type="file" accept=".zip" hidden>
 <script src="/app.js"></script>
 </body>
 </html>

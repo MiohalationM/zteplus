@@ -373,6 +373,21 @@ func (f *fakeShell) Run(ctx context.Context, command string) (string, string, in
 		}
 		return "", "", 0, nil
 
+	case strings.HasPrefix(command, "chmod ") && strings.Contains(command, " && mv -f "):
+		idx := strings.Index(command, " && mv -f ")
+		mvPart := command[idx+len(" && mv -f "):]
+		if andIdx := strings.Index(mvPart, " && "); andIdx >= 0 {
+			mvPart = mvPart[:andIdx]
+		}
+		args := shellArgs(mvPart)
+		if len(args) == 2 {
+			if data, ok := f.files[args[0]]; ok {
+				f.files[args[1]] = data
+				delete(f.files, args[0])
+			}
+		}
+		return "", "", 0, nil
+
 	case strings.HasPrefix(command, "mkdir -p "), strings.HasPrefix(command, "chmod "),
 		strings.HasPrefix(command, ": > "),
 		strings.HasPrefix(command, "umount "),
@@ -380,7 +395,14 @@ func (f *fakeShell) Run(ctx context.Context, command string) (string, string, in
 		return "", "", 0, nil
 
 	case strings.HasPrefix(command, "mv "):
-		args := shellArgs(strings.TrimPrefix(command, "mv "))
+		mvPart := strings.TrimPrefix(command, "mv ")
+		if andIdx := strings.Index(mvPart, " && "); andIdx >= 0 {
+			mvPart = mvPart[:andIdx]
+		}
+		args := shellArgs(mvPart)
+		if len(args) == 3 && args[0] == "-f" {
+			args = args[1:]
+		}
 		if len(args) == 2 {
 			if data, ok := f.files[args[0]]; ok {
 				f.files[args[1]] = data

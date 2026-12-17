@@ -45,6 +45,9 @@ type SetupSSHOptions struct {
 	// ReplaceAllKeys replaces /Plugin/ssh32/dbd/authorized_keys instead of
 	// merging and deduplicating existing valid public keys on the router.
 	ReplaceAllKeys bool `json:"replace_all_keys,omitempty"`
+	// ForceReinstall skips the multi-device authorized_keys fast-path and forces
+	// full Dropbear runtime redeployment.
+	ForceReinstall bool `json:"force_reinstall,omitempty"`
 }
 
 // SSHResult reports what SetupSSH did.
@@ -83,6 +86,9 @@ type SSHResult struct {
 	BackupDir string `json:"backup_dir"`
 	// DropbearSource records where the binary came from.
 	DropbearSource string `json:"dropbear_source"`
+	// FastPathUsed is true when an existing healthy Dropbear installation on
+	// the router was reused and only authorized_keys was updated.
+	FastPathUsed bool `json:"fast_path_used,omitempty"`
 }
 
 // SetupSSH is the foolproof one-click SSH persistence flow.
@@ -171,27 +177,62 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 	res.PreExistingDir = dirCode == 0 && strings.TrimSpace(dirOut) == "yes"
 	existingMeta, _ := readSSHCompanionMeta(ctx, write)
 
-	dropbear, source, err := resolveDropbear(ctx, deps, opts, emit)
-	if err != nil {
-		return nil, err
-	}
-	res.DropbearSource = source
-
-	sshPeak := ssh32FlashPeak(dropbear, 1024)
-	if preflight != nil {
-		if err := preflight(ctx, write, sshPeak); err != nil {
-			return nil, err
+	fastPathReady := false
+	if res.PreExistingDir && res.PreExistingRow &&
+		opts.DropbearPath == "" && opts.DropbearURL == "" &&
+		!opts.ReplaceAllKeys && !opts.ForceReinstall {
+		probeCmd := fmt.Sprintf("test -x %s/dropbear && test -x %s/start.sh && test -x %s/start.sh && echo ready || echo missing",
+			SSH32Dir, SSH32Dir, SSH32AppDir)
+		if probeOut, _, probeCode, probeErr := write.Run(ctx, probeCmd); probeErr == nil && probeCode == 0 && strings.TrimSpace(probeOut) == "ready" {
+			fastPathReady = true
 		}
 	}
 
-	// Red line 4: independently enforce /Plugin >= 2.5 MiB floor before any ssh32 write.
-	free, dfErr := dfBytes(ctx, write, PluginRoot)
-	if dfErr != nil {
-		return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
-	}
-	if free-sshPeak < FlashFloorBytes {
-		return nil, fmt.Errorf("%w: 部署 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
-			ErrFlashFloor, humanBytes(sshPeak), humanBytes(free), humanBytes(free-sshPeak), humanBytes(FlashFloorBytes))
+	var (
+		dropbear []dropbearFile
+		source   string
+		sshPeak  int64
+		free     int64
+		dfErr    error
+	)
+	if fastPathReady {
+		const fastAuthPeak = int64(4096)
+		if preflight != nil {
+			if err := preflight(ctx, write, fastAuthPeak); err != nil {
+				return nil, err
+			}
+		}
+		free, dfErr = dfBytes(ctx, write, PluginRoot)
+		if dfErr != nil {
+			return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
+		}
+		if free-fastAuthPeak < FlashFloorBytes {
+			return nil, fmt.Errorf("%w: 追加 SSH 公钥预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
+				ErrFlashFloor, humanBytes(fastAuthPeak), humanBytes(free), humanBytes(free-fastAuthPeak), humanBytes(FlashFloorBytes))
+		}
+	} else {
+		dropbear, source, err = resolveDropbear(ctx, deps, opts, emit)
+		if err != nil {
+			return nil, err
+		}
+		res.DropbearSource = source
+
+		sshPeak = ssh32FlashPeak(dropbear, 1024)
+		if preflight != nil {
+			if err := preflight(ctx, write, sshPeak); err != nil {
+				return nil, err
+			}
+		}
+
+		// Red line 4: independently enforce /Plugin >= 2.5 MiB floor before any ssh32 write.
+		free, dfErr = dfBytes(ctx, write, PluginRoot)
+		if dfErr != nil {
+			return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
+		}
+		if free-sshPeak < FlashFloorBytes {
+			return nil, fmt.Errorf("%w: 部署 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
+				ErrFlashFloor, humanBytes(sshPeak), humanBytes(free), humanBytes(free-sshPeak), humanBytes(FlashFloorBytes))
+		}
 	}
 
 	// 4) Reuse an existing per-user key or generate a fresh one.
@@ -249,36 +290,7 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 	if err != nil {
 		return nil, err
 	}
-	// Re-verify peak if authorizedLine is unusually large.
-	if exactPeak := ssh32FlashPeak(dropbear, int64(len(authorizedLine)+1)); exactPeak > sshPeak && free-exactPeak < FlashFloorBytes {
-		return nil, fmt.Errorf("%w: 部署 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
-			ErrFlashFloor, humanBytes(exactPeak), humanBytes(free), humanBytes(free-exactPeak), humanBytes(FlashFloorBytes))
-	}
 
-	// 5) Back up an existing tree into tmpfs so a failed probe is recoverable, then deploy.
-	if res.PreExistingDir {
-		if _, _, code, err := write.Run(ctx, "rm -rf /tmp/zteplus-ssh32.prev && cp -a "+SSH32Dir+" /tmp/zteplus-ssh32.prev"); err != nil || code != 0 {
-			return nil, fmt.Errorf("workflow: 无法备份已存在的 %s，拒绝覆盖", SSH32Dir)
-		}
-	}
-
-	Emit(emit, StepUpload, TotalSteps, "正在上传 dropbear 运行时", "首次通过 Telnet 传输约需 15-30 秒", LevelInfo, 45)
-	if err := uploadSSH32Tree(ctx, write, dropbear, authorizedLine, opts.ReplaceAllKeys, emit); err != nil {
-		return nil, err
-	}
-	Emit(emit, StepUpload, TotalSteps, "已部署 dropbear 运行时", SSH32Dir, LevelInfo, 55)
-
-	// 6) Start and verify. Nothing destructive happens before this succeeds.
-	// When bootstrapping over Telnet, stop any stale dropbear process first so
-	// start.sh does not skip launching the newly deployed binary.
-	if telnetBootstrapped {
-		_, _, _, _ = write.Run(ctx, BusyBox+" killall dropbear 2>/dev/null || true; rm -f /var/run/dropbear.pid")
-	}
-	if _, _, code, err := write.Run(ctx, "/bin/sh "+SSH32Dir+"/start.sh 2>&1 | "+BusyBox+" tail -n 5"); err != nil {
-		return nil, err
-	} else if code != 0 {
-		return nil, fmt.Errorf("workflow: dropbear 启动脚本失败（rc=%d）", code)
-	}
 	probeReq := req
 	if pendingKeyPath != "" {
 		probeReq.SSHKeyPath = pendingKeyPath
@@ -291,34 +303,106 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 	}
 	probeReq.WebPassword = ""
 	probeReq.TelnetPassword = ""
-	// First launch generates host_ed25519 and binds :22 asynchronously, so retry
-	// briefly before declaring failure.
+
 	var (
 		verify   Transport
 		probeErr error
 	)
-	for attempt := 0; attempt < 12; attempt++ {
-		verify, probeErr = deps.openSSH(ctx, probeReq)
+
+	if fastPathReady {
+		verify, probeErr = trySSHFastPath(ctx, write, deps, probeReq, authorizedLine)
 		if probeErr == nil && verify != nil {
-			break
-		}
-		if errors.Is(probeErr, sshclient.ErrHostKeyChanged) {
-			break
-		}
-		if attempt < 11 {
-			if sleepErr := deps.sleep(ctx, time.Second); sleepErr != nil {
-				probeErr = sleepErr
-				break
+			res.FastPathUsed = true
+			res.DropbearSource = "existing:router"
+			Emit(emit, StepUpload, TotalSteps, "已快速追加本机 SSH 公钥（跳过重复上传 Dropbear）", SSH32Dir+"/dbd/authorized_keys", LevelInfo, 60)
+		} else {
+			var readAbort *authKeysReadError
+			if errors.As(probeErr, &readAbort) || errors.Is(probeErr, sshclient.ErrHostKeyChanged) || ctx.Err() != nil {
+				return nil, probeErr
+			}
+			Emit(emit, StepSSH, TotalSteps, "快速追加 SSH 公钥验证未通过，将回退到完整重新部署 Dropbear", safeErr(probeErr), LevelWarn, 42)
+			fastPathReady = false
+			verify = nil
+			probeErr = nil
+
+			dropbear, source, err = resolveDropbear(ctx, deps, opts, emit)
+			if err != nil {
+				return nil, err
+			}
+			res.DropbearSource = source
+			sshPeak = ssh32FlashPeak(dropbear, int64(len(authorizedLine)+1))
+			if preflight != nil {
+				if err := preflight(ctx, write, sshPeak); err != nil {
+					return nil, err
+				}
+			}
+			free, dfErr = dfBytes(ctx, write, PluginRoot)
+			if dfErr != nil {
+				return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
+			}
+			if free-sshPeak < FlashFloorBytes {
+				return nil, fmt.Errorf("%w: 部署 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
+					ErrFlashFloor, humanBytes(sshPeak), humanBytes(free), humanBytes(free-sshPeak), humanBytes(FlashFloorBytes))
 			}
 		}
 	}
-	if probeErr != nil || verify == nil {
-		// Roll back a pre-existing tree so a previously working rescue service
-		// cannot be left broken by our attempt.
-		if res.PreExistingDir {
-			_, _, _, _ = write.Run(ctx, "rm -rf "+SSH32Dir+" && mv /tmp/zteplus-ssh32.prev "+SSH32Dir)
+
+	if !fastPathReady {
+		// Re-verify peak if authorizedLine is unusually large.
+		if exactPeak := ssh32FlashPeak(dropbear, int64(len(authorizedLine)+1)); exactPeak > sshPeak && free-exactPeak < FlashFloorBytes {
+			return nil, fmt.Errorf("%w: 部署 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
+				ErrFlashFloor, humanBytes(exactPeak), humanBytes(free), humanBytes(free-exactPeak), humanBytes(FlashFloorBytes))
 		}
-		return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v", ErrSSHNotVerified, probeErr)
+
+		// 5) Back up an existing tree into tmpfs so a failed probe is recoverable, then deploy.
+		if res.PreExistingDir {
+			if _, _, code, err := write.Run(ctx, "rm -rf /tmp/zteplus-ssh32.prev && cp -a "+SSH32Dir+" /tmp/zteplus-ssh32.prev"); err != nil || code != 0 {
+				return nil, fmt.Errorf("workflow: 无法备份已存在的 %s，拒绝覆盖", SSH32Dir)
+			}
+		}
+
+		Emit(emit, StepUpload, TotalSteps, "正在上传 dropbear 运行时", "首次通过 Telnet 传输约需 15-30 秒", LevelInfo, 45)
+		if err := uploadSSH32Tree(ctx, write, dropbear, authorizedLine, opts.ReplaceAllKeys, emit); err != nil {
+			return nil, err
+		}
+		Emit(emit, StepUpload, TotalSteps, "已部署 dropbear 运行时", SSH32Dir, LevelInfo, 55)
+
+		// 6) Start and verify. Nothing destructive happens before this succeeds.
+		// When bootstrapping over Telnet, stop any stale dropbear process first so
+		// start.sh does not skip launching the newly deployed binary.
+		if telnetBootstrapped {
+			_, _, _, _ = write.Run(ctx, BusyBox+" killall dropbear 2>/dev/null || true; rm -f /var/run/dropbear.pid")
+		}
+		if _, _, code, err := write.Run(ctx, "/bin/sh "+SSH32Dir+"/start.sh 2>&1 | "+BusyBox+" tail -n 5"); err != nil {
+			return nil, err
+		} else if code != 0 {
+			return nil, fmt.Errorf("workflow: dropbear 启动脚本失败（rc=%d）", code)
+		}
+		// First launch generates host_ed25519 and binds :22 asynchronously, so retry
+		// briefly before declaring failure.
+		for attempt := 0; attempt < 12; attempt++ {
+			verify, probeErr = deps.openSSH(ctx, probeReq)
+			if probeErr == nil && verify != nil {
+				break
+			}
+			if errors.Is(probeErr, sshclient.ErrHostKeyChanged) {
+				break
+			}
+			if attempt < 11 {
+				if sleepErr := deps.sleep(ctx, time.Second); sleepErr != nil {
+					probeErr = sleepErr
+					break
+				}
+			}
+		}
+		if probeErr != nil || verify == nil {
+			// Roll back a pre-existing tree so a previously working rescue service
+			// cannot be left broken by our attempt.
+			if res.PreExistingDir {
+				_, _, _, _ = write.Run(ctx, "rm -rf "+SSH32Dir+" && mv /tmp/zteplus-ssh32.prev "+SSH32Dir)
+			}
+			return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v", ErrSSHNotVerified, probeErr)
+		}
 	}
 	defer func() { _ = verify.Close() }()
 
@@ -848,25 +932,9 @@ func uploadSSH32Tree(ctx context.Context, tr Transport, files []dropbearFile, au
 	if replaceAllKeys {
 		authData = []byte(strings.TrimSpace(authorizedLine) + "\n")
 	} else {
-		chkOut, _, chkCode, chkErr := tr.Run(ctx, fmt.Sprintf("test -f %s && echo yes || echo no", shellQuote(authPath)))
-		if chkErr != nil {
-			return fmt.Errorf("workflow: 检查远端 authorized_keys 状态失败，已中止以防覆盖已有设备公钥: %w", chkErr)
-		}
-		if chkCode != 0 {
-			return fmt.Errorf("workflow: 检查远端 authorized_keys 状态失败（rc=%d），已中止以防覆盖已有设备公钥", chkCode)
-		}
-		var existing []byte
-		switch strings.TrimSpace(chkOut) {
-		case "yes":
-			var dlErr error
-			existing, dlErr = tr.DownloadBytes(ctx, authPath)
-			if dlErr != nil {
-				return fmt.Errorf("workflow: 读取远端 authorized_keys 失败，已中止以防覆盖已有设备公钥: %w", dlErr)
-			}
-		case "no":
-			// File does not exist yet; safe to create with only the new key.
-		default:
-			return fmt.Errorf("workflow: 无法确认远端 authorized_keys 状态（%q），已中止以防覆盖已有设备公钥", truncate(strings.TrimSpace(chkOut), 80))
+		existing, _, readErr := readRemoteAuthorizedKeysFailClosed(ctx, tr, authPath)
+		if readErr != nil {
+			return readErr
 		}
 		authData = mergeAuthorizedKeys(existing, authorizedLine)
 	}

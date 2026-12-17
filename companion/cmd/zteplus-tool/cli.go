@@ -33,6 +33,8 @@ type cliOptions struct {
 	ZteplusXZ            string
 	CoreXZ               string
 	ManifestURL          string
+	MirrorMode           string
+	MirrorPrefix         string
 	DropbearPath         string
 	KeepTelnet           bool
 	LockUpgrade          bool
@@ -122,6 +124,8 @@ func runCLI(stdout io.Writer, opts cliOptions, stderr io.Writer) error {
 			ZteplusXZPath:    opts.ZteplusXZ,
 			CoreXZPath:       opts.CoreXZ,
 			ManifestURL:      manifest,
+			MirrorMode:       opts.MirrorMode,
+			MirrorPrefix:     opts.MirrorPrefix,
 			SetupSSHIfNeeded: opts.AutoSSH,
 			SSHOptions: workflow.SetupSSHOptions{
 				LockUpgrade:  opts.LockUpgrade,
@@ -153,6 +157,15 @@ func runCLI(stdout io.Writer, opts cliOptions, stderr io.Writer) error {
 			return writeErr
 		}
 		result = map[string]string{"key_path": path, "public_key": kp.PublicKeyLine, "fingerprint": kp.Fingerprint}
+	case "ssh-keys":
+		result, err = workflow.ListAuthorizedKeys(ctx, req, deps)
+	case "check-update":
+		result, err = workflow.CheckUpdates(ctx, deps, workflow.UpdateCheckOptions{
+			ManifestURL:        opts.ManifestURL,
+			MirrorMode:         opts.MirrorMode,
+			MirrorPrefix:       opts.MirrorPrefix,
+			CurrentToolVersion: effectiveVersion(),
+		})
 	case "profiles":
 		profiles := workflow.Profiles()
 		out := make([]map[string]string, 0, len(profiles))
@@ -191,9 +204,11 @@ func usageError() error {
   zteplus-tool --cli inspect         只读体检
   zteplus-tool --cli backup          冷备原厂 config.bin
   zteplus-tool --cli telnet          开启 LAN Telnet（--enable=false 关闭）
-  zteplus-tool --cli ssh             一键固化 SSH（--force-key 重新生成密钥）
+  zteplus-tool --cli ssh             一键固化 SSH（--force-key 重新生成密钥；多设备自动极速追加公钥）
+  zteplus-tool --cli ssh-keys        查看路由器已授权的 SSH 公钥列表
   zteplus-tool --cli lock-upgrade    单独关闭原厂 4 项静默升级开关
-  zteplus-tool --cli install         安装 ZTEPlus（需 --zteplus-xz/--core-xz 或 --manifest）
+  zteplus-tool --cli install         安装 ZTEPlus（支持 --mirror-mode auto|mirror|direct 与 --mirror-prefix）
+  zteplus-tool --cli check-update    检查 GitHub Releases 签名更新（支持镜像加速回退）
   zteplus-tool --cli restore               恢复原厂（--tier full 需 --confirm-full）
   zteplus-tool --cli reset-panel-password  重置 ZTEPlus 面板密码（--panel-password 或 --clear-panel-password）
   zteplus-tool --cli keygen                只生成一对新的 Ed25519 密钥

@@ -19,6 +19,9 @@
     lastInspect: null,
     profile: null,
     backups: [],
+    gateway: null,
+    updateInfo: null,
+    diagMarkdown: "",
     capabilities: {
       platform: "",
       storage_mode: "user_dir",
@@ -46,6 +49,7 @@
     for (var i = 0; i < buttons.length; i++) {
       var id = buttons[i].id;
       var keep = id === "btn-clear-log" || id === "btn-copy-log" || id === "btn-help" ||
+        id === "btn-diag" || id === "btn-copy-ssh-cmd" ||
         id === "tab-wizard" || id === "tab-advanced" || buttons[i].closest("dialog");
       buttons[i].disabled = busy && !keep;
     }
@@ -140,6 +144,14 @@
       }
     }
     var isAndroid = caps.platform === "android" || caps.storage_mode === "app_internal";
+    var writeSshCfgBtn = $("btn-write-ssh-cfg");
+    if (writeSshCfgBtn) {
+      writeSshCfgBtn.hidden = isAndroid;
+    }
+    var exportMigBtn = $("btn-export-migration");
+    if (exportMigBtn) {
+      exportMigBtn.hidden = !caps.download_supported;
+    }
     var vaultNotice = $("vault-storage-notice");
     if (vaultNotice) {
       vaultNotice.textContent = isAndroid
@@ -184,19 +196,70 @@
       : "按目标一键完成，写入前自动备份原厂配置";
   }
 
-  function showGateError(msg) {
+  function showGateError(msg, hints) {
     var box = $("gate-error");
+    if (box) {
+      if (!msg) {
+        box.hidden = true;
+        box.textContent = "";
+      } else {
+        box.textContent = msg;
+        box.hidden = false;
+      }
+    }
+    var hintBox = $("gate-hints");
+    if (!hintBox) { return; }
+    var list = Array.isArray(hints) ? hints.slice() : [];
+    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
+    if (msg && isAndroid && list.length === 0) {
+      list.push("手机端请确认已连接路由器 Wi-Fi，并暂时关闭移动数据加速或 VPN/代理软件后重试。");
+    }
+    if (!msg || !list.length) {
+      hintBox.hidden = true;
+      hintBox.textContent = "";
+      return;
+    }
+    hintBox.textContent = "";
+    var title = document.createElement("strong");
+    title.textContent = "排查建议：";
+    hintBox.appendChild(title);
+    var ul = document.createElement("ul");
+    list.forEach(function (h) {
+      var li = document.createElement("li");
+      li.textContent = h;
+      ul.appendChild(li);
+    });
+    hintBox.appendChild(ul);
+    hintBox.hidden = false;
+  }
+
+  function renderGatewayChips() {
+    var box = $("gateway-chips");
     if (!box) { return; }
-    if (!msg) {
+    var gw = state.gateway;
+    var cands = (gw && Array.isArray(gw.candidates)) ? gw.candidates : [];
+    if (!cands.length || (cands.length === 1 && cands[0] === "192.168.5.1" && (!gw || !gw.detected))) {
       box.hidden = true;
       box.textContent = "";
       return;
     }
-    box.textContent = msg;
+    box.textContent = "";
     box.hidden = false;
+    var cur = $("gateHost").value.trim();
+    cands.forEach(function (ip) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip" + (cur === ip ? " active" : "");
+      btn.textContent = (gw && gw.detected === ip) ? ("当前网关 " + ip) : ip;
+      btn.addEventListener("click", function () {
+        $("gateHost").value = ip;
+        renderGatewayChips();
+      });
+      box.appendChild(btn);
+    });
   }
 
-  function showGate(errorMsg) {
+  function showGate(errorMsg, hints) {
     state.connected = false;
     $("workbench").hidden = true;
     $("connect-gate").hidden = false;
@@ -205,7 +268,11 @@
     $("gate-auto").hidden = true;
     $("connect-form").hidden = false;
     if (state.profile) {
-      $("gateHost").value = state.profile.host || "192.168.5.1";
+      var defaultHost = state.profile.host || "192.168.5.1";
+      if (!state.profile.has_saved_profile && state.gateway && state.gateway.detected) {
+        defaultHost = state.gateway.detected;
+      }
+      $("gateHost").value = defaultHost;
       $("rememberPassword").checked = state.profile.remember_password !== false;
       $("autoBackup").checked = state.profile.auto_backup !== false;
       $("btn-forget-saved").hidden = !state.profile.has_saved_password;
@@ -221,7 +288,8 @@
         $("workDir").placeholder = "默认 " + state.profile.effective_work_dir;
       }
     }
-    showGateError(errorMsg || "");
+    renderGatewayChips();
+    showGateError(errorMsg || "", hints);
     setTimeout(function () {
       var pw = $("gatePassword");
       if (pw && !pw.disabled) { pw.focus(); }
@@ -253,6 +321,8 @@
       ssh_key_path: $("sshKey").value.trim(),
       work_dir: $("workDir").value.trim(),
       dropbear: $("dropbear").value.trim(),
+      mirror_mode: $("mirrorMode") ? $("mirrorMode").value : "auto",
+      mirror_prefix: $("mirrorPrefix") ? $("mirrorPrefix").value.trim() : "",
       remember_password: $("rememberPassword").checked,
       auto_backup: $("autoBackup").checked,
     };
@@ -284,9 +354,16 @@
       if (hasZte && hasCore) {
         pkgNote.textContent = "已检测到本地安装包（离线快速安装）";
       } else if (hasZte || hasCore) {
-        pkgNote.textContent = "已检测到部分本地包，其余在线获取";
+        pkgNote.textContent = "已检测到部分本地包，其余在线获取并验签";
       } else {
-        pkgNote.textContent = "未发现本地安装包，将从 GitHub Releases 在线获取";
+        var mMode = $("mirrorMode") ? $("mirrorMode").value : "auto";
+        if (mMode === "mirror") {
+          pkgNote.textContent = "未发现本地安装包，将优先经国内镜像加速获取并做签名校验";
+        } else if (mMode === "direct") {
+          pkgNote.textContent = "未发现本地安装包，将从 GitHub 官方直连获取并做签名校验";
+        } else {
+          pkgNote.textContent = "未发现本地安装包，将在线获取并验签（超时自动切国内加速源）";
+        }
       }
     }
     var keyNote = $("preset-key-note");
@@ -463,6 +540,40 @@
     var quickPwBtn = $("btn-quick-panel-pw");
     if (quickPwBtn) {
       quickPwBtn.hidden = !(zteInstalled || zteRunning);
+    }
+
+    var netHintsBanner = $("net-hints-banner");
+    var netHintsList = $("net-hints-list");
+    if (netHintsBanner && netHintsList) {
+      var hints = Array.isArray(data.network_hints) ? data.network_hints : [];
+      netHintsList.textContent = "";
+      if (hints.length) {
+        hints.forEach(function (h) {
+          var li = document.createElement("li");
+          li.textContent = h;
+          netHintsList.appendChild(li);
+        });
+        netHintsBanner.hidden = false;
+      } else {
+        netHintsBanner.hidden = true;
+      }
+    }
+
+    var sshCmdBar = $("ssh-cmd-bar");
+    var sshCmdText = $("ssh-cmd-text");
+    if (sshCmdBar && sshCmdText) {
+      if (sshAuthed) {
+        var hostStr = data.host || $("gateHost").value.trim() || "192.168.5.1";
+        var userStr = (data.ssh && data.ssh.user) || "Z500_w9bZ";
+        var keyStr = $("sshKey").value.trim() || (state.discovered && state.discovered.default_key) || "";
+        var cmd = keyStr
+          ? ('ssh -i "' + keyStr.replace(/"/g, '\\"') + '" -o IdentitiesOnly=yes ' + userStr + "@" + hostStr)
+          : ("ssh " + userStr + "@" + hostStr);
+        sshCmdText.textContent = cmd;
+        sshCmdBar.hidden = false;
+      } else {
+        sshCmdBar.hidden = true;
+      }
     }
 
     if (data.warnings && data.warnings.length) {
@@ -707,7 +818,9 @@
     })
       .then(function (res) {
         if (!res.ok) {
-          throw new Error(res.error || "连接路由器失败");
+          var err = new Error(res.error || "连接路由器失败");
+          err.networkHints = res.network_hints || [];
+          throw err;
         }
         if (res.profile) { state.profile = res.profile; }
         $("gatePassword").value = "";
@@ -716,16 +829,21 @@
         setPercent(100);
         setRunBadge("已连接", "ok");
         if (res.backup && res.backup.dir) {
-          appendLog("已自动冷备原厂配置：" + res.backup.dir);
+          if (res.backup.clean_stock === false) {
+            appendLog("已自动保存当前配置快照：" + res.backup.dir);
+          } else {
+            appendLog("已自动备份原厂配置：" + res.backup.dir);
+          }
         } else if (res.existing_backup) {
-          appendLog("本机已有已校验冷备：" + res.existing_backup);
+          appendLog("本机已有已校验配置备份：" + res.existing_backup);
         }
+        checkForUpdatesQuiet();
         return Promise.all([refreshFiles(), refreshBackups(), discoverLocal(false)]);
       })
       .catch(function (err) {
         setRunBadge("连接失败", "warn");
         appendLog("错误: " + err.message);
-        showGate(err.message);
+        showGate(err.message, err.networkHints);
       })
       .then(function () { setBusy(false); });
   }
@@ -802,6 +920,8 @@
             core_xz: $("coreXz").value.trim(),
             core_name: "meow-rs",
             config_mode: cfgMode,
+            mirror_mode: $("mirrorMode") ? $("mirrorMode").value : "auto",
+            mirror_prefix: $("mirrorPrefix") ? $("mirrorPrefix").value.trim() : "",
             auto_ssh: true,
             lock_upgrade: true,
             keep_telnet: false,
@@ -846,6 +966,8 @@
             core_xz: $("coreXz").value.trim(),
             core_name: "meow-rs",
             config_mode: advMode,
+            mirror_mode: $("mirrorMode") ? $("mirrorMode").value : "auto",
+            mirror_prefix: $("mirrorPrefix") ? $("mirrorPrefix").value.trim() : "",
             auto_ssh: $("autoSsh").checked,
             lock_upgrade: $("lockUpgrade").checked,
             keep_telnet: $("keepTelnet").checked,
@@ -899,6 +1021,14 @@
         if (res.data && res.data.key_path) {
           $("sshKey").value = res.data.key_path;
           $("gateSshKey").value = res.data.key_path;
+        }
+        if (res.data && res.data.fast_path_used) {
+          appendLog("已走多设备极速通道追加本机公钥（跳过重复上传 Dropbear）");
+        }
+        if (res.ssh_command) {
+          if ($("ssh-cmd-text")) { $("ssh-cmd-text").textContent = res.ssh_command; }
+          if ($("ssh-cmd-bar")) { $("ssh-cmd-bar").hidden = false; }
+          appendLog("可直接运行登录：" + res.ssh_command);
         }
         if (res.data && res.data.console_url && $("btn-open-console")) {
           $("btn-open-console").href = res.data.console_url;
@@ -1356,21 +1486,242 @@
           $("sshKey").value = p.ssh_key_path;
         }
         if (p.dropbear) { $("dropbear").value = p.dropbear; }
+        if ($("mirrorMode") && p.mirror_mode) { $("mirrorMode").value = p.mirror_mode; }
+        if ($("mirrorPrefix") && p.mirror_prefix) { $("mirrorPrefix").value = p.mirror_prefix; }
         $("rememberPassword").checked = p.remember_password !== false;
         $("autoBackup").checked = p.auto_backup !== false;
+        renderGatewayChips();
         return p;
       })
       .catch(function () { return null; });
+  }
+
+  function copyTextToClipboard(text, okMsg) {
+    if (!text) { return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text)
+        .then(function () { appendLog(okMsg || "已复制到剪贴板"); })
+        .catch(function () { appendLog("提示: 剪贴板写入失败，请手动选中复制"); });
+    } else {
+      appendLog("提示: 当前环境不支持自动复制，请手动选中文本复制");
+    }
+  }
+
+  function renderUpdateInfo(info) {
+    state.updateInfo = info || null;
+    var pill = $("update-pill");
+    var banner = $("update-banner");
+    if (!info || (!info.tool_update_available && !info.router_update_available)) {
+      if (pill) { pill.hidden = true; }
+      if (banner) { banner.hidden = true; }
+      return;
+    }
+    var latest = info.latest_version ? ("v" + info.latest_version.replace(/^v/i, "")) : "新版本";
+    if (pill) {
+      pill.textContent = "发现 " + latest;
+      pill.hidden = false;
+    }
+    if (banner) {
+      var parts = [];
+      if (info.router_update_available) {
+        parts.push("路由器端 ZTEPlus 可平滑升级至 " + latest + "（保留密码、规则与配置）");
+      }
+      if (info.tool_update_available) {
+        parts.push("工具箱客户端已有新版 " + latest);
+      }
+      if (info.used_mirror) {
+        parts.push("已通过签名校验");
+      }
+      $("update-banner-title").textContent = "发现可更新版本 " + latest;
+      $("update-banner-detail").textContent = parts.join("；");
+      var upgBtn = $("btn-upgrade-router");
+      if (upgBtn) { upgBtn.hidden = !info.router_update_available; }
+      var relLink = $("btn-release-page");
+      if (relLink) {
+        if (info.release_page_url) {
+          relLink.href = info.release_page_url;
+          relLink.hidden = false;
+        } else {
+          relLink.hidden = true;
+        }
+      }
+      banner.hidden = false;
+    }
+  }
+
+  function checkForUpdatesQuiet() {
+    var mMode = $("mirrorMode") ? $("mirrorMode").value : "auto";
+    var mPrefix = $("mirrorPrefix") ? $("mirrorPrefix").value.trim() : "";
+    var q = "?mirror_mode=" + encodeURIComponent(mMode) + (mPrefix ? ("&mirror_prefix=" + encodeURIComponent(mPrefix)) : "");
+    fetch("/api/updates/check" + q, { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        if (res && res.ok && res.data) {
+          renderUpdateInfo(res.data);
+        }
+      })
+      .catch(function () { /* stay silent when offline or unreleased */ });
+  }
+
+  function loadAuthorizedKeys() {
+    var list = $("authkeys-list");
+    if (!list) { return; }
+    list.textContent = "";
+    var loading = document.createElement("li");
+    loading.className = "muted";
+    loading.textContent = "正在通过 SSH 读取路由器已授权公钥…";
+    list.appendChild(loading);
+    fetch("/api/ssh/keys", { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        list.textContent = "";
+        if (res && res.ssh_command && $("ssh-cmd-text")) {
+          $("ssh-cmd-text").textContent = res.ssh_command;
+        }
+        if (!res || !res.ok) {
+          var errLi = document.createElement("li");
+          errLi.className = "muted";
+          errLi.textContent = (res && res.error) ? ("无法读取：" + res.error) : "需要 SSH 已连接后才能读取公钥列表";
+          list.appendChild(errLi);
+          return;
+        }
+        var items = Array.isArray(res.data) ? res.data : [];
+        if (!items.length) {
+          var empty = document.createElement("li");
+          empty.className = "muted";
+          empty.textContent = "路由器上未找到已授权公钥";
+          list.appendChild(empty);
+          return;
+        }
+        items.forEach(function (k) {
+          var li = document.createElement("li");
+          li.className = "authkey-item";
+          var meta = document.createElement("div");
+          meta.className = "authkey-meta";
+          var top = document.createElement("div");
+          top.className = "row tight";
+          var typeTag = document.createElement("strong");
+          typeTag.textContent = k.comment || k.key_type || "SSH 公钥";
+          top.appendChild(typeTag);
+          if (k.is_current_device) {
+            var curTag = document.createElement("span");
+            curTag.className = "tag ok";
+            curTag.textContent = "当前设备";
+            top.appendChild(curTag);
+          }
+          meta.appendChild(top);
+          var fp = document.createElement("span");
+          fp.className = "muted authkey-fp";
+          fp.textContent = k.fingerprint;
+          meta.appendChild(fp);
+          li.appendChild(meta);
+
+          if (!k.is_current_device && items.length > 1) {
+            var rmBtn = document.createElement("button");
+            rmBtn.type = "button";
+            rmBtn.className = "danger tiny";
+            rmBtn.textContent = "移除";
+            rmBtn.addEventListener("click", function () { removeAuthorizedKey(k); });
+            li.appendChild(rmBtn);
+          }
+          list.appendChild(li);
+        });
+      })
+      .catch(function (err) {
+        list.textContent = "";
+        var li = document.createElement("li");
+        li.className = "muted";
+        li.textContent = "读取失败：" + err.message;
+        list.appendChild(li);
+      });
+  }
+
+  function removeAuthorizedKey(item) {
+    if (!item || !item.fingerprint || state.busy) { return; }
+    confirmDialog(
+      "移除已授权 SSH 公钥",
+      "确认从路由器移除公钥「" + (item.comment || item.fingerprint) + "」？移除后对应设备将无法再使用该私钥登录路由器，当前设备不受影响。",
+      true
+    ).then(function (confirmed) {
+      if (!confirmed) { return; }
+      return post("/api/ssh/keys/remove", { fingerprint: item.fingerprint })
+        .then(function (res) {
+          if (!res || !res.ok) { throw new Error((res && res.error) || "移除公钥失败"); }
+          appendLog("已从路由器移除 SSH 公钥：" + item.fingerprint);
+          loadAuthorizedKeys();
+        })
+        .catch(function (err) { appendLog("错误: " + err.message); });
+    });
+  }
+
+  function openDiagnosticsDialog() {
+    var dlg = $("diag-dialog");
+    var pre = $("diag-preview");
+    if (!dlg || !pre) { return; }
+    state.diagMarkdown = "";
+    pre.textContent = "正在生成脱敏排障报告…";
+    dlg.showModal();
+    fetch("/api/diagnostics", { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        if (!res || !res.ok || !res.data) {
+          throw new Error((res && res.error) || "生成排障报告失败");
+        }
+        state.diagMarkdown = res.data.markdown || "";
+        pre.textContent = state.diagMarkdown || "无可用内容";
+      })
+      .catch(function (err) {
+        pre.textContent = "生成失败：" + err.message;
+      });
+  }
+
+  function handleMigrationImportSelection() {
+    var input = $("migration-upload-input");
+    if (!input || !input.files || !input.files.length) { return; }
+    var file = input.files[0];
+    input.value = "";
+    if (file.size > 16 * 1024 * 1024) {
+      appendLog("错误: 迁移包超过 16 MiB 上限");
+      return;
+    }
+    var fd = new FormData();
+    fd.append("file", file, file.name);
+    appendLog("正在导入迁移包：" + file.name + "…");
+    fetch("/api/migration/import", {
+      method: "POST",
+      credentials: "same-origin",
+      body: fd,
+    })
+      .then(function (resp) {
+        return resp.json().catch(function () { return { ok: false, error: "HTTP " + resp.status }; });
+      })
+      .then(function (res) {
+        if (!res || !res.ok || !res.data) {
+          throw new Error((res && res.error) || "导入迁移包失败");
+        }
+        var d = res.data;
+        var summary = "迁移包导入完成：新增备份 " + (d.imported_backups ? d.imported_backups.length : 0) +
+          " 份、新增密钥 " + (d.imported_keys ? d.imported_keys.length : 0) + " 个";
+        if ((d.skipped_backups && d.skipped_backups.length) || (d.skipped_keys && d.skipped_keys.length)) {
+          summary += "（已自动跳过相同文件）";
+        }
+        appendLog(summary);
+        return Promise.all([refreshBackups(), refreshFiles(), discoverLocal(true)]);
+      })
+      .catch(function (err) {
+        appendLog("错误: " + err.message);
+      });
   }
 
   function init() {
     if (window.location.search.indexOf("token=") !== -1 && window.history && window.history.replaceState) {
       window.history.replaceState(null, "", window.location.pathname);
     }
-    fetch("/api/status", { credentials: "same-origin" })
+    var statusReq = fetch("/api/status", { credentials: "same-origin" })
       .then(function (resp) { return resp.json(); })
       .then(function (res) {
         if (res.ok && res.version) { $("version").textContent = "v" + res.version; }
+        if (res.ok && res.gateway) { state.gateway = res.gateway; }
       })
       .catch(function () { /* ignore */ });
 
@@ -1380,8 +1731,12 @@
     if (uploadInput) {
       uploadInput.addEventListener("change", handleFileUploadSelection);
     }
+    var migrationInput = $("migration-upload-input");
+    if (migrationInput) {
+      migrationInput.addEventListener("change", handleMigrationImportSelection);
+    }
 
-    loadCapabilities()
+    Promise.all([loadCapabilities(), statusReq])
       .then(function () { return loadInitialProfile(); })
       .then(function (p) {
         return discoverLocal(true).then(function () { return p; });
@@ -1471,6 +1826,70 @@
       discoverLocal(false);
     });
     $("btn-help").addEventListener("click", function () { $("help-dialog").showModal(); });
+    if ($("btn-diag")) {
+      $("btn-diag").addEventListener("click", openDiagnosticsDialog);
+    }
+    if ($("btn-copy-diag")) {
+      $("btn-copy-diag").addEventListener("click", function () {
+        copyTextToClipboard(state.diagMarkdown, "脱敏排障报告已复制到剪贴板");
+      });
+    }
+    if ($("btn-copy-ssh-cmd")) {
+      $("btn-copy-ssh-cmd").addEventListener("click", function () {
+        var txt = $("ssh-cmd-text") ? $("ssh-cmd-text").textContent : "";
+        copyTextToClipboard(txt, "SSH 登录命令已复制到剪贴板");
+      });
+    }
+    if ($("btn-write-ssh-cfg")) {
+      $("btn-write-ssh-cfg").addEventListener("click", function () {
+        if (state.busy) { return; }
+        var host = $("gateHost").value.trim() || "192.168.5.1";
+        var key = $("sshKey").value.trim() || (state.discovered && state.discovered.default_key) || "";
+        post("/api/ssh/write-config", { alias: "zteplus-router", host: host, key_path: key })
+          .then(function (res) {
+            if (!res || !res.ok) { throw new Error((res && res.error) || "写入失败"); }
+            appendLog("已写入 " + res.path + "，现在可在终端直接运行：" + res.command);
+          })
+          .catch(function (err) { appendLog("错误: " + err.message); });
+      });
+    }
+    if ($("btn-import-migration")) {
+      $("btn-import-migration").addEventListener("click", function () {
+        if ($("migration-upload-input")) { $("migration-upload-input").click(); }
+      });
+    }
+    if ($("ssh-authkeys-details")) {
+      $("ssh-authkeys-details").addEventListener("toggle", function () {
+        if ($("ssh-authkeys-details").open) { loadAuthorizedKeys(); }
+      });
+    }
+    if ($("btn-refresh-authkeys")) {
+      $("btn-refresh-authkeys").addEventListener("click", loadAuthorizedKeys);
+    }
+    if ($("mirrorMode")) {
+      $("mirrorMode").addEventListener("change", function () {
+        updatePresetHints();
+        if (state.connected) { saveConfig(true); }
+      });
+    }
+    if ($("mirrorPrefix")) {
+      $("mirrorPrefix").addEventListener("change", function () {
+        updatePresetHints();
+        if (state.connected) { saveConfig(true); }
+      });
+    }
+    if ($("btn-upgrade-router")) {
+      $("btn-upgrade-router").addEventListener("click", function () {
+        if (state.busy) { return; }
+        runAction("quick-full");
+      });
+    }
+    if ($("update-pill")) {
+      $("update-pill").addEventListener("click", function () {
+        var b = $("update-banner");
+        if (b && !b.hidden && b.scrollIntoView) { b.scrollIntoView({ behavior: "smooth", block: "center" }); }
+      });
+    }
     $("btn-toggle-gate-pw").addEventListener("click", function () {
       var pw = $("gatePassword");
       var show = pw.type === "password";

@@ -36,6 +36,14 @@ type InstallOptions struct {
 	SSHOptions SetupSSHOptions `json:"ssh_options,omitempty"`
 	// ManifestURL is a GitHub Releases manifest.json for online installs.
 	ManifestURL string `json:"manifest_url,omitempty"`
+	// MirrorMode controls GitHub Releases download acceleration:
+	// "" / "auto" tries GitHub direct first and falls back to built-in mirrors;
+	// "mirror" tries built-in mirrors first and falls back to GitHub direct;
+	// "direct" uses GitHub direct only without mirror fallback.
+	MirrorMode string `json:"mirror_mode,omitempty"`
+	// MirrorPrefix is an optional custom HTTPS acceleration prefix (e.g.,
+	// "https://gh-proxy.org/"). When set in ""/"auto" mode it is tried first.
+	MirrorPrefix string `json:"mirror_prefix,omitempty"`
 	// ReleasePublicKeys overrides BuiltinReleasePublicKey when verifying
 	// manifest_signature (intended for fork builds and tests).
 	ReleasePublicKeys []string `json:"release_public_keys,omitempty"`
@@ -205,10 +213,11 @@ type stagedInstallArtifacts struct {
 func stageInstallArtifacts(ctx context.Context, deps Deps, opts InstallOptions, emit ProgressFunc) (*stagedInstallArtifacts, error) {
 	out := &stagedInstallArtifacts{}
 	var (
-		manifest    *releaseManifest
-		daemonEntry *releaseEntry
-		coreEntry   *releaseEntry
-		err         error
+		manifest        *releaseManifest
+		daemonEntry     *releaseEntry
+		coreEntry       *releaseEntry
+		preferredMirror string
+		err             error
 	)
 	if opts.ZteplusXZPath != "" {
 		out.daemon, err = os.ReadFile(opts.ZteplusXZPath)
@@ -216,11 +225,12 @@ func stageInstallArtifacts(ctx context.Context, deps Deps, opts InstallOptions, 
 			return nil, fmt.Errorf("workflow: 无法读取 %s: %w", opts.ZteplusXZPath, err)
 		}
 	} else if opts.ManifestURL != "" && deps.DownloadArtifact != nil {
-		m, fetchErr := fetchManifest(ctx, deps, opts.ManifestURL, opts)
+		m, usedMirror, fetchErr := fetchManifestWithMirror(ctx, deps, opts.ManifestURL, opts, emit)
 		if fetchErr != nil {
 			return nil, fetchErr
 		}
 		manifest = &m
+		preferredMirror = usedMirror
 		entry, ok := m.pick("zteplus")
 		if !ok {
 			return nil, fmt.Errorf("workflow: 发布清单中没有 zteplus 产物")
@@ -246,13 +256,14 @@ func stageInstallArtifacts(ctx context.Context, deps Deps, opts InstallOptions, 
 		out.hasCore = true
 	} else {
 		if manifest == nil && opts.ManifestURL != "" && deps.DownloadArtifact != nil {
-			m, fetchErr := fetchManifest(ctx, deps, opts.ManifestURL, opts)
+			m, usedMirror, fetchErr := fetchManifestWithMirror(ctx, deps, opts.ManifestURL, opts, emit)
 			if fetchErr != nil {
 				if errors.Is(fetchErr, ErrManifestSignature) {
 					return nil, fetchErr
 				}
 			} else {
 				manifest = &m
+				preferredMirror = usedMirror
 			}
 		}
 		if manifest != nil {
@@ -269,14 +280,18 @@ func stageInstallArtifacts(ctx context.Context, deps Deps, opts InstallOptions, 
 
 	if out.daemon == nil && daemonEntry != nil {
 		Emit(emit, StepUpload, TotalSteps, "下载发布产物", daemonEntry.Name, LevelInfo, 18)
-		out.daemon, err = deps.DownloadArtifact(ctx, daemonEntry.URL, daemonEntry.SHA256)
+		var used string
+		out.daemon, used, err = downloadArtifactWithMirror(ctx, deps, daemonEntry.URL, daemonEntry.SHA256, opts, preferredMirror, emit)
 		if err != nil {
 			return nil, fmt.Errorf("workflow: 下载 %s 失败: %w", daemonEntry.Name, err)
+		}
+		if used != "" {
+			preferredMirror = used
 		}
 	}
 	if out.hasCore && out.core == nil && coreEntry != nil {
 		Emit(emit, StepUpload, TotalSteps, "下载发布产物", coreEntry.Name, LevelInfo, 19)
-		out.core, err = deps.DownloadArtifact(ctx, coreEntry.URL, coreEntry.SHA256)
+		out.core, _, err = downloadArtifactWithMirror(ctx, deps, coreEntry.URL, coreEntry.SHA256, opts, preferredMirror, emit)
 		if err != nil {
 			return nil, fmt.Errorf("workflow: 下载 %s 失败: %w", coreEntry.Name, err)
 		}
@@ -400,9 +415,10 @@ func runInstallPreflight(
 	pf.freeBefore = free
 
 	var (
-		manifest    *releaseManifest
-		daemonEntry *releaseEntry
-		coreEntry   *releaseEntry
+		manifest        *releaseManifest
+		daemonEntry     *releaseEntry
+		coreEntry       *releaseEntry
+		preferredMirror string
 	)
 	if preStaged != nil {
 		pf.daemon = preStaged.daemon
@@ -416,11 +432,12 @@ func runInstallPreflight(
 				return nil, fmt.Errorf("workflow: 无法读取 %s: %w", opts.ZteplusXZPath, err)
 			}
 		} else if opts.ManifestURL != "" && deps.DownloadArtifact != nil {
-			m, fetchErr := fetchManifest(ctx, deps, opts.ManifestURL, *opts)
+			m, usedMirror, fetchErr := fetchManifestWithMirror(ctx, deps, opts.ManifestURL, *opts, emit)
 			if fetchErr != nil {
 				return nil, fetchErr
 			}
 			manifest = &m
+			preferredMirror = usedMirror
 			entry, ok := m.pick("zteplus")
 			if !ok {
 				return nil, fmt.Errorf("workflow: 发布清单中没有 zteplus 产物")
@@ -446,13 +463,14 @@ func runInstallPreflight(
 			pf.hasCore = true
 		} else {
 			if manifest == nil && opts.ManifestURL != "" && deps.DownloadArtifact != nil {
-				m, fetchErr := fetchManifest(ctx, deps, opts.ManifestURL, *opts)
+				m, usedMirror, fetchErr := fetchManifestWithMirror(ctx, deps, opts.ManifestURL, *opts, emit)
 				if fetchErr != nil {
 					if errors.Is(fetchErr, ErrManifestSignature) {
 						return nil, fetchErr
 					}
 				} else {
 					manifest = &m
+					preferredMirror = usedMirror
 				}
 			}
 			if manifest != nil {
@@ -500,9 +518,13 @@ func runInstallPreflight(
 			return nil, fmt.Errorf("workflow: %s 缺少有效的 SHA-256 校验值，拒绝下载", daemonEntry.Name)
 		}
 		Emit(emit, StepUpload, TotalSteps, "下载发布产物", daemonEntry.Name, LevelInfo, 45)
-		pf.daemon, err = deps.DownloadArtifact(ctx, daemonEntry.URL, daemonEntry.SHA256)
+		var used string
+		pf.daemon, used, err = downloadArtifactWithMirror(ctx, deps, daemonEntry.URL, daemonEntry.SHA256, *opts, preferredMirror, emit)
 		if err != nil {
 			return nil, fmt.Errorf("workflow: 下载 %s 失败: %w", daemonEntry.Name, err)
+		}
+		if used != "" {
+			preferredMirror = used
 		}
 	}
 	if pf.hasCore && pf.core == nil && coreEntry != nil {
@@ -510,7 +532,7 @@ func runInstallPreflight(
 			return nil, fmt.Errorf("workflow: %s 缺少有效的 SHA-256 校验值，拒绝下载", coreEntry.Name)
 		}
 		Emit(emit, StepUpload, TotalSteps, "下载发布产物", coreEntry.Name, LevelInfo, 48)
-		pf.core, err = deps.DownloadArtifact(ctx, coreEntry.URL, coreEntry.SHA256)
+		pf.core, _, err = downloadArtifactWithMirror(ctx, deps, coreEntry.URL, coreEntry.SHA256, *opts, preferredMirror, emit)
 		if err != nil {
 			return nil, fmt.Errorf("workflow: 下载 %s 失败: %w", coreEntry.Name, err)
 		}
@@ -549,6 +571,9 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 	case "", "auto", "preserve", "reset":
 	default:
 		return nil, fmt.Errorf("workflow: 未知的配置模式 %q（auto | preserve | reset）", opts.ConfigMode)
+	}
+	if _, _, err := validateMirrorConfig(opts.MirrorMode, opts.MirrorPrefix); err != nil {
+		return nil, err
 	}
 
 	host := req.HostOrDefault()
@@ -1381,18 +1406,8 @@ func (m releaseManifest) pick(kind string) (releaseEntry, bool) {
 }
 
 func fetchManifest(ctx context.Context, deps Deps, url string, opts InstallOptions) (releaseManifest, error) {
-	data, err := deps.DownloadArtifact(ctx, url, "")
-	if err != nil {
-		return releaseManifest{}, fmt.Errorf("workflow: 下载发布清单失败: %w", err)
-	}
-	var m releaseManifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return releaseManifest{}, fmt.Errorf("workflow: 发布清单格式错误: %w", err)
-	}
-	if err := validateReleaseManifest(m, url, opts); err != nil {
-		return releaseManifest{}, err
-	}
-	return m, nil
+	m, _, err := fetchManifestWithMirror(ctx, deps, url, opts, nil)
+	return m, err
 }
 
 // buildConfigJSON renders the initial /Plugin/zteplus/config/config.json.

@@ -1225,8 +1225,9 @@ jobs:
           > **发布提交锁定**：本发行版全部产物均由全套 CI 门禁通过后的锁定提交 \`${TARGET_SHA}\` 构建生成。
 
           ### 开箱即用发布亮点
-          - **可独立使用的轻量四端工具箱 \`ZTEPlus-Tool\`（内嵌 Dropbear 2026.94 / MIT）**：不安装 ZTEPlus 面板也可单独使用——支持原厂 \`config.bin\` 冷备校验、开关 Telnet、一键固化永久公钥 SSH（离线开箱，无需手工准备 \`deploy/ssh32\`）、关闭 4 项原厂静默升级与一键还原原厂。
-          - **一键在线安装就绪（\`manifest.json\` 同时含控制面与核心及规范签名）**：本 Release 自动附带静态 ARM64 控制面 \`zteplus.xz\` 与静态 ARM64 代理核心 \`meow-rs.xz\`（\`0.31.1\` / MIT，锁定提交 \`8795f507d2785c03573b8b45e3d9910d2634c0c1\`），正式发布 \`manifest.json\` 同时包含向后兼容的 \`signature\` 与覆盖完整 \`ZTEPLUS-MANIFEST-V1\` 规范载荷的 \`manifest_signature\`（另附 \`manifest.json.sig\`）。
+          - **可独立使用的轻量四端工具箱 \`ZTEPlus-Tool\`（内嵌 Dropbear 2026.94 / MIT）**：不安装 ZTEPlus 面板也可单独使用——支持自动探测默认网关、原厂 \`config.bin\` 冷备校验与纯净/快照分类、开关 Telnet、一键固化永久公钥 SSH（多设备自动极速追加公钥、支持管理已授权公钥与一键复制 SSH 命令）、迁移包导入导出、脱敏排障报告、关闭 4 项原厂静默升级与一键还原原厂。
+          - **一键在线安装与国内镜像回退（强制 Ed25519 + SHA-256 验签）**：本 Release 自动附带静态 ARM64 控制面 \`zteplus.xz\` 与静态 ARM64 代理核心 \`meow-rs.xz\`（\`0.31.1\` / MIT，锁定提交 \`8795f507d2785c03573b8b45e3d9910d2634c0c1\`），正式发布 \`manifest.json\` 同时包含向后兼容的 \`signature\` 与覆盖完整 \`ZTEPLUS-MANIFEST-V1\` 规范载荷的 \`manifest_signature\`（另附 \`manifest.json.sig\`）；工具箱内置 GitHub 加速镜像自动回退并全程强制验签。
+          - **首次启动提示**：Windows 未签名绿色版首次双击如弹出蓝色 SmartScreen（“Windows 已保护你的电脑”），点「更多信息 → 仍要运行」即可；macOS 解压 \`ZTEPlus-Tool-darwin-*.zip\` 后双击 \`启动 ZTEPlus 工具箱.command\`（内附 \`使用说明.txt\`）按提示在「隐私与安全性」点「仍要打开」即可，无需手工输入终端命令。
           - **完整许可证合规打包**：本 Release 随附 \`ZTEPlus-LICENSES-${TAG}.tar.gz\`（含 \`LICENSE\`、\`THIRD_PARTY_NOTICES.md\`、\`SOURCE-OFFER.md\`、前端 \`web-licenses.txt\` / \`geist-license.txt\`、上游 \`meow-rs-LICENSE\`、\`dropbear-LICENSE.txt\`、\`mozilla-ca-MPL-2.0.txt\`、\`golang-x-BSD-3-Clause.txt\` 与 \`china-ip-mrs-NOTICE.txt\`）。
           - **更多详情**：完整变更清单见 \`docs/versions/v1.0.0.md\`，安装与复原步骤见 \`docs/INSTALL-AND-RESTORE.md\`，第三方许可证与可复现构建说明见 \`THIRD_PARTY_NOTICES.md\` 与 \`SOURCE-OFFER.md\`。
           EOF

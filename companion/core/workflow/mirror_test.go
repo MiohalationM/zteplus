@@ -1,0 +1,516 @@
+package workflow
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestIsGitHubReleaseURL(t *testing.T) {
+	cases := []struct {
+		url  string
+		want bool
+	}{
+		{DefaultManifestURL, true},
+		{"https://github.com/MiohalationM/zteplus/releases/download/v1.0.0/zteplus.xz", true},
+		{"https://objects.githubusercontent.com/github-production-release-asset-123/file", true},
+		{"https://release-assets.githubusercontent.com/github-production-release-asset-456/file", true},
+		{"HTTPS://GITHUB.COM/MiohalationM/zteplus/releases/latest/download/manifest.json", true},
+		{"http://github.com/MiohalationM/zteplus/releases/latest/download/manifest.json", false},
+		{"https://github.com.evil.com/MiohalationM/zteplus/releases/latest/download/manifest.json", false},
+		{"https://user:pass@github.com/MiohalationM/zteplus/releases/latest/download/manifest.json", false},
+		{"https://github.com", false},
+		{"https://github.com/", false},
+		{"https://example.com/manifest.json", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := IsGitHubReleaseURL(tc.url); got != tc.want {
+			t.Errorf("IsGitHubReleaseURL(%q) = %v, want %v", tc.url, got, tc.want)
+		}
+	}
+}
+
+func TestMirrorCandidates(t *testing.T) {
+	ghURL := DefaultManifestURL
+	customNonGH := "https://internal.example.com/zteplus/manifest.json"
+
+	t.Run("non_github_never_proxied", func(t *testing.T) {
+		for _, mode := range []string{"", "auto", "mirror", "direct"} {
+			got, err := MirrorCandidates(customNonGH, mode, "https://custom.mirror.example/")
+			if err != nil {
+				t.Fatalf("mode=%q err=%v", mode, err)
+			}
+			want := []string{customNonGH}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("mode=%q got=%v, want=%v", mode, got, want)
+			}
+		}
+	})
+
+	t.Run("auto_default_order", func(t *testing.T) {
+		got, err := MirrorCandidates(ghURL, "", "")
+		if err != nil {
+			t.Fatalf("MirrorCandidates: %v", err)
+		}
+		want := []string{
+			ghURL,
+			"https://gh-proxy.org/" + ghURL,
+			"https://ghfast.top/" + ghURL,
+			"https://ghproxy.net/" + ghURL,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got=%v\nwant=%v", got, want)
+		}
+	})
+
+	t.Run("mirror_mode_order", func(t *testing.T) {
+		got, err := MirrorCandidates(ghURL, "mirror", "")
+		if err != nil {
+			t.Fatalf("MirrorCandidates: %v", err)
+		}
+		want := []string{
+			"https://gh-proxy.org/" + ghURL,
+			"https://ghfast.top/" + ghURL,
+			"https://ghproxy.net/" + ghURL,
+			ghURL,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got=%v\nwant=%v", got, want)
+		}
+	})
+
+	t.Run("direct_mode_no_mirrors", func(t *testing.T) {
+		got, err := MirrorCandidates(ghURL, "direct", "https://custom.example")
+		if err != nil {
+			t.Fatalf("MirrorCandidates: %v", err)
+		}
+		want := []string{ghURL}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got=%v, want=%v", got, want)
+		}
+	})
+
+	t.Run("custom_prefix_in_auto_tries_custom_first_and_deduplicates", func(t *testing.T) {
+		// Custom prefix without trailing slash matches first built-in -> deduplicated!
+		got, err := MirrorCandidates(ghURL, "auto", "https://gh-proxy.org")
+		if err != nil {
+			t.Fatalf("MirrorCandidates: %v", err)
+		}
+		want := []string{
+			"https://gh-proxy.org/" + ghURL,
+			ghURL,
+			"https://ghfast.top/" + ghURL,
+			"https://ghproxy.net/" + ghURL,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got=%v\nwant=%v", got, want)
+		}
+
+		// Distinct custom prefix in auto mode: custom -> direct -> builtins.
+		got2, err := MirrorCandidates(ghURL, "", "https://my-proxy.example/gh")
+		if err != nil {
+			t.Fatalf("MirrorCandidates: %v", err)
+		}
+		want2 := []string{
+			"https://my-proxy.example/gh/" + ghURL,
+			ghURL,
+			"https://gh-proxy.org/" + ghURL,
+			"https://ghfast.top/" + ghURL,
+			"https://ghproxy.net/" + ghURL,
+		}
+		if !reflect.DeepEqual(got2, want2) {
+			t.Fatalf("got2=%v\nwant2=%v", got2, want2)
+		}
+	})
+
+	t.Run("custom_prefix_in_mirror_mode", func(t *testing.T) {
+		got, err := MirrorCandidates(ghURL, "mirror", "https://my-proxy.example/")
+		if err != nil {
+			t.Fatalf("MirrorCandidates: %v", err)
+		}
+		want := []string{
+			"https://my-proxy.example/" + ghURL,
+			"https://gh-proxy.org/" + ghURL,
+			"https://ghfast.top/" + ghURL,
+			"https://ghproxy.net/" + ghURL,
+			ghURL,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got=%v\nwant=%v", got, want)
+		}
+	})
+
+	t.Run("rejects_invalid_prefixes_and_mode", func(t *testing.T) {
+		badPrefixes := []string{
+			"http://gh-proxy.org/",
+			"ftp://gh-proxy.org/",
+			"https://user:pass@gh-proxy.org/",
+			"https://user@gh-proxy.org/",
+			"https://gh-proxy.org/ bad",
+			"https://gh-proxy.org/\n",
+			"https://gh-proxy.org/\t",
+			"   ",
+			"https://:8443/",
+			"https://gh-proxy.org/?url=1",
+			"https://gh-proxy.org/#frag",
+			"not-a-url",
+		}
+		for _, bad := range badPrefixes {
+			if _, err := MirrorCandidates(ghURL, "auto", bad); err == nil {
+				t.Errorf("MirrorCandidates accepted invalid custom prefix %q", bad)
+			}
+		}
+		if _, err := MirrorCandidates(ghURL, "bogus-mode", ""); err == nil {
+			t.Error("MirrorCandidates accepted invalid mirror mode")
+		}
+	})
+}
+
+func TestIsOfficialManifestURLUnwrapsMirrors(t *testing.T) {
+	if !isOfficialManifestURL("https://gh-proxy.org/" + DefaultManifestURL) {
+		t.Fatal("mirrored built-in official manifest URL should still be treated as official")
+	}
+	if !isOfficialManifestURL("https://custom.mirror.example/" + DefaultManifestURL) {
+		t.Fatal("mirrored custom official manifest URL should still be treated as official")
+	}
+	if isOfficialManifestURL("https://mirror.example/manifest.json") {
+		t.Fatal("non-official manifest URL should not be treated as official")
+	}
+}
+
+func makeSignedReleaseFixture(t *testing.T, version string) (pubB64 string, signed releaseManifest, signedRaw, daemonBytes, coreBytes []byte) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 = base64.StdEncoding.EncodeToString(pub)
+	daemonBytes = []byte("\xfd7zXZ\x00mirrored-daemon-payload")
+	coreBytes = []byte("\xfd7zXZ\x00mirrored-core-payload")
+	daemonSHA := shaHex(daemonBytes)
+	coreSHA := shaHex(coreBytes)
+
+	base := releaseManifest{
+		Version:     version,
+		Build:       version + "+abc1234",
+		PublishedAt: "2026-12-17T12:00:00Z",
+		URL:         "https://github.com/MiohalationM/zteplus/releases/download/v" + version + "/zteplus.xz",
+		SHA256:      daemonSHA,
+		Size:        int64(len(daemonBytes)),
+		Files: []releaseEntry{
+			{
+				Name:   "zteplus.xz",
+				Kind:   "zteplus",
+				URL:    "https://github.com/MiohalationM/zteplus/releases/download/v" + version + "/zteplus.xz",
+				SHA256: daemonSHA,
+			},
+			{
+				Name:   "meow-rs.xz",
+				Kind:   "core",
+				URL:    "https://github.com/MiohalationM/zteplus/releases/download/v" + version + "/meow-rs.xz",
+				SHA256: coreSHA,
+			},
+		},
+	}
+	signed = signTestManifest(t, base, priv)
+	signedRaw, err = json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pubB64, signed, signedRaw, daemonBytes, coreBytes
+}
+
+func TestInstallZTEPlusMirrorFallbackAndSignatureEnforcement(t *testing.T) {
+	pubB64, signed, signedRaw, daemonBytes, coreBytes := makeSignedReleaseFixture(t, "1.2.0")
+
+	t.Run("auto_fallback_to_second_mirror_and_reuse_for_artifacts", func(t *testing.T) {
+		env := newTestEnv(t)
+		started := false
+		env.deps.Probe = func(_ context.Context, _ string, port int, _ time.Duration) bool {
+			return port == ConsolePort && started
+		}
+		env.deps.OpenSSH = func(context.Context, Request) (Transport, error) {
+			return &hookShell{
+				fakeShell: env.shell,
+				onRun: func(cmd string) {
+					if strings.Contains(cmd, AppDir+"/start.sh") {
+						started = true
+					}
+				},
+			}, nil
+		}
+
+		var fetched []string
+		winningPrefix := "https://ghfast.top/"
+		env.deps.DownloadArtifact = func(_ context.Context, url, wantSHA string) ([]byte, error) {
+			fetched = append(fetched, url)
+			switch url {
+			case winningPrefix + DefaultManifestURL:
+				return signedRaw, nil
+			case winningPrefix + signed.Files[0].URL:
+				if wantSHA != signed.Files[0].SHA256 {
+					return nil, errors.New("bad daemon sha")
+				}
+				return daemonBytes, nil
+			case winningPrefix + signed.Files[1].URL:
+				if wantSHA != signed.Files[1].SHA256 {
+					return nil, errors.New("bad core sha")
+				}
+				return coreBytes, nil
+			default:
+				return nil, context.DeadlineExceeded
+			}
+		}
+
+		res, err := InstallZTEPlus(context.Background(), env.req(), env.deps, InstallOptions{
+			ManifestURL:       DefaultManifestURL,
+			MirrorMode:        "auto",
+			ReleasePublicKeys: []string{pubB64},
+		}, env.emit())
+		if err != nil {
+			t.Fatalf("InstallZTEPlus mirror fallback: %v", err)
+		}
+		if !res.Installed || res.Version != "1.2.0" {
+			t.Fatalf("unexpected install result: %+v", res)
+		}
+		wantOrder := []string{
+			DefaultManifestURL,
+			"https://gh-proxy.org/" + DefaultManifestURL,
+			winningPrefix + DefaultManifestURL,
+			winningPrefix + signed.Files[0].URL,
+			winningPrefix + signed.Files[1].URL,
+		}
+		if !reflect.DeepEqual(fetched, wantOrder) {
+			t.Fatalf("fetch sequence mismatch:\ngot:  %v\nwant: %v", fetched, wantOrder)
+		}
+	})
+
+	t.Run("tampered_mirror_falls_back_to_next_valid_source", func(t *testing.T) {
+		tampered := signed
+		tampered.Version = "9.9.9" // breaks signature
+		tamperedRaw, _ := json.Marshal(tampered)
+
+		var fetched []string
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				fetched = append(fetched, url)
+				switch url {
+				case "https://gh-proxy.org/" + DefaultManifestURL:
+					return tamperedRaw, nil
+				case "https://ghfast.top/" + DefaultManifestURL:
+					return signedRaw, nil
+				default:
+					return nil, errors.New("unreachable")
+				}
+			},
+		}
+		m, used, err := fetchManifestWithMirror(context.Background(), deps, DefaultManifestURL, InstallOptions{
+			ManifestURL:       DefaultManifestURL,
+			MirrorMode:        "mirror",
+			ReleasePublicKeys: []string{pubB64},
+		}, nil)
+		if err != nil {
+			t.Fatalf("fetchManifestWithMirror: %v", err)
+		}
+		if m.Version != "1.2.0" || used != "https://ghfast.top/" {
+			t.Fatalf("got version=%q used=%q, want 1.2.0 / https://ghfast.top/", m.Version, used)
+		}
+		if len(fetched) != 2 {
+			t.Fatalf("fetched = %v, want 2 attempts", fetched)
+		}
+	})
+
+	t.Run("all_mirrors_tampered_returns_ErrManifestSignature", func(t *testing.T) {
+		unsigned := signed
+		unsigned.ManifestSignature = ""
+		unsignedRaw, _ := json.Marshal(unsigned)
+
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				if strings.HasPrefix(url, "https://gh-") || strings.HasPrefix(url, "https://ghfast") || strings.HasPrefix(url, "https://ghproxy") {
+					return unsignedRaw, nil
+				}
+				return nil, errors.New("direct github blocked")
+			},
+		}
+		_, _, err := fetchManifestWithMirror(context.Background(), deps, DefaultManifestURL, InstallOptions{
+			ManifestURL:       DefaultManifestURL,
+			MirrorMode:        "mirror",
+			ReleasePublicKeys: []string{pubB64},
+		}, nil)
+		if !errors.Is(err, ErrManifestSignature) {
+			t.Fatalf("err = %v, want ErrManifestSignature", err)
+		}
+	})
+
+	t.Run("direct_mode_does_not_try_mirrors", func(t *testing.T) {
+		var fetched []string
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				fetched = append(fetched, url)
+				return nil, errors.New("connection refused")
+			},
+		}
+		_, _, err := fetchManifestWithMirror(context.Background(), deps, DefaultManifestURL, InstallOptions{
+			ManifestURL:       DefaultManifestURL,
+			MirrorMode:        "direct",
+			ReleasePublicKeys: []string{pubB64},
+		}, nil)
+		if err == nil {
+			t.Fatal("expected error in direct mode")
+		}
+		if !reflect.DeepEqual(fetched, []string{DefaultManifestURL}) {
+			t.Fatalf("direct mode tried unexpected URLs: %v", fetched)
+		}
+	})
+
+	t.Run("context_canceled_stops_fallback_immediately", func(t *testing.T) {
+		var fetched []string
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				fetched = append(fetched, url)
+				return nil, context.Canceled
+			},
+		}
+		_, _, err := fetchManifestWithMirror(context.Background(), deps, DefaultManifestURL, InstallOptions{
+			ManifestURL:       DefaultManifestURL,
+			MirrorMode:        "auto",
+			ReleasePublicKeys: []string{pubB64},
+		}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if !reflect.DeepEqual(fetched, []string{DefaultManifestURL}) {
+			t.Fatalf("fallback continued after context.Canceled: %v", fetched)
+		}
+	})
+
+	t.Run("install_rejects_invalid_mirror_prefix_before_backup", func(t *testing.T) {
+		env := newTestEnv(t)
+		_, err := InstallZTEPlus(context.Background(), env.req(), env.deps, InstallOptions{
+			ManifestURL:  DefaultManifestURL,
+			MirrorPrefix: "http://insecure.mirror.example/",
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "https://") {
+			t.Fatalf("err = %v, want https mirror prefix error", err)
+		}
+		if env.web.loggedIn {
+			t.Fatal("InstallZTEPlus logged into router web despite invalid MirrorPrefix")
+		}
+	})
+}
+
+func TestCompareSemver(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"v1.0.0", "1.0.0", 0},
+		{"1.0.0", "1.0.1", -1},
+		{"1.0.1", "1.0.0", 1},
+		{"1.2.0", "1.10.0", -1},
+		{"v2.0.0", "v1.9.9", 1},
+		{"1.0.0-rc1", "1.0.0", -1},
+		{"1.0.0", "1.0.0-rc1", 1},
+		{"1.0.0-alpha", "1.0.0-alpha.1", -1},
+		{"1.0.0-alpha.1", "1.0.0-beta", -1},
+		{"1.0.0-rc.2", "1.0.0-rc.10", -1},
+		{"1.0.0+build1", "1.0.0+build2", 0},
+		{"1.2", "1.2.0", 0},
+		{"dev", "1.0.0", -1},
+	}
+	for _, tc := range cases {
+		if got := CompareSemver(tc.a, tc.b); got != tc.want {
+			t.Errorf("CompareSemver(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestCheckUpdates(t *testing.T) {
+	pubB64, _, signedRaw, _, _ := makeSignedReleaseFixture(t, "1.2.0")
+
+	t.Run("detects_tool_and_router_updates_via_mirror_fallback", func(t *testing.T) {
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				if url == "https://gh-proxy.org/"+DefaultManifestURL {
+					return signedRaw, nil
+				}
+				return nil, context.DeadlineExceeded
+			},
+		}
+		res, err := CheckUpdates(context.Background(), deps, UpdateCheckOptions{
+			CurrentToolVersion:   "v1.1.0",
+			CurrentRouterVersion: "1.2.0-rc1",
+			ReleasePublicKeys:    []string{pubB64},
+		})
+		if err != nil {
+			t.Fatalf("CheckUpdates: %v", err)
+		}
+		if res.LatestVersion != "1.2.0" || res.Build != "1.2.0+abc1234" || res.PublishedAt != "2026-12-17T12:00:00Z" {
+			t.Fatalf("unexpected metadata: %+v", res)
+		}
+		if !res.ToolUpdateAvailable || !res.RouterUpdateAvailable {
+			t.Fatalf("expected both updates available: %+v", res)
+		}
+		if res.UsedMirror != "https://gh-proxy.org/" {
+			t.Fatalf("UsedMirror = %q, want https://gh-proxy.org/", res.UsedMirror)
+		}
+		if res.ReleasePageURL != DefaultReleasePageURL {
+			t.Fatalf("ReleasePageURL = %q, want %q", res.ReleasePageURL, DefaultReleasePageURL)
+		}
+	})
+
+	t.Run("already_up_to_date_and_dev_version", func(t *testing.T) {
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				if url == DefaultManifestURL {
+					return signedRaw, nil
+				}
+				return nil, errors.New("unexpected")
+			},
+		}
+		res, err := CheckUpdates(context.Background(), deps, UpdateCheckOptions{
+			CurrentToolVersion:   "dev",
+			CurrentRouterVersion: "1.2.0",
+			ReleasePublicKeys:    []string{pubB64},
+		})
+		if err != nil {
+			t.Fatalf("CheckUpdates: %v", err)
+		}
+		if res.ToolUpdateAvailable {
+			t.Fatal("dev tool version should not report ToolUpdateAvailable=true")
+		}
+		if res.RouterUpdateAvailable {
+			t.Fatal("equal router version should not report RouterUpdateAvailable=true")
+		}
+		if res.UsedMirror != "" {
+			t.Fatalf("direct fetch should leave UsedMirror empty, got %q", res.UsedMirror)
+		}
+	})
+
+	t.Run("rejects_unsigned_official_manifest", func(t *testing.T) {
+		_, signed, _, _, _ := makeSignedReleaseFixture(t, "1.2.0")
+		signed.ManifestSignature = ""
+		unsignedRaw, _ := json.Marshal(signed)
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				return unsignedRaw, nil
+			},
+		}
+		_, err := CheckUpdates(context.Background(), deps, UpdateCheckOptions{
+			CurrentToolVersion: "1.0.0",
+			ReleasePublicKeys:  []string{pubB64},
+		})
+		if !errors.Is(err, ErrManifestSignature) {
+			t.Fatalf("err = %v, want ErrManifestSignature", err)
+		}
+	})
+}

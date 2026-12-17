@@ -104,6 +104,8 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	zteplusXZ := fs.String("zteplus-xz", "", "install 子命令：本地 zteplus.xz")
 	coreXZ := fs.String("core-xz", "", "install 子命令：本地 meow-rs.xz")
 	manifestURL := fs.String("manifest", "", "install 子命令：GitHub Releases manifest.json")
+	mirrorMode := fs.String("mirror-mode", "auto", "在线下载镜像模式：auto | mirror | direct")
+	mirrorPrefix := fs.String("mirror-prefix", "", "可选自定义 GitHub 加速前缀（需 https://）")
 	dropbearPath := fs.String("dropbear", "", "ssh 子命令：本地 dropbear 目录或二进制")
 	keepTelnet := fs.Bool("keep-telnet", false, "ssh 子命令：保留明文 Telnet（调试）")
 	noLockUpgrade := fs.Bool("no-lock-upgrade", false, "ssh 子命令：不锁定静默升级开关")
@@ -138,6 +140,8 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			ZteplusXZ:            *zteplusXZ,
 			CoreXZ:               *coreXZ,
 			ManifestURL:          *manifestURL,
+			MirrorMode:           *mirrorMode,
+			MirrorPrefix:         *mirrorPrefix,
 			DropbearPath:         *dropbearPath,
 			KeepTelnet:           *keepTelnet,
 			LockUpgrade:          !*noLockUpgrade,

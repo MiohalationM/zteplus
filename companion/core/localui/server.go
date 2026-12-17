@@ -110,6 +110,7 @@ func Start(opts Options) (*Instance, error) {
 		srv.deps = webadapter.DefaultDepsWithOptions(webadapter.DepsOptions{
 			OnSSHHostKey: srv.rememberSSHHostKey,
 		})
+		srv.gatewayProbe = detectGatewayInfo
 	}
 
 	workOverride := strings.TrimSpace(opts.WorkDir)
@@ -235,6 +236,10 @@ type server struct {
 	events []workflow.Event
 	// lastResult holds the most recent workflow result JSON.
 	lastResult string
+	// lastInspect caches the latest InspectResult for diagnostics & update checks.
+	lastInspect *workflow.InspectResult
+	// gatewayProbe optionally detects the local router gateway (nil in offline unit tests).
+	gatewayProbe func() GatewayInfo
 	// running guards against concurrent workflows.
 	running bool
 	// subscribers are the SSE listeners.
@@ -242,16 +247,18 @@ type server struct {
 }
 
 type serverConfig struct {
-	Host        string
-	WebPassword string
-	WorkDir     string
-	SSHKeyPath  string
-	SSHHostKey  string
-	SSHBindAddr string
-	SSHUser     string
-	ProfileID   string
-	Dropbear    string
-	ManifestURL string
+	Host         string
+	WebPassword  string
+	WorkDir      string
+	SSHKeyPath   string
+	SSHHostKey   string
+	SSHBindAddr  string
+	SSHUser      string
+	ProfileID    string
+	Dropbear     string
+	ManifestURL  string
+	MirrorMode   string
+	MirrorPrefix string
 }
 
 // requireLoopback rejects any non-loopback listen address.
@@ -356,6 +363,8 @@ func (s *server) enableProfileStoreWithLegacy(dir, legacyDir string) {
 	s.cfg.SSHKeyPath = p.SSHKeyPath
 	s.cfg.SSHHostKey = p.hostKeyFor(s.cfg.Host)
 	s.cfg.Dropbear = p.Dropbear
+	s.cfg.MirrorMode = p.MirrorMode
+	s.cfg.MirrorPrefix = p.MirrorPrefix
 	s.cfg.WebPassword = pw
 	s.mu.Unlock()
 	if migrated && dir != "" {
@@ -402,6 +411,9 @@ func (s *server) profileSnapshot() profileView {
 		SSHKeyPath:       s.cfg.SSHKeyPath,
 		SSHHostKey:       firstNonEmpty(s.profile.hostKeyFor(activeHost), s.cfg.SSHHostKey),
 		Dropbear:         s.cfg.Dropbear,
+		MirrorMode:       firstNonEmpty(s.cfg.MirrorMode, s.profile.MirrorMode, "auto"),
+		MirrorPrefix:     firstNonEmpty(s.cfg.MirrorPrefix, s.profile.MirrorPrefix),
+		HasSavedProfile:  s.profile.UpdatedAt != "" || s.profile.ProtectedPassword != "" || s.profile.LastBackupDir != "",
 		RememberPassword: s.profile.RememberPassword,
 		HasSavedPassword: s.profile.ProtectedPassword != "" && s.cfg.WebPassword != "",
 		AutoBackup:       s.profile.AutoBackup,
@@ -516,10 +528,17 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/api/telnet", s.handleTelnet)
 	mux.HandleFunc("/api/ssh", s.handleSSH)
 	mux.HandleFunc("/api/ssh/reset-host-key", s.handleResetSSHHostKey)
+	mux.HandleFunc("/api/ssh/keys", s.handleSSHKeys)
+	mux.HandleFunc("/api/ssh/keys/remove", s.handleSSHKeyRemove)
+	mux.HandleFunc("/api/ssh/write-config", s.handleSSHWriteConfig)
 	mux.HandleFunc("/api/lock-upgrade", s.handleLockUpgrade)
 	mux.HandleFunc("/api/install", s.handleInstall)
 	mux.HandleFunc("/api/restore", s.handleRestore)
 	mux.HandleFunc("/api/panel-password", s.handlePanelPassword)
+	mux.HandleFunc("/api/migration/export", s.handleMigrationExport)
+	mux.HandleFunc("/api/migration/import", s.handleMigrationImport)
+	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
+	mux.HandleFunc("/api/updates/check", s.handleUpdatesCheck)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/result", s.handleResult)
 	mux.HandleFunc("/api/artifacts", s.handleArtifacts)
@@ -538,7 +557,11 @@ func isReadOnlyAPIPath(p string) bool {
 		"/api/result",
 		"/api/artifacts",
 		"/api/discover",
-		"/api/backups/download":
+		"/api/backups/download",
+		"/api/ssh/keys",
+		"/api/migration/export",
+		"/api/diagnostics",
+		"/api/updates/check":
 		return true
 	default:
 		return false
@@ -724,13 +747,15 @@ func (s *server) handleStatic(name, contentType string) http.HandlerFunc {
 
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"version":      s.version,
-		"os":           runtime.GOOS,
-		"arch":         runtime.GOARCH,
-		"platform":     s.platform,
-		"storage_mode": s.storageMode(),
-		"capabilities": s.capabilities(),
+		"ok":              true,
+		"version":         s.version,
+		"os":              runtime.GOOS,
+		"arch":            runtime.GOARCH,
+		"platform":        s.platform,
+		"storage_mode":    s.storageMode(),
+		"capabilities":    s.capabilities(),
+		"gateway":         s.gatewayInfo(),
+		"mirror_defaults": workflow.DefaultGitHubMirrorPrefixes,
 	})
 }
 
@@ -852,12 +877,17 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.setLastInspect(res)
 	if !res.WebOK {
 		msg := "原厂管理员密码错误或无法连接路由器原厂后台"
 		if usedSaved {
 			msg = "已保存的原厂密码验证失败或路由器暂不可达，请重新输入原厂管理员密码"
 		}
-		writeError(w, http.StatusUnauthorized, errors.New(msg))
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"ok":            false,
+			"error":         msg,
+			"network_hints": res.NetworkHints,
+		})
 		return
 	}
 	if res.SSH.HostKeyFingerprint != "" {
@@ -987,6 +1017,8 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		ProfileID        string `json:"profile_id"`
 		Dropbear         string `json:"dropbear"`
 		ManifestURL      string `json:"manifest_url"`
+		MirrorMode       string `json:"mirror_mode"`
+		MirrorPrefix     string `json:"mirror_prefix"`
 		RememberPassword *bool  `json:"remember_password"`
 		AutoBackup       *bool  `json:"auto_backup"`
 	}
@@ -999,6 +1031,23 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prev := s.config()
+	mirrorMode := strings.ToLower(strings.TrimSpace(body.MirrorMode))
+	if mirrorMode == "" {
+		mirrorMode = firstNonEmpty(prev.MirrorMode, "auto")
+	}
+	switch mirrorMode {
+	case "auto", "mirror", "direct":
+	default:
+		writeError(w, http.StatusBadRequest, fmt.Errorf("未知的镜像模式 %q（仅支持 auto | mirror | direct）", body.MirrorMode))
+		return
+	}
+	mirrorPrefix := strings.TrimSpace(body.MirrorPrefix)
+	if mirrorPrefix != "" {
+		if _, err := workflow.MirrorCandidates(workflow.DefaultManifestURL, mirrorMode, mirrorPrefix); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
 	pw := body.WebPassword
 	if pw == "" {
 		pw = prev.WebPassword
@@ -1011,16 +1060,18 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		hostKey = strings.TrimSpace(body.SSHHostKey)
 	}
 	next := serverConfig{
-		Host:        nextHost,
-		WebPassword: pw,
-		WorkDir:     body.WorkDir,
-		SSHKeyPath:  body.SSHKeyPath,
-		SSHHostKey:  hostKey,
-		SSHBindAddr: body.SSHBindAddr,
-		SSHUser:     body.SSHUser,
-		ProfileID:   firstNonEmpty(body.ProfileID, prev.ProfileID, "be5100"),
-		Dropbear:    body.Dropbear,
-		ManifestURL: body.ManifestURL,
+		Host:         nextHost,
+		WebPassword:  pw,
+		WorkDir:      body.WorkDir,
+		SSHKeyPath:   body.SSHKeyPath,
+		SSHHostKey:   hostKey,
+		SSHBindAddr:  body.SSHBindAddr,
+		SSHUser:      body.SSHUser,
+		ProfileID:    firstNonEmpty(body.ProfileID, prev.ProfileID, "be5100"),
+		Dropbear:     body.Dropbear,
+		ManifestURL:  body.ManifestURL,
+		MirrorMode:   mirrorMode,
+		MirrorPrefix: mirrorPrefix,
 	}
 	s.setConfig(next)
 
@@ -1030,6 +1081,8 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	p.WorkDir = next.WorkDir
 	p.SSHKeyPath = next.SSHKeyPath
 	p.Dropbear = next.Dropbear
+	p.MirrorMode = next.MirrorMode
+	p.MirrorPrefix = next.MirrorPrefix
 	if body.ResetHostKey || body.TrustNewHostKey {
 		p.clearHostKey(next.Host)
 	} else if hostKey != "" {
@@ -1230,6 +1283,7 @@ func (s *server) handleInspect(w http.ResponseWriter, r *http.Request) {
 	if res != nil && res.SSH.HostKeyFingerprint != "" {
 		s.rememberSSHHostKey(firstNonEmpty(res.Host, req.Host), res.SSH.HostKeyFingerprint)
 	}
+	s.setLastInspect(res)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
 }
 
@@ -1293,6 +1347,7 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 		LockUpgrade     *bool  `json:"lock_upgrade"`
 		KeepTelnet      bool   `json:"keep_telnet"`
 		ForceKey        bool   `json:"force_key"`
+		ForceReinstall  bool   `json:"force_reinstall"`
 		ReplaceAllKeys  bool   `json:"replace_all_keys"`
 		ResetHostKey    bool   `json:"reset_host_key"`
 		TrustNewHostKey bool   `json:"trust_new_host_key"`
@@ -1306,6 +1361,7 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 		LockUpgrade:    true,
 		KeepTelnet:     body.KeepTelnet,
 		ForceKey:       body.ForceKey,
+		ForceReinstall: body.ForceReinstall,
 		ReplaceAllKeys: body.ReplaceAllKeys,
 	}
 	if body.LockUpgrade != nil {
@@ -1332,7 +1388,11 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 	if res.HostKeyFingerprint != "" {
 		s.rememberSSHHostKey(req.Host, res.HostKeyFingerprint)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"data":        res,
+		"ssh_command": BuildSSHCommand(req.Host, res.User, res.KeyPath),
+	})
 }
 
 func (s *server) handleLockUpgrade(w http.ResponseWriter, r *http.Request) {
@@ -1356,6 +1416,8 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		CoreName        string `json:"core_name"`
 		ConfigMode      string `json:"config_mode"`
 		ManifestURL     string `json:"manifest_url"`
+		MirrorMode      string `json:"mirror_mode"`
+		MirrorPrefix    string `json:"mirror_prefix"`
 		AutoSSH         *bool  `json:"auto_ssh"`
 		LockUpgrade     *bool  `json:"lock_upgrade"`
 		KeepTelnet      bool   `json:"keep_telnet"`
@@ -1383,12 +1445,16 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	if (strings.TrimSpace(body.ZteplusXZ) == "" || strings.TrimSpace(body.CoreXZ) == "") && manifestURL == "" {
 		manifestURL = workflow.DefaultManifestURL
 	}
+	mirrorMode := firstNonEmpty(strings.TrimSpace(body.MirrorMode), s.config().MirrorMode, "auto")
+	mirrorPrefix := firstNonEmpty(strings.TrimSpace(body.MirrorPrefix), s.config().MirrorPrefix)
 	opts := workflow.InstallOptions{
 		ZteplusXZPath:    body.ZteplusXZ,
 		CoreXZPath:       body.CoreXZ,
 		CoreName:         firstNonEmpty(body.CoreName, "meow-rs"),
 		ConfigMode:       configMode,
 		ManifestURL:      manifestURL,
+		MirrorMode:       mirrorMode,
+		MirrorPrefix:     mirrorPrefix,
 		SetupSSHIfNeeded: true,
 		SSHOptions: workflow.SetupSSHOptions{
 			LockUpgrade:  lockUpgrade,

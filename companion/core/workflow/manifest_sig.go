@@ -30,9 +30,9 @@ func isValidSHA256Hex(s string) bool {
 }
 
 // isOfficialManifestURL reports whether rawURL points at the official ZTEPlus
-// GitHub Releases feed.
+// GitHub Releases feed (including when accessed through an HTTPS mirror prefix).
 func isOfficialManifestURL(rawURL string) bool {
-	trimmed := strings.TrimSpace(rawURL)
+	trimmed := unwrapMirroredURL(rawURL)
 	if trimmed == "" {
 		return false
 	}
