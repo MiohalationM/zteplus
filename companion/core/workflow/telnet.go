@@ -156,10 +156,8 @@ func setTelnet(ctx context.Context, req Request, deps Deps, enable bool, preBack
 	if err := web.UploadConfig(ctx, rebuilt); err != nil {
 		return nil, fmt.Errorf("workflow: 导入配置备份被拒绝: %w", err)
 	}
-	Emit(emit, StepReboot, TotalSteps, "等待路由器重启", "约 1-2 分钟", LevelInfo, 85)
-	if err := web.WaitForReboot(ctx, WebPort, func(msg string) {
-		Emit(emit, StepReboot, TotalSteps, "重启中", msg, LevelInfo, 88)
-	}); err != nil {
+	Emit(emit, StepReboot, TotalSteps, "等待路由器重启（请勿断电）", "网络短暂断开约 1–2 分钟属正常现象", LevelInfo, 78)
+	if err := web.WaitForReboot(ctx, WebPort, emitRebootWaitProgress(emit, 78, 95)); err != nil {
 		return nil, fmt.Errorf("workflow: 重启等待失败: %w", err)
 	}
 	res.Rebooted = true
@@ -182,6 +180,24 @@ func stateWord(enabled bool) string {
 		return "已开启"
 	}
 	return "已关闭"
+}
+
+// emitRebootWaitProgress wraps a WaitForReboot callback so the UI progress bar
+// advances smoothly from startPct to endPct instead of freezing during a 1-2
+// minute router reboot.
+func emitRebootWaitProgress(emit ProgressFunc, startPct, endPct int) func(string) {
+	if endPct < startPct {
+		endPct = startPct
+	}
+	cur := startPct
+	return func(msg string) {
+		if strings.Contains(msg, "已恢复在线") {
+			cur = endPct
+		} else if cur < endPct-1 {
+			cur++
+		}
+		Emit(emit, StepReboot, TotalSteps, "路由器重启中（请勿断电）", msg, LevelInfo, cur)
+	}
 }
 
 // tryReuseOpenTelnet attempts to connect to an already-open LAN Telnet daemon

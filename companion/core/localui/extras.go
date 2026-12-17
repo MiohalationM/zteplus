@@ -303,6 +303,7 @@ func (s *server) handleRestorePlan(w http.ResponseWriter, r *http.Request) {
 		ConfigBinPath        string `json:"config_bin_path"`
 		DeletePreExistingSSH bool   `json:"delete_pre_existing_ssh"`
 		AllowTelnetFallback  *bool  `json:"allow_telnet_fallback"`
+		RebootAfter          bool   `json:"reboot_after"`
 	}
 	if r.Body != nil {
 		if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
@@ -322,6 +323,7 @@ func (s *server) handleRestorePlan(w http.ResponseWriter, r *http.Request) {
 		ConfigBinPath:        strings.TrimSpace(body.ConfigBinPath),
 		DeletePreExistingSSH: body.DeletePreExistingSSH,
 		AllowTelnetFallback:  allowTelnetFallback,
+		RebootAfter:          body.RebootAfter,
 	}
 	hasWebPassword := strings.TrimSpace(s.config().WebPassword) != ""
 	plan := workflow.PlanRestore(s.getLastInspect(), opts, hasWebPassword)

@@ -126,6 +126,57 @@ func TestRestoreAutoTelnetFallbackFullAndStandard(t *testing.T) {
 		}
 	})
 
+	t.Run("full_restore_with_reboot_after_reboots_and_waits_for_online", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.sshOpen = true
+		env.setOpenPorts(map[int]bool{SSHPort: true, TelnetPort: true, ConsolePort: true})
+		env.shell.files[PkgDir] = []byte("dir")
+		env.shell.files[AppDir] = []byte("dir")
+		env.shell.files[SSH32Dir] = []byte("dir")
+		env.shell.files[SSH32AppDir] = []byte("dir")
+		recBytes, _ := json.Marshal(installRecord{
+			SchemaVersion:  1,
+			Product:        "zteplus",
+			PreExistingSSH: false,
+		})
+		env.shell.files[RemoteRecordPath] = recBytes
+		env.shell.pluginRows = append(env.shell.pluginRows,
+			PluginInfoRow{Row: 2, ID: "ssh32", Name: "ssh32", StartCMD: ExpectedStartCMD("ssh32")},
+			PluginInfoRow{Row: 3, ID: "zteplus", Name: "zteplus", StartCMD: ExpectedStartCMD("zteplus")},
+		)
+		// Simulate reboot closing SSH & Telnet ports cleanly.
+		env.shell.onRun = func(command string) {
+			if strings.Contains(command, "reboot") {
+				env.setOpenPorts(map[int]bool{})
+			}
+		}
+
+		plan := PlanRestore(&InspectResult{
+			Host:    "192.168.5.1",
+			WebOK:   true,
+			SSH:     SSHSection{Open: true, Authenticated: true},
+			ZTEPlus: PluginFact{Installed: true, ConsoleOpen: true},
+		}, RestoreOptions{Tier: RestoreFull, RebootAfter: true}, true)
+		if !plan.WillReboot {
+			t.Fatalf("expected PlanRestore(RebootAfter=true) to set WillReboot=true, got %+v", plan)
+		}
+
+		res, err := RestoreStock(context.Background(), env.req(), env.deps, RestoreOptions{
+			Tier:        RestoreFull,
+			ConfirmFull: true,
+			RebootAfter: true,
+		}, env.emit())
+		if err != nil {
+			t.Fatalf("RestoreStock(RebootAfter=true): %v", err)
+		}
+		if !res.Rebooted || !res.TelnetClosed || res.SSHKept || res.Partial {
+			t.Fatalf("expected clean rebooted full restore, got %+v", res)
+		}
+		if !env.shell.wroteCommand("sync; /sbin/reboot") {
+			t.Fatalf("expected sync; /sbin/reboot command, seen=%v", env.shell.seen)
+		}
+	})
+
 	t.Run("host_key_mismatch_never_downgrades_to_telnet", func(t *testing.T) {
 		env := newTestEnv(t)
 		env.telnetOK = true

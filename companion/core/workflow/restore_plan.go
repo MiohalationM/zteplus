@@ -94,13 +94,17 @@ func PlanRestore(ins *InspectResult, opts RestoreOptions, hasWebPassword bool) R
 		}
 
 		configBinReboot := tier == RestoreFull && opts.RestoreConfigBin
-		plan.WillReboot = plan.Channel == "telnet_reboot" || (plan.Channel != "none" && configBinReboot)
+		afterReboot := tier == RestoreFull && !opts.RestoreConfigBin && opts.RebootAfter
+		plan.WillReboot = plan.Channel == "telnet_reboot" || (plan.Channel != "none" && (configBinReboot || afterReboot))
 
 		switch plan.Channel {
 		case "ssh":
 			if configBinReboot {
 				plan.EstimatedDuration = "约 1-2 分钟（导入配置需重启）"
 				plan.Summary = "通过现有 SSH 清理插件后导入原厂 config.bin 并等待重启"
+			} else if afterReboot {
+				plan.EstimatedDuration = "约 1-2 分钟（清理后自动重启）"
+				plan.Summary = "通过现有 SSH 彻底恢复原厂状态，并自动重启路由器使原厂环境彻底生效"
 			} else {
 				plan.EstimatedDuration = "约 5-15 秒"
 				if tier == RestoreStandard {
@@ -113,6 +117,9 @@ func PlanRestore(ins *InspectResult, opts RestoreOptions, hasWebPassword bool) R
 			if configBinReboot {
 				plan.EstimatedDuration = "约 1-2 分钟（导入配置需重启）"
 				plan.Summary = "直连现有 LAN Telnet 清理插件后导入原厂 config.bin 并等待重启"
+			} else if afterReboot {
+				plan.EstimatedDuration = "约 1-2 分钟（清理后自动重启）"
+				plan.Summary = "直连现有 LAN Telnet 彻底恢复原厂，并自动重启路由器使原厂环境彻底生效"
 			} else {
 				plan.EstimatedDuration = "约 5-15 秒"
 				if tier == RestoreStandard {
@@ -360,6 +367,15 @@ func PlanRestore(ins *InspectResult, opts RestoreOptions, hasWebPassword bool) R
 			Label:  "关闭明文 LAN Telnet",
 			Status: "run",
 			Detail: "确认关闭 TelnetCfg、PortControl 并停止 telnetd",
+		})
+	}
+
+	if opts.RebootAfter && !opts.RestoreConfigBin && !plan.AlreadyClean && plan.Channel != "none" {
+		steps = append(steps, RestorePlanStep{
+			Key:    "reboot_after",
+			Label:  "清理完成后自动重启路由器并等待上线",
+			Status: "run",
+			Detail: "彻底清空内存与临时挂载，期间 Wi-Fi 与网络会短暂断开约 1–2 分钟，工具箱全程显示安抚进度并自动复检",
 		})
 	}
 

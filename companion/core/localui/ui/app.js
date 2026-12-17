@@ -102,6 +102,10 @@
     var stage = $("stage-caption");
     if (stage) {
       stage.hidden = false;
+      var isWait = evt.step === 5 ||
+        (evt.title && (evt.title.indexOf("重启") !== -1 || evt.title.indexOf("等待") !== -1)) ||
+        (evt.detail && evt.detail.indexOf("请勿断电") !== -1);
+      stage.className = isWait ? "stage-banner reassure" : "stage-banner";
       stage.textContent = "当前阶段（" + evt.step + "/" + (evt.total || 10) + "）：" + evt.title + (evt.detail ? " · " + evt.detail : "");
     }
     var prefix = evt.level === "error" ? "错误: " : (evt.level === "warn" ? "提示: " : "");
@@ -1272,7 +1276,7 @@
     box.hidden = false;
   }
 
-  function confirmDialog(title, text, danger, plan, infoOnly) {
+  function confirmDialog(title, text, danger, plan, infoOnly, rebootOpt) {
     var dialog = $("confirm-dialog");
     $("dialog-title").textContent = title;
     $("dialog-text").textContent = text;
@@ -1284,9 +1288,28 @@
       okBtn.textContent = infoOnly ? "知道了" : "确认";
       okBtn.className = infoOnly ? "primary small" : (danger ? "danger small" : "primary small");
     }
+    var rbWrap = $("dialog-reboot-wrap");
+    var rbInput = $("dialogRebootAfter");
+    var onRbChange = null;
+    if (rbWrap && rbInput) {
+      if (rebootOpt && rebootOpt.show && !infoOnly) {
+        rbWrap.hidden = false;
+        rbInput.checked = !!rebootOpt.checked;
+        onRbChange = function () {
+          if (typeof rebootOpt.onChange === "function") {
+            rebootOpt.onChange(rbInput.checked);
+          }
+        };
+        rbInput.addEventListener("change", onRbChange);
+      } else {
+        rbWrap.hidden = true;
+      }
+    }
     return new Promise(function (resolve) {
       function done() {
         dialog.removeEventListener("close", done);
+        if (rbInput && onRbChange) { rbInput.removeEventListener("change", onRbChange); }
+        if (rbWrap) { rbWrap.hidden = true; }
         renderPlanBox(null);
         resolve(dialog.returnValue === "ok");
       }
@@ -1295,10 +1318,10 @@
     });
   }
 
-  function confirmThen(title, text, body, danger, plan) {
-    return confirmDialog(title, text, danger, plan, false).then(function (confirmed) {
+  function confirmThen(title, text, body, danger, plan, rebootOpt) {
+    return confirmDialog(title, text, danger, plan, false, rebootOpt).then(function (confirmed) {
       if (confirmed) {
-        appendLog(title + "：已确认执行");
+        appendLog(title + "：已确认执行" + (body.reboot_after ? "（清理完成后将自动重启并等待上线）" : ""));
         return post("/api/restore", body);
       }
       appendLog(title + "：已取消");
@@ -1307,37 +1330,65 @@
   }
 
   function planAndConfirmRestore(title, fallbackText, body, danger) {
-    return post("/api/restore/plan", {
-      tier: body.tier,
-      restore_config: !!body.restore_config,
-      config_bin_path: body.config_bin_path || "",
-      delete_pre_existing_ssh: !!body.delete_pre_existing_ssh,
-    }).then(function (planRes) {
+    var offerReboot = body.tier === "full" && !body.restore_config;
+    if (offerReboot) {
+      body.reboot_after = true;
+    }
+    function fetchPlan(rebootAfter) {
+      return post("/api/restore/plan", {
+        tier: body.tier,
+        restore_config: !!body.restore_config,
+        config_bin_path: body.config_bin_path || "",
+        delete_pre_existing_ssh: !!body.delete_pre_existing_ssh,
+        reboot_after: !!rebootAfter,
+      });
+    }
+    return fetchPlan(body.reboot_after).then(function (planRes) {
       var plan = (planRes && planRes.ok && planRes.data) ? planRes.data : null;
       if (!plan) {
-        return confirmThen(title, fallbackText, body, danger, null);
+        return confirmThen(title, fallbackText, body, danger, null, null);
       }
       if (plan.already_clean) {
         var msg = plan.nothing_to_do_reason || plan.summary || "当前已是目标状态，无需执行。";
         appendLog("预检结果：" + msg);
-        return confirmDialog(title + "（无需执行）", msg, false, plan, true).then(function () {
+        return confirmDialog(title + "（无需执行）", msg, false, plan, true, null).then(function () {
           return null;
         });
       }
       if (plan.channel === "none") {
         var blockMsg = plan.summary || "当前暂不满足恢复前置条件，请先处理提示项后再试。";
         appendLog("预检提示：" + blockMsg);
-        return confirmDialog(title + "（需先处理前置项）", blockMsg, false, plan, true).then(function () {
+        return confirmDialog(title + "（需先处理前置项）", blockMsg, false, plan, true, null).then(function () {
           return null;
         });
       }
-      var summary = plan.summary || fallbackText;
-      if (body.tier === "full" && !body.restore_config) {
-        summary += "（宽带拨号、Wi-Fi 配置及本机备份/密钥均会保留）";
+      function formatSummary(p) {
+        var s = (p && p.summary) || fallbackText;
+        if (body.tier === "full" && !body.restore_config) {
+          s += "（宽带拨号、Wi-Fi 配置及本机备份/密钥均会保留）";
+        }
+        return s;
       }
-      return confirmThen(title, summary, body, danger, plan);
+      var planSeq = 0;
+      var rebootOpt = offerReboot ? {
+        show: true,
+        checked: !!body.reboot_after,
+        onChange: function (checked) {
+          body.reboot_after = !!checked;
+          var seq = ++planSeq;
+          fetchPlan(body.reboot_after).then(function (nextRes) {
+            var dlg = $("confirm-dialog");
+            if (seq !== planSeq || !dlg || !dlg.open) { return; }
+            if (nextRes && nextRes.ok && nextRes.data) {
+              $("dialog-text").textContent = formatSummary(nextRes.data);
+              renderPlanBox(nextRes.data);
+            }
+          }).catch(function () { /* ignore */ });
+        },
+      } : null;
+      return confirmThen(title, formatSummary(plan), body, danger, plan, rebootOpt);
     }).catch(function () {
-      return confirmThen(title, fallbackText, body, danger, null);
+      return confirmThen(title, fallbackText, body, danger, null, null);
     });
   }
 

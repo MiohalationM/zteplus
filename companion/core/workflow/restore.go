@@ -107,6 +107,10 @@ type RestoreOptions struct {
 	// have a working SSH private key (e.g. a second computer or after losing keys).
 	// Temporary Telnet is always closed again before returning.
 	AllowTelnetFallback bool `json:"allow_telnet_fallback,omitempty"`
+	// RebootAfter reboots the router cleanly after full in-place restore finishes
+	// and waits for it to come back online so all in-memory processes and /dev
+	// mounts return to a pristine factory state.
+	RebootAfter bool `json:"reboot_after,omitempty"`
 }
 
 // RestoreResult reports what RestoreStock did.
@@ -504,9 +508,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			}
 			res.SSHKept = keepSSH
 			res.ConfigBinPath = opts.ConfigBinPath
-			if err := webClient.WaitForReboot(ctx, WebPort, func(msg string) {
-				Emit(emit, StepReboot, TotalSteps, "重启中", msg, LevelInfo, 92)
-			}); err != nil {
+			if err := webClient.WaitForReboot(ctx, WebPort, emitRebootWaitProgress(emit, 88, 95)); err != nil {
 				res.Partial = true
 				return res, err
 			}
@@ -605,46 +607,82 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 				Emit(emit, StepTelnet, TotalSteps, "关闭 Telnet 失败", safeErr(telnetErr), LevelWarn, 80)
 				return res, fmt.Errorf("workflow: %w", telnetErr)
 			}
-			if telnetBootstrapped {
-				// Running over Telnet itself: stop dropbear synchronously first
-				// (using PID file + /proc cmdline matching because BE5100 launches
-				// dropbear via /lib/ld-linux.so.3 so /proc/<pid>/comm is ld-linux.so.3),
-				// then detach killall telnetd so the final reply returns cleanly.
-				if stopDropbear {
-					_ = run("停止 dropbear", stopDropbearCmd(false))
-				}
-				_ = run("停止 telnetd", stopTelnetdCmd(true))
+			if opts.RebootAfter {
+				// Cleanly reboot the router right after DB save & flash cleanup
+				// so every in-RAM process and /dev mount returns to factory state,
+				// then wait with a smooth calming progress bar until back online.
+				Emit(emit, StepReboot, TotalSteps, "正在重启路由器（请勿断电）", "网络与 Wi-Fi 将短暂中断约 1–2 分钟，重启后自动复检上线", LevelInfo, 78)
+				_ = run("重启路由器", "("+BusyBox+" setsid /bin/sh -c 'sleep 1; sync; /sbin/reboot 2>/dev/null || reboot 2>/dev/null || "+BusyBox+" reboot' </dev/null >/dev/null 2>&1 &)")
+				_ = tr.Close()
 				res.TelnetClosed = true
+				if web, webErr := deps.newWeb(req); webErr == nil {
+					defer web.CloseIdleConnections()
+					if wErr := web.WaitForReboot(ctx, WebPort, emitRebootWaitProgress(emit, 80, 95)); wErr != nil {
+						res.Partial = true
+						res.Warnings = append(res.Warnings, "等待路由器重启超时："+safeErr(wErr))
+						Emit(emit, StepReboot, TotalSteps, "等待重启超时", safeErr(wErr), LevelWarn, 95)
+					} else {
+						res.Rebooted = true
+					}
+				} else {
+					_ = deps.sleep(ctx, 3*time.Second)
+				}
+				host := req.HostOrDefault()
+				if stopDropbear && !verifyPortClosed(ctx, host, SSHPort, deps) {
+					res.Partial = true
+					warn := fmt.Sprintf("重启后仍检测到 SSH 端口（:%d）开放，请检查设备状态", SSHPort)
+					res.Warnings = append(res.Warnings, warn)
+					Emit(emit, StepSSH, TotalSteps, "重启后 SSH 端口仍开放", warn, LevelWarn, 96)
+				}
+				if !verifyTelnetPort(ctx, host, false, deps) {
+					res.TelnetClosed = false
+					res.Partial = true
+					warn := fmt.Sprintf("重启后仍检测到 Telnet 端口（:%d）开放，请检查设备状态", TelnetPort)
+					res.Warnings = append(res.Warnings, warn)
+					Emit(emit, StepTelnet, TotalSteps, "重启后 Telnet 端口仍开放", warn, LevelWarn, 97)
+				}
 			} else {
-				_ = run("停止 telnetd", stopTelnetdCmd(false))
-				res.TelnetClosed = true
+				if telnetBootstrapped {
+					// Running over Telnet itself: stop dropbear synchronously first
+					// (using PID file + /proc cmdline matching because BE5100 launches
+					// dropbear via /lib/ld-linux.so.3 so /proc/<pid>/comm is ld-linux.so.3),
+					// then detach killall telnetd so the final reply returns cleanly.
+					if stopDropbear {
+						_ = run("停止 dropbear", stopDropbearCmd(false))
+					}
+					_ = run("停止 telnetd", stopTelnetdCmd(true))
+					res.TelnetClosed = true
+				} else {
+					_ = run("停止 telnetd", stopTelnetdCmd(false))
+					res.TelnetClosed = true
 
-				// Stop dropbear last in a detached session so the final SSH reply returns cleanly.
-				if stopDropbear {
-					_ = run("停止 dropbear", stopDropbearCmd(true))
+					// Stop dropbear last in a detached session so the final SSH reply returns cleanly.
+					if stopDropbear {
+						_ = run("停止 dropbear", stopDropbearCmd(true))
+					}
 				}
-			}
 
-			// Close the management transport before probing so our own TCP
-			// session does not keep dropbear/telnetd sockets alive, then verify
-			// the live port states honestly.
-			_ = tr.Close()
-			if stopDropbear || telnetBootstrapped {
-				_ = deps.sleep(ctx, 1500*time.Millisecond)
-			}
-			host := req.HostOrDefault()
-			if stopDropbear && !verifyPortClosed(ctx, host, SSHPort, deps) {
-				res.Partial = true
-				warn := fmt.Sprintf("已清理闪存中的 SSH 自启与文件，但内存中 SSH 进程仍在监听 :%d（重启路由器一次即可彻底关闭）", SSHPort)
-				res.Warnings = append(res.Warnings, warn)
-				Emit(emit, StepSSH, TotalSteps, "SSH 端口仍在内存监听（重启后彻底关闭）", warn, LevelWarn, 92)
-			}
-			if !verifyTelnetPort(ctx, host, false, deps) {
-				res.TelnetClosed = false
-				res.Partial = true
-				warn := fmt.Sprintf("已将原厂配置数据库中的 Telnet 设为关闭，但内存中 telnetd 仍监听 :%d（重启路由器一次即可彻底关闭）", TelnetPort)
-				res.Warnings = append(res.Warnings, warn)
-				Emit(emit, StepTelnet, TotalSteps, "Telnet 端口仍在内存监听（重启后彻底关闭）", warn, LevelWarn, 96)
+				// Close the management transport before probing so our own TCP
+				// session does not keep dropbear/telnetd sockets alive, then verify
+				// the live port states honestly.
+				_ = tr.Close()
+				if stopDropbear || telnetBootstrapped {
+					_ = deps.sleep(ctx, 1500*time.Millisecond)
+				}
+				host := req.HostOrDefault()
+				if stopDropbear && !verifyPortClosed(ctx, host, SSHPort, deps) {
+					res.Partial = true
+					warn := fmt.Sprintf("已清理闪存中的 SSH 自启与文件，但内存中 SSH 进程仍在监听 :%d（重启路由器一次即可彻底关闭）", SSHPort)
+					res.Warnings = append(res.Warnings, warn)
+					Emit(emit, StepSSH, TotalSteps, "SSH 端口仍在内存监听（重启后彻底关闭）", warn, LevelWarn, 92)
+				}
+				if !verifyTelnetPort(ctx, host, false, deps) {
+					res.TelnetClosed = false
+					res.Partial = true
+					warn := fmt.Sprintf("已将原厂配置数据库中的 Telnet 设为关闭，但内存中 telnetd 仍监听 :%d（重启路由器一次即可彻底关闭）", TelnetPort)
+					res.Warnings = append(res.Warnings, warn)
+					Emit(emit, StepTelnet, TotalSteps, "Telnet 端口仍在内存监听（重启后彻底关闭）", warn, LevelWarn, 96)
+				}
 			}
 		}
 	} else if telnetBootstrapped {

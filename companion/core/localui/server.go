@@ -1563,6 +1563,7 @@ func (s *server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		ConfigBinPath        string `json:"config_bin_path"`
 		DeletePreExistingSSH bool   `json:"delete_pre_existing_ssh"`
 		AllowTelnetFallback  *bool  `json:"allow_telnet_fallback"`
+		RebootAfter          bool   `json:"reboot_after"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -1579,6 +1580,7 @@ func (s *server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		ConfigBinPath:        body.ConfigBinPath,
 		DeletePreExistingSSH: body.DeletePreExistingSSH,
 		AllowTelnetFallback:  allowTelnetFallback,
+		RebootAfter:          body.RebootAfter,
 	}
 	emit, done, ok := s.startWorkflow(w, "正在恢复原厂配置")
 	if !ok {

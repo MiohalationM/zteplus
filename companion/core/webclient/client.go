@@ -611,13 +611,20 @@ func (c *Client) WaitForReboot(ctx context.Context, checkPort int, progress func
 		needUpConsecutive = 2
 	}
 
-	report("等待路由器重启…")
+	report("正在等待路由器进入重启（通常 10–20 秒开始断网，请勿断电）…")
+	startAt := time.Now()
+	lastReport := startAt
 	downDeadline := time.Now().Add(c.cfg.RebootDownWindow)
 	wentDown := false
 	for time.Now().Before(downDeadline) {
 		if !dial() {
 			wentDown = true
 			break
+		}
+		if c.cfg.RebootPollInterval >= time.Second && time.Since(lastReport) >= 5*time.Second {
+			elapsed := int(time.Since(startAt).Seconds())
+			report(fmt.Sprintf("正在等待路由器断开重启（已等待 %d 秒，请勿断电）…", elapsed))
+			lastReport = time.Now()
 		}
 		select {
 		case <-ctx.Done():
@@ -626,10 +633,11 @@ func (c *Client) WaitForReboot(ctx context.Context, checkPort int, progress func
 		}
 	}
 	if wentDown {
-		report("路由器已离线，等待恢复…")
+		report("路由器已断网重启中，Wi-Fi 会短暂中断属正常现象，请耐心等待（通常 1–2 分钟，切勿断电）…")
 	} else {
-		report("端口未离线，直接等待恢复…")
+		report("路由器重启中，正在等待原厂后台重新上线（请勿断电）…")
 	}
+	lastReport = time.Now()
 
 	upDeadline := time.Now().Add(c.cfg.RebootUpWindow)
 	upStreak := 0
@@ -639,6 +647,7 @@ func (c *Client) WaitForReboot(ctx context.Context, checkPort int, progress func
 			if upStreak >= needUpConsecutive {
 				c.logged = false
 				if c.cfg.RebootPollInterval >= time.Second {
+					report("检测到路由器重新上线，正在等待系统服务就绪…")
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
@@ -650,6 +659,11 @@ func (c *Client) WaitForReboot(ctx context.Context, checkPort int, progress func
 			}
 		} else {
 			upStreak = 0
+			if c.cfg.RebootPollInterval >= time.Second && time.Since(lastReport) >= 5*time.Second {
+				elapsed := int(time.Since(startAt).Seconds())
+				report(fmt.Sprintf("路由器正在启动系统与 Wi-Fi，请勿断电（已等待 %d 秒，通常需 1–2 分钟）…", elapsed))
+				lastReport = time.Now()
+			}
 		}
 		select {
 		case <-ctx.Done():
