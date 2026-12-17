@@ -82,6 +82,13 @@ case "$ARCH" in
 esac
 
 # Resolve absolute paths before changing directory.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ICON_ICNS="${SCRIPT_DIR}/../assets/AppIcon.icns"
+if [ ! -s "$ICON_ICNS" ]; then
+  echo "ERROR: macOS icon asset missing: $ICON_ICNS" >&2
+  exit 1
+fi
+
 BINARY_DIR="$(cd "$(dirname "$BINARY_PATH")" && pwd)"
 BINARY_ABS="${BINARY_DIR}/$(basename "$BINARY_PATH")"
 
@@ -104,9 +111,11 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-# Install binary with explicit executable permissions (0755).
+# Install binary with explicit executable permissions (0755) and app icon.
 cp "$BINARY_ABS" "${MACOS_DIR}/zteplus-tool"
 chmod 0755 "${MACOS_DIR}/zteplus-tool"
+cp "$ICON_ICNS" "${RESOURCES_DIR}/AppIcon.icns"
+chmod 0644 "${RESOURCES_DIR}/AppIcon.icns"
 
 # Generate Info.plist.
 cat >"${CONTENTS_DIR}/Info.plist" <<EOF
@@ -120,6 +129,8 @@ cat >"${CONTENTS_DIR}/Info.plist" <<EOF
 	<string>ZTEPlus Tool</string>
 	<key>CFBundleExecutable</key>
 	<string>zteplus-tool</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.zteplus.tool</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -219,6 +230,7 @@ for required in \
   "ZTEPlus Tool.app/Contents/Info.plist" \
   "ZTEPlus Tool.app/Contents/MacOS/zteplus-tool" \
   "ZTEPlus Tool.app/Contents/Resources/" \
+  "ZTEPlus Tool.app/Contents/Resources/AppIcon.icns" \
   "ZTEPlus Tool.app/Contents/Resources/README-macOS.txt"; do
   if ! printf '%s\n' "$ZIP_ENTRIES" | grep -Fxq "$required"; then
     echo "ERROR: expected entry missing from zip: $required" >&2
