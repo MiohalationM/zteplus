@@ -203,9 +203,15 @@ func (c *Client) runWithTimeout(ctx context.Context, command string, timeout tim
 	// contain anything that looks like a finished exit-status line. `%d` in the
 	// echo never matches the "=" + digits pattern, while the real output does —
 	// that is what makes the delimiter unambiguous.
+	// POSIX sh forbids "&;" inside `{ ...; }`; omit the trailing semicolon when
+	// the command ends with a background operator so detached jobs execute cleanly.
+	sep := ";"
+	if strings.HasSuffix(strings.TrimSpace(command), "&") {
+		sep = ""
+	}
 	wrapped := fmt.Sprintf(
-		"printf '\\n%s\\n'; { %s; }; printf '\\n%s%%d\\n' \"$?\"\n",
-		startMark, command, rcMark,
+		"printf '\\n%s\\n'; { %s%s }; printf '\\n%s%%d\\n' \"$?\"\n",
+		startMark, command, sep, rcMark,
 	)
 	if err := c.send(wrapped); err != nil {
 		return "", "", 1, err

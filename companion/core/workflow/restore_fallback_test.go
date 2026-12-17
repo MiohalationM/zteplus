@@ -80,6 +80,50 @@ func TestRestoreAutoTelnetFallbackFullAndStandard(t *testing.T) {
 		if !env.shell.wroteCommand("setsid /bin/sh -c 'sleep 1;") {
 			t.Fatalf("expected detached killall telnetd when running over Telnet, seen=%v", env.shell.seen)
 		}
+		if !env.shell.wroteCommand(`grep -Eq "(^|/)dropbear$"`) || !env.shell.wroteCommand("/var/run/dropbear.pid") {
+			t.Fatalf("expected ld-linux.so.3-safe dropbear stop command, seen=%v", env.shell.seen)
+		}
+		if !env.shell.wroteCommand(BusyBox + " setsid /bin/sh -c 'sleep 1;") {
+			t.Fatalf("expected BusyBox setsid for detached telnetd stop, seen=%v", env.shell.seen)
+		}
+	})
+
+	t.Run("full_restore_reports_partial_warning_if_ports_remain_open_after_teardown", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.sshOpen = false
+		env.telnetOK = true
+		// Override onRun so ports remain open even after killall (simulating stubborn/respawned daemons).
+		env.shell.onRun = nil
+		env.setOpenPorts(map[int]bool{SSHPort: true, TelnetPort: true, ConsolePort: true})
+		env.shell.files[PkgDir] = []byte("dir")
+		env.shell.files[AppDir] = []byte("dir")
+		env.shell.files[SSH32Dir] = []byte("dir")
+		env.shell.files[SSH32AppDir] = []byte("dir")
+		recBytes, _ := json.Marshal(installRecord{
+			SchemaVersion:  1,
+			Product:        "zteplus",
+			PreExistingSSH: false,
+		})
+		env.shell.files[RemoteRecordPath] = recBytes
+		env.shell.pluginRows = append(env.shell.pluginRows,
+			PluginInfoRow{Row: 2, ID: "ssh32", Name: "ssh32", StartCMD: ExpectedStartCMD("ssh32")},
+			PluginInfoRow{Row: 3, ID: "zteplus", Name: "zteplus", StartCMD: ExpectedStartCMD("zteplus")},
+		)
+
+		res, err := RestoreStock(context.Background(), env.req(), env.deps, RestoreOptions{
+			Tier:                RestoreFull,
+			ConfirmFull:         true,
+			AllowTelnetFallback: true,
+		}, env.emit())
+		if err != nil {
+			t.Fatalf("RestoreStock: %v", err)
+		}
+		if !res.Partial || res.TelnetClosed {
+			t.Fatalf("expected Partial=true and TelnetClosed=false when ports remain open, got %+v", res)
+		}
+		if !containsSubstring(res.Warnings, "SSH 进程仍在监听") || !containsSubstring(res.Warnings, "telnetd 仍监听") {
+			t.Fatalf("expected explicit warnings for open SSH and Telnet ports, got %v", res.Warnings)
+		}
 	})
 
 	t.Run("host_key_mismatch_never_downgrades_to_telnet", func(t *testing.T) {

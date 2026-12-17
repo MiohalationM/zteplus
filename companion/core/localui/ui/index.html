@@ -311,12 +311,12 @@
               <article class="action" id="card-telnet">
                 <div class="action-head">
                   <h3>Telnet 开关</h3>
-                  <span class="tag neutral">调试</span>
+                  <span id="telnet-card-tag" class="tag neutral">未检测</span>
                 </div>
-                <p class="muted">局域网 23 端口调试入口，仅用于首次解锁或临时排障。</p>
+                <p id="telnet-card-desc" class="muted">局域网 23 端口调试入口，仅用于首次解锁或临时排障；平时建议保持关闭。</p>
                 <div class="row">
-                  <button type="button" data-action="telnet-on" class="ghost small">开启 Telnet</button>
-                  <button type="button" data-action="telnet-off" class="ghost small">关闭 Telnet</button>
+                  <button id="btn-telnet-on" type="button" data-action="telnet-on" class="ghost small">开启 Telnet</button>
+                  <button id="btn-telnet-off" type="button" data-action="telnet-off" class="ghost small">关闭 Telnet</button>
                 </div>
               </article>
             </div>

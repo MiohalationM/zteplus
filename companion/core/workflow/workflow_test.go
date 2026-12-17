@@ -57,6 +57,8 @@ type fakeShell struct {
 	user string
 	// hostKeyFP is returned by HostKeyFingerprint().
 	hostKeyFP string
+	// onRun optionally observes every executed command (e.g. to simulate daemon stop).
+	onRun func(command string)
 }
 
 type fakeResult struct {
@@ -98,7 +100,11 @@ func (f *fakeShell) Close() error {
 func (f *fakeShell) Run(ctx context.Context, command string) (string, string, int, error) {
 	f.mu.Lock()
 	f.seen = append(f.seen, command)
+	cb := f.onRun
 	f.mu.Unlock()
+	if cb != nil {
+		cb(command)
+	}
 
 	if err := ctx.Err(); err != nil {
 		return "", "", 1, err
@@ -758,6 +764,16 @@ func newTestEnv(t *testing.T) *testEnv {
 		configBin: newStockConfig(t),
 	}
 	env.openPorts = map[int]bool{}
+	env.shell.onRun = func(command string) {
+		env.mu.Lock()
+		defer env.mu.Unlock()
+		if strings.Contains(command, "killall dropbear") {
+			env.openPorts[SSHPort] = false
+		}
+		if strings.Contains(command, "killall telnetd") {
+			env.openPorts[TelnetPort] = false
+		}
+	}
 	env.web.configBlob = env.configBin
 	env.web.deviceInfo = WebDeviceInfo{
 		Model: "ZXSLC SR7100", Firmware: "V1.0.0.4B8.8000", Hardware: "V1.0", Serial: "SN-TEST",

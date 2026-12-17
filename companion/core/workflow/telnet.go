@@ -80,12 +80,18 @@ func setTelnet(ctx context.Context, req Request, deps Deps, enable bool, preBack
 			changes, cmdErr := disableTelnetOverTelnet(ctx, tr, emit)
 			_ = tr.Close()
 			if cmdErr == nil {
+				_ = deps.sleep(ctx, 1500*time.Millisecond)
 				res.Path = "telnet"
 				res.Changes = changes
 				res.Rebooted = false
-				res.Verified = true
-				Emit(emit, StepDone, TotalSteps, "Telnet 已切换",
-					"Telnet 已关闭（直连现有 Telnet 即时生效，免重启）", LevelDone, 100)
+				res.Verified = verifyTelnetPort(ctx, host, false, deps)
+				if res.Verified {
+					Emit(emit, StepDone, TotalSteps, "Telnet 已切换",
+						"Telnet 已关闭（直连现有 Telnet 即时生效，免重启）", LevelDone, 100)
+				} else {
+					Emit(emit, StepDone, TotalSteps, "Telnet 配置已关闭（需重启关闭内存进程）",
+						"已保存 TelnetCfg=0 到闪存，但 :23 端口仍在监听，重启路由器后将彻底关闭", LevelWarn, 100)
+				}
 				return res, nil
 			}
 			Emit(emit, StepTelnet, TotalSteps, "通过现有 Telnet 关闭失败，改用原厂 Web 路径", safeErr(cmdErr), LevelWarn, 35)
@@ -308,13 +314,25 @@ func applyTelnetSendcmd(ctx context.Context, tr Transport, enable bool, detached
 		return applied, fmt.Errorf("sendcmd save failed (rc=%d)", code)
 	}
 	if !enable {
-		if detachedKill {
-			_, _, _, _ = tr.Run(ctx, "setsid /bin/sh -c 'sleep 1; "+BusyBox+" killall telnetd 2>/dev/null || true' </dev/null >/dev/null 2>&1 &")
-		} else {
-			_, _, _, _ = tr.Run(ctx, BusyBox+" killall telnetd 2>/dev/null || true")
-		}
+		_, _, _, _ = tr.Run(ctx, stopTelnetdCmd(detachedKill))
 	}
 	return applied, nil
+}
+
+// stopTelnetdBody terminates stock telnetd with SIGTERM then SIGKILL.
+func stopTelnetdBody() string {
+	return BusyBox + " killall telnetd 2>/dev/null || true; sleep 1; " + BusyBox + " killall -9 telnetd 2>/dev/null || true"
+}
+
+// stopTelnetdCmd returns a shell command that stops telnetd. When detached is
+// true (running over the Telnet session itself), it uses BusyBox setsid wrapped
+// in a subshell so the current command reply returns cleanly without hitting
+// POSIX `&;` syntax errors or missing $PATH entries.
+func stopTelnetdCmd(detached bool) string {
+	if !detached {
+		return stopTelnetdBody()
+	}
+	return "(" + BusyBox + " setsid /bin/sh -c 'sleep 1; " + stopTelnetdBody() + "' </dev/null >/dev/null 2>&1 &)"
 }
 
 // findPortControlTelnetRow locates the PortControl row whose ServName is TELNET.

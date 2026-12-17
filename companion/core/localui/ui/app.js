@@ -481,8 +481,19 @@
     var telnetPill = $("telnet-pill");
     if (telnetPill) {
       telnetPill.hidden = false;
-      telnetPill.textContent = telnetOpen ? "Telnet 已开启" : "Telnet 已关闭";
-      telnetPill.className = "tag " + (telnetOpen ? "warn" : "neutral");
+      telnetPill.textContent = telnetOpen ? "Telnet 已开启 (:23)" : "Telnet 已关闭";
+      telnetPill.className = "tag " + (telnetOpen ? "warn" : "ok");
+    }
+    var telnetCardTag = $("telnet-card-tag");
+    if (telnetCardTag) {
+      telnetCardTag.textContent = telnetOpen ? "已开启 (:23)" : "已关闭";
+      telnetCardTag.className = "tag " + (telnetOpen ? "warn" : "ok");
+    }
+    var telnetCardDesc = $("telnet-card-desc");
+    if (telnetCardDesc) {
+      telnetCardDesc.textContent = telnetOpen
+        ? "当前局域网 Telnet（23 端口）处于开启状态；日常使用建议点击「关闭 Telnet」收口。"
+        : "当前局域网 Telnet（23 端口）已关闭；仅在首次解锁或临时排障时需要开启。";
     }
 
     var sshLabel = sshAuthed
@@ -532,10 +543,11 @@
     var freeLabel = sshAuthed ? formatBytes(data.plugin_free_bytes) : "需 SSH 读取";
     var freeCls = !sshAuthed ? "muted-v" : (data.plugin_free_bytes >= 2621440 ? "ok" : "warn");
 
+    var modelFw = [data.model || "未知", data.firmware || ""].filter(Boolean).join(" · ");
     var items = [
-      { k: "型号", v: data.model || "未知", cls: data.model ? "ok" : "muted-v" },
-      { k: "固件版本", v: data.firmware || "未读取", cls: data.firmware ? "ok" : "muted-v" },
+      { k: "型号与固件", v: modelFw || "未知", cls: (data.model || data.firmware) ? "ok" : "muted-v" },
       { k: "SSH (22)", v: sshLabel, cls: sshCls },
+      { k: "Telnet (23)", v: telnetOpen ? "已开启 (:23)" : "已关闭", cls: telnetOpen ? "warn" : "ok" },
       { k: "ZTEPlus", v: zteRunning ? "运行中 (:9099)" : (zteInstalled ? "已安装" : "未安装"), cls: zteRunning ? "ok" : (zteInstalled ? "warn" : "muted-v") },
       { k: "原厂自动升级", v: upgLabel, cls: upgCls },
       { k: "/Plugin 可用", v: freeLabel, cls: freeCls },
@@ -938,7 +950,7 @@
     setBusy(true);
     var start = saveConfig(true);
     var shouldRefreshInspect = kind !== "backup";
-    var refreshDelay = kind === "restore-full" ? 1600 : 500;
+    var refreshDelay = (kind === "restore-full" || kind === "telnet-off") ? 2200 : 500;
 
     function isZTEPresent() {
       var d = state.lastInspect;

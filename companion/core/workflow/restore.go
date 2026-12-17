@@ -606,21 +606,45 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 				return res, fmt.Errorf("workflow: %w", telnetErr)
 			}
 			if telnetBootstrapped {
-				// Running over Telnet itself: stop dropbear first, then detach
-				// killall telnetd so the final command reply returns cleanly.
+				// Running over Telnet itself: stop dropbear synchronously first
+				// (using PID file + /proc cmdline matching because BE5100 launches
+				// dropbear via /lib/ld-linux.so.3 so /proc/<pid>/comm is ld-linux.so.3),
+				// then detach killall telnetd so the final reply returns cleanly.
 				if stopDropbear {
-					_ = run("停止 dropbear", BusyBox+" killall dropbear 2>/dev/null || true")
+					_ = run("停止 dropbear", stopDropbearCmd(false))
 				}
-				_ = run("停止 telnetd", "setsid /bin/sh -c 'sleep 1; "+BusyBox+" killall telnetd 2>/dev/null || true' </dev/null >/dev/null 2>&1 &")
+				_ = run("停止 telnetd", stopTelnetdCmd(true))
 				res.TelnetClosed = true
 			} else {
-				_ = run("停止 telnetd", BusyBox+" killall telnetd 2>/dev/null || true")
+				_ = run("停止 telnetd", stopTelnetdCmd(false))
 				res.TelnetClosed = true
 
 				// Stop dropbear last in a detached session so the final SSH reply returns cleanly.
 				if stopDropbear {
-					_ = run("停止 dropbear", "setsid /bin/sh -c 'sleep 1; "+BusyBox+" killall dropbear 2>/dev/null || true' </dev/null >/dev/null 2>&1 &")
+					_ = run("停止 dropbear", stopDropbearCmd(true))
 				}
+			}
+
+			// Close the management transport before probing so our own TCP
+			// session does not keep dropbear/telnetd sockets alive, then verify
+			// the live port states honestly.
+			_ = tr.Close()
+			if stopDropbear || telnetBootstrapped {
+				_ = deps.sleep(ctx, 1500*time.Millisecond)
+			}
+			host := req.HostOrDefault()
+			if stopDropbear && !verifyPortClosed(ctx, host, SSHPort, deps) {
+				res.Partial = true
+				warn := fmt.Sprintf("已清理闪存中的 SSH 自启与文件，但内存中 SSH 进程仍在监听 :%d（重启路由器一次即可彻底关闭）", SSHPort)
+				res.Warnings = append(res.Warnings, warn)
+				Emit(emit, StepSSH, TotalSteps, "SSH 端口仍在内存监听（重启后彻底关闭）", warn, LevelWarn, 92)
+			}
+			if !verifyTelnetPort(ctx, host, false, deps) {
+				res.TelnetClosed = false
+				res.Partial = true
+				warn := fmt.Sprintf("已将原厂配置数据库中的 Telnet 设为关闭，但内存中 telnetd 仍监听 :%d（重启路由器一次即可彻底关闭）", TelnetPort)
+				res.Warnings = append(res.Warnings, warn)
+				Emit(emit, StepTelnet, TotalSteps, "Telnet 端口仍在内存监听（重启后彻底关闭）", warn, LevelWarn, 96)
 			}
 		}
 	} else if telnetBootstrapped {
@@ -651,8 +675,18 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			}
 		}
 		if closedOK {
-			_ = run("停止 telnetd", "setsid /bin/sh -c 'sleep 1; "+BusyBox+" killall telnetd 2>/dev/null || true' </dev/null >/dev/null 2>&1 &")
-			res.TelnetClosed = true
+			_ = run("停止 telnetd", stopTelnetdCmd(true))
+			_ = tr.Close()
+			_ = deps.sleep(ctx, 1500*time.Millisecond)
+			if verifyTelnetPort(ctx, req.HostOrDefault(), false, deps) {
+				res.TelnetClosed = true
+			} else {
+				res.TelnetClosed = false
+				res.Partial = true
+				warn := fmt.Sprintf("已将原厂数据库中的临时 Telnet 设为关闭，但 :%d 端口仍在监听（重启路由器即可彻底关闭）", TelnetPort)
+				res.Warnings = append(res.Warnings, warn)
+				Emit(emit, StepTelnet, TotalSteps, "临时 Telnet 端口仍在监听", warn, LevelWarn, 96)
+			}
 		}
 	}
 
@@ -1015,4 +1049,43 @@ func readLocalInstallRecordFallback(workDir, host string) *installRecord {
 	})
 	best := matches[0].rec
 	return &best
+}
+
+// stopDropbearBody stops BE5100's dropbear daemon regardless of whether it was
+// launched directly or via /lib/ld-linux.so.3 (where /proc/<pid>/comm is
+// "ld-linux.so.3" so bare `killall dropbear` misses it).
+// Uses double quotes only so it can be embedded safely inside `sh -c '...'`.
+func stopDropbearBody() string {
+	return `if [ -r /var/run/dropbear.pid ]; then kill $(cat /var/run/dropbear.pid 2>/dev/null) 2>/dev/null || true; fi; ` +
+		`for p in /proc/[0-9]*; do pid=${p#/proc/}; ` +
+		BusyBox + ` tr "\000" "\n" < "$p/cmdline" 2>/dev/null | ` + BusyBox + ` grep -Eq "(^|/)dropbear$" && kill "$pid" 2>/dev/null || true; done; ` +
+		BusyBox + ` killall dropbear 2>/dev/null || true; ` +
+		`sleep 1; ` +
+		`if [ -r /var/run/dropbear.pid ]; then kill -9 $(cat /var/run/dropbear.pid 2>/dev/null) 2>/dev/null || true; fi; ` +
+		`for p in /proc/[0-9]*; do pid=${p#/proc/}; ` +
+		BusyBox + ` tr "\000" "\n" < "$p/cmdline" 2>/dev/null | ` + BusyBox + ` grep -Eq "(^|/)dropbear$" && kill -9 "$pid" 2>/dev/null || true; done; ` +
+		BusyBox + ` killall -9 dropbear 2>/dev/null || true; ` +
+		`rm -f /var/run/dropbear.pid`
+}
+
+// stopDropbearCmd returns a command that stops dropbear synchronously or in a
+// detached BusyBox setsid subshell (for SSH-driven restore).
+func stopDropbearCmd(detached bool) string {
+	if !detached {
+		return stopDropbearBody()
+	}
+	return "(" + BusyBox + " setsid /bin/sh -c 'sleep 1; " + stopDropbearBody() + "' </dev/null >/dev/null 2>&1 &)"
+}
+
+// verifyPortClosed probes host:port up to 5 times and returns true once closed.
+func verifyPortClosed(ctx context.Context, host string, port int, deps Deps) bool {
+	for attempt := 0; attempt < 5; attempt++ {
+		if !deps.probe(ctx, host, port, 1200*time.Millisecond) {
+			return true
+		}
+		if err := deps.sleep(ctx, 400*time.Millisecond); err != nil {
+			return false
+		}
+	}
+	return false
 }

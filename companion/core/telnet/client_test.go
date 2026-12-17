@@ -189,10 +189,12 @@ func (s *mockServer) handle(conn net.Conn) {
 		}
 		token := begin[1]
 		inner := line[strings.Index(line, begin[0])+len(begin[0]):]
-		// The wrapper is `...; { <command>; }; printf ...`. Take the body.
+		// The wrapper is `...; { <command>; }; printf ...` (or `{ <command> }` for trailing `&`).
 		if start := strings.Index(inner, "{ "); start >= 0 {
 			inner = inner[start+2:]
 			if end := strings.Index(inner, "; }; printf"); end >= 0 {
+				inner = inner[:end]
+			} else if end := strings.Index(inner, " }; printf"); end >= 0 {
 				inner = inner[:end]
 			}
 		}
@@ -804,5 +806,28 @@ func TestRandomTokenUnique(t *testing.T) {
 		if _, err := strconv.ParseUint(tok, 16, 64); err != nil {
 			t.Fatalf("token is not hex: %q", tok)
 		}
+	}
+}
+
+func TestRunBackgroundCommandOmitsIllegalAmpSemicolon(t *testing.T) {
+	srv := newMockServer(t)
+	bgCmd := "setsid /bin/sh -c 'sleep 1' >/dev/null 2>&1 &"
+	srv.mu.Lock()
+	srv.commands[bgCmd] = mockResult{code: 0}
+	srv.mu.Unlock()
+	c := dialMock(t, srv)
+
+	_, _, code, err := c.Run(context.Background(), bgCmd)
+	if err != nil || code != 0 {
+		t.Fatalf("Run background cmd: code=%d err=%v", code, err)
+	}
+	srv.mu.Lock()
+	seen := append([]string(nil), srv.seen...)
+	srv.mu.Unlock()
+	if len(seen) == 0 {
+		t.Fatal("mock server saw no commands")
+	}
+	if strings.Contains(seen[0], "&;") {
+		t.Fatalf("wrapped command contains illegal POSIX '&;' syntax: %q", seen[0])
 	}
 }
