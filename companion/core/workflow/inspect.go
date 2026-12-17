@@ -32,24 +32,25 @@ type SSHFact struct {
 
 // InspectResult is the read-only report rendered by the UI.
 type InspectResult struct {
-	Host         string       `json:"host"`
-	ProfileID    string       `json:"profile_id"`
-	Model        string       `json:"model"`
-	Firmware     string       `json:"firmware"`
-	Hardware     string       `json:"hardware"`
-	Serial       string       `json:"serial,omitempty"`
-	WebOK        bool         `json:"web_ok"`
-	WebDetail    string       `json:"web_detail,omitempty"`
-	Ports        []PortState  `json:"ports"`
-	Telnet       TelnetFact   `json:"telnet"`
-	SSH          SSHSection   `json:"ssh"`
-	ZTEPlus      PluginFact   `json:"zteplus"`
-	PluginFree   int64        `json:"plugin_free_bytes"`
-	BadBlocks    int          `json:"bad_blocks"`
-	Switches     []SwitchFact `json:"upgrade_switches"`
-	Warnings     []string     `json:"warnings"`
-	NetworkHints []string     `json:"network_hints,omitempty"`
-	Facts        []SSHFact    `json:"facts"`
+	Host              string       `json:"host"`
+	ProfileID         string       `json:"profile_id"`
+	Model             string       `json:"model"`
+	Firmware          string       `json:"firmware"`
+	Hardware          string       `json:"hardware"`
+	Serial            string       `json:"serial,omitempty"`
+	WebOK             bool         `json:"web_ok"`
+	WebDetail         string       `json:"web_detail,omitempty"`
+	Ports             []PortState  `json:"ports"`
+	Telnet            TelnetFact   `json:"telnet"`
+	SSH               SSHSection   `json:"ssh"`
+	ZTEPlus           PluginFact   `json:"zteplus"`
+	PluginFree        int64        `json:"plugin_free_bytes"`
+	BadBlocks         int          `json:"bad_blocks"`
+	Switches          []SwitchFact `json:"upgrade_switches"`
+	Warnings          []string     `json:"warnings"`
+	ThirdPartyPlugins []string     `json:"third_party_plugins,omitempty"`
+	NetworkHints      []string     `json:"network_hints,omitempty"`
+	Facts             []SSHFact    `json:"facts"`
 }
 
 // TelnetFact reports Telnet state.
@@ -348,6 +349,59 @@ func collectConfigBinFacts(xmlDoc []byte, profile ztecfg.DeviceProfile, res *Ins
 			})
 		}
 	}
+	if tbl := extractXMLTable(xmlDoc, "PluginInfo"); tbl != "" {
+		if rows, err := parsePluginInfo(tbl); err == nil {
+			recordThirdPartyPlugins(rows, res)
+		}
+	}
+}
+
+func thirdPartyPluginIDs(rows []PluginInfoRow) []string {
+	known := map[string]bool{
+		"zteplus": true,
+		"ssh32":   true,
+	}
+	for _, stock := range StockPluginIDs {
+		known[strings.ToLower(strings.TrimSpace(stock))] = true
+	}
+	seen := map[string]bool{}
+	var others []string
+	for _, row := range rows {
+		id := strings.TrimSpace(firstNonEmpty(row.ID, row.Name))
+		if id == "" {
+			continue
+		}
+		low := strings.ToLower(id)
+		if known[low] || seen[low] {
+			continue
+		}
+		seen[low] = true
+		others = append(others, id)
+	}
+	sort.Strings(others)
+	return others
+}
+
+func recordThirdPartyPlugins(rows []PluginInfoRow, res *InspectResult) {
+	others := thirdPartyPluginIDs(rows)
+	if len(others) == 0 {
+		return
+	}
+	res.ThirdPartyPlugins = others
+	joined := strings.Join(others, ", ")
+	res.Facts = append(res.Facts, SSHFact{
+		Name:  "其他第三方插件",
+		Value: joined,
+		OK:    true,
+		Note:  "本工具只读识别，不会修改或删除",
+	})
+	warn := fmt.Sprintf("检测到其他第三方插件自启项：%s（本工具不会修改或删除它们；如空间不足或端口冲突请自行排查）", joined)
+	for _, existing := range res.Warnings {
+		if existing == warn {
+			return
+		}
+	}
+	res.Warnings = append(res.Warnings, warn)
 }
 
 func collectSSHFacts(ctx context.Context, tr Transport, res *InspectResult) {
@@ -442,6 +496,7 @@ func collectSSHFacts(ctx context.Context, tr Transport, res *InspectResult) {
 			}
 		}
 		addFact("PluginInfo 行数", strconv.Itoa(len(rows)), true, "")
+		recordThirdPartyPlugins(rows, res)
 	}
 
 	// Running processes of interest.

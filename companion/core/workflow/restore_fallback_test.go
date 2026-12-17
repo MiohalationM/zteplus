@@ -243,3 +243,70 @@ func TestInspectReadsUpgradeSwitchesFromConfigBinWithoutSSH(t *testing.T) {
 		}
 	}
 }
+
+func TestInspectSurfacesThirdPartyPluginsReadOnly(t *testing.T) {
+	t.Run("via_ssh_plugininfo", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.sshOpen = true
+		env.shell.pluginRows = append(env.shell.pluginRows,
+			PluginInfoRow{
+				Row:      2,
+				ID:       "shellcrash",
+				Name:     "shellcrash",
+				StartCMD: "/bin/sh /Plugin/shellcrash/start.sh",
+				Fields:   map[string]string{"ID": "shellcrash", "Name": "shellcrash", "StartCMD": "/bin/sh /Plugin/shellcrash/start.sh"},
+			},
+			PluginInfoRow{
+				Row:      3,
+				ID:       "zteplus",
+				Name:     "zteplus",
+				StartCMD: ExpectedStartCMD("zteplus"),
+				Fields:   map[string]string{"ID": "zteplus", "Name": "zteplus", "StartCMD": ExpectedStartCMD("zteplus")},
+			},
+		)
+		res, err := Inspect(context.Background(), env.req(), env.deps, env.emit())
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if len(res.ThirdPartyPlugins) != 1 || res.ThirdPartyPlugins[0] != "shellcrash" {
+			t.Fatalf("expected ThirdPartyPlugins=[shellcrash], got %v", res.ThirdPartyPlugins)
+		}
+		if !containsSubstring(res.Warnings, "检测到其他第三方插件自启项：shellcrash") {
+			t.Fatalf("expected third-party plugin warning for shellcrash, got %v", res.Warnings)
+		}
+		if containsSubstring(res.Warnings, "uu") || containsSubstring(res.Warnings, "wanchen") {
+			t.Fatalf("stock plugins uu/wanchen must not be flagged as third-party: %v", res.Warnings)
+		}
+	})
+
+	t.Run("via_config_bin_without_ssh", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.sshOpen = false
+		prof, _ := ztecfg.ProfileByID("be5100")
+		xmlDoc := `<?xml version="1.0"?><DB>
+<Tbl name="PluginInfo" RowCount="3">
+<Row No="0"><DM name="ID" val="uu"/></Row>
+<Row No="1"><DM name="ID" val="wanchen"/></Row>
+<Row No="2"><DM name="ID" val="mytool"/></Row>
+</Tbl>
+</DB>`
+		blob, err := ztecfg.Encode([]byte(xmlDoc), prof.Keys[0], 65536)
+		if err != nil {
+			t.Fatalf("encode xml: %v", err)
+		}
+		cfgPath := filepath.Join(t.TempDir(), "config.bin")
+		if err := os.WriteFile(cfgPath, blob, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := Inspect(context.Background(), env.req(), env.deps, env.emit())
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if !PopulateInspectFromConfigBin(res, cfgPath, "be5100") {
+			t.Fatal("PopulateInspectFromConfigBin returned false")
+		}
+		if !containsSubstring(res.Warnings, "检测到其他第三方插件自启项：mytool") {
+			t.Fatalf("expected third-party plugin warning for mytool, got %v", res.Warnings)
+		}
+	})
+}

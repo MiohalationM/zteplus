@@ -630,6 +630,18 @@
       }
     }
 
+    var tpBanner = $("third-party-plugins-banner");
+    var tpNames = $("third-party-plugins-names");
+    if (tpBanner && tpNames) {
+      var tp = Array.isArray(data.third_party_plugins) ? data.third_party_plugins : [];
+      if (tp.length) {
+        tpNames.textContent = tp.join("、");
+        tpBanner.hidden = false;
+      } else {
+        tpBanner.hidden = true;
+      }
+    }
+
     var sshCmdBar = $("ssh-cmd-bar");
     var sshCmdText = $("ssh-cmd-text");
     if (sshCmdBar && sshCmdText) {
