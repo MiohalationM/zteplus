@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Package a cross-compiled macOS zteplus-tool binary into a clickable
-# "ZTEPlus Tool.app" bundle inside a clean .zip archive.
+# Package a cross-compiled macOS zteplus-tool binary into a clean folder zip
+# containing a double-clickable ".command" launcher, the bare binary, and a
+# concise Chinese tutorial (使用说明.txt).
 #
-# IMPORTANT:
-#   1) The zip root MUST contain ONLY "ZTEPlus Tool.app/" (single top-level
-#      entry) so macOS Archive Utility extracts the bundle directly instead of
-#      wrapping multiple files inside an outer folder.
-#   2) The output archive should end in ".zip" (not ".app.zip") so third-party
-#      unarchivers that always create a parent folder never create a broken
-#      outer "*.app" directory.
+# Why a launcher folder instead of an unsigned .app bundle:
+#   Unsigned/unnotarized .app bundles downloaded via browsers or chat apps
+#   trigger macOS Gatekeeper's harsh "app is damaged and can't be opened"
+#   dialog. Shipping a ".command" launcher + bare binary avoids the broken-.app
+#   trap, automatically clears com.apple.quarantine from the bundled binary,
+#   keeps lifecycle management transparent (close Terminal to stop the local
+#   server), and still preserves direct CLI/MCP usage.
 #
 # Usage:
 #   companion/scripts/package-macos-app.sh <binary-path> <output-zip> <version> <arch>
@@ -58,22 +59,12 @@ if [ -z "$CLEAN_VERSION" ]; then
   CLEAN_VERSION="1.0.0"
 fi
 
-# Reject characters that would break XML in Info.plist.
-case "$CLEAN_VERSION" in
-  *'<'*|*'>'*|*'&'*|*'"'*|*"'"*)
-    echo "ERROR: invalid version string for Info.plist: $CLEAN_VERSION" >&2
-    exit 1
-    ;;
-esac
-
 case "$ARCH" in
   arm64)
-    PLIST_ARCH="arm64"
-    ARCH_LABEL="Apple Silicon (arm64)"
+    ARCH_LABEL="Apple Silicon (M1–M4 / arm64)"
     ;;
   amd64|x86_64)
-    PLIST_ARCH="x86_64"
-    ARCH_LABEL="Intel (amd64 / x86_64)"
+    ARCH_LABEL="Intel (x86_64 / amd64)"
     ;;
   *)
     echo "ERROR: unsupported macOS arch '$ARCH' (expected arm64 or amd64)" >&2
@@ -82,13 +73,6 @@ case "$ARCH" in
 esac
 
 # Resolve absolute paths before changing directory.
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ICON_ICNS="${SCRIPT_DIR}/../assets/AppIcon.icns"
-if [ ! -s "$ICON_ICNS" ]; then
-  echo "ERROR: macOS icon asset missing: $ICON_ICNS" >&2
-  exit 1
-fi
-
 BINARY_DIR="$(cd "$(dirname "$BINARY_PATH")" && pwd)"
 BINARY_ABS="${BINARY_DIR}/$(basename "$BINARY_PATH")"
 
@@ -103,145 +87,141 @@ cleanup() {
 }
 trap cleanup EXIT
 
-APP_NAME="ZTEPlus Tool.app"
-APP_DIR="${STAGE_DIR}/${APP_NAME}"
-CONTENTS_DIR="${APP_DIR}/Contents"
-MACOS_DIR="${CONTENTS_DIR}/MacOS"
-RESOURCES_DIR="${CONTENTS_DIR}/Resources"
+BUNDLE_DIR_NAME="ZTEPlus-Tool-macOS"
+BUNDLE_DIR="${STAGE_DIR}/${BUNDLE_DIR_NAME}"
+LAUNCHER_NAME="启动 ZTEPlus 工具箱.command"
+README_NAME="使用说明.txt"
+BIN_NAME="zteplus-tool"
 
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+mkdir -p "$BUNDLE_DIR"
 
-# Install binary with explicit executable permissions (0755) and app icon.
-cp "$BINARY_ABS" "${MACOS_DIR}/zteplus-tool"
-chmod 0755 "${MACOS_DIR}/zteplus-tool"
-cp "$ICON_ICNS" "${RESOURCES_DIR}/AppIcon.icns"
-chmod 0644 "${RESOURCES_DIR}/AppIcon.icns"
+# Install binary with explicit executable permissions (0755).
+cp "$BINARY_ABS" "${BUNDLE_DIR}/${BIN_NAME}"
+chmod 0755 "${BUNDLE_DIR}/${BIN_NAME}"
 
-# Generate Info.plist.
-cat >"${CONTENTS_DIR}/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleDevelopmentRegion</key>
-	<string>zh_CN</string>
-	<key>CFBundleDisplayName</key>
-	<string>ZTEPlus Tool</string>
-	<key>CFBundleExecutable</key>
-	<string>zteplus-tool</string>
-	<key>CFBundleIconFile</key>
-	<string>AppIcon</string>
-	<key>CFBundleIdentifier</key>
-	<string>io.zteplus.tool</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>ZTEPlus Tool</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>${CLEAN_VERSION}</string>
-	<key>CFBundleVersion</key>
-	<string>${CLEAN_VERSION}</string>
-	<key>LSArchitecturePriority</key>
-	<array>
-		<string>${PLIST_ARCH}</string>
-	</array>
-	<key>LSMinimumSystemVersion</key>
-	<string>12.0</string>
-	<key>NSHighResolutionCapable</key>
-	<true/>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>ZTEPlus Tool 需要访问局域网内的中兴路由器管理界面（如 192.168.5.1），以完成体检、配置冷备、SSH 固化与恢复。</string>
-</dict>
-</plist>
+# Create double-clickable macOS Terminal launcher.
+cat >"${BUNDLE_DIR}/${LAUNCHER_NAME}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+BIN="${DIR}/zteplus-tool"
+
+if [ ! -f "$BIN" ]; then
+  echo "错误：未找到同目录下的 zteplus-tool 程序，请确认已完整解压整个文件夹。"
+  echo "按回车键关闭窗口..."
+  read -r _
+  exit 1
+fi
+
+# Clear macOS download quarantine from the bundled binary so Gatekeeper does
+# not block execution once this launcher is allowed.
+if command -v xattr >/dev/null 2>&1; then
+  xattr -d com.apple.quarantine "$BIN" 2>/dev/null || true
+fi
+chmod +x "$BIN" 2>/dev/null || true
+
+echo "============================================================"
+echo "  ZTEPlus 工具箱 (macOS)"
+echo "  即将启动本机服务并自动打开图形向导界面（仅监听 127.0.0.1）"
+echo "  使用完毕后，直接关闭本终端窗口或按 Ctrl+C 即可安全退出"
+echo "============================================================"
+echo ""
+
+exec "$BIN" "$@"
 EOF
-chmod 0644 "${CONTENTS_DIR}/Info.plist"
+chmod 0755 "${BUNDLE_DIR}/${LAUNCHER_NAME}"
+bash -n "${BUNDLE_DIR}/${LAUNCHER_NAME}"
 
-# Place Gatekeeper README inside Contents/Resources so the zip root contains
-# strictly one top-level entry ("ZTEPlus Tool.app/") and never triggers macOS
-# Archive Utility wrapper folders.
-cat >"${RESOURCES_DIR}/README-macOS.txt" <<EOF
-ZTEPlus Tool ${CLEAN_VERSION} for macOS — ${ARCH_LABEL}
-系统要求：macOS 12 (Monterey) 及以上（含 macOS 13–15 / 26 / 27）
+# Create concise Chinese tutorial right next to the launcher.
+cat >"${BUNDLE_DIR}/${README_NAME}" <<EOF
+ZTEPlus 工具箱 ${CLEAN_VERSION}（macOS — ${ARCH_LABEL}）
 ============================================================
+系统要求：macOS 12 (Monterey) 及以上（含 macOS 13–15 / 26 / 27）
+适用路由器：中兴巡天 BE5100（ZXSLC SR7100，固件 V1.0.0.4B8.8000+）等
+项目主页：https://github.com/MiohalationM/zteplus
 
-一、首次打开（解除 macOS Gatekeeper 隔离标记）
+一、如何启动（两种方式任选）
 ------------------------------------------------------------
-本安装包由开源项目 GitHub Actions 自动交叉编译，未使用付费 Apple
-Developer ID 签名与公证。通过浏览器、网盘或聊天软件传输解压后，
-macOS Gatekeeper 可能会提示「已损坏，无法打开」或「无法验证开发者」。
+方式 1：双击启动（推荐）
+  直接双击同目录下的「启动 ZTEPlus 工具箱.command」。
+  • 若通过浏览器、QQ 或微信下载，首次双击 macOS 可能会提示
+    「Apple 无法验证……是否包含恶意软件」：
+    1) 点击弹窗中的「完成」（或「好」）；
+    2) 打开「系统设置 → 隐私与安全性」，拉到最底部找到
+       “已阻止使用‘启动 ZTEPlus 工具箱.command’”，点击「仍要打开」
+       并输入开机密码确认一次；
+    3) 之后每次直接双击即可秒开（启动脚本会自动清理 zteplus-tool 的
+       隔离标记，无需再手动敲任何命令）。
 
-只需在「终端（Terminal）」执行以下一行命令：
-
-    xattr -cr "/path/to/ZTEPlus Tool.app"
-
-（将 ZTEPlus Tool.app 直接拖进终端窗口即可自动填入路径。）
-若在较新 macOS（如 macOS 15 / 26 / 27）上仍提示签名问题，可补执行一次本机 ad-hoc 签名：
-
-    codesign --force --deep --sign - "/path/to/ZTEPlus Tool.app"
-
-解除隔离后，直接双击 "ZTEPlus Tool.app" 即可启动（也可以先拖入
-/Applications 再对 "/Applications/ZTEPlus Tool.app" 执行上述命令）。
+方式 2：终端直接运行（免弹窗）
+  打开「终端（Terminal）」，输入 cd 后把本文件夹拖进去回车，再执行：
+    xattr -cr . && ./zteplus-tool
 
 二、使用与退出
 ------------------------------------------------------------
-1. 双击启动后，程序仅监听本机回环地址 127.0.0.1:<随机端口>（一次性
-   会话令牌校验），并优先以独立应用窗口打开图形向导（未安装 Chrome /
-   Edge 时自动回退到 Safari 等默认浏览器）。
-2. 如 macOS 弹出「允许访问本地网络上的设备」提示，请点击「允许」，
-   以便访问路由器地址（默认 192.168.5.1）。
-3. 使用完成后，在程序坞（Dock）右键 ZTEPlus Tool -> 退出（或按
-   Command+Q）即可停止本机服务。
+1. 启动后工具箱仅监听本机回环地址 127.0.0.1:<随机端口>（一次性会话令牌），
+   并优先通过 Chrome / Edge 独立窗口或 Safari 自动打开图形向导。
+2. 如 macOS 弹出「允许访问本地网络上的设备」，请点击「允许」，
+   否则无法连接路由器地址（默认 192.168.5.1）。
+3. 将 Mac 连上目标路由器的有线 LAN 口或 Wi-Fi，在页面中输入路由器地址与
+   原厂管理密码即可自动完成体检与原厂 config.bin 冷备，再按需选择：
+   • 仅开启永久公钥 SSH + 关闭 4 项原厂静默升级（不装 ZTEPlus 面板）；
+   • 一键安装完整 ZTEPlus Web 控制台（需提供 zteplus.xz，代理核心可选）；
+   • 两档还原原厂（标准卸载保留 SSH / 彻底恢复原厂）。
+4. 使用完成后，直接关闭弹出的终端窗口（或按 Ctrl+C）即可停止本机服务，
+   不会在后台残留进程。
 
-三、数据目录（删除或升级 .app 不会丢失备份和私钥）
+三、本机备份与密钥保存位置（删除本文件夹不会丢失）
 ------------------------------------------------------------
-- 原厂配置冷备与 SSH 私钥：~/Documents/ZTEPlus
-- 加密保存的配置档案：~/Library/Application Support/ZTEPlus-Tool
+• 原厂配置冷备与 SSH 私钥：~/Documents/ZTEPlus
+• 加密保存的连接配置档案：~/Library/Application Support/ZTEPlus-Tool
 
-四、命令行模式（可选）
+四、命令行 / AI MCP 高级用法（可选）
 ------------------------------------------------------------
-    "./ZTEPlus Tool.app/Contents/MacOS/zteplus-tool" --cli inspect --host 192.168.5.1
-    "./ZTEPlus Tool.app/Contents/MacOS/zteplus-tool" --version
+  ./zteplus-tool --version
+  ./zteplus-tool --cli inspect --host 192.168.5.1
+  ./zteplus-tool --cli backup --host 192.168.5.1 --password <原厂密码>
+  ./zteplus-tool mcp --help
 EOF
-chmod 0644 "${RESOURCES_DIR}/README-macOS.txt"
+chmod 0644 "${BUNDLE_DIR}/${README_NAME}"
+chmod 0755 "$BUNDLE_DIR"
 
-chmod 0755 "$APP_DIR" "$CONTENTS_DIR" "$MACOS_DIR" "$RESOURCES_DIR"
-
-# Create a fresh zip archive preserving Unix file permissions.
-# Only "$APP_NAME" is placed at the archive root so macOS Archive Utility
-# extracts "ZTEPlus Tool.app" directly without creating a wrapper folder.
+# Create a fresh zip archive with a single top-level folder so extraction never
+# litters the user's Downloads folder and never creates a broken outer ".app".
 rm -f "$OUT_ZIP_ABS"
 (
   cd "$STAGE_DIR" || exit 1
-  zip -q -r -y "$OUT_ZIP_ABS" "$APP_NAME"
+  zip -q -r -y "$OUT_ZIP_ABS" "$BUNDLE_DIR_NAME"
 )
 
-# Verify archive integrity, single top-level .app entry, required entries, and executable bit.
+# Verify archive integrity, single top-level folder, required files, and +x bits.
 unzip -t -q "$OUT_ZIP_ABS"
 
 ZIP_ENTRIES="$(unzip -Z1 "$OUT_ZIP_ABS")"
 TOP_LEVEL="$(printf '%s\n' "$ZIP_ENTRIES" | awk -F/ 'NF > 0 {print $1}' | sort -u)"
-if [ "$TOP_LEVEL" != "$APP_NAME" ]; then
-  echo "ERROR: zip root must contain only '$APP_NAME', got: $TOP_LEVEL" >&2
+if [ "$TOP_LEVEL" != "$BUNDLE_DIR_NAME" ]; then
+  echo "ERROR: zip root must contain only '$BUNDLE_DIR_NAME', got: $TOP_LEVEL" >&2
   exit 1
 fi
 for required in \
-  "ZTEPlus Tool.app/Contents/Info.plist" \
-  "ZTEPlus Tool.app/Contents/MacOS/zteplus-tool" \
-  "ZTEPlus Tool.app/Contents/Resources/" \
-  "ZTEPlus Tool.app/Contents/Resources/AppIcon.icns" \
-  "ZTEPlus Tool.app/Contents/Resources/README-macOS.txt"; do
+  "${BUNDLE_DIR_NAME}/${LAUNCHER_NAME}" \
+  "${BUNDLE_DIR_NAME}/${README_NAME}" \
+  "${BUNDLE_DIR_NAME}/${BIN_NAME}"; do
   if ! printf '%s\n' "$ZIP_ENTRIES" | grep -Fxq "$required"; then
     echo "ERROR: expected entry missing from zip: $required" >&2
     exit 1
   fi
 done
 
-BIN_META="$(unzip -Z "$OUT_ZIP_ABS" "ZTEPlus Tool.app/Contents/MacOS/zteplus-tool")"
-if ! printf '%s\n' "$BIN_META" | grep -qE '^-rwx'; then
-  echo "ERROR: executable bit not preserved in zip metadata: $BIN_META" >&2
-  exit 1
-fi
+for exec_entry in \
+  "${BUNDLE_DIR_NAME}/${LAUNCHER_NAME}" \
+  "${BUNDLE_DIR_NAME}/${BIN_NAME}"; do
+  META="$(unzip -Z "$OUT_ZIP_ABS" "$exec_entry")"
+  if ! printf '%s\n' "$META" | grep -qE '^-rwx'; then
+    echo "ERROR: executable bit not preserved for $exec_entry: $META" >&2
+    exit 1
+  fi
+done
 
-echo "Packaged macOS app bundle: $OUT_ZIP_ABS (${CLEAN_VERSION}, ${ARCH})"
+echo "Packaged macOS launcher bundle: $OUT_ZIP_ABS (${CLEAN_VERSION}, ${ARCH})"

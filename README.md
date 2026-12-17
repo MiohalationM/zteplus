@@ -239,7 +239,7 @@ ZTEPlus 基于中兴原厂 `/Plugin` 插件机制运行，不改动系统分区�
 | 平台 | 支持系统版本 | 下载文件 | 启动方式与说明 |
 | :--- | :--- | :--- | :--- |
 | **Windows** | Windows 10 (1607+) / Windows 11 (`x86_64`) | `ZTEPlus-Tool-windows-amd64.exe` | 单文件绿色版，双击直接打开向导窗口，无需管理员权限（不支持 Win7/8） |
-| **macOS** | macOS 12+（含 13–15 / 26 / 27） | `ZTEPlus-Tool-darwin-arm64.zip`（Apple Silicon）<br />`ZTEPlus-Tool-darwin-amd64.zip`（Intel） | 解压直接得 `ZTEPlus Tool.app`；未签名构建首次需终端放行再双击打开：<br />`xattr -cr "ZTEPlus Tool.app"`（必要时补 `codesign --force --deep --sign - "ZTEPlus Tool.app"`）<br />弹窗询问「允许访问本地网络」请点**允许** |
+| **macOS** | macOS 12+（含 13–15 / 26 / 27） | `ZTEPlus-Tool-darwin-arm64.zip`（Apple Silicon）<br />`ZTEPlus-Tool-darwin-amd64.zip`（Intel） | 解压后双击 **`启动 ZTEPlus 工具箱.command`**（内置 `使用说明.txt` 与裸二进制）；首次若提示未验证开发者，在「系统设置 → 隐私与安全性」点**仍要打开**即可，脚本会自动放行程序并打开界面；弹窗询问「允许访问本地网络」请点**允许**，用完关闭终端窗口即退出 |
 | **Linux** | Linux Kernel 3.2+（任意主流发行版） | `ZTEPlus-Tool-linux-amd64` / `linux-arm64` | 完全静态二进制，终端执行 `chmod +x ZTEPlus-Tool-linux-* && ./ZTEPlus-Tool-linux-*` |
 | **Android** | Android 8.0+（API 26+，`arm64-v8a`） | `ZTEPlus-Tool-android-arm64.apk` | 64 位侧载 APK，允许安装未知来源应用后直接安装打开 |
 
