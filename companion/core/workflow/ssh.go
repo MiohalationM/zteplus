@@ -522,8 +522,11 @@ func openWriteTransport(ctx context.Context, req Request, deps Deps, preBackup *
 		// Never downgrade to plaintext Telnet when a pinned SSH host key changed.
 		return nil, false, fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝回退到明文 Telnet: %w", sshErr)
 	}
-	// Telnet second, when a password is available.
-	if req.TelnetPassword != "" && deps.OpenTelnet != nil {
+	// Telnet second: reuse an already-open LAN Telnet (via caller password or
+	// active credentials extracted from config.bin) without rebooting.
+	if tr, ok, triedCallerPW := tryReuseOpenTelnetWithInfo(ctx, req, deps, preBackup, emit); ok {
+		return tr, true, nil
+	} else if !triedCallerPW && req.TelnetPassword != "" && deps.OpenTelnet != nil {
 		if tr, err := deps.openTelnet(ctx, req); err == nil && tr != nil {
 			Emit(emit, StepSSH, TotalSteps, "使用 Telnet 传输", "", LevelInfo, 25)
 			return tr, true, nil

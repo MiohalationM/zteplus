@@ -3,10 +3,13 @@ package webadapter
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -101,5 +104,46 @@ func TestProbeConsoleHTTP(t *testing.T) {
 	body = "<html>not json</html>"
 	if err := ProbeConsoleHTTP(context.Background(), host, port, 2*time.Second); err == nil || !strings.Contains(err.Error(), "JSON") {
 		t.Fatalf("ProbeConsoleHTTP(non-JSON) = %v, want JSON error", err)
+	}
+}
+
+func TestNewArtifactHTTPClientPolicy(t *testing.T) {
+	client := newArtifactHTTPClient()
+	if client.Timeout != 120*time.Second {
+		t.Fatalf("client.Timeout = %v, want 120s", client.Timeout)
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("client.Transport = %T, want *http.Transport", client.Transport)
+	}
+	if tr.Proxy == nil {
+		t.Fatal("tr.Proxy is nil, want http.ProxyFromEnvironment")
+	}
+	if reflect.ValueOf(tr.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
+		t.Fatal("tr.Proxy is not http.ProxyFromEnvironment")
+	}
+	if tr.DialContext == nil {
+		t.Fatal("tr.DialContext is nil")
+	}
+	if tr.TLSHandshakeTimeout != 10*time.Second {
+		t.Fatalf("tr.TLSHandshakeTimeout = %v, want 10s", tr.TLSHandshakeTimeout)
+	}
+	if tr.ResponseHeaderTimeout != 12*time.Second {
+		t.Fatalf("tr.ResponseHeaderTimeout = %v, want 12s", tr.ResponseHeaderTimeout)
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("TLSClientConfig.MinVersion = %v, want TLS 1.2", tr.TLSClientConfig)
+	}
+
+	httpsReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "example.com"}}
+	httpReq := &http.Request{URL: &url.URL{Scheme: "http", Host: "example.com"}}
+	if err := client.CheckRedirect(httpsReq, []*http.Request{httpsReq}); err != nil {
+		t.Fatalf("HTTPS redirect rejected: %v", err)
+	}
+	if err := client.CheckRedirect(httpReq, []*http.Request{httpsReq}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("HTTP downgrade redirect = %v, want HTTPS error", err)
+	}
+	if err := client.CheckRedirect(httpsReq, make([]*http.Request, 6)); err == nil || !strings.Contains(err.Error(), "重定向") {
+		t.Fatalf("excessive redirects = %v, want redirect limit error", err)
 	}
 }

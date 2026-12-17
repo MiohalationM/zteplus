@@ -117,11 +117,15 @@
 
       <div id="ssh-key-banner" class="inline-banner warn" hidden>
         <div class="inline-banner-body">
-          <strong>路由器已开启 SSH，请选择对应的本机私钥</strong>
-          <p class="muted">选中本机备份目录中的私钥即可直接管理；若更换新电脑首次连入，可拷贝原电脑私钥，或直接点击「固化 / 修复 SSH」追加本机公钥（不会影响其他已连入设备）。</p>
+          <strong>路由器已开启 SSH，请选择本机私钥或追加公钥</strong>
+          <p class="muted">选中本机备份目录中的私钥即可直接管理；若是新电脑首次连入，可直接点「一键追加本机公钥」（不影响其他已授权设备）或导入迁移包。</p>
           <div id="chips-sshKeyBanner" class="chips" hidden></div>
         </div>
-        <button id="btn-pick-key-banner" type="button" class="primary small">选择私钥</button>
+        <div class="row tight">
+          <button id="btn-append-key-banner" type="button" class="primary small">一键追加本机公钥</button>
+          <button id="btn-pick-key-banner" type="button" class="ghost small">选择私钥</button>
+          <button id="btn-import-mig-banner" type="button" class="ghost small">导入迁移包</button>
+        </div>
       </div>
 
       <div id="ssh-hostkey-banner" class="inline-banner warn" hidden>
@@ -145,6 +149,7 @@
           <p id="update-banner-detail" class="muted"></p>
         </div>
         <div class="row tight">
+          <button id="btn-self-update-tool" type="button" class="primary small" hidden>一键更新工具箱</button>
           <button id="btn-upgrade-router" type="button" class="primary small" hidden>平滑升级路由器端</button>
           <a id="btn-release-page" class="btn-link ghost small" href="#" target="_blank" rel="noreferrer" hidden>查看更新 ↗</a>
         </div>
@@ -531,8 +536,9 @@
   <form method="dialog" class="dialog-body">
     <h2 id="dialog-title">确认</h2>
     <p id="dialog-text" class="muted"></p>
+    <div id="dialog-plan" class="plan-box" hidden></div>
     <div class="row end">
-      <button value="cancel" class="ghost small" type="submit">取消</button>
+      <button id="dialog-cancel" value="cancel" class="ghost small" type="submit">取消</button>
       <button id="dialog-ok" value="ok" class="danger small" type="submit">确认</button>
     </div>
   </form>
@@ -545,6 +551,14 @@
       <button value="cancel" class="ghost tiny" type="submit">关闭</button>
     </div>
     <p class="muted">通过 SSH 直接修改控制台密码，已登录设备会立即退出，登录锁定也会一并解除。</p>
+
+    <div id="panel-pw-ssh-warn" class="alert warn" role="alert" hidden>
+      <div>当前本机尚未建立 SSH 连接，重置面板密码需要通过 SSH 执行。请先选择已有私钥或一键追加本机公钥后再试。</div>
+      <div class="row tight alert-actions">
+        <button id="btn-panel-pw-fix-ssh" type="button" class="primary tiny">一键追加本机公钥</button>
+        <button id="btn-panel-pw-pick-key" type="button" class="ghost tiny">选择已有私钥</button>
+      </div>
+    </div>
 
     <div class="mode-tabs" role="radiogroup" aria-label="重置方式">
       <label class="mode-tab">

@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -219,5 +222,227 @@ func TestExtrasEndpointsDiagnosticsMigrationSSHKeysAndUpdates(t *testing.T) {
 	srv2.routes().ServeHTTP(rec2, req)
 	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "20260417-120000-stock") {
 		t.Fatalf("migration import failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestRestorePlanEndpointAndStatusRunningFlag(t *testing.T) {
+	srv := newServer("test-token-plan")
+	srv.setConfig(serverConfig{
+		Host:        "192.168.5.1",
+		WebPassword: "admin-secret-password",
+	})
+	h := srv.routes()
+	hdrs := map[string]string{"X-ZTEPlus-Token": "test-token-plan"}
+
+	// 1) /api/status reports running=false initially, and running=true when active.
+	rec := do(t, h, http.MethodGet, "/api/status", nil, hdrs)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"running":false`) {
+		t.Fatalf("expected running:false in /api/status, got %d %s", rec.Code, rec.Body.String())
+	}
+	if !srv.setRunning(true) {
+		t.Fatal("failed to mark server running")
+	}
+	rec = do(t, h, http.MethodGet, "/api/status", nil, hdrs)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"running":true`) {
+		t.Fatalf("expected running:true in /api/status, got %d %s", rec.Code, rec.Body.String())
+	}
+	srv.setRunning(false)
+
+	// 2) Clean stock inspect -> already_clean=true, channel=none, will_reboot=false.
+	srv.setLastInspect(&workflow.InspectResult{
+		Host:  "192.168.5.1",
+		WebOK: true,
+	})
+	rec = do(t, h, http.MethodPost, "/api/restore/plan", strings.NewReader(`{"tier":"full"}`), hdrs)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("restore plan clean stock HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		OK   bool                 `json:"ok"`
+		Data workflow.RestorePlan `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || !resp.OK {
+		t.Fatalf("parse restore plan failed: %v %s", err, rec.Body.String())
+	}
+	if !resp.Data.AlreadyClean || resp.Data.Channel != "none" || resp.Data.WillReboot {
+		t.Fatalf("expected clean no-op plan, got %+v", resp.Data)
+	}
+
+	// 3) Installed ZTEPlus + open Telnet (no SSH) -> telnet_existing, no reboot.
+	srv.setLastInspect(&workflow.InspectResult{
+		Host:    "192.168.5.1",
+		WebOK:   true,
+		Telnet:  workflow.TelnetFact{Enabled: true},
+		ZTEPlus: workflow.PluginFact{Installed: true, ConsoleOpen: true},
+	})
+	rec = do(t, h, http.MethodPost, "/api/restore/plan", strings.NewReader(`{"tier":"full"}`), hdrs)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("restore plan telnet_existing HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	resp = struct {
+		OK   bool                 `json:"ok"`
+		Data workflow.RestorePlan `json:"data"`
+	}{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || !resp.OK {
+		t.Fatalf("parse restore plan failed: %v", err)
+	}
+	if resp.Data.AlreadyClean || resp.Data.Channel != "telnet_existing" || resp.Data.WillReboot {
+		t.Fatalf("expected telnet_existing no-reboot plan, got %+v", resp.Data)
+	}
+
+	// 4) Installed ZTEPlus + closed Telnet (no SSH, has WebPassword) -> telnet_reboot, will_reboot=true.
+	srv.setLastInspect(&workflow.InspectResult{
+		Host:    "192.168.5.1",
+		WebOK:   true,
+		ZTEPlus: workflow.PluginFact{Installed: true, ConsoleOpen: true},
+	})
+	rec = do(t, h, http.MethodPost, "/api/restore/plan", strings.NewReader(`{"tier":"full"}`), hdrs)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("restore plan telnet_reboot HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	resp = struct {
+		OK   bool                 `json:"ok"`
+		Data workflow.RestorePlan `json:"data"`
+	}{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || !resp.OK {
+		t.Fatalf("parse restore plan failed: %v", err)
+	}
+	if resp.Data.Channel != "telnet_reboot" || !resp.Data.WillReboot {
+		t.Fatalf("expected telnet_reboot with reboot, got %+v", resp.Data)
+	}
+}
+
+func TestToolSelfUpdateEndpointDesktopAndAndroidGuard(t *testing.T) {
+	// 1) Android platform is rejected cleanly with 501.
+	androidSrv := newServer("tok-android")
+	androidSrv.platform = "android"
+	rec := do(t, androidSrv.routes(), http.MethodPost, "/api/updates/self-update", strings.NewReader(`{}`), map[string]string{"X-ZTEPlus-Token": "tok-android"})
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 on android self-update, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2) Desktop signed self-update end-to-end (Linux ELF payload in temp dir).
+	tmpDir := t.TempDir()
+	fakeExe := filepath.Join(tmpDir, "zteplus-tool")
+	oldBin := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("old-binary-v1.0.0")...)
+	if err := os.WriteFile(fakeExe, oldBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newBin := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("new-binary-v1.2.0-signed")...)
+	sum := sha256.Sum256(newBin)
+	newSHA := hex.EncodeToString(sum[:])
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
+	arch := runtime.GOARCH
+	toolKind := "tool-linux-" + arch
+	toolName := "ZTEPlus-Tool-linux-" + arch
+	toolURL := "https://github.com/MiohalationM/zteplus/releases/download/v1.2.0/" + toolName
+	pkgSHA := strings.Repeat("b", 64)
+	pkgURL := "https://github.com/MiohalationM/zteplus/releases/download/v1.2.0/zteplus.xz"
+
+	canonical := "ZTEPLUS-MANIFEST-V1\n" +
+		"version=1.2.0\n" +
+		"build=1.2.0+abc1234\n" +
+		"published_at=2026-12-18T00:00:00Z\n" +
+		"url=" + pkgURL + "\n" +
+		"sha256=" + pkgSHA + "\n" +
+		"size=1024\n" +
+		"file=" + toolKind + "|" + toolName + "|" + newSHA + "|" + toolURL + "\n"
+	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(canonical)))
+
+	manifestJSON, err := json.Marshal(map[string]any{
+		"version":            "1.2.0",
+		"build":              "1.2.0+abc1234",
+		"published_at":       "2026-12-18T00:00:00Z",
+		"url":                pkgURL,
+		"sha256":             pkgSHA,
+		"size":               1024,
+		"manifest_signature": sig,
+		"files": []map[string]any{
+			{
+				"kind":   toolKind,
+				"name":   toolName,
+				"url":    toolURL,
+				"sha256": newSHA,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	relaunchedCh := make(chan string, 1)
+	srv := newServer("tok-desktop")
+	srv.version = "1.0.0"
+	srv.platform = "linux"
+	srv.releasePublicKeys = []string{pubB64}
+	srv.selfUpdateExePath = func() (string, error) { return fakeExe, nil }
+	srv.hooks.Relaunch = func(exePath string) error {
+		relaunchedCh <- exePath
+		return nil
+	}
+	srv.deps = workflow.Deps{
+		DownloadArtifact: func(_ context.Context, rawURL, _ string) ([]byte, error) {
+			if strings.Contains(rawURL, "manifest.json") {
+				return manifestJSON, nil
+			}
+			if strings.Contains(rawURL, toolName) {
+				return newBin, nil
+			}
+			return nil, fmt.Errorf("unexpected url: %s", rawURL)
+		},
+	}
+
+	hdrs := map[string]string{"X-ZTEPlus-Token": "tok-desktop"}
+	// First verify /api/updates/check reports self_update_supported=true.
+	chkRec := do(t, srv.routes(), http.MethodGet, "/api/updates/check", nil, hdrs)
+	if chkRec.Code != http.StatusOK {
+		t.Fatalf("updates check HTTP %d: %s", chkRec.Code, chkRec.Body.String())
+	}
+	var chkResp struct {
+		OK   bool                       `json:"ok"`
+		Data workflow.UpdateCheckResult `json:"data"`
+	}
+	if err := json.Unmarshal(chkRec.Body.Bytes(), &chkResp); err != nil || !chkResp.OK {
+		t.Fatalf("parse updates check: %v %s", err, chkRec.Body.String())
+	}
+	if !chkResp.Data.ToolUpdateAvailable || !chkResp.Data.SelfUpdateSupported || chkResp.Data.ToolAssetName != toolName {
+		t.Fatalf("expected self_update_supported=true for %s, got %+v", toolName, chkResp.Data)
+	}
+
+	// Execute self-update and confirm atomic replacement + Relaunch callback.
+	updRec := do(t, srv.routes(), http.MethodPost, "/api/updates/self-update", strings.NewReader(`{"mirror_mode":"direct"}`), hdrs)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("self-update HTTP %d: %s", updRec.Code, updRec.Body.String())
+	}
+	var updResp struct {
+		OK   bool                 `json:"ok"`
+		Data ToolSelfUpdateResult `json:"data"`
+	}
+	if err := json.Unmarshal(updRec.Body.Bytes(), &updResp); err != nil || !updResp.OK {
+		t.Fatalf("parse self-update: %v %s", err, updRec.Body.String())
+	}
+	if !updResp.Data.Updated || updResp.Data.Version != "1.2.0" || !updResp.Data.Relaunching {
+		t.Fatalf("unexpected self-update response: %+v", updResp.Data)
+	}
+	gotBytes, err := os.ReadFile(fakeExe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotBytes, newBin) {
+		t.Fatalf("expected replaced binary, got %q", string(gotBytes))
+	}
+	select {
+	case relaunchedExe := <-relaunchedCh:
+		if filepath.Clean(relaunchedExe) != filepath.Clean(fakeExe) {
+			t.Fatalf("relaunch exe = %q, want %q", relaunchedExe, fakeExe)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Relaunch hook")
 	}
 }

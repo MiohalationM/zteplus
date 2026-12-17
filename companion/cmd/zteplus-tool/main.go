@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -66,6 +67,7 @@ func stripMacOSLaunchArgs(args []string) []string {
 }
 
 func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	localui.CleanupStaleSelfUpdateFiles()
 	args = stripMacOSLaunchArgs(args)
 	// Intercept leading subcommands before top-level flag parsing so subcommand
 	// flags work idiomatically without disturbing existing GUI / --cli behavior.
@@ -171,6 +173,24 @@ func desktopHooks() localui.HostHooks {
 // runGUI starts the shared localui server and opens the standalone app window
 // (or default browser tab when forceBrowser is true).
 func runGUI(listenAddr, workDir string, openUI, forceBrowser bool, stdout, stderr io.Writer) error {
+	var (
+		relaunchMu      sync.Mutex
+		pendingRelaunch string
+	)
+	relaunchCh := make(chan struct{}, 1)
+
+	hooks := desktopHooks()
+	hooks.Relaunch = func(exePath string) error {
+		relaunchMu.Lock()
+		pendingRelaunch = exePath
+		relaunchMu.Unlock()
+		select {
+		case relaunchCh <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+
 	inst, err := localui.Start(localui.Options{
 		WorkDir:       workDir,
 		ProfileDir:    localui.DefaultProfileDir(),
@@ -178,7 +198,7 @@ func runGUI(listenAddr, workDir string, openUI, forceBrowser bool, stdout, stder
 		ListenAddr:    listenAddr,
 		Version:       effectiveVersion(),
 		Platform:      runtime.GOOS,
-		Hooks:         desktopHooks(),
+		Hooks:         hooks,
 	})
 	if err != nil {
 		return err
@@ -201,6 +221,35 @@ func runGUI(listenAddr, workDir string, openUI, forceBrowser bool, stdout, stder
 	select {
 	case <-inst.Done():
 		return inst.Err()
+	case <-relaunchCh:
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = inst.Close(ctx)
+		cancel()
+
+		relaunchMu.Lock()
+		exePath := pendingRelaunch
+		relaunchMu.Unlock()
+
+		var relaunchArgs []string
+		if addr := strings.TrimSpace(listenAddr); addr != "" && addr != "127.0.0.1:0" {
+			relaunchArgs = append(relaunchArgs, "--listen", addr)
+		}
+		if wd := strings.TrimSpace(workDir); wd != "" {
+			relaunchArgs = append(relaunchArgs, "--work-dir", wd)
+		}
+		if !openUI {
+			relaunchArgs = append(relaunchArgs, "--no-open")
+		}
+		if forceBrowser {
+			relaunchArgs = append(relaunchArgs, "--browser")
+		}
+
+		fmt.Fprintf(stdout, "\n正在重启新版 ZTEPlus 工具箱...\n")
+		if err := relaunchSelf(exePath, relaunchArgs); err != nil {
+			fmt.Fprintf(stderr, "自动重启失败，请重新打开程序: %v\n", err)
+			return err
+		}
+		return nil
 	case <-sigCh:
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

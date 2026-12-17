@@ -278,6 +278,20 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			return nil, fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝自动回退到明文 Telnet: %w", err)
 		}
 		if opts.AllowTelnetFallback && (req.WebPassword != "" || req.TelnetPassword != "") {
+			if opts.Tier == RestoreFull && !opts.RestoreConfigBin && req.WebPassword != "" {
+				if preflightStockCleanOverWeb(ctx, req, deps, profile, emit) {
+					res := &RestoreResult{
+						Tier:         opts.Tier,
+						Executed:     []string{"预检确认路由器当前已是纯净原厂状态（跳过重启与写入）"},
+						Warnings:     preflightWarnings,
+						Rebooted:     false,
+						SSHKept:      false,
+						TelnetClosed: true,
+					}
+					Emit(emit, StepDone, TotalSteps, "恢复完成", "预检确认路由器当前已是纯净原厂状态（跳过重启与写入）", LevelDone, 100)
+					return res, nil
+				}
+			}
 			Emit(emit, StepTelnet, TotalSteps, "本机暂无可用 SSH 私钥，自动走原厂密码开启临时通道执行恢复",
 				"恢复完成后会自动关闭临时 Telnet", LevelInfo, 8)
 			var openErr error
@@ -675,6 +689,72 @@ func InspectConfigBinState(xmlDoc []byte, profile ztecfg.DeviceProfile) (cleanSt
 		flags = append(flags, "telnet_open")
 	}
 	return len(flags) == 0, flags
+}
+
+// preflightStockCleanOverWeb checks whether a router without SSH is already in
+// a clean factory state (SSH/Telnet/Console ports all closed, clean config.bin
+// with no zteplus/ssh32/open Telnet, and no silent-upgrade switches locked to 0)
+// so RestoreFull can return cleanly without rebooting to open temporary Telnet.
+func preflightStockCleanOverWeb(ctx context.Context, req Request, deps Deps, profile ztecfg.DeviceProfile, emit ProgressFunc) bool {
+	if deps.NewWeb == nil || req.WebPassword == "" {
+		return false
+	}
+	host := req.HostOrDefault()
+	if deps.probe(ctx, host, SSHPort, 800*time.Millisecond) ||
+		deps.probe(ctx, host, TelnetPort, 800*time.Millisecond) ||
+		deps.probe(ctx, host, ConsolePort, 800*time.Millisecond) {
+		return false
+	}
+	web, webErr := deps.newWeb(req)
+	if webErr != nil {
+		return false
+	}
+	defer web.CloseIdleConnections()
+	if err := web.Login(ctx, req.WebPassword); err != nil {
+		return false
+	}
+	blob, err := web.DownloadConfig(ctx)
+	if err != nil || len(blob) == 0 {
+		return false
+	}
+	container, err := ztecfg.DecodeAuto(blob)
+	if err != nil || len(container.XML) == 0 {
+		return false
+	}
+	if ztecfg.ValidateWellFormed(container.XML) != nil {
+		return false
+	}
+	if _, _, plugErr := inspectConfigBinPlugins(container.XML); plugErr != nil {
+		return false
+	}
+	cleanStock, _ := InspectConfigBinState(container.XML, profile)
+	if !cleanStock {
+		return false
+	}
+	if hasLockedUpgradeSwitchInXML(container.XML) {
+		return false
+	}
+	Emit(emit, StepPreflight, TotalSteps, "预检确认路由器当前已是纯净原厂状态",
+		"SSH/Telnet/控制台端口均已关闭且配置无插件或改动，跳过重启与写入", LevelInfo, 50)
+	return true
+}
+
+func hasLockedUpgradeSwitchInXML(xmlDoc []byte) bool {
+	for _, sw := range UpgradeSwitches {
+		tbl := extractXMLTable(xmlDoc, sw[0])
+		if tbl == "" {
+			continue
+		}
+		fields := parseDMFields(tbl)
+		val, ok := fields[sw[2]]
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(val) == sw[3] {
+			return true
+		}
+	}
+	return false
 }
 
 func extractXMLTable(xmlDoc []byte, tableName string) string {

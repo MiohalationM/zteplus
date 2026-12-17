@@ -327,3 +327,72 @@ func TestValidateWellFormed(t *testing.T) {
 		t.Fatal("plain text accepted")
 	}
 }
+
+func TestExtractTelnetCredentialsProfile(t *testing.T) {
+	prof := DefaultProfiles()[0]
+
+	t.Run("enabled_lan_telnet_returns_user_and_password", func(t *testing.T) {
+		nasty := `N3w&Pass<1>"ok`
+		enabled, _, err := EnableLANTelnetProfile([]byte(sampleXML), nasty, prof)
+		if err != nil {
+			t.Fatalf("EnableLANTelnetProfile: %v", err)
+		}
+		user, pw, ok := ExtractTelnetCredentialsProfile(enabled, prof)
+		if !ok || user != "root" || pw != nasty {
+			t.Fatalf("got (%q, %q, %v), want (%q, %q, true)", user, pw, ok, "root", nasty)
+		}
+	})
+
+	t.Run("empty_username_defaults_to_root", func(t *testing.T) {
+		doc := `<DB>
+<Tbl name="TelnetCfg" RowCount="1">
+<Row No="0">
+<DM name="TS_Enable" val="1"/>
+<DM name="Lan_Enable" val="1"/>
+<DM name="Wan_Enable" val="0"/>
+<DM name="TS_UName" val=""/>
+<DM name="TS_UPwd" val="secret-pw-1"/>
+</Row>
+</Tbl>
+</DB>`
+		user, pw, ok := ExtractTelnetCredentialsProfile([]byte(doc), prof)
+		if !ok || user != "root" || pw != "secret-pw-1" {
+			t.Fatalf("got (%q, %q, %v), want (root, secret-pw-1, true)", user, pw, ok)
+		}
+	})
+
+	t.Run("custom_username_and_profile_table", func(t *testing.T) {
+		doc := `<DB>
+<Tbl name="CustomTelnet" RowCount="1">
+<Row No="0">
+<DM name="TS_Enable" val="1"/>
+<DM name="Lan_Enable" val="1"/>
+<DM name="TS_UName" val="admin"/>
+<DM name="TS_UPwd" val="pw-custom"/>
+</Row>
+</Tbl>
+</DB>`
+		customProf := DeviceProfile{ID: "custom", TelnetTable: "CustomTelnet"}
+		user, pw, ok := ExtractTelnetCredentialsProfile([]byte(doc), customProf)
+		if !ok || user != "admin" || pw != "pw-custom" {
+			t.Fatalf("got (%q, %q, %v), want (admin, pw-custom, true)", user, pw, ok)
+		}
+	})
+
+	t.Run("disabled_wan_enabled_or_empty_password_returns_false", func(t *testing.T) {
+		cases := map[string]string{
+			"ts_disabled":    `<DB><Tbl name="TelnetCfg"><Row No="0"><DM name="TS_Enable" val="0"/><DM name="Lan_Enable" val="1"/><DM name="Wan_Enable" val="0"/><DM name="TS_UName" val="root"/><DM name="TS_UPwd" val="pw"/></Row></Tbl></DB>`,
+			"lan_disabled":   `<DB><Tbl name="TelnetCfg"><Row No="0"><DM name="TS_Enable" val="1"/><DM name="Lan_Enable" val="0"/><DM name="Wan_Enable" val="0"/><DM name="TS_UName" val="root"/><DM name="TS_UPwd" val="pw"/></Row></Tbl></DB>`,
+			"wan_enabled":    `<DB><Tbl name="TelnetCfg"><Row No="0"><DM name="TS_Enable" val="1"/><DM name="Lan_Enable" val="1"/><DM name="Wan_Enable" val="1"/><DM name="TS_UName" val="root"/><DM name="TS_UPwd" val="pw"/></Row></Tbl></DB>`,
+			"empty_password": `<DB><Tbl name="TelnetCfg"><Row No="0"><DM name="TS_Enable" val="1"/><DM name="Lan_Enable" val="1"/><DM name="Wan_Enable" val="0"/><DM name="TS_UName" val="root"/><DM name="TS_UPwd" val=""/></Row></Tbl></DB>`,
+			"missing_table":  `<DB><Tbl name="Other"><Row No="0"><DM name="A" val="1"/></Row></Tbl></DB>`,
+			"malformed_xml":  `<DB><Tbl name="TelnetCfg"><Row No="0"></DB>`,
+		}
+		for name, doc := range cases {
+			user, pw, ok := ExtractTelnetCredentialsProfile([]byte(doc), prof)
+			if ok || user != "" || pw != "" {
+				t.Errorf("%s: got (%q, %q, %v), want (\"\", \"\", false)", name, user, pw, ok)
+			}
+		}
+	})
+}

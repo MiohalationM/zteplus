@@ -63,8 +63,8 @@ func TestMirrorCandidates(t *testing.T) {
 		want := []string{
 			ghURL,
 			"https://gh-proxy.org/" + ghURL,
-			"https://ghfast.top/" + ghURL,
-			"https://ghproxy.net/" + ghURL,
+			"https://edgeone.gh-proxy.org/" + ghURL,
+			"https://gh-proxy.com/" + ghURL,
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got=%v\nwant=%v", got, want)
@@ -78,8 +78,8 @@ func TestMirrorCandidates(t *testing.T) {
 		}
 		want := []string{
 			"https://gh-proxy.org/" + ghURL,
-			"https://ghfast.top/" + ghURL,
-			"https://ghproxy.net/" + ghURL,
+			"https://edgeone.gh-proxy.org/" + ghURL,
+			"https://gh-proxy.com/" + ghURL,
 			ghURL,
 		}
 		if !reflect.DeepEqual(got, want) {
@@ -107,8 +107,8 @@ func TestMirrorCandidates(t *testing.T) {
 		want := []string{
 			"https://gh-proxy.org/" + ghURL,
 			ghURL,
-			"https://ghfast.top/" + ghURL,
-			"https://ghproxy.net/" + ghURL,
+			"https://edgeone.gh-proxy.org/" + ghURL,
+			"https://gh-proxy.com/" + ghURL,
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got=%v\nwant=%v", got, want)
@@ -123,8 +123,8 @@ func TestMirrorCandidates(t *testing.T) {
 			"https://my-proxy.example/gh/" + ghURL,
 			ghURL,
 			"https://gh-proxy.org/" + ghURL,
-			"https://ghfast.top/" + ghURL,
-			"https://ghproxy.net/" + ghURL,
+			"https://edgeone.gh-proxy.org/" + ghURL,
+			"https://gh-proxy.com/" + ghURL,
 		}
 		if !reflect.DeepEqual(got2, want2) {
 			t.Fatalf("got2=%v\nwant2=%v", got2, want2)
@@ -139,8 +139,8 @@ func TestMirrorCandidates(t *testing.T) {
 		want := []string{
 			"https://my-proxy.example/" + ghURL,
 			"https://gh-proxy.org/" + ghURL,
-			"https://ghfast.top/" + ghURL,
-			"https://ghproxy.net/" + ghURL,
+			"https://edgeone.gh-proxy.org/" + ghURL,
+			"https://gh-proxy.com/" + ghURL,
 			ghURL,
 		}
 		if !reflect.DeepEqual(got, want) {
@@ -249,7 +249,7 @@ func TestInstallZTEPlusMirrorFallbackAndSignatureEnforcement(t *testing.T) {
 		}
 
 		var fetched []string
-		winningPrefix := "https://ghfast.top/"
+		winningPrefix := "https://edgeone.gh-proxy.org/"
 		env.deps.DownloadArtifact = func(_ context.Context, url, wantSHA string) ([]byte, error) {
 			fetched = append(fetched, url)
 			switch url {
@@ -305,7 +305,7 @@ func TestInstallZTEPlusMirrorFallbackAndSignatureEnforcement(t *testing.T) {
 				switch url {
 				case "https://gh-proxy.org/" + DefaultManifestURL:
 					return tamperedRaw, nil
-				case "https://ghfast.top/" + DefaultManifestURL:
+				case "https://edgeone.gh-proxy.org/" + DefaultManifestURL:
 					return signedRaw, nil
 				default:
 					return nil, errors.New("unreachable")
@@ -320,8 +320,8 @@ func TestInstallZTEPlusMirrorFallbackAndSignatureEnforcement(t *testing.T) {
 		if err != nil {
 			t.Fatalf("fetchManifestWithMirror: %v", err)
 		}
-		if m.Version != "1.2.0" || used != "https://ghfast.top/" {
-			t.Fatalf("got version=%q used=%q, want 1.2.0 / https://ghfast.top/", m.Version, used)
+		if m.Version != "1.2.0" || used != "https://edgeone.gh-proxy.org/" {
+			t.Fatalf("got version=%q used=%q, want 1.2.0 / https://edgeone.gh-proxy.org/", m.Version, used)
 		}
 		if len(fetched) != 2 {
 			t.Fatalf("fetched = %v, want 2 attempts", fetched)
@@ -335,7 +335,7 @@ func TestInstallZTEPlusMirrorFallbackAndSignatureEnforcement(t *testing.T) {
 
 		deps := Deps{
 			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
-				if strings.HasPrefix(url, "https://gh-") || strings.HasPrefix(url, "https://ghfast") || strings.HasPrefix(url, "https://ghproxy") {
+				if strings.HasPrefix(url, "https://gh-proxy.") || strings.HasPrefix(url, "https://edgeone.gh-proxy.") {
 					return unsignedRaw, nil
 				}
 				return nil, errors.New("direct github blocked")
@@ -511,6 +511,254 @@ func TestCheckUpdates(t *testing.T) {
 		})
 		if !errors.Is(err, ErrManifestSignature) {
 			t.Fatalf("err = %v, want ErrManifestSignature", err)
+		}
+	})
+}
+
+func makeSignedReleaseWithToolsFixture(t *testing.T, version string) (pubB64 string, signed releaseManifest, signedRaw, winBytes, macBytes []byte) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 = base64.StdEncoding.EncodeToString(pub)
+	daemonBytes := []byte("\xfd7zXZ\x00daemon-payload")
+	winBytes = []byte("MZfake-windows-tool-binary")
+	macBytes = []byte("PK\x03\x04fake-darwin-arm64-zip")
+	androidBytes := []byte("PK\x03\x04fake-android-apk")
+
+	base := releaseManifest{
+		Version:     version,
+		Build:       version + "+tool99",
+		PublishedAt: "2026-12-17T18:00:00Z",
+		URL:         "https://github.com/MiohalationM/zteplus/releases/download/v" + version + "/zteplus.xz",
+		SHA256:      shaHex(daemonBytes),
+		Size:        int64(len(daemonBytes)),
+		Files: []releaseEntry{
+			{
+				Name:   "zteplus.xz",
+				Kind:   "zteplus",
+				URL:    "https://github.com/MiohalationM/zteplus/releases/download/v" + version + "/zteplus.xz",
+				SHA256: shaHex(daemonBytes),
+			},
+			{
+				Name:   "ZTEPlus-Tool-windows-amd64.exe",
+				Kind:   "tool-windows-amd64",
+				URL:    "https://github.com/MiohalationM/zteplus/releases/download/v" + version + "/ZTEPlus-Tool-windows-amd64.exe",
+				SHA256: shaHex(winBytes),
+			},
+			{
+				// Deliberately test canonical filename fallback (empty/legacy kind).
+				Name:   "ZTEPlus-Tool-darwin-arm64.zip",
+				Kind:   "tool",
+				URL:    "https://github.com/MiohalationM/zteplus/releases/download/v" + version + "/ZTEPlus-Tool-darwin-arm64.zip",
+				SHA256: shaHex(macBytes),
+			},
+			{
+				Name:   "ZTEPlus-Tool-android-arm64.apk",
+				Kind:   "tool-android-arm64",
+				URL:    "https://github.com/MiohalationM/zteplus/releases/download/v" + version + "/ZTEPlus-Tool-android-arm64.apk",
+				SHA256: shaHex(androidBytes),
+			},
+		},
+	}
+	signed = signTestManifest(t, base, priv)
+	signedRaw, err = json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pubB64, signed, signedRaw, winBytes, macBytes
+}
+
+func TestCheckUpdatesAndDownloadVerifiedToolUpdate(t *testing.T) {
+	pubB64, signed, signedRaw, winBytes, macBytes := makeSignedReleaseWithToolsFixture(t, "1.3.0")
+
+	t.Run("matches_by_kind_and_supports_self_update_on_desktop", func(t *testing.T) {
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				if url == DefaultManifestURL {
+					return signedRaw, nil
+				}
+				return nil, errors.New("unexpected")
+			},
+		}
+		res, err := CheckUpdates(context.Background(), deps, UpdateCheckOptions{
+			CurrentToolVersion: "1.2.0",
+			TargetOS:           "windows",
+			TargetArch:         "amd64",
+			ReleasePublicKeys:  []string{pubB64},
+		})
+		if err != nil {
+			t.Fatalf("CheckUpdates: %v", err)
+		}
+		if !res.SelfUpdateSupported {
+			t.Fatalf("expected SelfUpdateSupported=true, got %+v", res)
+		}
+		if res.ToolAssetName != "ZTEPlus-Tool-windows-amd64.exe" || res.ToolAssetSHA256 != shaHex(winBytes) || res.ToolAssetURL != signed.Files[1].URL {
+			t.Fatalf("unexpected tool asset fields: %+v", res)
+		}
+	})
+
+	t.Run("matches_by_canonical_filename_and_does_not_collide_arm_vs_arm64", func(t *testing.T) {
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				if url == DefaultManifestURL {
+					return signedRaw, nil
+				}
+				return nil, errors.New("unexpected")
+			},
+		}
+		macRes, err := CheckUpdates(context.Background(), deps, UpdateCheckOptions{
+			CurrentToolVersion: "1.2.0",
+			TargetOS:           "darwin",
+			TargetArch:         "arm64",
+			ReleasePublicKeys:  []string{pubB64},
+		})
+		if err != nil {
+			t.Fatalf("CheckUpdates(darwin/arm64): %v", err)
+		}
+		if !macRes.SelfUpdateSupported || macRes.ToolAssetName != "ZTEPlus-Tool-darwin-arm64.zip" || macRes.ToolAssetSHA256 != shaHex(macBytes) {
+			t.Fatalf("unexpected darwin/arm64 result: %+v", macRes)
+		}
+
+		// darwin/arm must NOT accidentally match ZTEPlus-Tool-darwin-arm64.zip.
+		armRes, err := CheckUpdates(context.Background(), deps, UpdateCheckOptions{
+			CurrentToolVersion: "1.2.0",
+			TargetOS:           "darwin",
+			TargetArch:         "arm",
+			ReleasePublicKeys:  []string{pubB64},
+		})
+		if err != nil {
+			t.Fatalf("CheckUpdates(darwin/arm): %v", err)
+		}
+		if armRes.SelfUpdateSupported || armRes.ToolAssetURL != "" {
+			t.Fatalf("darwin/arm falsely matched arm64 asset: %+v", armRes)
+		}
+	})
+
+	t.Run("non_desktop_os_marks_self_update_unsupported", func(t *testing.T) {
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				if url == DefaultManifestURL {
+					return signedRaw, nil
+				}
+				return nil, errors.New("unexpected")
+			},
+		}
+		res, err := CheckUpdates(context.Background(), deps, UpdateCheckOptions{
+			CurrentToolVersion: "1.2.0",
+			TargetOS:           "android",
+			TargetArch:         "arm64",
+			ReleasePublicKeys:  []string{pubB64},
+		})
+		if err != nil {
+			t.Fatalf("CheckUpdates(android): %v", err)
+		}
+		if res.SelfUpdateSupported {
+			t.Fatalf("expected SelfUpdateSupported=false on android, got %+v", res)
+		}
+		if res.ToolAssetName != "ZTEPlus-Tool-android-arm64.apk" {
+			t.Fatalf("expected android asset metadata populated, got %+v", res)
+		}
+	})
+
+	t.Run("download_verified_tool_update_prefers_winning_mirror_and_verifies_sha", func(t *testing.T) {
+		winningMirror := "https://edgeone.gh-proxy.org/"
+		var fetched []string
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, wantSHA string) ([]byte, error) {
+				fetched = append(fetched, url)
+				switch url {
+				case winningMirror + DefaultManifestURL:
+					return signedRaw, nil
+				case winningMirror + signed.Files[1].URL:
+					if wantSHA != shaHex(winBytes) {
+						return nil, errors.New("wrong sha pin")
+					}
+					return winBytes, nil
+				default:
+					return nil, context.DeadlineExceeded
+				}
+			},
+		}
+		upd, err := DownloadVerifiedToolUpdate(context.Background(), deps, UpdateCheckOptions{
+			TargetOS:          "windows",
+			TargetArch:        "amd64",
+			ReleasePublicKeys: []string{pubB64},
+		}, nil)
+		if err != nil {
+			t.Fatalf("DownloadVerifiedToolUpdate: %v", err)
+		}
+		if upd.Version != "1.3.0" || upd.AssetName != "ZTEPlus-Tool-windows-amd64.exe" || upd.SHA256 != shaHex(winBytes) || upd.UsedMirror != winningMirror {
+			t.Fatalf("unexpected DownloadedToolUpdate: %+v", upd)
+		}
+		if string(upd.Data) != string(winBytes) {
+			t.Fatalf("downloaded bytes mismatch")
+		}
+		wantOrder := []string{
+			DefaultManifestURL,
+			"https://gh-proxy.org/" + DefaultManifestURL,
+			winningMirror + DefaultManifestURL,
+			winningMirror + signed.Files[1].URL,
+		}
+		if !reflect.DeepEqual(fetched, wantOrder) {
+			t.Fatalf("fetched = %v, want %v", fetched, wantOrder)
+		}
+	})
+
+	t.Run("download_verified_tool_update_falls_back_on_corrupted_mirror_bytes", func(t *testing.T) {
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				switch url {
+				case "https://gh-proxy.org/" + DefaultManifestURL:
+					return signedRaw, nil
+				case "https://gh-proxy.org/" + signed.Files[1].URL:
+					// Return wrong bytes without checking wantSHA itself: workflow must reject & fall back.
+					return []byte("corrupted-mirror-payload"), nil
+				case "https://edgeone.gh-proxy.org/" + signed.Files[1].URL:
+					return winBytes, nil
+				default:
+					return nil, context.DeadlineExceeded
+				}
+			},
+		}
+		upd, err := DownloadVerifiedToolUpdate(context.Background(), deps, UpdateCheckOptions{
+			MirrorMode:        "mirror",
+			TargetOS:          "windows",
+			TargetArch:        "amd64",
+			ReleasePublicKeys: []string{pubB64},
+		}, nil)
+		if err != nil {
+			t.Fatalf("DownloadVerifiedToolUpdate fallback: %v", err)
+		}
+		if upd.UsedMirror != "https://edgeone.gh-proxy.org/" || string(upd.Data) != string(winBytes) {
+			t.Fatalf("unexpected fallback result: mirror=%q data=%q", upd.UsedMirror, string(upd.Data))
+		}
+	})
+
+	t.Run("download_verified_tool_update_rejects_unsupported_os_and_unsigned_custom_manifest", func(t *testing.T) {
+		deps := Deps{
+			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
+				unsigned := signed
+				unsigned.ManifestSignature = ""
+				raw, _ := json.Marshal(unsigned)
+				return raw, nil
+			},
+		}
+		if _, err := DownloadVerifiedToolUpdate(context.Background(), deps, UpdateCheckOptions{
+			TargetOS:          "android",
+			TargetArch:        "arm64",
+			ReleasePublicKeys: []string{pubB64},
+		}, nil); err == nil || !strings.Contains(err.Error(), "暂不支持") {
+			t.Fatalf("android err = %v, want unsupported platform error", err)
+		}
+		if _, err := DownloadVerifiedToolUpdate(context.Background(), deps, UpdateCheckOptions{
+			ManifestURL:       "https://custom.example.com/manifest.json",
+			TargetOS:          "linux",
+			TargetArch:        "amd64",
+			ReleasePublicKeys: []string{pubB64},
+		}, nil); !errors.Is(err, ErrManifestSignature) {
+			t.Fatalf("unsigned custom manifest err = %v, want ErrManifestSignature", err)
 		}
 	})
 }

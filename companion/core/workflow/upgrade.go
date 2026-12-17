@@ -3,10 +3,13 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"zteplus-companion/core/sshclient"
 )
 
 // LockUpgradeResult reports what LockUpgradeSwitches did.
@@ -139,7 +142,8 @@ func mergeOriginalSwitchesIntoSSHMeta(ctx context.Context, tr Transport, orig ma
 }
 
 // LockUpgradeSwitches disables the four vendor silent-upgrade switches over SSH
-// without redeploying dropbear or touching any other configuration.
+// (or an already-open LAN Telnet session when SSH is unavailable) without
+// redeploying dropbear or touching any other configuration.
 func LockUpgradeSwitches(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*LockUpgradeResult, error) {
 	if _, err := resolveProfile(req.ProfileID); err != nil {
 		return nil, err
@@ -148,7 +152,14 @@ func LockUpgradeSwitches(ctx context.Context, req Request, deps Deps, emit Progr
 	Emit(emit, StepPreflight, TotalSteps, "连接 SSH 检查原厂升级开关", host, LevelInfo, 15)
 	tr, err := deps.openSSH(ctx, req)
 	if err != nil || tr == nil {
-		return nil, fmt.Errorf("workflow: 关闭原厂自动升级需要可用的 SSH（请先开启 SSH）: %v", err)
+		if errors.Is(err, sshclient.ErrHostKeyChanged) {
+			return nil, fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝回退到明文 Telnet: %w", err)
+		}
+		if telTr, ok := tryReuseOpenTelnet(ctx, req, deps, nil, emit); ok {
+			tr = telTr
+		} else {
+			return nil, fmt.Errorf("workflow: 关闭原厂自动升级需要可用的 SSH 或已开启的 LAN Telnet（请先开启 SSH）: %v", err)
+		}
 	}
 	defer func() { _ = tr.Close() }()
 

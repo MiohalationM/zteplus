@@ -2,10 +2,14 @@ package workflow
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"unicode"
@@ -17,8 +21,8 @@ import (
 // and all binaries remain SHA-256 verified.
 var DefaultGitHubMirrorPrefixes = []string{
 	"https://gh-proxy.org/",
-	"https://ghfast.top/",
-	"https://ghproxy.net/",
+	"https://edgeone.gh-proxy.org/",
+	"https://gh-proxy.com/",
 }
 
 // DefaultReleasePageURL is the official GitHub Releases page shown in update checks.
@@ -334,13 +338,15 @@ func downloadArtifactWithMirror(
 	return nil, "", lastErr
 }
 
-// UpdateCheckOptions configures CheckUpdates.
+// UpdateCheckOptions configures CheckUpdates and DownloadVerifiedToolUpdate.
 type UpdateCheckOptions struct {
 	ManifestURL          string   `json:"manifest_url,omitempty"`
 	MirrorMode           string   `json:"mirror_mode,omitempty"`
 	MirrorPrefix         string   `json:"mirror_prefix,omitempty"`
 	CurrentToolVersion   string   `json:"current_tool_version,omitempty"`
 	CurrentRouterVersion string   `json:"current_router_version,omitempty"`
+	TargetOS             string   `json:"target_os,omitempty"`
+	TargetArch           string   `json:"target_arch,omitempty"`
 	ReleasePublicKeys    []string `json:"release_public_keys,omitempty"`
 }
 
@@ -354,8 +360,84 @@ type UpdateCheckResult struct {
 	CurrentRouterVersion  string `json:"current_router_version,omitempty"`
 	ToolUpdateAvailable   bool   `json:"tool_update_available"`
 	RouterUpdateAvailable bool   `json:"router_update_available"`
+	ToolAssetName         string `json:"tool_asset_name,omitempty"`
+	ToolAssetURL          string `json:"tool_asset_url,omitempty"`
+	ToolAssetSHA256       string `json:"tool_asset_sha256,omitempty"`
+	SelfUpdateSupported   bool   `json:"self_update_supported"`
 	UsedMirror            string `json:"used_mirror,omitempty"`
 	ReleasePageURL        string `json:"release_page_url"`
+}
+
+// DownloadedToolUpdate holds an Ed25519-manifest + SHA-256 verified ZTEPlus-Tool
+// release asset downloaded in memory for safe self-update staging.
+type DownloadedToolUpdate struct {
+	Version    string `json:"version"`
+	AssetName  string `json:"asset_name"`
+	SHA256     string `json:"sha256"`
+	UsedMirror string `json:"used_mirror,omitempty"`
+	Data       []byte `json:"-"`
+}
+
+func resolveToolTarget(opts UpdateCheckOptions) (string, string) {
+	targetOS := strings.ToLower(strings.TrimSpace(opts.TargetOS))
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+	targetArch := strings.ToLower(strings.TrimSpace(opts.TargetArch))
+	if targetArch == "" {
+		targetArch = runtime.GOARCH
+	}
+	return targetOS, targetArch
+}
+
+func isSelfUpdateOS(goos string) bool {
+	switch goos {
+	case "windows", "darwin", "linux":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidHTTPSAssetURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	return err == nil && strings.EqualFold(u.Scheme, "https") && u.Host != ""
+}
+
+func pickToolEntry(m releaseManifest, targetOS, targetArch string) (releaseEntry, bool) {
+	wantKind := "tool-" + targetOS + "-" + targetArch
+	for _, e := range m.Files {
+		if strings.EqualFold(strings.TrimSpace(e.Kind), wantKind) {
+			return e, true
+		}
+	}
+	prefix := "zteplus-tool-" + targetOS + "-" + targetArch
+	for _, e := range m.Files {
+		nameLower := strings.ToLower(strings.TrimSpace(e.Name))
+		if !strings.HasPrefix(nameLower, prefix) {
+			continue
+		}
+		if len(nameLower) == len(prefix) {
+			return e, true
+		}
+		switch nameLower[len(prefix)] {
+		case '.', '-', '_':
+			return e, true
+		}
+	}
+	return releaseEntry{}, false
+}
+
+func resolveToolAssetName(entry releaseEntry) string {
+	if name := strings.TrimSpace(entry.Name); name != "" {
+		return name
+	}
+	if u, err := url.Parse(strings.TrimSpace(entry.URL)); err == nil {
+		if base := path.Base(u.Path); base != "" && base != "." && base != "/" {
+			return base
+		}
+	}
+	return ""
 }
 
 // CheckUpdates fetches and verifies the signed release manifest (with mirror
@@ -394,6 +476,23 @@ func CheckUpdates(ctx context.Context, deps Deps, opts UpdateCheckOptions) (*Upd
 		}
 	}
 
+	targetOS, targetArch := resolveToolTarget(opts)
+	var (
+		assetName           string
+		assetURL            string
+		assetSHA            string
+		selfUpdateSupported bool
+	)
+	manifestVerified := strings.TrimSpace(m.ManifestSignature) != ""
+	if entry, ok := pickToolEntry(m, targetOS, targetArch); ok {
+		assetName = resolveToolAssetName(entry)
+		assetURL = strings.TrimSpace(entry.URL)
+		assetSHA = strings.ToLower(strings.TrimSpace(entry.SHA256))
+		if manifestVerified && isSelfUpdateOS(targetOS) && isValidHTTPSAssetURL(assetURL) && isValidSHA256Hex(assetSHA) {
+			selfUpdateSupported = true
+		}
+	}
+
 	return &UpdateCheckResult{
 		LatestVersion:         latest,
 		Build:                 strings.TrimSpace(m.Build),
@@ -402,8 +501,93 @@ func CheckUpdates(ctx context.Context, deps Deps, opts UpdateCheckOptions) (*Upd
 		CurrentRouterVersion:  curRouter,
 		ToolUpdateAvailable:   toolAvail,
 		RouterUpdateAvailable: routerAvail,
+		ToolAssetName:         assetName,
+		ToolAssetURL:          assetURL,
+		ToolAssetSHA256:       assetSHA,
+		SelfUpdateSupported:   selfUpdateSupported,
 		UsedMirror:            usedPrefix,
 		ReleasePageURL:        DefaultReleasePageURL,
+	}, nil
+}
+
+// DownloadVerifiedToolUpdate fetches and Ed25519-verifies manifest.json,
+// locates the matching tool-<os>-<arch> release asset, downloads it with mirror
+// fallback (preferring the mirror that won during manifest fetch), and verifies
+// its SHA-256 digest before returning the payload.
+func DownloadVerifiedToolUpdate(ctx context.Context, deps Deps, opts UpdateCheckOptions, emit ProgressFunc) (*DownloadedToolUpdate, error) {
+	targetOS, targetArch := resolveToolTarget(opts)
+	if !isSelfUpdateOS(targetOS) {
+		return nil, fmt.Errorf("workflow: 当前平台 %s/%s 暂不支持应用内自动更新", targetOS, targetArch)
+	}
+	manifestURL := strings.TrimSpace(opts.ManifestURL)
+	if manifestURL == "" {
+		manifestURL = DefaultManifestURL
+	}
+	instOpts := InstallOptions{
+		ManifestURL:              manifestURL,
+		MirrorMode:               opts.MirrorMode,
+		MirrorPrefix:             opts.MirrorPrefix,
+		ReleasePublicKeys:        opts.ReleasePublicKeys,
+		RequireManifestSignature: true,
+	}
+
+	Emit(emit, StepPreflight, TotalSteps, "获取并校验签名发布清单", targetOS+"/"+targetArch, LevelInfo, 10)
+	m, manifestMirror, err := fetchManifestWithMirror(ctx, deps, manifestURL, instOpts, emit)
+	if err != nil {
+		return nil, err
+	}
+
+	entry, ok := pickToolEntry(m, targetOS, targetArch)
+	if !ok {
+		return nil, fmt.Errorf("workflow: 发布清单中未包含适用于 %s/%s 的工具箱安装包", targetOS, targetArch)
+	}
+	assetURL := strings.TrimSpace(entry.URL)
+	if !isValidHTTPSAssetURL(assetURL) {
+		return nil, fmt.Errorf("workflow: 发布清单中工具箱安装包下载地址无效")
+	}
+	wantSHA := strings.ToLower(strings.TrimSpace(entry.SHA256))
+	if !isValidSHA256Hex(wantSHA) {
+		return nil, fmt.Errorf("workflow: 发布清单中工具箱安装包缺少有效的 64 位 SHA-256 校验值")
+	}
+	assetName := resolveToolAssetName(entry)
+	if assetName == "" {
+		assetName = fmt.Sprintf("ZTEPlus-Tool-%s-%s", targetOS, targetArch)
+	}
+
+	// Defense in depth: verify SHA-256 inside the downloader wrapper so even a
+	// custom transport cannot return corrupted bytes and triggers mirror fallback.
+	verifiedDeps := deps
+	if deps.DownloadArtifact != nil {
+		origDL := deps.DownloadArtifact
+		verifiedDeps.DownloadArtifact = func(dlCtx context.Context, rawURL, expectedSHA string) ([]byte, error) {
+			data, dlErr := origDL(dlCtx, rawURL, expectedSHA)
+			if dlErr != nil {
+				return nil, dlErr
+			}
+			if expected := strings.ToLower(strings.TrimSpace(expectedSHA)); expected != "" {
+				sum := sha256.Sum256(data)
+				got := hex.EncodeToString(sum[:])
+				if got != expected {
+					return nil, fmt.Errorf("workflow: 下载产物 SHA-256 校验失败（got %s, want %s）", got, expected)
+				}
+			}
+			return data, nil
+		}
+	}
+
+	Emit(emit, StepUpload, TotalSteps, "正在下载并校验工具箱更新包", assetName, LevelInfo, 45)
+	data, usedMirror, err := downloadArtifactWithMirror(ctx, verifiedDeps, assetURL, wantSHA, instOpts, manifestMirror, emit)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 下载工具箱更新包失败: %w", err)
+	}
+
+	Emit(emit, StepDone, TotalSteps, "工具箱更新包下载并校验完成", assetName, LevelDone, 100)
+	return &DownloadedToolUpdate{
+		Version:    strings.TrimSpace(m.Version),
+		AssetName:  assetName,
+		SHA256:     wantSHA,
+		UsedMirror: usedMirror,
+		Data:       data,
 	}, nil
 }
 

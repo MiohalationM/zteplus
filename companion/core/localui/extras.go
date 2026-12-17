@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -276,6 +278,56 @@ func (s *server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": rep})
 }
 
+func (s *server) resolveToolTarget() (targetOS, targetArch string) {
+	p := strings.ToLower(strings.TrimSpace(s.platform))
+	switch p {
+	case "windows", "darwin", "linux", "android":
+		targetOS = p
+	default:
+		targetOS = runtime.GOOS
+	}
+	return targetOS, runtime.GOARCH
+}
+
+// handleRestorePlan evaluates the latest read-only device inspect snapshot and
+// returns a structured preflight execution plan (channel, reboot expectation,
+// skipped vs executed steps, and already-clean fast path) without mutating the
+// router.
+func (s *server) handleRestorePlan(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Tier                 string `json:"tier"`
+		RestoreConfig        bool   `json:"restore_config"`
+		ConfigBinPath        string `json:"config_bin_path"`
+		DeletePreExistingSSH bool   `json:"delete_pre_existing_ssh"`
+		AllowTelnetFallback  *bool  `json:"allow_telnet_fallback"`
+	}
+	if r.Body != nil {
+		if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	allowTelnetFallback := true
+	if body.AllowTelnetFallback != nil {
+		allowTelnetFallback = *body.AllowTelnetFallback
+	}
+	tier := workflow.RestoreTier(firstNonEmpty(strings.TrimSpace(body.Tier), string(workflow.RestoreStandard)))
+	opts := workflow.RestoreOptions{
+		Tier:                 tier,
+		ConfirmFull:          tier == workflow.RestoreFull,
+		RestoreConfigBin:     body.RestoreConfig,
+		ConfigBinPath:        strings.TrimSpace(body.ConfigBinPath),
+		DeletePreExistingSSH: body.DeletePreExistingSSH,
+		AllowTelnetFallback:  allowTelnetFallback,
+	}
+	hasWebPassword := strings.TrimSpace(s.config().WebPassword) != ""
+	plan := workflow.PlanRestore(s.getLastInspect(), opts, hasWebPassword)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"data": plan,
+	})
+}
+
 // handleUpdatesCheck performs a gentle, signed manifest check against GitHub
 // Releases (with configured mirror fallback) and reports whether a newer
 // version of zteplus-tool or the router zteplus daemon is available.
@@ -290,6 +342,7 @@ func (s *server) handleUpdatesCheck(w http.ResponseWriter, r *http.Request) {
 	if last != nil && last.ZTEPlus.Installed {
 		routerVer = last.ZTEPlus.Version
 	}
+	targetOS, targetArch := s.resolveToolTarget()
 	mirrorMode := firstNonEmpty(strings.TrimSpace(r.URL.Query().Get("mirror_mode")), cfg.MirrorMode, "auto")
 	mirrorPrefix := firstNonEmpty(strings.TrimSpace(r.URL.Query().Get("mirror_prefix")), cfg.MirrorPrefix)
 	res, err := workflow.CheckUpdates(r.Context(), s.deps, workflow.UpdateCheckOptions{
@@ -298,6 +351,9 @@ func (s *server) handleUpdatesCheck(w http.ResponseWriter, r *http.Request) {
 		MirrorPrefix:         mirrorPrefix,
 		CurrentToolVersion:   s.version,
 		CurrentRouterVersion: routerVer,
+		TargetOS:             targetOS,
+		TargetArch:           targetArch,
+		ReleasePublicKeys:    s.releasePublicKeys,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -307,4 +363,100 @@ func (s *server) handleUpdatesCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
+}
+
+// handleToolSelfUpdate downloads the Ed25519+SHA256 verified desktop release
+// artifact for the current OS/arch, atomically replaces the running executable
+// in place (avoiding macOS com.apple.quarantine and Windows Zone.Identifier on
+// upgrades), and triggers HostHooks.Relaunch after flushing the HTTP response.
+func (s *server) handleToolSelfUpdate(w http.ResponseWriter, r *http.Request) {
+	targetOS, targetArch := s.resolveToolTarget()
+	if targetOS == "android" || s.storageMode() == "app_internal" {
+		writeError(w, http.StatusNotImplemented, errors.New("手机端不支持原地自更新，请前往 GitHub Releases 下载最新 APK 覆盖安装"))
+		return
+	}
+	var body struct {
+		ManifestURL  string `json:"manifest_url"`
+		MirrorMode   string `json:"mirror_mode"`
+		MirrorPrefix string `json:"mirror_prefix"`
+	}
+	if r.Body != nil {
+		if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+
+	emit, done, ok := s.startWorkflow(w, "正在更新 ZTEPlus 工具箱")
+	if !ok {
+		return
+	}
+	defer done()
+
+	cfg := s.config()
+	manifestURL := firstNonEmpty(strings.TrimSpace(body.ManifestURL), cfg.ManifestURL)
+	mirrorMode := firstNonEmpty(strings.TrimSpace(body.MirrorMode), cfg.MirrorMode, "auto")
+	mirrorPrefix := firstNonEmpty(strings.TrimSpace(body.MirrorPrefix), cfg.MirrorPrefix)
+
+	dl, err := workflow.DownloadVerifiedToolUpdate(r.Context(), s.deps, workflow.UpdateCheckOptions{
+		ManifestURL:        manifestURL,
+		MirrorMode:         mirrorMode,
+		MirrorPrefix:       mirrorPrefix,
+		CurrentToolVersion: s.version,
+		TargetOS:           targetOS,
+		TargetArch:         targetArch,
+		ReleasePublicKeys:  s.releasePublicKeys,
+	}, emit)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+
+	exeFn := s.selfUpdateExePath
+	if exeFn == nil {
+		exeFn = os.Executable
+	}
+	currentExe, err := exeFn()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Errorf("无法定位当前程序路径: %w", err))
+		return
+	}
+
+	workflow.Emit(emit, workflow.StepVerify, workflow.TotalSteps, "正在原地替换新版程序", dl.AssetName, workflow.LevelInfo, 90)
+	appliedPath, err := ApplyToolSelfUpdate(currentExe, dl.Data, dl.AssetName, targetOS)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	relaunch := s.hooks.Relaunch
+	res := ToolSelfUpdateResult{
+		Updated:     true,
+		Version:     dl.Version,
+		AssetName:   dl.AssetName,
+		Executable:  appliedPath,
+		UsedMirror:  dl.UsedMirror,
+		Relaunching: relaunch != nil,
+	}
+	if relaunch == nil {
+		res.ManualHint = "已原地替换程序文件，请重新打开 ZTEPlus 工具箱以启用新版本。"
+	}
+
+	doneDetail := fmt.Sprintf("v%s", strings.TrimPrefix(dl.Version, "v"))
+	if relaunch != nil {
+		doneDetail += "（即将自动重启）"
+	}
+	workflow.Emit(emit, workflow.StepDone, workflow.TotalSteps, "工具箱已原地验签更新完成", doneDetail, workflow.LevelDone, 100)
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+
+	if relaunch != nil {
+		go func(exe string) {
+			time.Sleep(350 * time.Millisecond)
+			_ = relaunch(exe)
+		}(appliedPath)
+	}
 }

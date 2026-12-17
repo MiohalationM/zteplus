@@ -47,6 +47,7 @@ func TestRestoreAutoTelnetFallbackFullAndStandard(t *testing.T) {
 		env := newTestEnv(t)
 		env.sshOpen = false
 		env.telnetOK = true
+		env.setOpenPorts(map[int]bool{SSHPort: true, ConsolePort: true})
 		env.shell.files[PkgDir] = []byte("dir")
 		env.shell.files[AppDir] = []byte("dir")
 		env.shell.files[SSH32Dir] = []byte("dir")

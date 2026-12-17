@@ -10,6 +10,8 @@
 
   var state = {
     busy: false,
+    recoveredBusy: false,
+    relaunchLock: false,
     connected: false,
     mode: "wizard", // "wizard" | "advanced"
     es: null,
@@ -1009,7 +1011,7 @@
           appendLog("开始备份原厂 config.bin…");
           return post("/api/backup", {});
         case "restore-standard":
-          return confirmThen(
+          return planAndConfirmRestore(
             "仅卸载 ZTEPlus",
             "将卸载 ZTEPlus 控制台并清理全部防火墙规则，但保留 SSH 访问通道；宽带拨号与 Wi-Fi 配置不受影响。",
             { tier: "standard" },
@@ -1023,7 +1025,7 @@
             "并关闭 Telnet。" +
             (cfgBin ? ("随后会导入所选原厂备份文件（" + cfgBin + "）覆盖网络设置并重启路由器。") : "当前宽带拨号与 Wi-Fi 配置保留不变。") +
             "本机已保存的冷备与私钥会继续保留，不会自动删除。";
-          return confirmThen(
+          return planAndConfirmRestore(
             "彻底恢复原厂",
             desc,
             {
@@ -1114,8 +1116,15 @@
     var radios = document.querySelectorAll('input[name="pwMode"]');
     if (radios.length) { radios[0].checked = true; }
     $("panel-pw-fields").hidden = false;
+    var sshAuthed = !!(state.lastInspect && state.lastInspect.ssh && state.lastInspect.ssh.authenticated);
+    var sshWarn = $("panel-pw-ssh-warn");
+    if (sshWarn) { sshWarn.hidden = sshAuthed; }
+    var submitBtn = $("btn-submit-panel-pw");
+    if (submitBtn) { submitBtn.disabled = !sshAuthed; }
     dlg.showModal();
-    setTimeout(function () { $("panelNewPw").focus(); }, 30);
+    if (sshAuthed) {
+      setTimeout(function () { $("panelNewPw").focus(); }, 30);
+    }
   }
 
   function submitPanelPassword(e) {
@@ -1165,14 +1174,101 @@
       .then(function () { setBusy(false); });
   }
 
-  function confirmDialog(title, text, danger) {
+  function renderPlanBox(plan) {
+    var box = $("dialog-plan");
+    if (!box) { return; }
+    box.textContent = "";
+    if (!plan) {
+      box.hidden = true;
+      return;
+    }
+    var meta = document.createElement("div");
+    meta.className = "plan-meta";
+
+    var chLabel = "通道未就绪";
+    var chTone = "warn";
+    if (plan.already_clean) {
+      chLabel = "已是目标状态";
+      chTone = "ok";
+    } else if (plan.channel === "ssh") {
+      chLabel = "通道：现有 SSH（直连）";
+      chTone = "ok";
+    } else if (plan.channel === "telnet_existing") {
+      chLabel = "通道：现有 LAN Telnet（免重启）";
+      chTone = "info";
+    } else if (plan.channel === "telnet_reboot") {
+      chLabel = "通道：自动开启临时 Telnet（需重启一次）";
+      chTone = "warn";
+    }
+    var chTag = document.createElement("span");
+    chTag.className = "tag " + chTone;
+    chTag.textContent = chLabel;
+    meta.appendChild(chTag);
+
+    var rbTag = document.createElement("span");
+    rbTag.className = "tag " + (plan.will_reboot ? "warn" : "ok");
+    rbTag.textContent = plan.will_reboot ? "期间会重启路由器" : "无需重启";
+    meta.appendChild(rbTag);
+
+    if (plan.estimated_duration) {
+      var durTag = document.createElement("span");
+      durTag.className = "tag neutral";
+      durTag.textContent = "预计：" + plan.estimated_duration;
+      meta.appendChild(durTag);
+    }
+    box.appendChild(meta);
+
+    var steps = Array.isArray(plan.steps) ? plan.steps : [];
+    if (steps.length) {
+      var ul = document.createElement("ul");
+      ul.className = "plan-steps";
+      steps.forEach(function (st) {
+        var li = document.createElement("li");
+        li.className = "plan-step";
+        var tag = document.createElement("span");
+        if (st.status === "skip") {
+          tag.className = "tag neutral";
+          tag.textContent = "跳过";
+        } else if (st.status === "prereq") {
+          tag.className = "tag warn";
+          tag.textContent = "前置";
+        } else {
+          tag.className = "tag info";
+          tag.textContent = "执行";
+        }
+        var body = document.createElement("div");
+        body.className = "plan-step-body";
+        var strong = document.createElement("strong");
+        strong.textContent = st.label || st.key || "";
+        var detail = document.createElement("span");
+        detail.textContent = st.detail || "";
+        body.appendChild(strong);
+        if (st.detail) { body.appendChild(detail); }
+        li.appendChild(tag);
+        li.appendChild(body);
+        ul.appendChild(li);
+      });
+      box.appendChild(ul);
+    }
+    box.hidden = false;
+  }
+
+  function confirmDialog(title, text, danger, plan, infoOnly) {
     var dialog = $("confirm-dialog");
     $("dialog-title").textContent = title;
     $("dialog-text").textContent = text;
-    $("dialog-ok").className = danger ? "danger small" : "primary small";
+    renderPlanBox(plan || null);
+    var cancelBtn = $("dialog-cancel");
+    var okBtn = $("dialog-ok");
+    if (cancelBtn) { cancelBtn.hidden = !!infoOnly; }
+    if (okBtn) {
+      okBtn.textContent = infoOnly ? "知道了" : "确认";
+      okBtn.className = infoOnly ? "primary small" : (danger ? "danger small" : "primary small");
+    }
     return new Promise(function (resolve) {
       function done() {
         dialog.removeEventListener("close", done);
+        renderPlanBox(null);
         resolve(dialog.returnValue === "ok");
       }
       dialog.addEventListener("close", done);
@@ -1180,14 +1276,49 @@
     });
   }
 
-  function confirmThen(title, text, body, danger) {
-    return confirmDialog(title, text, danger).then(function (confirmed) {
+  function confirmThen(title, text, body, danger, plan) {
+    return confirmDialog(title, text, danger, plan, false).then(function (confirmed) {
       if (confirmed) {
         appendLog(title + "：已确认执行");
         return post("/api/restore", body);
       }
       appendLog(title + "：已取消");
       return null;
+    });
+  }
+
+  function planAndConfirmRestore(title, fallbackText, body, danger) {
+    return post("/api/restore/plan", {
+      tier: body.tier,
+      restore_config: !!body.restore_config,
+      config_bin_path: body.config_bin_path || "",
+      delete_pre_existing_ssh: !!body.delete_pre_existing_ssh,
+    }).then(function (planRes) {
+      var plan = (planRes && planRes.ok && planRes.data) ? planRes.data : null;
+      if (!plan) {
+        return confirmThen(title, fallbackText, body, danger, null);
+      }
+      if (plan.already_clean) {
+        var msg = plan.nothing_to_do_reason || plan.summary || "当前已是目标状态，无需执行。";
+        appendLog("预检结果：" + msg);
+        return confirmDialog(title + "（无需执行）", msg, false, plan, true).then(function () {
+          return null;
+        });
+      }
+      if (plan.channel === "none") {
+        var blockMsg = plan.summary || "当前暂不满足恢复前置条件，请先处理提示项后再试。";
+        appendLog("预检提示：" + blockMsg);
+        return confirmDialog(title + "（需先处理前置项）", blockMsg, false, plan, true).then(function () {
+          return null;
+        });
+      }
+      var summary = plan.summary || fallbackText;
+      if (body.tier === "full" && !body.restore_config) {
+        summary += "（宽带拨号、Wi-Fi 配置及本机备份/密钥均会保留）";
+      }
+      return confirmThen(title, summary, body, danger, plan);
+    }).catch(function () {
+      return confirmThen(title, fallbackText, body, danger, null);
     });
   }
 
@@ -1547,6 +1678,9 @@
       return;
     }
     var latest = info.latest_version ? ("v" + info.latest_version.replace(/^v/i, "")) : "新版本";
+    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
+    var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && !isAndroid);
+
     if (pill) {
       pill.textContent = "发现 " + latest;
       pill.hidden = false;
@@ -1557,13 +1691,19 @@
         parts.push("路由器端 ZTEPlus 可平滑升级至 " + latest + "（保留密码、规则与配置）");
       }
       if (info.tool_update_available) {
-        parts.push("工具箱客户端已有新版 " + latest);
+        if (canSelfUpdate) {
+          parts.push("工具箱已有新版 " + latest + "（支持原地 Ed25519 验签更新并重启，免重复系统授权）");
+        } else {
+          parts.push("工具箱客户端已有新版 " + latest);
+        }
       }
       if (info.used_mirror) {
         parts.push("已通过签名校验");
       }
       $("update-banner-title").textContent = "发现可更新版本 " + latest;
       $("update-banner-detail").textContent = parts.join("；");
+      var selfBtn = $("btn-self-update-tool");
+      if (selfBtn) { selfBtn.hidden = !canSelfUpdate; }
       var upgBtn = $("btn-upgrade-router");
       if (upgBtn) { upgBtn.hidden = !info.router_update_available; }
       var relLink = $("btn-release-page");
@@ -1577,6 +1717,60 @@
       }
       banner.hidden = false;
     }
+  }
+
+  function runToolSelfUpdate() {
+    if (state.busy || state.relaunchLock) { return; }
+    var latest = (state.updateInfo && state.updateInfo.latest_version)
+      ? ("v" + state.updateInfo.latest_version.replace(/^v/i, ""))
+      : "最新版本";
+    confirmDialog(
+      "一键更新 ZTEPlus 工具箱至 " + latest,
+      "将从发布源下载 " + latest + " 并强制校验 Ed25519 签名与 SHA-256 摘要，校验通过后原地替换当前程序并自动重启（macOS / Windows 不再重复弹窗授权）。本机备份、SSH 私钥与加密配置完全保留。",
+      false,
+      null,
+      false
+    ).then(function (confirmed) {
+      if (!confirmed) { return; }
+      resetRun();
+      setBusy(true);
+      appendLog("开始下载并验签工具箱更新 " + latest + "…");
+      var mMode = $("mirrorMode") ? $("mirrorMode").value : "auto";
+      var mPrefix = $("mirrorPrefix") ? $("mirrorPrefix").value.trim() : "";
+      return post("/api/updates/self-update", {
+        mirror_mode: mMode,
+        mirror_prefix: mPrefix,
+      })
+        .then(function (res) {
+          if (!res || !res.ok || !res.data) {
+            throw new Error((res && res.error) || "工具箱更新失败");
+          }
+          var d = res.data;
+          setPercent(100);
+          var verLabel = d.version ? ("v" + d.version.replace(/^v/i, "")) : latest;
+          if (d.relaunching) {
+            state.relaunchLock = true;
+            setRunBadge("正在重启新版…", "ok");
+            appendLog("已升级至 " + verLabel + "，新版本工具箱窗口即将自动打开；此旧页面可安全关闭。");
+            if ($("update-banner-title")) {
+              $("update-banner-title").textContent = "工具箱已升级至 " + verLabel + "，正在重启…";
+            }
+            if ($("update-banner-detail")) {
+              $("update-banner-detail").textContent = "新版界面将在几秒内自动打开，此旧标签页可以安全关闭。";
+            }
+            if ($("btn-self-update-tool")) { $("btn-self-update-tool").hidden = true; }
+          } else {
+            setRunBadge("已更新", "ok");
+            appendLog(d.manual_hint || ("已替换程序至 " + verLabel + "，请重新打开 ZTEPlus 工具箱。"));
+            setBusy(false);
+          }
+        })
+        .catch(function (err) {
+          setRunBadge("更新失败", "warn");
+          appendLog("错误: " + err.message);
+          setBusy(false);
+        });
+    });
   }
 
   function checkForUpdatesQuiet() {
@@ -1743,15 +1937,42 @@
       });
   }
 
+  function pollRecoveredRunning() {
+    if (!state.recoveredBusy) { return; }
+    fetch("/api/status", { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        if (!state.recoveredBusy) { return; }
+        if (res && res.ok && res.running) {
+          setTimeout(pollRecoveredRunning, 2000);
+          return;
+        }
+        state.recoveredBusy = false;
+        if (!state.relaunchLock) {
+          setBusy(false);
+          setRunBadge("后台任务已结束", "ok");
+          appendLog("后台任务已结束，正在同步路由器最新状态…");
+          Promise.all([refreshFiles(), refreshBackups(), discoverLocal(false), quietInspect(400)]);
+        }
+      })
+      .catch(function () {
+        if (state.recoveredBusy) {
+          setTimeout(pollRecoveredRunning, 2500);
+        }
+      });
+  }
+
   function init() {
     if (window.location.search.indexOf("token=") !== -1 && window.history && window.history.replaceState) {
       window.history.replaceState(null, "", window.location.pathname);
     }
+    var serverRunning = false;
     var statusReq = fetch("/api/status", { credentials: "same-origin" })
       .then(function (resp) { return resp.json(); })
       .then(function (res) {
         if (res.ok && res.version) { $("version").textContent = "v" + res.version; }
         if (res.ok && res.gateway) { state.gateway = res.gateway; }
+        if (res.ok && res.running) { serverRunning = true; }
       })
       .catch(function () { /* ignore */ });
 
@@ -1774,6 +1995,15 @@
       .then(function (p) {
         refreshFiles();
         refreshBackups();
+        if (serverRunning) {
+          showWorkbench((p && p.host) || "192.168.5.1");
+          state.recoveredBusy = true;
+          setBusy(true);
+          setRunBadge("后台任务执行中…", "info");
+          appendLog("检测到后台任务仍在执行，已自动恢复实时进度显示…");
+          setTimeout(pollRecoveredRunning, 1500);
+          return;
+        }
         if (p && p.has_saved_password) {
           return connectRouter(true);
         }
@@ -1819,6 +2049,29 @@
     $("btn-pick-key-banner").addEventListener("click", function () {
       triggerPick("file", "ssh_key", "sshKey", true);
     });
+    if ($("btn-append-key-banner")) {
+      $("btn-append-key-banner").addEventListener("click", function () {
+        if (state.busy) { return; }
+        runAction("quick-ssh");
+      });
+    }
+    if ($("btn-import-mig-banner")) {
+      $("btn-import-mig-banner").addEventListener("click", function () {
+        if ($("migration-upload-input")) { $("migration-upload-input").click(); }
+      });
+    }
+    if ($("btn-panel-pw-fix-ssh")) {
+      $("btn-panel-pw-fix-ssh").addEventListener("click", function () {
+        $("panel-pw-dialog").close("cancel");
+        if (!state.busy) { runAction("quick-ssh"); }
+      });
+    }
+    if ($("btn-panel-pw-pick-key")) {
+      $("btn-panel-pw-pick-key").addEventListener("click", function () {
+        $("panel-pw-dialog").close("cancel");
+        triggerPick("file", "ssh_key", "sshKey", true);
+      });
+    }
     if ($("btn-reset-hostkey")) {
       $("btn-reset-hostkey").addEventListener("click", function () {
         if (state.busy) { return; }
@@ -1907,6 +2160,9 @@
         updatePresetHints();
         if (state.connected) { saveConfig(true); }
       });
+    }
+    if ($("btn-self-update-tool")) {
+      $("btn-self-update-tool").addEventListener("click", runToolSelfUpdate);
     }
     if ($("btn-upgrade-router")) {
       $("btn-upgrade-router").addEventListener("click", function () {

@@ -44,6 +44,7 @@ type HostHooks struct {
 	PickDir          func(title string) (path string, cancelled bool, err error)
 	OpenDir          func(dir string) error
 	OnActivityChange func(busy bool, summary string)
+	Relaunch         func(exePath string) error
 }
 
 // Options configures a local UI server instance.
@@ -240,6 +241,10 @@ type server struct {
 	lastInspect *workflow.InspectResult
 	// gatewayProbe optionally detects the local router gateway (nil in offline unit tests).
 	gatewayProbe func() GatewayInfo
+	// selfUpdateExePath optionally overrides os.Executable in unit tests.
+	selfUpdateExePath func() (string, error)
+	// releasePublicKeys optionally overrides BuiltinReleasePublicKey in unit tests.
+	releasePublicKeys []string
 	// running guards against concurrent workflows.
 	running bool
 	// subscribers are the SSE listeners.
@@ -476,6 +481,12 @@ func (s *server) setRunning(v bool) bool {
 	return true
 }
 
+func (s *server) isRunning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running
+}
+
 func (s *server) setResult(data string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -534,11 +545,13 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/api/lock-upgrade", s.handleLockUpgrade)
 	mux.HandleFunc("/api/install", s.handleInstall)
 	mux.HandleFunc("/api/restore", s.handleRestore)
+	mux.HandleFunc("/api/restore/plan", s.handleRestorePlan)
 	mux.HandleFunc("/api/panel-password", s.handlePanelPassword)
 	mux.HandleFunc("/api/migration/export", s.handleMigrationExport)
 	mux.HandleFunc("/api/migration/import", s.handleMigrationImport)
 	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
 	mux.HandleFunc("/api/updates/check", s.handleUpdatesCheck)
+	mux.HandleFunc("/api/updates/self-update", s.handleToolSelfUpdate)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/result", s.handleResult)
 	mux.HandleFunc("/api/artifacts", s.handleArtifacts)
@@ -756,6 +769,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"capabilities":    s.capabilities(),
 		"gateway":         s.gatewayInfo(),
 		"mirror_defaults": workflow.DefaultGitHubMirrorPrefixes,
+		"running":         s.isRunning(),
 	})
 }
 

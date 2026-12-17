@@ -19,7 +19,8 @@ import (
 type SetTelnetResult struct {
 	// Enabled is the requested final state.
 	Enabled bool `json:"enabled"`
-	// Path is "sendcmd" (instant, SSH) or "config.bin" (web restore + reboot).
+	// Path is "sendcmd" (instant, SSH), "telnet" (instant, existing LAN Telnet),
+	// or "config.bin" (web restore + reboot).
 	Path string `json:"path"`
 	// BackupDir is the cold backup taken before any write.
 	BackupDir string `json:"backup_dir,omitempty"`
@@ -70,6 +71,25 @@ func setTelnet(ctx context.Context, req Request, deps Deps, enable bool, preBack
 		Emit(emit, StepSSH, TotalSteps, "SSH 命令失败，改用原厂 Web 路径", safeErr(cmdErr), LevelWarn, 35)
 	} else if errors.Is(sshErr, sshclient.ErrHostKeyChanged) {
 		return nil, fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝回退到明文 Telnet/Web 路径: %w", sshErr)
+	}
+
+	// When disabling Telnet without SSH, reuse the already-open LAN Telnet
+	// session itself (zero reboot) before falling back to config.bin rewrite.
+	if !enable {
+		if tr, ok := tryReuseOpenTelnet(ctx, req, deps, preBackup, emit); ok {
+			changes, cmdErr := disableTelnetOverTelnet(ctx, tr, emit)
+			_ = tr.Close()
+			if cmdErr == nil {
+				res.Path = "telnet"
+				res.Changes = changes
+				res.Rebooted = false
+				res.Verified = true
+				Emit(emit, StepDone, TotalSteps, "Telnet 已切换",
+					"Telnet 已关闭（直连现有 Telnet 即时生效，免重启）", LevelDone, 100)
+				return res, nil
+			}
+			Emit(emit, StepTelnet, TotalSteps, "通过现有 Telnet 关闭失败，改用原厂 Web 路径", safeErr(cmdErr), LevelWarn, 35)
+		}
 	}
 
 	// Stock web path: backup -> patch -> verify -> upload -> reboot.
@@ -158,8 +178,90 @@ func stateWord(enabled bool) string {
 	return "已关闭"
 }
 
+// tryReuseOpenTelnet attempts to connect to an already-open LAN Telnet daemon
+// (TCP/23) using either the caller's TelnetPassword or active LAN Telnet
+// credentials extracted from preBackup or a read-only config.bin download,
+// avoiding a disruptive config.bin upload and reboot.
+// Passwords are never logged or emitted.
+func tryReuseOpenTelnet(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool) {
+	tr, ok, _ := tryReuseOpenTelnetWithInfo(ctx, req, deps, preBackup, emit)
+	return tr, ok
+}
+
+func tryReuseOpenTelnetWithInfo(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, bool) {
+	if deps.OpenTelnet == nil {
+		return nil, false, false
+	}
+	host := req.HostOrDefault()
+	if !deps.probe(ctx, host, TelnetPort, 1200*time.Millisecond) {
+		return nil, false, false
+	}
+
+	triedCallerPW := false
+	if req.TelnetPassword != "" {
+		triedCallerPW = true
+		if tr, err := deps.openTelnet(ctx, req); err == nil && tr != nil {
+			Emit(emit, StepTelnet, TotalSteps, "已直连现有 LAN Telnet（免重启）", host, LevelInfo, 25)
+			return tr, true, true
+		}
+	}
+
+	profile, err := resolveProfile(req.ProfileID)
+	if err != nil {
+		return nil, false, triedCallerPW
+	}
+
+	var password string
+	if preBackup != nil && preBackup.ConfigPath != "" {
+		if blob, readErr := os.ReadFile(preBackup.ConfigPath); readErr == nil && len(blob) > 0 {
+			if container, decErr := ztecfg.DecodeAuto(blob); decErr == nil {
+				if _, pw, ok := ztecfg.ExtractTelnetCredentialsProfile(container.XML, profile); ok && pw != "" {
+					password = pw
+				}
+			}
+		}
+	}
+
+	if password == "" && req.WebPassword != "" && deps.NewWeb != nil {
+		if web, webErr := deps.newWeb(req); webErr == nil {
+			defer web.CloseIdleConnections()
+			if web.Login(ctx, req.WebPassword) == nil {
+				if blob, dlErr := web.DownloadConfig(ctx); dlErr == nil && len(blob) > 0 {
+					if container, decErr := ztecfg.DecodeAuto(blob); decErr == nil {
+						if _, pw, ok := ztecfg.ExtractTelnetCredentialsProfile(container.XML, profile); ok && pw != "" {
+							password = pw
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if password == "" || (triedCallerPW && password == req.TelnetPassword) {
+		return nil, false, triedCallerPW
+	}
+
+	telReq := req
+	telReq.TelnetPassword = password
+	if tr, err := deps.openTelnet(ctx, telReq); err == nil && tr != nil {
+		Emit(emit, StepTelnet, TotalSteps, "已直连现有 LAN Telnet（免重启）", host, LevelInfo, 25)
+		return tr, true, triedCallerPW
+	}
+	return nil, false, triedCallerPW
+}
+
 // setTelnetOverSSH applies the same field set the config.bin path would.
 func setTelnetOverSSH(ctx context.Context, tr Transport, enable bool, emit ProgressFunc) ([]string, error) {
+	return applyTelnetSendcmd(ctx, tr, enable, false, emit)
+}
+
+// disableTelnetOverTelnet disables LAN/WAN Telnet over an active Telnet
+// session and detaches killall telnetd so the final command reply returns cleanly.
+func disableTelnetOverTelnet(ctx context.Context, tr Transport, emit ProgressFunc) ([]string, error) {
+	return applyTelnetSendcmd(ctx, tr, false, true, emit)
+}
+
+func applyTelnetSendcmd(ctx context.Context, tr Transport, enable bool, detachedKill bool, emit ProgressFunc) ([]string, error) {
 	rows := []struct {
 		field string
 		on    string
@@ -206,7 +308,11 @@ func setTelnetOverSSH(ctx context.Context, tr Transport, enable bool, emit Progr
 		return applied, fmt.Errorf("sendcmd save failed (rc=%d)", code)
 	}
 	if !enable {
-		_, _, _, _ = tr.Run(ctx, BusyBox+" killall telnetd 2>/dev/null || true")
+		if detachedKill {
+			_, _, _, _ = tr.Run(ctx, "setsid /bin/sh -c 'sleep 1; "+BusyBox+" killall telnetd 2>/dev/null || true' </dev/null >/dev/null 2>&1 &")
+		} else {
+			_, _, _, _ = tr.Run(ctx, BusyBox+" killall telnetd 2>/dev/null || true")
+		}
 	}
 	return applied, nil
 }

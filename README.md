@@ -90,7 +90,7 @@ ZTEPlus 基于中兴原厂 `/Plugin` 插件机制运行，不改动系统分区�
 - **LAN Telnet 开关**：SSH 就绪时即时切换，无 SSH 时自动走冷备 → 补丁 → 往返校验 → 原厂导入配置安全路径。
 - **一键固化永久公钥 SSH**：内置 MIT Dropbear 2026.94 运行时与每机独立 Ed25519 密钥，多设备接入自动极速追加公钥并支持查看/移除已授权公钥，验证登录后自动关闭明文 Telnet 并提供一键复制 SSH 命令与 `~/.ssh/config` 写入。
 - **关闭原厂静默升级**：一键关闭 4 项原厂后台自动升级开关，防止固件静默更新导致环境失效。
-- **可选安装/维护 ZTEPlus**：支持国内 GitHub Releases 加速镜像自动回退（全程强制 Ed25519 签名与 SHA-256 校验）、自动探测默认网关、温和更新检查、一键复制脱敏排障报告、重置面板密码与彻底还原原厂。
+- **可选安装/维护 ZTEPlus 与原地验签升级**：支持国内 GitHub Releases 加速镜像自动回退（全程强制 Ed25519 签名与 SHA-256 校验）、自动探测默认网关、桌面端**一键原地验签更新工具箱**（升级不再重复触发 macOS/Windows 首次授权弹窗）、恢复原厂前自动预检执行计划、一键复制脱敏排障报告与重置面板密码。
 
 完整命令行参数（`--cli`、`ctl`、`mcp`）与跨端说明详见 [`companion/README.md`](companion/README.md)。
 
@@ -238,8 +238,8 @@ ZTEPlus 基于中兴原厂 `/Plugin` 插件机制运行，不改动系统分区�
 
 | 平台 | 支持系统版本 | 下载文件 | 启动方式与说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows** | Windows 10 (1607+) / Windows 11 (`x86_64`) | `ZTEPlus-Tool-windows-amd64.exe` | 单文件绿色版，双击直接打开向导窗口，无需管理员权限；若首次弹出蓝色 SmartScreen（“Windows 已保护你的电脑”），点 **「更多信息 → 仍要运行」** 即可（不支持 Win7/8） |
-| **macOS** | macOS 12+（含 13–15 / 26 / 27） | `ZTEPlus-Tool-darwin-arm64.zip`（Apple Silicon）<br />`ZTEPlus-Tool-darwin-amd64.zip`（Intel） | 解压后双击 **`启动 ZTEPlus 工具箱.command`**（内置 `使用说明.txt` 与裸二进制）；首次若提示未验证开发者，在「系统设置 → 隐私与安全性」点**仍要打开**即可，脚本会自动放行程序并打开界面；弹窗询问「允许访问本地网络」请点**允许**，用完关闭终端窗口即退出 |
+| **Windows** | Windows 10 (1607+) / Windows 11 (`x86_64`) | `ZTEPlus-Tool-windows-amd64.exe` | 单文件绿色版，双击直接打开向导窗口，无需管理员权限；首次弹出蓝色 SmartScreen（"Windows 已保护你的电脑"）点 **「更多信息 → 仍要运行」** 即可（不支持 Win7/8）；后续发现新版可在工具箱内直接「一键更新工具箱」免重复弹窗 |
+| **macOS** | macOS 12+（含 13–15 / 26 / 27） | `ZTEPlus-Tool-darwin-arm64.zip`（Apple Silicon）<br />`ZTEPlus-Tool-darwin-amd64.zip`（Intel） | 解压后双击 **`启动 ZTEPlus 工具箱.command`**（内置 `使用说明.txt` 与裸二进制）；首次若提示未验证开发者，在「系统设置 → 隐私与安全性」点**仍要打开**即可，脚本会自动放行程序并打开界面；此后发现新版可在工具箱内「一键更新工具箱」原地验签替换，**无需每次更新都重新授权**；弹窗询问「允许访问本地网络」请点**允许**，用完关闭终端窗口即退出 |
 | **Linux** | Linux Kernel 3.2+（任意主流发行版） | `ZTEPlus-Tool-linux-amd64` / `linux-arm64` | 完全静态二进制，终端执行 `chmod +x ZTEPlus-Tool-linux-* && ./ZTEPlus-Tool-linux-*` |
 | **Android** | Android 8.0+（API 26+，`arm64-v8a`） | `ZTEPlus-Tool-android-arm64.apk` | 64 位侧载 APK，允许安装未知来源应用后直接安装打开 |
 

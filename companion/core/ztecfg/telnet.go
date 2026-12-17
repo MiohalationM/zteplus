@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // TelnetPort is the port written into TelnetCfg.TS_Port.
@@ -72,6 +73,7 @@ func (s TelnetStatus) LANAccessible() bool {
 }
 
 var (
+	tablePatternMu    sync.RWMutex
 	tablePatternCache = map[string]*regexp.Regexp{}
 	rowPattern        = regexp.MustCompile(`(?s)(<Row\b[^>]*>)(.*?)(</Row>)`)
 	fieldInRowPattern = func(field string) *regexp.Regexp {
@@ -84,11 +86,16 @@ var (
 )
 
 func tablePattern(name string) *regexp.Regexp {
-	if re, ok := tablePatternCache[name]; ok {
+	tablePatternMu.RLock()
+	re, ok := tablePatternCache[name]
+	tablePatternMu.RUnlock()
+	if ok {
 		return re
 	}
-	re := regexp.MustCompile(`(?s)(<Tbl\s+name="` + regexp.QuoteMeta(name) + `"[^>]*>)(.*?)(</Tbl>)`)
+	re = regexp.MustCompile(`(?s)(<Tbl\s+name="` + regexp.QuoteMeta(name) + `"[^>]*>)(.*?)(</Tbl>)`)
+	tablePatternMu.Lock()
 	tablePatternCache[name] = re
+	tablePatternMu.Unlock()
 	return re
 }
 
@@ -462,4 +469,41 @@ func InspectTelnetProfile(xmlDoc []byte, profile DeviceProfile) (TelnetStatus, e
 		}
 	}
 	return st, nil
+}
+
+// ExtractTelnetCredentialsProfile extracts the configured LAN Telnet username
+// and password from a decoded config.xml ONLY when LAN Telnet is enabled
+// (TS_Enable=1, Lan_Enable=1, Wan_Enable!=1) and TS_UPwd is non-empty.
+// Callers must never log or expose the returned password.
+func ExtractTelnetCredentialsProfile(xmlDoc []byte, profile DeviceProfile) (user, password string, ok bool) {
+	if err := ValidateWellFormed(xmlDoc); err != nil {
+		return "", "", false
+	}
+	table := profile.TelnetTableName()
+	_, bodyStart, bodyEnd, _, found := tableSpan(xmlDoc, table)
+	if !found {
+		return "", "", false
+	}
+	body := xmlDoc[bodyStart:bodyEnd]
+	rowStart, rowEnd, found := firstRowSpan(body)
+	if !found {
+		return "", "", false
+	}
+	row := body[rowStart:rowEnd]
+	fields := map[string]string{}
+	for _, m := range anyFieldInRow.FindAllSubmatch(row, -1) {
+		fields[string(m[2])] = unescapeAttr(string(m[4]))
+	}
+	if fields["TS_Enable"] != "1" || fields["Lan_Enable"] != "1" || fields["Wan_Enable"] == "1" {
+		return "", "", false
+	}
+	pw := fields["TS_UPwd"]
+	if pw == "" {
+		return "", "", false
+	}
+	u := strings.TrimSpace(fields["TS_UName"])
+	if u == "" {
+		u = TelnetUser
+	}
+	return u, pw, true
 }

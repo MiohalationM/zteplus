@@ -165,17 +165,22 @@ func DefaultKeyPath(req workflow.Request) string {
 	return candidates[0]
 }
 
-// DownloadHTTPSArtifact downloads an artifact over HTTPS (TLS >= 1.2, bounded
-// redirects and size) and verifies its SHA-256 hex digest.
-//
-// Empty wantSHA256 is permitted only for JSON manifest fetches (which are
-// subsequently authenticated via Ed25519 manifest_signature); binary artifacts
-// always require a valid 64-hex SHA-256 pin.
-func DownloadHTTPSArtifact(ctx context.Context, rawURL, wantSHA256 string) ([]byte, error) {
-	client := &http.Client{
-		Timeout: 60 * time.Second,
+// newArtifactHTTPClient builds the HTTPS-only client used for internet artifact
+// downloads: respects HTTP/HTTPS proxy env vars, enforces TLS >= 1.2 and
+// HTTPS-only redirects, and uses fast dial/TLS/header timeouts so unreachable
+// mirrors fail over quickly while slow downloads have up to 120s overall.
+func newArtifactHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 120 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   8 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 12 * time.Second,
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) > 5 {
@@ -187,7 +192,16 @@ func DownloadHTTPSArtifact(ctx context.Context, rawURL, wantSHA256 string) ([]by
 			return nil
 		},
 	}
-	return downloadHTTPSArtifactWithClient(ctx, client, rawURL, wantSHA256)
+}
+
+// DownloadHTTPSArtifact downloads an artifact over HTTPS (TLS >= 1.2, bounded
+// redirects and size) and verifies its SHA-256 hex digest.
+//
+// Empty wantSHA256 is permitted only for JSON manifest fetches (which are
+// subsequently authenticated via Ed25519 manifest_signature); binary artifacts
+// always require a valid 64-hex SHA-256 pin.
+func DownloadHTTPSArtifact(ctx context.Context, rawURL, wantSHA256 string) ([]byte, error) {
+	return downloadHTTPSArtifactWithClient(ctx, newArtifactHTTPClient(), rawURL, wantSHA256)
 }
 
 func isHexSHA256(s string) bool {

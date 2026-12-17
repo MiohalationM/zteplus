@@ -823,6 +823,63 @@ jobs:
           name: companion-android
           path: dist
 
+      - name: Build Desktop Companion (Windows / macOS / Linux)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          LDFLAGS="-s -w -X main.buildVersion=${VERSION}"
+          mkdir -p dist /tmp/companion-darwin
+
+          (
+            cd companion
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
+              -ldflags "${LDFLAGS}" \
+              -o ../dist/ZTEPlus-Tool-windows-amd64.exe ./cmd/zteplus-tool
+
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath \
+              -ldflags "${LDFLAGS}" \
+              -o /tmp/companion-darwin/ZTEPlus-Tool-darwin-arm64 ./cmd/zteplus-tool
+
+            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath \
+              -ldflags "${LDFLAGS}" \
+              -o /tmp/companion-darwin/ZTEPlus-Tool-darwin-amd64 ./cmd/zteplus-tool
+
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+              -ldflags "${LDFLAGS}" \
+              -o ../dist/ZTEPlus-Tool-linux-amd64 ./cmd/zteplus-tool
+
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+              -ldflags "${LDFLAGS}" \
+              -o ../dist/ZTEPlus-Tool-linux-arm64 ./cmd/zteplus-tool
+          )
+
+          bash companion/scripts/package-macos-app.sh \
+            /tmp/companion-darwin/ZTEPlus-Tool-darwin-arm64 \
+            dist/ZTEPlus-Tool-darwin-arm64.zip \
+            "${VERSION}" \
+            arm64
+
+          bash companion/scripts/package-macos-app.sh \
+            /tmp/companion-darwin/ZTEPlus-Tool-darwin-amd64 \
+            dist/ZTEPlus-Tool-darwin-amd64.zip \
+            "${VERSION}" \
+            amd64
+
+          rm -rf /tmp/companion-darwin
+
+          (
+            cd dist
+            for f in \
+              ZTEPlus-Tool-windows-amd64.exe \
+              ZTEPlus-Tool-darwin-arm64.zip \
+              ZTEPlus-Tool-darwin-amd64.zip \
+              ZTEPlus-Tool-linux-amd64 \
+              ZTEPlus-Tool-linux-arm64; do
+              sha256sum "$f" > "${f}.sha256"
+            done
+          )
+
       - name: Generate signed manifest.json (signature + canonical manifest_signature + manifest.json.sig)
         env:
           SIGN_KEY_B64: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
@@ -833,12 +890,23 @@ jobs:
           PUBLISHED: ${{ steps.build.outputs.published }}
           SHA256: ${{ steps.build.outputs.sha256 }}
           SIZE: ${{ steps.build.outputs.size }}
+          APK_NAME: ${{ needs.build-android.outputs.apk_name }}
+          ANDROID_RELEASE_SIGNED: ${{ needs.build-android.outputs.android_release_signed }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           test -s dist/meow-rs.xz
           test -s dist/meow-rs.xz.sha256
           test -s dist/meow-rs-LICENSE
+          for f in \
+            ZTEPlus-Tool-windows-amd64.exe \
+            ZTEPlus-Tool-darwin-arm64.zip \
+            ZTEPlus-Tool-darwin-amd64.zip \
+            ZTEPlus-Tool-linux-amd64 \
+            ZTEPlus-Tool-linux-arm64; do
+            test -s "dist/${f}"
+            test -s "dist/${f}.sha256"
+          done
           HAS_SIGN_KEY="$(printf '%s' "${SIGN_KEY_B64}" | tr -d '[:space:]')"
           if [ "${IS_TAG_PUSH}" = "true" ] && [ -z "${HAS_SIGN_KEY}" ]; then
             echo "::error::Official tag release (${TAG}) requires RELEASE_ED25519_PRIVATE_KEY."
@@ -849,16 +917,58 @@ jobs:
           export MEOW_SHA256
 
           # Step 1: build base manifest and exact canonical signing payload (ZTEPLUS-MANIFEST-V1).
+          # Include all desktop & Android tool artifacts so ZTEPlus-Tool can perform
+          # Ed25519 + SHA-256 verified in-place self-updates without OS quarantine re-prompts.
           python3 - <<'PY'
           import json, os
 
           tag = os.environ["TAG"]
           repo = os.environ["REPO"]
-          pkg_url = f'https://github.com/{repo}/releases/download/{tag}/zteplus.xz'
+          base_dl = f'https://github.com/{repo}/releases/download/{tag}'
+          pkg_url = f'{base_dl}/zteplus.xz'
           pkg_sha = os.environ["SHA256"].strip().lower()
-          meow_url = f'https://github.com/{repo}/releases/download/{tag}/meow-rs.xz'
+          meow_url = f'{base_dl}/meow-rs.xz'
           meow_sha = os.environ["MEOW_SHA256"].strip().lower()
           size = int(os.environ["SIZE"])
+
+          def read_sha256(path):
+              with open(path, "r", encoding="utf-8") as sf:
+                  return sf.read().strip().split()[0].lower()
+
+          files = [
+              {
+                  "name": "zteplus.xz",
+                  "kind": "zteplus",
+                  "url": pkg_url,
+                  "sha256": pkg_sha,
+              },
+              {
+                  "name": "meow-rs.xz",
+                  "kind": "core",
+                  "url": meow_url,
+                  "sha256": meow_sha,
+              },
+          ]
+
+          tool_artifacts = [
+              ("tool-windows-amd64", "ZTEPlus-Tool-windows-amd64.exe"),
+              ("tool-darwin-arm64", "ZTEPlus-Tool-darwin-arm64.zip"),
+              ("tool-darwin-amd64", "ZTEPlus-Tool-darwin-amd64.zip"),
+              ("tool-linux-amd64", "ZTEPlus-Tool-linux-amd64"),
+              ("tool-linux-arm64", "ZTEPlus-Tool-linux-arm64"),
+          ]
+          apk_name = os.environ.get("APK_NAME", "").strip()
+          if apk_name == "ZTEPlus-Tool-android-arm64.apk" and os.environ.get("ANDROID_RELEASE_SIGNED") == "true":
+              if os.path.isfile(f"dist/{apk_name}.sha256"):
+                  tool_artifacts.append(("tool-android-arm64", apk_name))
+
+          for kind, fname in tool_artifacts:
+              files.append({
+                  "name": fname,
+                  "kind": kind,
+                  "url": f"{base_dl}/{fname}",
+                  "sha256": read_sha256(f"dist/{fname}.sha256"),
+              })
 
           manifest = {
               "version": os.environ["VERSION"],
@@ -868,20 +978,7 @@ jobs:
               "url": pkg_url,
               "sha256": pkg_sha,
               "size": size,
-              "files": [
-                  {
-                      "name": "zteplus.xz",
-                      "kind": "zteplus",
-                      "url": pkg_url,
-                      "sha256": pkg_sha,
-                  },
-                  {
-                      "name": "meow-rs.xz",
-                      "kind": "core",
-                      "url": meow_url,
-                      "sha256": meow_sha,
-                  },
-              ],
+              "files": files,
           }
 
           canonical_lines = [
@@ -893,7 +990,7 @@ jobs:
               f"sha256={manifest['sha256'].lower()}",
               f"size={manifest['size']}",
           ]
-          for entry in sorted(manifest["files"], key=lambda e: (e["kind"], e["name"])):
+          for entry in sorted(manifest["files"], key=lambda e: (e["kind"], e["name"], e["url"])):
               canonical_lines.append(
                   f"file={entry['kind']}|{entry['name']}|{entry['sha256'].lower()}|{entry['url']}"
               )
@@ -1004,63 +1101,6 @@ jobs:
           PY
           rm -f /tmp/manifest-base.json /tmp/manifest-canonical.txt
           cat dist/manifest.json
-
-      - name: Build Desktop Companion (Windows / macOS / Linux)
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          LDFLAGS="-s -w -X main.buildVersion=${VERSION}"
-          mkdir -p dist /tmp/companion-darwin
-
-          (
-            cd companion
-            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
-              -ldflags "${LDFLAGS}" \
-              -o ../dist/ZTEPlus-Tool-windows-amd64.exe ./cmd/zteplus-tool
-
-            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath \
-              -ldflags "${LDFLAGS}" \
-              -o /tmp/companion-darwin/ZTEPlus-Tool-darwin-arm64 ./cmd/zteplus-tool
-
-            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath \
-              -ldflags "${LDFLAGS}" \
-              -o /tmp/companion-darwin/ZTEPlus-Tool-darwin-amd64 ./cmd/zteplus-tool
-
-            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-              -ldflags "${LDFLAGS}" \
-              -o ../dist/ZTEPlus-Tool-linux-amd64 ./cmd/zteplus-tool
-
-            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-              -ldflags "${LDFLAGS}" \
-              -o ../dist/ZTEPlus-Tool-linux-arm64 ./cmd/zteplus-tool
-          )
-
-          bash companion/scripts/package-macos-app.sh \
-            /tmp/companion-darwin/ZTEPlus-Tool-darwin-arm64 \
-            dist/ZTEPlus-Tool-darwin-arm64.zip \
-            "${VERSION}" \
-            arm64
-
-          bash companion/scripts/package-macos-app.sh \
-            /tmp/companion-darwin/ZTEPlus-Tool-darwin-amd64 \
-            dist/ZTEPlus-Tool-darwin-amd64.zip \
-            "${VERSION}" \
-            amd64
-
-          rm -rf /tmp/companion-darwin
-
-          (
-            cd dist
-            for f in \
-              ZTEPlus-Tool-windows-amd64.exe \
-              ZTEPlus-Tool-darwin-arm64.zip \
-              ZTEPlus-Tool-darwin-amd64.zip \
-              ZTEPlus-Tool-linux-amd64 \
-              ZTEPlus-Tool-linux-arm64; do
-              sha256sum "$f" > "${f}.sha256"
-            done
-          )
 
       - name: Assemble full license compliance bundle (ZTEPlus-LICENSES)
         env:
@@ -1231,7 +1271,7 @@ jobs:
           ### 开箱即用发布亮点
           - **可独立使用的轻量四端工具箱 \`ZTEPlus-Tool\`（内嵌 Dropbear 2026.94 / MIT）**：不安装 ZTEPlus 面板也可单独使用——支持自动探测默认网关、原厂 \`config.bin\` 冷备校验与纯净/快照分类、开关 Telnet、一键固化永久公钥 SSH（多设备自动极速追加公钥、支持管理已授权公钥与一键复制 SSH 命令）、迁移包导入导出、脱敏排障报告、关闭 4 项原厂静默升级与一键还原原厂。
           - **一键在线安装与国内镜像回退（强制 Ed25519 + SHA-256 验签）**：本 Release 自动附带静态 ARM64 控制面 \`zteplus.xz\` 与静态 ARM64 代理核心 \`meow-rs.xz\`（\`0.31.1\` / MIT，锁定提交 \`8795f507d2785c03573b8b45e3d9910d2634c0c1\`），正式发布 \`manifest.json\` 同时包含向后兼容的 \`signature\` 与覆盖完整 \`ZTEPLUS-MANIFEST-V1\` 规范载荷的 \`manifest_signature\`（另附 \`manifest.json.sig\`）；工具箱内置 GitHub 加速镜像自动回退并全程强制验签。
-          - **首次启动提示**：Windows 未签名绿色版首次双击如弹出蓝色 SmartScreen（“Windows 已保护你的电脑”），点「更多信息 → 仍要运行」即可；macOS 解压 \`ZTEPlus-Tool-darwin-*.zip\` 后双击 \`启动 ZTEPlus 工具箱.command\`（内附 \`使用说明.txt\`）按提示在「隐私与安全性」点「仍要打开」即可，无需手工输入终端命令。
+          - **首次启动提示与免重复授权原地升级**：Windows 未签名绿色版首次双击如弹出蓝色 SmartScreen（"Windows 已保护你的电脑"），点「更多信息 → 仍要运行」即可；macOS 解压 \`ZTEPlus-Tool-darwin-*.zip\` 后双击 \`启动 ZTEPlus 工具箱.command\`（内附 \`使用说明.txt\`）按提示在「隐私与安全性」点「仍要打开」即可，无需手工输入终端命令。此后发现新版时，桌面端支持在工具箱内点击「一键更新工具箱」，经 Ed25519 + SHA-256 强验签后原地原子替换并重启，不再重复触发 macOS 隔离属性 / Windows 首次弹窗。
           - **完整许可证合规打包**：本 Release 随附 \`ZTEPlus-LICENSES-${TAG}.tar.gz\`（含 \`LICENSE\`、\`THIRD_PARTY_NOTICES.md\`、\`SOURCE-OFFER.md\`、前端 \`web-licenses.txt\` / \`geist-license.txt\`、上游 \`meow-rs-LICENSE\`、\`dropbear-LICENSE.txt\`、\`mozilla-ca-MPL-2.0.txt\`、\`golang-x-BSD-3-Clause.txt\` 与 \`china-ip-mrs-NOTICE.txt\`）。
           - **更多详情**：完整变更清单见 \`docs/versions/v1.0.0.md\`，安装与复原步骤见 \`docs/INSTALL-AND-RESTORE.md\`，第三方许可证与可复现构建说明见 \`THIRD_PARTY_NOTICES.md\` 与 \`SOURCE-OFFER.md\`。
           EOF

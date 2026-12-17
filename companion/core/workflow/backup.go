@@ -2,11 +2,14 @@ package workflow
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -86,6 +89,32 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 		fmt.Sprintf("%s 分块 %d 字节", container.Key, container.ChunkSize), LevelInfo, 65)
 
 	cleanStock, configFlags := InspectConfigBinState(container.XML, profile)
+	if !cleanStock {
+		sum := sha256.Sum256(blob)
+		blobSHA := hex.EncodeToString(sum[:])
+		if reusedDir, reusedManifest, ok := findMatchingVerifiedSnapshot(workDir, host, profile.ID, blobSHA); ok {
+			configPath := filepath.Join(reusedDir, "config.bin")
+			devicePath := ""
+			if fi, statErr := os.Stat(filepath.Join(reusedDir, "device.json")); statErr == nil && !fi.IsDir() {
+				devicePath = filepath.Join(reusedDir, "device.json")
+			}
+			Emit(emit, StepBackup, TotalSteps, "已有相同当前配置快照，直接复用", reusedDir, LevelInfo, 90)
+			Emit(emit, StepBackup, TotalSteps, "当前配置快照已就绪", humanBytes(int64(len(blob)))+"（复用已有相同快照）", LevelDone, 100)
+			return &BackupResult{
+				Dir:         reusedDir,
+				ConfigPath:  configPath,
+				SHA256:      blobSHA,
+				Bytes:       len(blob),
+				XMLBytes:    len(container.XML),
+				DevicePath:  devicePath,
+				Verified:    true,
+				CleanStock:  false,
+				ConfigFlags: configFlags,
+				Firmware:    reusedManifest.Firmware,
+				Model:       firstNonEmpty(reusedManifest.Model, profile.DisplayName),
+			}, nil
+		}
+	}
 	dirSuffix := "stock"
 	if !cleanStock {
 		dirSuffix = "snapshot"
@@ -240,4 +269,67 @@ func uniqueBackupDirWithSuffix(workDir, suffix string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("workflow: cannot allocate a unique backup directory")
+}
+
+func isSnapshotDirName(name string) bool {
+	return strings.HasSuffix(name, "-snapshot") || strings.Contains(name, "-snapshot-")
+}
+
+// findMatchingVerifiedSnapshot searches <workDir>/backups/*-snapshot for an
+// existing verified snapshot matching host, profileID, and exact config.bin
+// SHA-256 so repeated operations on a modified router do not accumulate
+// duplicate identical snapshot folders.
+func findMatchingVerifiedSnapshot(workDir, host, profileID, wantSHA256 string) (string, Manifest, bool) {
+	root := filepath.Join(workDir, "backups")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return "", Manifest{}, false
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() && isSnapshotDirName(e.Name()) {
+			names = append(names, e.Name())
+		}
+	}
+	if len(names) == 0 {
+		return "", Manifest{}, false
+	}
+	sort.Slice(names, func(i, j int) bool { return names[i] > names[j] })
+
+	wantHost := strings.TrimSpace(host)
+	wantProfile := strings.TrimSpace(profileID)
+	wantDigest := strings.ToLower(strings.TrimSpace(wantSHA256))
+
+	for _, name := range names {
+		dir := filepath.Join(root, name)
+		raw, readErr := os.ReadFile(filepath.Join(dir, "manifest.json"))
+		if readErr != nil {
+			continue
+		}
+		var m Manifest
+		if unmarshalErr := json.Unmarshal(raw, &m); unmarshalErr != nil {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(m.Host), wantHost) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(m.ProfileID), wantProfile) {
+			continue
+		}
+		hasMatchingConfig := false
+		for _, f := range m.Files {
+			if filepath.Clean(f.Path) == "config.bin" && strings.EqualFold(strings.TrimSpace(f.SHA256), wantDigest) {
+				hasMatchingConfig = true
+				break
+			}
+		}
+		if !hasMatchingConfig {
+			continue
+		}
+		if VerifyManifest(dir) != nil {
+			continue
+		}
+		return dir, m, true
+	}
+	return "", Manifest{}, false
 }
