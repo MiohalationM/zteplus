@@ -515,7 +515,7 @@ func TestCheckUpdates(t *testing.T) {
 	})
 }
 
-func makeSignedReleaseWithToolsFixture(t *testing.T, version string) (pubB64 string, signed releaseManifest, signedRaw, winBytes, macBytes []byte) {
+func makeSignedReleaseWithToolsFixture(t *testing.T, version string) (pubB64 string, signed releaseManifest, signedRaw, winBytes, macBytes, androidBytes []byte) {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -525,7 +525,7 @@ func makeSignedReleaseWithToolsFixture(t *testing.T, version string) (pubB64 str
 	daemonBytes := []byte("\xfd7zXZ\x00daemon-payload")
 	winBytes = []byte("MZfake-windows-tool-binary")
 	macBytes = []byte("PK\x03\x04fake-darwin-arm64-zip")
-	androidBytes := []byte("PK\x03\x04fake-android-apk")
+	androidBytes = []byte("PK\x03\x04fake-android-apk")
 
 	base := releaseManifest{
 		Version:     version,
@@ -567,11 +567,11 @@ func makeSignedReleaseWithToolsFixture(t *testing.T, version string) (pubB64 str
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pubB64, signed, signedRaw, winBytes, macBytes
+	return pubB64, signed, signedRaw, winBytes, macBytes, androidBytes
 }
 
 func TestCheckUpdatesAndDownloadVerifiedToolUpdate(t *testing.T) {
-	pubB64, signed, signedRaw, winBytes, macBytes := makeSignedReleaseWithToolsFixture(t, "1.3.0")
+	pubB64, signed, signedRaw, winBytes, macBytes, androidBytes := makeSignedReleaseWithToolsFixture(t, "1.3.0")
 
 	t.Run("matches_by_kind_and_supports_self_update_on_desktop", func(t *testing.T) {
 		deps := Deps{
@@ -636,13 +636,17 @@ func TestCheckUpdatesAndDownloadVerifiedToolUpdate(t *testing.T) {
 		}
 	})
 
-	t.Run("non_desktop_os_marks_self_update_unsupported", func(t *testing.T) {
+	t.Run("android_and_unsupported_os_self_update_capabilities", func(t *testing.T) {
 		deps := Deps{
 			DownloadArtifact: func(_ context.Context, url, _ string) ([]byte, error) {
-				if url == DefaultManifestURL {
+				switch url {
+				case DefaultManifestURL:
 					return signedRaw, nil
+				case signed.Files[3].URL:
+					return androidBytes, nil
+				default:
+					return nil, errors.New("unexpected")
 				}
-				return nil, errors.New("unexpected")
 			},
 		}
 		res, err := CheckUpdates(context.Background(), deps, UpdateCheckOptions{
@@ -654,11 +658,32 @@ func TestCheckUpdatesAndDownloadVerifiedToolUpdate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CheckUpdates(android): %v", err)
 		}
-		if res.SelfUpdateSupported {
-			t.Fatalf("expected SelfUpdateSupported=false on android, got %+v", res)
+		if !res.SelfUpdateSupported || res.ToolAssetName != "ZTEPlus-Tool-android-arm64.apk" || res.ToolAssetSHA256 != shaHex(androidBytes) {
+			t.Fatalf("expected android APK metadata and SelfUpdateSupported=true, got %+v", res)
 		}
-		if res.ToolAssetName != "ZTEPlus-Tool-android-arm64.apk" {
-			t.Fatalf("expected android asset metadata populated, got %+v", res)
+		upd, err := DownloadVerifiedToolUpdate(context.Background(), deps, UpdateCheckOptions{
+			TargetOS:          "android",
+			TargetArch:        "arm64",
+			ReleasePublicKeys: []string{pubB64},
+		}, nil)
+		if err != nil {
+			t.Fatalf("DownloadVerifiedToolUpdate(android): %v", err)
+		}
+		if upd.AssetName != "ZTEPlus-Tool-android-arm64.apk" || string(upd.Data) != string(androidBytes) {
+			t.Fatalf("unexpected android download: %+v", upd)
+		}
+
+		iosRes, err := CheckUpdates(context.Background(), deps, UpdateCheckOptions{
+			CurrentToolVersion: "1.2.0",
+			TargetOS:           "ios",
+			TargetArch:         "arm64",
+			ReleasePublicKeys:  []string{pubB64},
+		})
+		if err != nil {
+			t.Fatalf("CheckUpdates(ios): %v", err)
+		}
+		if iosRes.SelfUpdateSupported {
+			t.Fatalf("expected SelfUpdateSupported=false on ios, got %+v", iosRes)
 		}
 	})
 
@@ -746,11 +771,11 @@ func TestCheckUpdatesAndDownloadVerifiedToolUpdate(t *testing.T) {
 			},
 		}
 		if _, err := DownloadVerifiedToolUpdate(context.Background(), deps, UpdateCheckOptions{
-			TargetOS:          "android",
+			TargetOS:          "ios",
 			TargetArch:        "arm64",
 			ReleasePublicKeys: []string{pubB64},
 		}, nil); err == nil || !strings.Contains(err.Error(), "暂不支持") {
-			t.Fatalf("android err = %v, want unsupported platform error", err)
+			t.Fatalf("ios err = %v, want unsupported platform error", err)
 		}
 		if _, err := DownloadVerifiedToolUpdate(context.Background(), deps, UpdateCheckOptions{
 			ManifestURL:       "https://custom.example.com/manifest.json",

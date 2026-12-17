@@ -16,6 +16,7 @@ import (
 const (
 	maxToolBinaryBytes = 40 << 20
 	maxToolZipBytes    = 40 << 20
+	maxAndroidAPKBytes = 48 << 20
 )
 
 // ToolSelfUpdateResult reports the outcome of an in-place desktop tool update.
@@ -160,6 +161,101 @@ func writeExecutableFile(path string, data []byte, perm os.FileMode) error {
 	}
 	_ = os.Chmod(path, perm)
 	return nil
+}
+
+// CleanupStaleAndroidUpdateAPKs removes any leftover staged APK installers
+// under <workDir>/updates/ on Android app startup. Best-effort and never fails.
+func CleanupStaleAndroidUpdateAPKs(workDir string) {
+	wd := strings.TrimSpace(workDir)
+	if wd == "" {
+		return
+	}
+	dir := filepath.Join(filepath.Clean(wd), "updates")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := strings.ToLower(e.Name())
+		if strings.HasSuffix(name, ".apk") || strings.HasSuffix(name, ".apk.tmp") {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+// StageAndroidAPKUpdate validates an Ed25519+SHA256 verified APK payload (ZIP
+// magic + AndroidManifest.xml entry) and atomically writes it under
+// <workDir>/updates/<safeName>.apk so Android's FileProvider can hand it to
+// the system package installer.
+func StageAndroidAPKUpdate(workDir string, payload []byte, assetName string) (string, error) {
+	wd := strings.TrimSpace(workDir)
+	if wd == "" {
+		return "", errors.New("无法定位 Android 应用工作目录")
+	}
+	if len(payload) < 4 {
+		return "", errors.New("下载的 APK 文件为空或过小")
+	}
+	if len(payload) > maxAndroidAPKBytes {
+		return "", errors.New("下载的 APK 超过 48 MiB 大小限制")
+	}
+	if payload[0] != 'P' || payload[1] != 'K' || payload[2] != 0x03 || payload[3] != 0x04 {
+		return "", errors.New("下载的文件不是有效的 Android APK 安装包（缺少 ZIP 头）")
+	}
+	zr, err := zip.NewReader(bytes.NewReader(payload), int64(len(payload)))
+	if err != nil {
+		return "", fmt.Errorf("下载的 APK 压缩结构无效: %w", err)
+	}
+	hasManifest := false
+	for _, f := range zr.File {
+		if f.Name == "AndroidManifest.xml" {
+			hasManifest = true
+			break
+		}
+	}
+	if !hasManifest {
+		return "", errors.New("下载的压缩包缺少 AndroidManifest.xml，已拒绝安装")
+	}
+
+	updatesDir := filepath.Join(filepath.Clean(wd), "updates")
+	if err := os.MkdirAll(updatesDir, 0o700); err != nil {
+		return "", fmt.Errorf("无法创建更新暂存目录: %w", err)
+	}
+	CleanupStaleAndroidUpdateAPKs(wd)
+
+	base := filepath.Base(strings.ReplaceAll(strings.TrimSpace(assetName), "\\", "/"))
+	if base == "" || base == "." || base == "/" {
+		base = "ZTEPlus-Tool-android-arm64.apk"
+	}
+	var safe strings.Builder
+	for _, r := range base {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_':
+			safe.WriteRune(r)
+		default:
+			safe.WriteByte('_')
+		}
+	}
+	name := strings.TrimLeft(safe.String(), ".")
+	if name == "" {
+		name = "ZTEPlus-Tool-android-arm64.apk"
+	}
+	if !strings.HasSuffix(strings.ToLower(name), ".apk") {
+		name += ".apk"
+	}
+
+	finalPath := filepath.Join(updatesDir, name)
+	tmpPath := finalPath + ".tmp"
+	if err := writeExecutableFile(tmpPath, payload, 0o600); err != nil {
+		return "", fmt.Errorf("写入暂存 APK 失败: %w", err)
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("保存暂存 APK 失败: %w", err)
+	}
+	return finalPath, nil
 }
 
 func extractMacOSBinaryFromZip(zipData []byte) (binary []byte, readme []byte, err error) {

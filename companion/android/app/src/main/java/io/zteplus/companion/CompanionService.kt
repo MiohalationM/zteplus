@@ -14,6 +14,8 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.FileProvider
+import io.zteplus.core.mobile.APKInstaller
 import io.zteplus.core.mobile.ActivityListener
 import io.zteplus.core.mobile.LocalServer
 import io.zteplus.core.mobile.Mobile
@@ -178,13 +180,38 @@ class CompanionService : Service() {
             }
         }
 
+        val apkInstaller = object : APKInstaller {
+            override fun installAPK(apkPath: String?) {
+                val cleanPath = apkPath?.trim().orEmpty()
+                if (cleanPath.isEmpty()) {
+                    throw IllegalArgumentException("安装包路径为空")
+                }
+                val apkFile = File(cleanPath)
+                if (!apkFile.isFile) {
+                    throw IllegalStateException("找不到已校验的 APK 安装包")
+                }
+                val contentUri = FileProvider.getUriForFile(
+                    this@CompanionService,
+                    "${BuildConfig.APPLICATION_ID}.fileprovider",
+                    apkFile,
+                )
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(contentUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(installIntent)
+            }
+        }
+
         serviceScope.launch(Dispatchers.IO) {
             try {
-                val server = Mobile.startLocalUI(
+                val server = Mobile.startLocalUIWithInstaller(
                     workDir,
                     profileDir,
                     BuildConfig.VERSION_NAME,
                     listener,
+                    apkInstaller,
                 )
 
                 val shouldDiscard: Boolean

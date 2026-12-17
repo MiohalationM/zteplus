@@ -40,7 +40,7 @@
 | **一键固化 SSH 与多设备公钥** | ✅ | 沿用或生成本机专属 Ed25519 密钥，内置 MIT **Dropbear 2026.94** 运行时；多设备接入已装路由器自动走极速通道追加公钥，支持查看/撤销路由器已授权公钥，一键复制 `ssh -i ...` 命令与写入 `~/.ssh/config` |
 | **原厂自动升级** | ✅ | 可在 SSH 固化时自动关闭，也可随时单独关闭 4 项原厂后台静默升级开关 |
 | **两档恢复原厂（含智能预检）** | ✅ | 执行前自动根据路由器实时状态生成执行计划（列出通道、是否需前置重启、跳过的步骤与预计耗时，已纯净原厂时直接跳过）；`standard` 卸载 ZTEPlus 并保留 SSH，`full` 额外移除 `ssh32`、关闭 Telnet（默认保留宽带与 Wi-Fi，可选导入纯净原厂 `config.bin` 覆盖网络设置） |
-| **可选安装 ZTEPlus 与原地验签升级** | 可选 | 固件 / 坏块 / 闪存预算三重门禁，支持国内 GitHub Releases 加速镜像自动回退（强制校验 Ed25519 签名与 SHA-256）；桌面端发现新版时支持**一键原地验签更新并重启**，绕开浏览器二次下载导致的 macOS Gatekeeper / Windows SmartScreen 重复授权弹窗 |
+| **可选安装 ZTEPlus、关于页与多端验签自更新** | 可选 | 固件 / 坏块 / 闪存预算三重门禁，支持国内 GitHub Releases 加速镜像自动回退（强制校验 Ed25519 签名与 SHA-256）；顶栏内置「关于」页（GitHub 主页 / 作者主页 / 项目主页 / 自动更新开关与检查）；桌面端支持**一键原地验签更新并重启**（绕开 macOS/Windows 二次下载授权弹窗），Android 端支持 **App 内验签下载并唤起系统安装器一键覆盖更新** |
 | **脱敏排障报告与网关探测** | ✅ | 启动时自动探测默认网关并排查 VPN/代理/网段冲突；内置一键复制/下载脱敏排障报告（已自动剔除密码、私钥、配置原文、SN 与本机用户名） |
 | **重置面板密码** | 可选 | 忘记 `:9099` 控制台密码或登录被锁定时，通过 SSH 重设或清空密码并清除现有会话 |
 | **AI 调试与 MCP 桥接** | 可选 | 桌面端内置 `ctl` 诊断控制命令行与 `mcp` Stdio 桥接，合并暴露路由器 `/api/v1/mcp` 工具与 5 个本地工具（`companion_backups_list` / `companion_inspect` / `companion_backup_stock` / `companion_install` / `companion_restore_stock`），即使路由器尚未安装 ZTEPlus 或处于重启期也能离线初始化并执行本地工具 |
@@ -214,6 +214,7 @@ ZTEPlus-Tool mcp
    - `WebView` 的 `onShowFileChooser` 接入 `ActivityResultContracts.OpenDocument`，可直接从手机本地/云盘选择 `zteplus.xz`、`config.bin`、`dropbear` 等离线文件上传到 `127.0.0.1` 的 `/api/upload`；
    - `DownloadListener` 接入 `ActivityResultContracts.CreateDocument`，将经会话令牌鉴权的 `/api/backups/download` 原厂冷备直接导出到「下载」目录或网盘，避免卸载 App 丢失冷备。
 4. **严格导航隔离与配置持久化**：`WebView` 仅允许导航至 `127.0.0.1:<port>`，外链 `https://` 自动跳转系统浏览器；配置 `configChanges` 避免旋屏重建 WebView 中断 SSE 进度；`network_security_config.xml` 允许回环与局域网路由器明文 HTTP 通信；`profileDir` 位于 `noBackupFilesDir/ZTEPlus-Tool`，防止加密密钥进入 Android 云端自动备份。
+5. **应用内验签覆盖更新（`FileProvider` + `APKInstaller`）**：检测到新版后点击「一键下载并更新 APK」，由 Go 核心走国内镜像下载并强制校验 Ed25519 签名、SHA-256 与 APK 结构后暂存至 `<workDir>/updates/`，再通过 `FileProvider` 唤起系统安装器覆盖安装（固定正式签名密钥，冷备、私钥与设置完整保留）。
 
 ---
 

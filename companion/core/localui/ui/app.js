@@ -22,7 +22,9 @@
     profile: null,
     backups: [],
     gateway: null,
+    about: null,
     updateInfo: null,
+    checkingUpdates: false,
     diagMarkdown: "",
     capabilities: {
       platform: "",
@@ -30,6 +32,7 @@
       native_picker: true,
       native_dir_picker: true,
       can_open_dir: true,
+      can_install_apk: false,
       upload_supported: true,
       download_supported: true,
     },
@@ -51,7 +54,7 @@
     for (var i = 0; i < buttons.length; i++) {
       var id = buttons[i].id;
       var keep = id === "btn-clear-log" || id === "btn-copy-log" || id === "btn-help" ||
-        id === "btn-diag" || id === "btn-copy-ssh-cmd" ||
+        id === "btn-about" || id === "btn-diag" || id === "btn-copy-ssh-cmd" ||
         id === "tab-wizard" || id === "tab-advanced" || buttons[i].closest("dialog");
       buttons[i].disabled = busy && !keep;
     }
@@ -185,6 +188,7 @@
           native_picker: !!res.native_picker,
           native_dir_picker: !!res.native_dir_picker,
           can_open_dir: !!res.can_open_dir,
+          can_install_apk: !!res.can_install_apk,
           upload_supported: res.upload_supported !== false,
           download_supported: res.download_supported !== false,
         };
@@ -336,6 +340,7 @@
       mirror_prefix: $("mirrorPrefix") ? $("mirrorPrefix").value.trim() : "",
       remember_password: $("rememberPassword").checked,
       auto_backup: $("autoBackup").checked,
+      auto_check_update: $("aboutAutoCheckUpdate") ? $("aboutAutoCheckUpdate").checked : true,
     };
   }
 
@@ -869,7 +874,9 @@
         } else if (res.existing_backup) {
           appendLog("本机已有已校验配置备份：" + res.existing_backup);
         }
-        checkForUpdatesQuiet();
+        if (!$("aboutAutoCheckUpdate") || $("aboutAutoCheckUpdate").checked) {
+          checkForUpdatesQuiet(false);
+        }
         return Promise.all([refreshFiles(), refreshBackups(), discoverLocal(false)]);
       })
       .catch(function (err) {
@@ -1651,6 +1658,9 @@
         if ($("mirrorPrefix") && p.mirror_prefix) { $("mirrorPrefix").value = p.mirror_prefix; }
         $("rememberPassword").checked = p.remember_password !== false;
         $("autoBackup").checked = p.auto_backup !== false;
+        if ($("aboutAutoCheckUpdate")) {
+          $("aboutAutoCheckUpdate").checked = p.auto_check_update !== false;
+        }
         renderGatewayChips();
         return p;
       })
@@ -1668,8 +1678,113 @@
     }
   }
 
-  function renderUpdateInfo(info) {
-    state.updateInfo = info || null;
+  function renderAboutMeta(about) {
+    if (!about) { return; }
+    state.about = about;
+    if ($("about-app-name") && about.app_name) {
+      $("about-app-name").textContent = about.app_name;
+    }
+    if ($("about-version") && about.version) {
+      $("about-version").textContent = "v" + String(about.version).replace(/^v/i, "");
+    }
+    if ($("about-license") && about.license) {
+      $("about-license").textContent = about.license;
+    }
+    if ($("about-platform")) {
+      var plat = (about.platform || about.os || "") + (about.arch ? (" / " + about.arch) : "");
+      $("about-platform").textContent = (about.package_name || "ZTEPlus-Tool") + (plat ? (" · " + plat) : "");
+    }
+    if ($("about-verify-note") && about.verification) {
+      $("about-verify-note").textContent = "安全校验：" + about.verification;
+    }
+    if ($("about-author-tag") && about.author) {
+      $("about-author-tag").textContent = about.author;
+    }
+    if ($("about-author-desc") && about.author) {
+      $("about-author-desc").textContent = "访问 " + about.author + " 的 GitHub 主页";
+    }
+    var links = [
+      ["link-about-github", about.github_url],
+      ["link-about-author", about.author_url],
+      ["link-about-project", about.project_url],
+      ["link-about-releases", about.releases_url],
+      ["link-about-issues", about.issues_url],
+    ];
+    links.forEach(function (pair) {
+      var el = $(pair[0]);
+      if (!el) { return; }
+      if (pair[1]) {
+        el.href = pair[1];
+        el.hidden = false;
+      } else {
+        el.hidden = true;
+      }
+    });
+  }
+
+  function renderAboutUpdateStatus(info, checkErr) {
+    var badge = $("about-update-badge");
+    var text = $("about-update-text");
+    var selfBtn = $("btn-about-self-update");
+    var upgBtn = $("btn-about-upgrade-router");
+    if (!badge || !text) { return; }
+
+    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
+    var selfLabel = isAndroid ? "一键下载并更新 APK" : "一键更新工具箱";
+    if (selfBtn) { selfBtn.textContent = selfLabel; }
+
+    if (checkErr) {
+      badge.textContent = "检查失败";
+      badge.className = "tag warn";
+      text.textContent = "检查更新失败：" + checkErr;
+      if (selfBtn) { selfBtn.hidden = true; }
+      if (upgBtn) { upgBtn.hidden = true; }
+      return;
+    }
+    if (!info) {
+      badge.textContent = "未检查";
+      badge.className = "tag neutral";
+      text.textContent = "点击「立即检查更新」可向云端获取经 Ed25519 签名校验的最新版本信息。";
+      if (selfBtn) { selfBtn.hidden = true; }
+      if (upgBtn) { upgBtn.hidden = true; }
+      return;
+    }
+
+    var latest = info.latest_version ? ("v" + info.latest_version.replace(/^v/i, "")) : "未知";
+    var curTool = info.current_tool_version ? ("v" + info.current_tool_version.replace(/^v/i, "")) : ($("version") ? $("version").textContent : "");
+    var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && (!isAndroid || state.capabilities.can_install_apk));
+
+    if (info.tool_update_available || info.router_update_available) {
+      badge.textContent = "发现 " + latest;
+      badge.className = "tag info";
+      var lines = [];
+      if (info.tool_update_available) {
+        lines.push("工具箱当前 " + curTool + "，可升级至 " + latest + (canSelfUpdate
+          ? (isAndroid ? "（支持 App 内验签下载并唤起系统覆盖安装）" : "（支持原地验签替换并重启，免重复系统授权）")
+          : "（可前往发行版页面下载）"));
+      } else {
+        lines.push("工具箱当前 " + curTool + " 已是最新");
+      }
+      if (info.router_update_available) {
+        lines.push("路由器端 ZTEPlus 可平滑升级至 " + latest);
+      }
+      text.textContent = lines.join("；") + "。";
+    } else {
+      badge.textContent = "已是最新";
+      badge.className = "tag ok";
+      var routerNote = info.current_router_version ? ("，路由器端 v" + info.current_router_version.replace(/^v/i, "")) : "";
+      text.textContent = "当前工具箱 " + curTool + routerNote + " 已是最新版本（云端最新 " + latest + "，已通过签名校验）。";
+    }
+
+    if (selfBtn) { selfBtn.hidden = !canSelfUpdate; }
+    if (upgBtn) { upgBtn.hidden = !(info.router_update_available && state.connected); }
+  }
+
+  function renderUpdateInfo(info, checkErr) {
+    if (!checkErr) {
+      state.updateInfo = info || null;
+    }
+    renderAboutUpdateStatus(info || null, checkErr || "");
     var pill = $("update-pill");
     var banner = $("update-banner");
     if (!info || (!info.tool_update_available && !info.router_update_available)) {
@@ -1679,7 +1794,7 @@
     }
     var latest = info.latest_version ? ("v" + info.latest_version.replace(/^v/i, "")) : "新版本";
     var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
-    var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && !isAndroid);
+    var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && (!isAndroid || state.capabilities.can_install_apk));
 
     if (pill) {
       pill.textContent = "发现 " + latest;
@@ -1692,7 +1807,9 @@
       }
       if (info.tool_update_available) {
         if (canSelfUpdate) {
-          parts.push("工具箱已有新版 " + latest + "（支持原地 Ed25519 验签更新并重启，免重复系统授权）");
+          parts.push(isAndroid
+            ? ("工具箱已有新版 " + latest + "（支持 App 内验签下载并唤起系统覆盖安装，保留全部冷备与密钥）")
+            : ("工具箱已有新版 " + latest + "（支持原地 Ed25519 验签更新并重启，免重复系统授权）"));
         } else {
           parts.push("工具箱客户端已有新版 " + latest);
         }
@@ -1703,7 +1820,10 @@
       $("update-banner-title").textContent = "发现可更新版本 " + latest;
       $("update-banner-detail").textContent = parts.join("；");
       var selfBtn = $("btn-self-update-tool");
-      if (selfBtn) { selfBtn.hidden = !canSelfUpdate; }
+      if (selfBtn) {
+        selfBtn.textContent = isAndroid ? "一键下载并更新 APK" : "一键更新工具箱";
+        selfBtn.hidden = !canSelfUpdate;
+      }
       var upgBtn = $("btn-upgrade-router");
       if (upgBtn) { upgBtn.hidden = !info.router_update_available; }
       var relLink = $("btn-release-page");
@@ -1721,12 +1841,16 @@
 
   function runToolSelfUpdate() {
     if (state.busy || state.relaunchLock) { return; }
+    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
     var latest = (state.updateInfo && state.updateInfo.latest_version)
       ? ("v" + state.updateInfo.latest_version.replace(/^v/i, ""))
       : "最新版本";
+    var bodyText = isAndroid
+      ? ("将从发布源下载新版 Android 安装包（" + latest + "）并强制校验 Ed25519 签名与 SHA-256 摘要，校验通过后自动唤起系统安装器覆盖更新。本机已保存的冷备、SSH 私钥与加密配置完全保留。")
+      : ("将从发布源下载 " + latest + " 并强制校验 Ed25519 签名与 SHA-256 摘要，校验通过后原地替换当前程序并自动重启（macOS / Windows 不再重复弹窗授权）。本机备份、SSH 私钥与加密配置完全保留。");
     confirmDialog(
       "一键更新 ZTEPlus 工具箱至 " + latest,
-      "将从发布源下载 " + latest + " 并强制校验 Ed25519 签名与 SHA-256 摘要，校验通过后原地替换当前程序并自动重启（macOS / Windows 不再重复弹窗授权）。本机备份、SSH 私钥与加密配置完全保留。",
+      bodyText,
       false,
       null,
       false
@@ -1760,7 +1884,7 @@
             }
             if ($("btn-self-update-tool")) { $("btn-self-update-tool").hidden = true; }
           } else {
-            setRunBadge("已更新", "ok");
+            setRunBadge(isAndroid ? "已唤起安装器" : "已更新", "ok");
             appendLog(d.manual_hint || ("已替换程序至 " + verLabel + "，请重新打开 ZTEPlus 工具箱。"));
             setBusy(false);
           }
@@ -1773,18 +1897,48 @@
     });
   }
 
-  function checkForUpdatesQuiet() {
+  function checkForUpdatesQuiet(manual) {
+    if (state.checkingUpdates) { return Promise.resolve(); }
+    state.checkingUpdates = true;
+    var chkBtn = $("btn-about-check-update");
+    if (chkBtn) {
+      chkBtn.disabled = true;
+      chkBtn.textContent = "检查中…";
+    }
     var mMode = $("mirrorMode") ? $("mirrorMode").value : "auto";
     var mPrefix = $("mirrorPrefix") ? $("mirrorPrefix").value.trim() : "";
     var q = "?mirror_mode=" + encodeURIComponent(mMode) + (mPrefix ? ("&mirror_prefix=" + encodeURIComponent(mPrefix)) : "");
-    fetch("/api/updates/check" + q, { credentials: "same-origin" })
+    return fetch("/api/updates/check" + q, { credentials: "same-origin" })
       .then(function (resp) { return resp.json(); })
       .then(function (res) {
         if (res && res.ok && res.data) {
-          renderUpdateInfo(res.data);
+          renderUpdateInfo(res.data, "");
+          if (manual) {
+            var latest = res.data.latest_version ? ("v" + res.data.latest_version.replace(/^v/i, "")) : "";
+            appendLog((res.data.tool_update_available || res.data.router_update_available)
+              ? ("检查更新完成：发现新版本 " + latest)
+              : ("检查更新完成：当前已是最新版本" + (latest ? ("（" + latest + "）") : "")));
+          }
+        } else if (manual) {
+          var errMsg = (res && res.error) || "无法连接发布源";
+          renderAboutUpdateStatus(state.updateInfo, errMsg);
+          appendLog("提示: 检查更新失败：" + errMsg);
         }
       })
-      .catch(function () { /* stay silent when offline or unreleased */ });
+      .catch(function (err) {
+        if (manual) {
+          var msg = (err && err.message) || "网络不可达";
+          renderAboutUpdateStatus(state.updateInfo, msg);
+          appendLog("提示: 检查更新失败：" + msg);
+        }
+      })
+      .then(function () {
+        state.checkingUpdates = false;
+        if (chkBtn) {
+          chkBtn.disabled = false;
+          chkBtn.textContent = "立即检查更新";
+        }
+      });
   }
 
   function loadAuthorizedKeys() {
@@ -1973,6 +2127,7 @@
         if (res.ok && res.version) { $("version").textContent = "v" + res.version; }
         if (res.ok && res.gateway) { state.gateway = res.gateway; }
         if (res.ok && res.running) { serverRunning = true; }
+        if (res.ok && res.about) { renderAboutMeta(res.about); }
       })
       .catch(function () { /* ignore */ });
 
@@ -2008,6 +2163,9 @@
           return connectRouter(true);
         }
         showGate("");
+        if (!p || p.auto_check_update !== false) {
+          checkForUpdatesQuiet(false);
+        }
       });
 
     $("connect-form").addEventListener("submit", function (e) {
@@ -2109,6 +2267,41 @@
       discoverLocal(false);
     });
     $("btn-help").addEventListener("click", function () { $("help-dialog").showModal(); });
+    if ($("btn-about")) {
+      $("btn-about").addEventListener("click", function () {
+        renderAboutMeta(state.about);
+        renderAboutUpdateStatus(state.updateInfo, "");
+        $("about-dialog").showModal();
+      });
+    }
+    if ($("btn-about-check-update")) {
+      $("btn-about-check-update").addEventListener("click", function () {
+        checkForUpdatesQuiet(true);
+      });
+    }
+    if ($("btn-about-self-update")) {
+      $("btn-about-self-update").addEventListener("click", function () {
+        if ($("about-dialog") && $("about-dialog").open) { $("about-dialog").close("ok"); }
+        runToolSelfUpdate();
+      });
+    }
+    if ($("btn-about-upgrade-router")) {
+      $("btn-about-upgrade-router").addEventListener("click", function () {
+        if ($("about-dialog") && $("about-dialog").open) { $("about-dialog").close("ok"); }
+        if (!state.busy) { runAction("quick-full"); }
+      });
+    }
+    if ($("aboutAutoCheckUpdate")) {
+      $("aboutAutoCheckUpdate").addEventListener("change", function () {
+        var enabled = $("aboutAutoCheckUpdate").checked;
+        post("/api/config", { auto_check_update: enabled })
+          .then(function (res) {
+            if (res && res.ok && res.profile) { state.profile = res.profile; }
+            appendLog(enabled ? "已开启启动时自动检查新版本" : "已关闭启动时自动检查新版本");
+          })
+          .catch(function () { /* ignore */ });
+      });
+    }
     if ($("btn-diag")) {
       $("btn-diag").addEventListener("click", openDiagnosticsDialog);
     }
@@ -2173,7 +2366,15 @@
     if ($("update-pill")) {
       $("update-pill").addEventListener("click", function () {
         var b = $("update-banner");
-        if (b && !b.hidden && b.scrollIntoView) { b.scrollIntoView({ behavior: "smooth", block: "center" }); }
+        if (state.connected && b && !b.hidden && b.scrollIntoView) {
+          b.scrollIntoView({ behavior: "smooth", block: "center" });
+          return;
+        }
+        if ($("about-dialog")) {
+          renderAboutMeta(state.about);
+          renderAboutUpdateStatus(state.updateInfo, "");
+          $("about-dialog").showModal();
+        }
       });
     }
     $("btn-toggle-gate-pw").addEventListener("click", function () {

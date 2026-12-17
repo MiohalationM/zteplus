@@ -392,7 +392,7 @@ func resolveToolTarget(opts UpdateCheckOptions) (string, string) {
 
 func isSelfUpdateOS(goos string) bool {
 	switch goos {
-	case "windows", "darwin", "linux":
+	case "windows", "darwin", "linux", "android":
 		return true
 	default:
 		return false

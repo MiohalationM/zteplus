@@ -24,6 +24,7 @@
     <button id="btn-switch-conn" type="button" class="ghost small" hidden>切换连接</button>
     <button id="btn-diag" type="button" class="ghost small">排障报告</button>
     <button id="btn-help" type="button" class="ghost small">说明</button>
+    <button id="btn-about" type="button" class="ghost small">关于</button>
     <span class="hint">仅本机访问 · 127.0.0.1</span>
   </div>
 </header>
@@ -636,6 +637,82 @@
       <button id="btn-copy-diag" type="button" class="primary small">复制报告</button>
       <a id="btn-download-diag" class="btn-link ghost small" href="/api/diagnostics?download=1" download>下载 .md</a>
       <button value="close" class="ghost small" type="submit">关闭</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="about-dialog">
+  <form method="dialog" class="dialog-body help-body">
+    <div class="card-head">
+      <h2>关于 ZTEPlus 工具箱</h2>
+      <button value="close" class="ghost tiny" type="submit">关闭</button>
+    </div>
+
+    <div class="about-hero">
+      <div class="gate-mark" aria-hidden="true">
+        <img src="/icon.svg" alt="" width="34" height="34">
+      </div>
+      <div class="about-hero-meta">
+        <div class="row tight">
+          <strong id="about-app-name">ZTEPlus 工具箱</strong>
+          <span id="about-version" class="tag info">v1.0.0</span>
+          <span id="about-license" class="tag ok">GNU GPL v3.0</span>
+        </div>
+        <div id="about-platform" class="muted">面向中兴原厂固件路由器的零刷机开源增强工具箱</div>
+      </div>
+    </div>
+
+    <div class="about-section">
+      <div class="about-section-head">
+        <strong>自动更新与版本校验</strong>
+        <span id="about-update-badge" class="tag neutral">未检查</span>
+      </div>
+      <p id="about-update-text" class="muted">点击「立即检查更新」可向云端获取经 Ed25519 签名校验的最新版本信息。</p>
+      <label class="check">
+        <input id="aboutAutoCheckUpdate" type="checkbox" checked>
+        <span>启动时自动检查新版本（仅提示，更新需手动确认）</span>
+      </label>
+      <div class="row tight about-update-actions">
+        <button id="btn-about-check-update" type="button" class="ghost small">立即检查更新</button>
+        <button id="btn-about-self-update" type="button" class="primary small" hidden>一键更新工具箱</button>
+        <button id="btn-about-upgrade-router" type="button" class="ghost small" hidden>平滑升级路由器端</button>
+      </div>
+      <div id="about-verify-note" class="muted about-verify-note"></div>
+    </div>
+
+    <div class="about-section">
+      <div class="about-section-head">
+        <strong>项目与作者主页</strong>
+        <span id="about-author-tag" class="tag neutral">MiohalationM</span>
+      </div>
+      <div class="about-links-grid">
+        <a id="link-about-github" class="about-link-card" href="#" target="_blank" rel="noreferrer">
+          <strong>GitHub 主页 ↗</strong>
+          <span class="muted">源码仓库、提交记录与开源合规文档</span>
+        </a>
+        <a id="link-about-author" class="about-link-card" href="#" target="_blank" rel="noreferrer">
+          <strong>作者主页 ↗</strong>
+          <span id="about-author-desc" class="muted">访问作者 GitHub 主页</span>
+        </a>
+        <a id="link-about-project" class="about-link-card" href="#" target="_blank" rel="noreferrer">
+          <strong>项目主页与教程 ↗</strong>
+          <span class="muted">功能总览、安装恢复指南与新机型适配说明</span>
+        </a>
+        <a id="link-about-releases" class="about-link-card" href="#" target="_blank" rel="noreferrer">
+          <strong>发行版与更新日志 ↗</strong>
+          <span class="muted">四端安装包、SHA256SUMS 与签名清单</span>
+        </a>
+        <a id="link-about-issues" class="about-link-card" href="#" target="_blank" rel="noreferrer">
+          <strong>问题反馈 / 机型适配 ↗</strong>
+          <span class="muted">提交脱敏排障报告或申请适配新机型</span>
+        </a>
+      </div>
+    </div>
+
+    <p class="muted about-footnote">独立社区开源项目，严格零刷机可逆，与中兴通讯（ZTE）无任何官方关联。</p>
+
+    <div class="row end">
+      <button value="close" class="primary small" type="submit">关闭</button>
     </div>
   </form>
 </dialog>

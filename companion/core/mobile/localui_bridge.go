@@ -22,6 +22,14 @@ type ActivityListener interface {
 	OnActivity(busy bool, summary string)
 }
 
+// APKInstaller launches the Android system package installer for an
+// Ed25519+SHA256 verified update APK staged under <workDir>/updates/.
+//
+// gomobile bind constraint: primitive scalar parameters and error return only.
+type APKInstaller interface {
+	InstallAPK(apkPath string) error
+}
+
 // LocalServer wraps a running localui.Instance for gomobile callers.
 //
 // All fields are unexported so gomobile only binds the primitive accessor
@@ -38,14 +46,26 @@ type LocalServer struct {
 // ListenAddr is always pinned to "127.0.0.1:0" and Platform is set to
 // "android". A nil listener is allowed.
 func StartLocalUI(workDir, profileDir, version string, listener ActivityListener) (*LocalServer, error) {
+	return StartLocalUIWithInstaller(workDir, profileDir, version, listener, nil)
+}
+
+// StartLocalUIWithInstaller starts the Android local UI server with an optional
+// native APK installer callback enabling verified in-app updates.
+func StartLocalUIWithInstaller(workDir, profileDir, version string, listener ActivityListener, installer APKInstaller) (*LocalServer, error) {
 	if version == "" {
 		version = Version
 	}
+	localui.CleanupStaleAndroidUpdateAPKs(workDir)
 
 	var hooks localui.HostHooks
 	if listener != nil {
 		hooks.OnActivityChange = func(busy bool, summary string) {
 			listener.OnActivity(busy, summary)
+		}
+	}
+	if installer != nil {
+		hooks.InstallAPK = func(apkPath string) error {
+			return installer.InstallAPK(apkPath)
 		}
 	}
 

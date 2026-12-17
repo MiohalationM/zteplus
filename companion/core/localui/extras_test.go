@@ -1,6 +1,7 @@
 package localui
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -144,13 +145,24 @@ func TestExtrasEndpointsDiagnosticsMigrationSSHKeysAndUpdates(t *testing.T) {
 	h := srv.routes()
 	hdrs := map[string]string{"X-ZTEPlus-Token": "test-token-extras"}
 
-	// 1) Status exposes gateway & mirror_defaults.
+	// 1) Status exposes gateway, mirror_defaults, and about metadata.
 	rec := do(t, h, http.MethodGet, "/api/status", nil, hdrs)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status HTTP %d: %s", rec.Code, rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), `"192.168.31.1"`) || !strings.Contains(rec.Body.String(), "gh-proxy.org") {
 		t.Fatalf("status missing gateway or mirror_defaults: %s", rec.Body.String())
+	}
+	for _, want := range []string{`"github_url":"https://github.com/MiohalationM/zteplus"`, `"author_url":"https://github.com/MiohalationM"`, `"project_url":"https://github.com/MiohalationM/zteplus#readme"`} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("status missing about field %s: %s", want, rec.Body.String())
+		}
+	}
+
+	// Verify auto_check_update preference persists via /api/config.
+	rec = do(t, h, http.MethodPost, "/api/config", strings.NewReader(`{"auto_check_update":false}`), hdrs)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"auto_check_update":false`) {
+		t.Fatalf("auto_check_update toggle failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 2) Diagnostics JSON + Markdown download.
@@ -313,12 +325,93 @@ func TestRestorePlanEndpointAndStatusRunningFlag(t *testing.T) {
 }
 
 func TestToolSelfUpdateEndpointDesktopAndAndroidGuard(t *testing.T) {
-	// 1) Android platform is rejected cleanly with 501.
+	// 1) Android platform WITHOUT InstallAPK hook is rejected cleanly with 501.
 	androidSrv := newServer("tok-android")
 	androidSrv.platform = "android"
 	rec := do(t, androidSrv.routes(), http.MethodPost, "/api/updates/self-update", strings.NewReader(`{}`), map[string]string{"X-ZTEPlus-Token": "tok-android"})
 	if rec.Code != http.StatusNotImplemented {
-		t.Fatalf("expected 501 on android self-update, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 501 on android self-update without InstallAPK hook, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 1b) Android platform WITH InstallAPK hook downloads Ed25519+SHA256 verified APK,
+	// stages it under <workDir>/updates/, and invokes InstallAPK.
+	var apkBuf bytes.Buffer
+	aw := zip.NewWriter(&apkBuf)
+	mw, _ := aw.Create("AndroidManifest.xml")
+	_, _ = mw.Write([]byte("synthetic-android-manifest"))
+	_ = aw.Close()
+	apkBytes := apkBuf.Bytes()
+	apkSum := sha256.Sum256(apkBytes)
+	apkSHA := hex.EncodeToString(apkSum[:])
+
+	aPub, aPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aPubB64 := base64.StdEncoding.EncodeToString(aPub)
+	apkName := "ZTEPlus-Tool-android-arm64.apk"
+	apkURL := "https://github.com/MiohalationM/zteplus/releases/download/v1.2.0/" + apkName
+	aPkgSHA := strings.Repeat("c", 64)
+	aPkgURL := "https://github.com/MiohalationM/zteplus/releases/download/v1.2.0/zteplus.xz"
+	aCanonical := "ZTEPLUS-MANIFEST-V1\n" +
+		"version=1.2.0\n" +
+		"build=1.2.0+abc1234\n" +
+		"published_at=2026-12-18T00:00:00Z\n" +
+		"url=" + aPkgURL + "\n" +
+		"sha256=" + aPkgSHA + "\n" +
+		"size=1024\n" +
+		"file=tool-android-arm64|" + apkName + "|" + apkSHA + "|" + apkURL + "\n"
+	aSig := base64.StdEncoding.EncodeToString(ed25519.Sign(aPriv, []byte(aCanonical)))
+	aManifestJSON, _ := json.Marshal(map[string]any{
+		"version":            "1.2.0",
+		"build":              "1.2.0+abc1234",
+		"published_at":       "2026-12-18T00:00:00Z",
+		"url":                aPkgURL,
+		"sha256":             aPkgSHA,
+		"size":               1024,
+		"manifest_signature": aSig,
+		"files": []map[string]any{
+			{"kind": "tool-android-arm64", "name": apkName, "url": apkURL, "sha256": apkSHA},
+		},
+	})
+
+	var installedAPKPath string
+	androidWorkDir := t.TempDir()
+	androidUpdSrv := newServer("tok-android-upd")
+	androidUpdSrv.version = "1.0.0"
+	androidUpdSrv.platform = "android"
+	androidUpdSrv.baseWorkDir = androidWorkDir
+	androidUpdSrv.releasePublicKeys = []string{aPubB64}
+	androidUpdSrv.hooks.InstallAPK = func(apkPath string) error {
+		installedAPKPath = apkPath
+		return nil
+	}
+	androidUpdSrv.deps = workflow.Deps{
+		DownloadArtifact: func(_ context.Context, rawURL, _ string) ([]byte, error) {
+			if strings.Contains(rawURL, "manifest.json") {
+				return aManifestJSON, nil
+			}
+			if strings.Contains(rawURL, apkName) {
+				return apkBytes, nil
+			}
+			return nil, fmt.Errorf("unexpected android url: %s", rawURL)
+		},
+	}
+	aHdrs := map[string]string{"X-ZTEPlus-Token": "tok-android-upd"}
+	aChk := do(t, androidUpdSrv.routes(), http.MethodGet, "/api/updates/check", nil, aHdrs)
+	if aChk.Code != http.StatusOK || !strings.Contains(aChk.Body.String(), `"self_update_supported":true`) {
+		t.Fatalf("expected android self_update_supported=true with InstallAPK hook, got %d %s", aChk.Code, aChk.Body.String())
+	}
+	aUpd := do(t, androidUpdSrv.routes(), http.MethodPost, "/api/updates/self-update", strings.NewReader(`{"mirror_mode":"direct"}`), aHdrs)
+	if aUpd.Code != http.StatusOK {
+		t.Fatalf("android self-update HTTP %d: %s", aUpd.Code, aUpd.Body.String())
+	}
+	wantAPKPath := filepath.Join(androidWorkDir, "updates", apkName)
+	if filepath.Clean(installedAPKPath) != filepath.Clean(wantAPKPath) {
+		t.Fatalf("InstallAPK path = %q, want %q", installedAPKPath, wantAPKPath)
+	}
+	if raw, err := os.ReadFile(installedAPKPath); err != nil || !bytes.Equal(raw, apkBytes) {
+		t.Fatalf("staged APK content mismatch: err=%v len=%d", err, len(raw))
 	}
 
 	// 2) Desktop signed self-update end-to-end (Linux ELF payload in temp dir).

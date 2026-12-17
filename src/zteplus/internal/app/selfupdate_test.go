@@ -14,10 +14,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2255,6 +2257,398 @@ func TestSelfUpdateAutoConfirmHealthCheckRetry(t *testing.T) {
 		st := a.UpdateStatus()
 		if !st.Pending || st.State.ConfirmedAt != "" {
 			t.Fatalf("persistent health failure must refuse auto-confirm: %+v", st)
+		}
+	})
+}
+
+type testRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func newOfflineMirrorTestClient(t *testing.T, direct func(*http.Request) (*http.Response, error), servers ...*httptest.Server) *http.Client {
+	t.Helper()
+	transports := make(map[string]http.RoundTripper, len(servers))
+	for _, s := range servers {
+		u, err := url.Parse(s.URL)
+		if err != nil {
+			t.Fatalf("parse server URL %q: %v", s.URL, err)
+		}
+		transports[u.Host] = s.Client().Transport
+	}
+	return &http.Client{
+		Transport: testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if tr, ok := transports[req.URL.Host]; ok {
+				return tr.RoundTrip(req)
+			}
+			if direct != nil {
+				return direct(req)
+			}
+			return nil, errors.New("unexpected offline request host: " + req.URL.Host)
+		}),
+	}
+}
+
+func makeSignedTestManifest(priv ed25519.PrivateKey, ver, pkgURL string, pkg []byte) server.UpdateManifest {
+	man := server.UpdateManifest{
+		Version:     ver,
+		Build:       ver + "+deadbee",
+		PublishedAt: "2026-12-17T00:00:00Z",
+		Notes:       "signed mirror test release",
+		URL:         pkgURL,
+		SHA256:      util.SHA256Hex(pkg),
+		Size:        int64(len(pkg)),
+		Signature:   base64.StdEncoding.EncodeToString(ed25519.Sign(priv, pkg)),
+	}
+	man.ManifestSignature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, canonicalManifestPayload(man)))
+	return man
+}
+
+func TestSelfUpdateMirrorFallback(t *testing.T) {
+	const (
+		officialManifestURL = config.DefaultUpdateManifestURL
+		officialPkgURL      = "https://github.com/MiohalationM/zteplus/releases/download/v9.12.0/zteplus.xz"
+	)
+
+	t.Run("official_url_matching_and_default_prefixes", func(t *testing.T) {
+		validURLs := []string{
+			officialManifestURL,
+			officialPkgURL,
+			"https://GITHUB.COM/MiohalationM/zteplus/releases/download/v1.0.0/manifest.json",
+		}
+		for _, u := range validURLs {
+			if !isOfficialGitHubReleaseURL(u) {
+				t.Fatalf("isOfficialGitHubReleaseURL(%q) = false, want true", u)
+			}
+		}
+		invalidURLs := []string{
+			"",
+			"http://github.com/MiohalationM/zteplus/releases/latest/download/manifest.json",
+			"https://github.com:8443/MiohalationM/zteplus/releases/latest/download/manifest.json",
+			"https://user:pass@github.com/MiohalationM/zteplus/releases/latest/download/manifest.json",
+			"https://github.com.evil.example/MiohalationM/zteplus/releases/latest/download/manifest.json",
+			"https://github.com/OtherUser/zteplus/releases/latest/download/manifest.json",
+			"https://github.com/MiohalationM/zteplus/raw/main/manifest.json",
+			"https://github.com/MiohalationM/zteplus/releases/../../OtherUser/zteplus/releases/manifest.json",
+			"https://custom.example.com/manifest.json",
+		}
+		for _, u := range invalidURLs {
+			if isOfficialGitHubReleaseURL(u) {
+				t.Fatalf("isOfficialGitHubReleaseURL(%q) = true, want false", u)
+			}
+		}
+		if len(defaultUpdateMirrorPrefixes) != 3 {
+			t.Fatalf("defaultUpdateMirrorPrefixes = %v, want 3 built-in prefixes", defaultUpdateMirrorPrefixes)
+		}
+		for _, p := range defaultUpdateMirrorPrefixes {
+			mirrored := normalizeUpdateMirrorPrefix(p) + officialManifestURL
+			if err := validatePublicFeedURL(mirrored); err != nil {
+				t.Fatalf("validatePublicFeedURL(%q) rejected built-in mirror: %v", mirrored, err)
+			}
+		}
+	})
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "release.pub")
+	if err := os.WriteFile(keyFile, []byte(base64.StdEncoding.EncodeToString(pub)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pkg, pkgELF := testBinaryPackage("-mirror-v912")
+	pkgSUM := util.SHA256Hex(pkg)
+	signedMan := makeSignedTestManifest(priv, "9.12.0", officialPkgURL, pkg)
+
+	newTestApp := func(t *testing.T, client *http.Client, allowPrefixes ...string) *App {
+		t.Helper()
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.UpdateHTTPClient = client
+			o.UpdateURLValidator = func(raw string) error {
+				if strings.HasPrefix(raw, "https://github.com/") || strings.HasPrefix(raw, "https://custom.example.com/") {
+					return nil
+				}
+				for _, p := range allowPrefixes {
+					if strings.HasPrefix(raw, p) {
+						return nil
+					}
+				}
+				return errors.New("rejected test URL: " + raw)
+			}
+		})
+		if err := a.Store().Update(func(c *config.Config) error {
+			c.Update.PublicKeyPath = keyFile
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	// (a) Direct GitHub fails (502 and dial error) -> falls back to mirror -> verifies Ed25519 manifest_signature -> succeeds.
+	t.Run("check_update_falls_back_to_signed_mirror", func(t *testing.T) {
+		var directHits, mirrorHits atomic.Int32
+		mirror := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mirrorHits.Add(1)
+			if r.URL.Path != "/"+officialManifestURL {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(signedMan)
+		}))
+		defer mirror.Close()
+
+		origMirrors := updateMirrorPrefixes
+		updateMirrorPrefixes = []string{mirror.URL} // intentionally omit trailing slash to test normalization
+		t.Cleanup(func() { updateMirrorPrefixes = origMirrors })
+
+		var failWith502 atomic.Bool
+		failWith502.Store(true)
+		client := newOfflineMirrorTestClient(t, func(req *http.Request) (*http.Response, error) {
+			directHits.Add(1)
+			if failWith502.Load() {
+				return &http.Response{
+					StatusCode: http.StatusBadGateway,
+					Status:     "502 Bad Gateway",
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("upstream blocked")),
+					Request:    req,
+				}, nil
+			}
+			return nil, errors.New("simulated TCP connect timeout")
+		}, mirror)
+
+		a := newTestApp(t, client, mirror.URL+"/")
+
+		// Case 1: direct returns HTTP 502.
+		chk, err := a.CheckUpdate(t.Context(), "")
+		if err != nil {
+			t.Fatalf("CheckUpdate via mirror (502 direct) failed: %v", err)
+		}
+		if !chk.HasUpdate || chk.LatestVersion != "9.12.0" || chk.ManifestURL != officialManifestURL || chk.URL != officialPkgURL || chk.SHA256 != pkgSUM {
+			t.Fatalf("unexpected CheckUpdate result: %+v", chk)
+		}
+		if directHits.Load() != 1 || mirrorHits.Load() != 1 {
+			t.Fatalf("hits mismatch: direct=%d mirror=%d, want 1/1", directHits.Load(), mirrorHits.Load())
+		}
+
+		// Case 2: direct returns network dial error.
+		failWith502.Store(false)
+		chk2, err := a.CheckUpdate(t.Context(), officialManifestURL)
+		if err != nil || chk2.LatestVersion != "9.12.0" {
+			t.Fatalf("CheckUpdate via mirror (dial error direct) failed: chk=%+v err=%v", chk2, err)
+		}
+		if directHits.Load() != 2 || mirrorHits.Load() != 2 {
+			t.Fatalf("hits mismatch after dial error: direct=%d mirror=%d, want 2/2", directHits.Load(), mirrorHits.Load())
+		}
+	})
+
+	// Canonical direct origin returning tampered manifest MUST fail closed immediately without touching mirrors.
+	t.Run("direct_tampered_manifest_fails_closed_without_mirror", func(t *testing.T) {
+		var mirrorHits atomic.Int32
+		mirror := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mirrorHits.Add(1)
+			_ = json.NewEncoder(w).Encode(signedMan)
+		}))
+		defer mirror.Close()
+
+		origMirrors := updateMirrorPrefixes
+		updateMirrorPrefixes = []string{mirror.URL + "/"}
+		t.Cleanup(func() { updateMirrorPrefixes = origMirrors })
+
+		tampered := signedMan
+		tampered.Version = "9.99.99"
+		rawTampered := mustJSONBytes(t, tampered)
+		client := newOfflineMirrorTestClient(t, func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     make(http.Header),
+				Body:       io.NopCloser(bytes.NewReader(rawTampered)),
+				Request:    req,
+			}, nil
+		}, mirror)
+
+		a := newTestApp(t, client, mirror.URL+"/")
+		if _, err := a.CheckUpdate(t.Context(), officialManifestURL); err == nil {
+			t.Fatal("CheckUpdate accepted tampered direct manifest")
+		}
+		if mirrorHits.Load() != 0 {
+			t.Fatalf("mirrors were queried (%d times) after canonical direct manifest failed verification", mirrorHits.Load())
+		}
+	})
+
+	// (b) Unsigned and tampered mirror manifests are rejected; falls back to next mirror with valid Ed25519 signature.
+	t.Run("unsigned_and_tampered_mirrors_rejected_falls_back_to_valid_mirror", func(t *testing.T) {
+		var hitsUnsigned, hitsTampered, hitsValid atomic.Int32
+
+		unsignedMan := signedMan
+		unsignedMan.ManifestSignature = ""
+		mirrorUnsigned := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hitsUnsigned.Add(1)
+			_ = json.NewEncoder(w).Encode(unsignedMan)
+		}))
+		defer mirrorUnsigned.Close()
+
+		tamperedMan := signedMan
+		tamperedMan.Version = "9.12.1-evil"
+		mirrorTampered := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hitsTampered.Add(1)
+			_ = json.NewEncoder(w).Encode(tamperedMan)
+		}))
+		defer mirrorTampered.Close()
+
+		mirrorValid := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hitsValid.Add(1)
+			if r.URL.Path != "/"+officialManifestURL {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(signedMan)
+		}))
+		defer mirrorValid.Close()
+
+		origMirrors := updateMirrorPrefixes
+		updateMirrorPrefixes = []string{mirrorUnsigned.URL + "/", mirrorTampered.URL + "/", mirrorValid.URL + "/"}
+		t.Cleanup(func() { updateMirrorPrefixes = origMirrors })
+
+		client := newOfflineMirrorTestClient(t, func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("direct github unreachable")
+		}, mirrorUnsigned, mirrorTampered, mirrorValid)
+
+		a := newTestApp(t, client, mirrorUnsigned.URL+"/", mirrorTampered.URL+"/", mirrorValid.URL+"/")
+		chk, err := a.CheckUpdate(t.Context(), officialManifestURL)
+		if err != nil {
+			t.Fatalf("CheckUpdate should succeed via third valid mirror: %v", err)
+		}
+		if chk.LatestVersion != "9.12.0" || chk.SHA256 != pkgSUM {
+			t.Fatalf("unexpected CheckUpdate result: %+v", chk)
+		}
+		if hitsUnsigned.Load() != 1 || hitsTampered.Load() != 1 || hitsValid.Load() != 1 {
+			t.Fatalf("unexpected mirror hit counts: unsigned=%d tampered=%d valid=%d", hitsUnsigned.Load(), hitsTampered.Load(), hitsValid.Load())
+		}
+
+		// When NO mirror has a valid signature, fail closed with signature error.
+		updateMirrorPrefixes = []string{mirrorUnsigned.URL + "/", mirrorTampered.URL + "/"}
+		if _, err := a.CheckUpdate(t.Context(), officialManifestURL); err == nil || !strings.Contains(err.Error(), "签名") {
+			t.Fatalf("expected signature failure when all mirrors are unsigned/tampered, got: %v", err)
+		}
+	})
+
+	// (c) PreviewUpdate(Action:"fetch") when direct GitHub fails -> fetches manifest via mirror 1
+	//     -> tries mirror 1 for zteplus.xz -> mirror 1 serves corrupted bytes (wrong SHA-256)
+	//     -> resets temp file, tries direct (fails), falls back to mirror 2 -> succeeds & verifies!
+	t.Run("preview_fetch_recovers_from_corrupted_mirror_package", func(t *testing.T) {
+		var mu sync.Mutex
+		var pkgAttemptOrder []string
+		recordPkg := func(src string) {
+			mu.Lock()
+			pkgAttemptOrder = append(pkgAttemptOrder, src)
+			mu.Unlock()
+		}
+
+		corruptPayload := append([]byte("CORRUPTED-MIRROR1-PAYLOAD-"), pkg...)
+		mirror1 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/" + officialManifestURL:
+				_ = json.NewEncoder(w).Encode(signedMan)
+			case "/" + officialPkgURL:
+				recordPkg("mirror1")
+				_, _ = w.Write(corruptPayload)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirror1.Close()
+
+		mirror2 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/" + officialPkgURL:
+				recordPkg("mirror2")
+				_, _ = w.Write(pkg)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirror2.Close()
+
+		origMirrors := updateMirrorPrefixes
+		updateMirrorPrefixes = []string{mirror1.URL + "/", mirror2.URL + "/"}
+		t.Cleanup(func() { updateMirrorPrefixes = origMirrors })
+
+		client := newOfflineMirrorTestClient(t, func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == officialPkgURL {
+				recordPkg("direct")
+			}
+			return nil, errors.New("direct github blocked")
+		}, mirror1, mirror2)
+
+		a := newTestApp(t, client, mirror1.URL+"/", mirror2.URL+"/")
+		preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{
+			Action:      "fetch",
+			ManifestURL: officialManifestURL,
+		})
+		if err != nil {
+			t.Fatalf("PreviewUpdate via mirror fallback failed: %v", err)
+		}
+		if preview.Source != "fetch" || preview.PackageSHA256 != pkgSUM || preview.PackageSize != int64(len(pkg)) ||
+			preview.BinarySize != int64(len(pkgELF)) || !preview.Signed || preview.SignatureState != "verified" ||
+			preview.Version != "9.12.0" || preview.ManifestURL != officialManifestURL {
+			t.Fatalf("unexpected PreviewUpdate result: %+v", preview)
+		}
+		wantOrder := []string{"mirror1", "direct", "mirror2"}
+		if strings.Join(pkgAttemptOrder, ",") != strings.Join(wantOrder, ",") {
+			t.Fatalf("package attempt order = %v, want %v", pkgAttemptOrder, wantOrder)
+		}
+		// Verify staged file was cleanly reset/truncated (no bytes concatenated from mirror1) and applies cleanly.
+		if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+			t.Fatalf("ApplyUpdate after mirror fallback failed: %v", err)
+		}
+		if got, err := os.ReadFile(a.updatePackagePath()); err != nil || !bytes.Equal(got, pkg) {
+			t.Fatalf("applied package mismatch after mirror recovery: err=%v len=%d want=%d", err, len(got), len(pkg))
+		}
+	})
+
+	// (d) Non-official custom URLs NEVER fall back to mirrors (manifest, other GitHub repo, and direct package fetch).
+	t.Run("non_official_custom_urls_never_use_mirrors", func(t *testing.T) {
+		var mirrorHits atomic.Int32
+		mirror := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mirrorHits.Add(1)
+			_ = json.NewEncoder(w).Encode(signedMan)
+		}))
+		defer mirror.Close()
+
+		origMirrors := updateMirrorPrefixes
+		updateMirrorPrefixes = []string{mirror.URL + "/"}
+		t.Cleanup(func() { updateMirrorPrefixes = origMirrors })
+
+		client := newOfflineMirrorTestClient(t, func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Status:     "502 Bad Gateway",
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("custom origin down")),
+				Request:    req,
+			}, nil
+		}, mirror)
+
+		a := newTestApp(t, client, mirror.URL+"/")
+
+		if _, err := a.CheckUpdate(t.Context(), "https://custom.example.com/manifest.json"); err == nil {
+			t.Fatal("expected custom manifest URL check to fail when origin returns 502")
+		}
+		if _, err := a.CheckUpdate(t.Context(), "https://github.com/OtherUser/zteplus/releases/latest/download/manifest.json"); err == nil {
+			t.Fatal("expected non-official GitHub repo manifest URL check to fail when origin returns 502")
+		}
+		if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{
+			Action: "fetch",
+			URL:    "https://custom.example.com/zteplus.xz",
+			SHA256: pkgSUM,
+		}); err == nil {
+			t.Fatal("expected custom direct package fetch to fail when origin returns 502")
+		}
+		if mirrorHits.Load() != 0 {
+			t.Fatalf("mirrors were hit %d times for non-official custom URLs, want 0", mirrorHits.Load())
 		}
 	})
 }

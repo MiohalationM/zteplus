@@ -700,6 +700,7 @@ function BackupCard() {
 }
 
 const repoURL = 'https://github.com/MiohalationM/zteplus'
+const authorURL = 'https://github.com/MiohalationM'
 
 function LicenseModal({ close }: Close) {
   const [text, setText] = useState('')
@@ -739,6 +740,14 @@ function AboutCard() {
       <div class="about-links">
         <a class="btn" href={repoURL} target="_blank" rel="noreferrer">
           GitHub 仓库
+          <ArrowUpRight />
+        </a>
+        <a class="btn" href={authorURL} target="_blank" rel="noreferrer">
+          作者主页
+          <ArrowUpRight />
+        </a>
+        <a class="btn" href={`${repoURL}#readme`} target="_blank" rel="noreferrer">
+          项目主页
           <ArrowUpRight />
         </a>
         <a class="btn" href={`${repoURL}/releases`} target="_blank" rel="noreferrer">

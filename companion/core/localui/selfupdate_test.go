@@ -92,3 +92,45 @@ func TestApplyToolSelfUpdateWindowsMacOSAndLinux(t *testing.T) {
 		}
 	})
 }
+
+func TestStageAndroidAPKUpdateAndCleanup(t *testing.T) {
+	workDir := t.TempDir()
+
+	// Reject non-ZIP / non-APK payloads.
+	if _, err := StageAndroidAPKUpdate(workDir, []byte("<html>404</html>"), "bad.apk"); err == nil {
+		t.Fatal("expected non-APK HTML payload to be rejected")
+	}
+	var noManifest bytes.Buffer
+	zw := zip.NewWriter(&noManifest)
+	w, _ := zw.Create("README.txt")
+	_, _ = w.Write([]byte("not an apk"))
+	_ = zw.Close()
+	if _, err := StageAndroidAPKUpdate(workDir, noManifest.Bytes(), "no-manifest.apk"); err == nil {
+		t.Fatal("expected ZIP without AndroidManifest.xml to be rejected")
+	}
+
+	// Build a minimal valid synthetic APK archive.
+	var validAPK bytes.Buffer
+	aw := zip.NewWriter(&validAPK)
+	mw, _ := aw.Create("AndroidManifest.xml")
+	_, _ = mw.Write([]byte("binary-manifest-placeholder"))
+	_ = aw.Close()
+
+	staged, err := StageAndroidAPKUpdate(workDir, validAPK.Bytes(), "../ZTEPlus-Tool-android-arm64.apk")
+	if err != nil {
+		t.Fatalf("StageAndroidAPKUpdate: %v", err)
+	}
+	wantPath := filepath.Join(workDir, "updates", "ZTEPlus-Tool-android-arm64.apk")
+	if filepath.Clean(staged) != filepath.Clean(wantPath) {
+		t.Fatalf("staged path = %q, want %q", staged, wantPath)
+	}
+	got, err := os.ReadFile(staged)
+	if err != nil || !bytes.Equal(got, validAPK.Bytes()) {
+		t.Fatalf("staged APK mismatch: err=%v len=%d", err, len(got))
+	}
+
+	CleanupStaleAndroidUpdateAPKs(workDir)
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("expected CleanupStaleAndroidUpdateAPKs to remove %s, err=%v", staged, err)
+	}
+}

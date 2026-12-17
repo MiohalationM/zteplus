@@ -1483,3 +1483,99 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.48); }
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
+
+/* About dialog */
+.about-hero {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  margin-bottom: 12px;
+}
+
+.about-hero-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.about-section {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.about-section p {
+  margin: 0;
+}
+
+.about-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.about-update-actions {
+  margin-top: 2px;
+}
+
+.about-verify-note {
+  font-size: 11.5px;
+}
+
+.about-links-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 520px) {
+  .about-links-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.about-link-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  text-decoration: none;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.about-link-card:hover {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.about-link-card strong {
+  font-size: 12.5px;
+  color: var(--accent);
+}
+
+.about-link-card span {
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.about-footnote {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+}

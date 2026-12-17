@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="zteplus_updates" path="ZTEPlus/updates/" />
+    <files-path name="zteplus_internal_updates" path="ZTEPlus/updates/" />
+</paths>

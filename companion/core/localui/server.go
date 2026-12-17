@@ -45,6 +45,7 @@ type HostHooks struct {
 	OpenDir          func(dir string) error
 	OnActivityChange func(busy bool, summary string)
 	Relaunch         func(exePath string) error
+	InstallAPK       func(apkPath string) error
 }
 
 // Options configures a local UI server instance.
@@ -213,6 +214,7 @@ type capabilitiesView struct {
 	NativePicker      bool   `json:"native_picker"`
 	NativeDirPicker   bool   `json:"native_dir_picker"`
 	CanOpenDir        bool   `json:"can_open_dir"`
+	CanInstallAPK     bool   `json:"can_install_apk"`
 	UploadSupported   bool   `json:"upload_supported"`
 	DownloadSupported bool   `json:"download_supported"`
 }
@@ -332,6 +334,7 @@ func (s *server) capabilities() capabilitiesView {
 		NativePicker:      s.hooks.PickFile != nil,
 		NativeDirPicker:   s.hooks.PickDir != nil,
 		CanOpenDir:        s.hooks.OpenDir != nil,
+		CanInstallAPK:     s.hooks.InstallAPK != nil,
 		UploadSupported:   true,
 		DownloadSupported: true,
 	}
@@ -422,6 +425,7 @@ func (s *server) profileSnapshot() profileView {
 		RememberPassword: s.profile.RememberPassword,
 		HasSavedPassword: s.profile.ProtectedPassword != "" && s.cfg.WebPassword != "",
 		AutoBackup:       s.profile.AutoBackup,
+		AutoCheckUpdate:  s.profile.autoCheckUpdateEnabled(),
 		LastBackupDir:    lastDir,
 		LastBackupAt:     lastAt,
 	}
@@ -758,6 +762,25 @@ func (s *server) handleStatic(name, contentType string) http.HandlerFunc {
 	}
 }
 
+func (s *server) aboutInfo() map[string]any {
+	return map[string]any{
+		"app_name":     "ZTEPlus 工具箱",
+		"package_name": "ZTEPlus-Tool",
+		"version":      s.version,
+		"os":           runtime.GOOS,
+		"arch":         runtime.GOARCH,
+		"platform":     s.platform,
+		"license":      "GNU GPL v3.0",
+		"author":       "MiohalationM",
+		"author_url":   "https://github.com/MiohalationM",
+		"github_url":   "https://github.com/MiohalationM/zteplus",
+		"project_url":  "https://github.com/MiohalationM/zteplus#readme",
+		"releases_url": "https://github.com/MiohalationM/zteplus/releases",
+		"issues_url":   "https://github.com/MiohalationM/zteplus/issues",
+		"verification": "Ed25519 数字签名 + SHA-256（支持国内镜像自动回退）",
+	}
+}
+
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
@@ -770,6 +793,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"gateway":         s.gatewayInfo(),
 		"mirror_defaults": workflow.DefaultGitHubMirrorPrefixes,
 		"running":         s.isRunning(),
+		"about":           s.aboutInfo(),
 	})
 }
 
@@ -786,6 +810,7 @@ func (s *server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"native_picker":      caps.NativePicker,
 		"native_dir_picker":  caps.NativeDirPicker,
 		"can_open_dir":       caps.CanOpenDir,
+		"can_install_apk":    caps.CanInstallAPK,
 		"upload_supported":   caps.UploadSupported,
 		"download_supported": caps.DownloadSupported,
 	})
@@ -1047,6 +1072,7 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		MirrorPrefix     string `json:"mirror_prefix"`
 		RememberPassword *bool  `json:"remember_password"`
 		AutoBackup       *bool  `json:"auto_backup"`
+		AutoCheckUpdate  *bool  `json:"auto_check_update"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -1121,6 +1147,10 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.AutoBackup != nil {
 		p.AutoBackup = *body.AutoBackup
+	}
+	if body.AutoCheckUpdate != nil {
+		v := *body.AutoCheckUpdate
+		p.AutoCheckUpdate = &v
 	}
 	dir := s.profileDir
 	s.profile = p

@@ -286,6 +286,9 @@ func (s *server) resolveToolTarget() (targetOS, targetArch string) {
 	default:
 		targetOS = runtime.GOOS
 	}
+	if targetOS == "android" {
+		return "android", "arm64"
+	}
 	return targetOS, runtime.GOARCH
 }
 
@@ -362,17 +365,23 @@ func (s *server) handleUpdatesCheck(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if targetOS == "android" && s.hooks.InstallAPK == nil {
+		res.SelfUpdateSupported = false
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
 }
 
-// handleToolSelfUpdate downloads the Ed25519+SHA256 verified desktop release
-// artifact for the current OS/arch, atomically replaces the running executable
-// in place (avoiding macOS com.apple.quarantine and Windows Zone.Identifier on
-// upgrades), and triggers HostHooks.Relaunch after flushing the HTTP response.
+// handleToolSelfUpdate downloads the Ed25519+SHA256 verified release artifact
+// for the current OS/arch. On desktop it atomically replaces the running
+// executable in place (avoiding macOS com.apple.quarantine and Windows
+// Zone.Identifier on upgrades) and triggers HostHooks.Relaunch. On Android it
+// stages the verified APK under <workDir>/updates/ and triggers HostHooks.InstallAPK
+// to launch the system package installer.
 func (s *server) handleToolSelfUpdate(w http.ResponseWriter, r *http.Request) {
 	targetOS, targetArch := s.resolveToolTarget()
-	if targetOS == "android" || s.storageMode() == "app_internal" {
-		writeError(w, http.StatusNotImplemented, errors.New("手机端不支持原地自更新，请前往 GitHub Releases 下载最新 APK 覆盖安装"))
+	isAndroid := targetOS == "android" || s.storageMode() == "app_internal"
+	if isAndroid && s.hooks.InstallAPK == nil {
+		writeError(w, http.StatusNotImplemented, errors.New("当前 Android 环境暂不支持应用内安装，请前往 GitHub Releases 下载最新 APK 覆盖安装"))
 		return
 	}
 	var body struct {
@@ -409,6 +418,31 @@ func (s *server) handleToolSelfUpdate(w http.ResponseWriter, r *http.Request) {
 	}, emit)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+
+	if isAndroid {
+		workflow.Emit(emit, workflow.StepVerify, workflow.TotalSteps, "正在校验并准备 Android 安装包", dl.AssetName, workflow.LevelInfo, 90)
+		apkPath, err := StageAndroidAPKUpdate(s.effectiveWorkDir(cfg.WorkDir), dl.Data, dl.AssetName)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		if err := s.hooks.InstallAPK(apkPath); err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Errorf("安装包已校验通过，但无法唤起系统安装器: %w", err))
+			return
+		}
+		res := ToolSelfUpdateResult{
+			Updated:     true,
+			Version:     dl.Version,
+			AssetName:   dl.AssetName,
+			Executable:  apkPath,
+			UsedMirror:  dl.UsedMirror,
+			Relaunching: false,
+			ManualHint:  "已完成 Ed25519 签名与 SHA-256 校验并唤起系统安装器，请在弹窗中点击「更新」完成覆盖安装（已保存的冷备、私钥与设置完整保留）。",
+		}
+		workflow.Emit(emit, workflow.StepDone, workflow.TotalSteps, "已唤起系统安装器", fmt.Sprintf("v%s", strings.TrimPrefix(dl.Version, "v")), workflow.LevelDone, 100)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
 		return
 	}
 

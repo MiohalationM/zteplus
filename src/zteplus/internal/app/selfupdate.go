@@ -78,10 +78,17 @@ type updateStateDisk struct {
 	TargetELFSHA256 string `json:"target_elf_sha256,omitempty"`
 }
 
-// moveBinaryRename and writeUpdateSHAFile are package-internal test hooks.
+// moveBinaryRename, writeUpdateSHAFile, and updateMirrorPrefixes are
+// package-internal test hooks.
 var (
-	moveBinaryRename   = os.Rename
-	writeUpdateSHAFile = util.AtomicWriteFile
+	moveBinaryRename            = os.Rename
+	writeUpdateSHAFile          = util.AtomicWriteFile
+	defaultUpdateMirrorPrefixes = []string{
+		"https://gh-proxy.org/",
+		"https://edgeone.gh-proxy.org/",
+		"https://gh-proxy.com/",
+	}
+	updateMirrorPrefixes = defaultUpdateMirrorPrefixes
 )
 
 func (a *App) updatePackagePath() string { return filepath.Join(a.binDir, "zteplus.xz") }
@@ -1122,6 +1129,247 @@ func compareReleaseVersions(latest, current string) int {
 	return strings.Compare(latest, current)
 }
 
+func isOfficialGitHubReleaseURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Opaque != "" || u.User != nil {
+		return false
+	}
+	if u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") {
+		return false
+	}
+	if !strings.HasPrefix(u.Path, "/MiohalationM/zteplus/releases/") {
+		return false
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeUpdateMirrorPrefix(prefix string) string {
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		return ""
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p
+}
+
+// fetchVerifiedUpdateManifest fetches and verifies an update manifest. It tries
+// the canonical rawURL first (which itself falls back from direct to the local
+// proxy when running). Only when the canonical fetch fails with a non-policy
+// network/HTTP error for an official GitHub Releases URL does it fall back to
+// updateMirrorPrefixes, where every mirror response MUST carry a valid Ed25519
+// manifest_signature.
+func (a *App) fetchVerifiedUpdateManifest(ctx context.Context, rawURL, pubKeyPath string) (server.UpdateManifest, string, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if err := a.validateRemoteURL(rawURL); err != nil {
+		return server.UpdateManifest{}, "", err
+	}
+
+	var buf bytes.Buffer
+	_, directErr := a.fetchRemote(ctx, rawURL, maxUpdateManifestBytes, &buf)
+	if directErr == nil {
+		man, err := parseUpdateManifest(buf.Bytes())
+		if err != nil {
+			return server.UpdateManifest{}, "", err
+		}
+		if err := verifyManifestSignature(man, pubKeyPath); err != nil {
+			return server.UpdateManifest{}, "", err
+		}
+		if err := a.validateRemoteURL(man.URL); err != nil {
+			return server.UpdateManifest{}, "", fmt.Errorf("发布清单安装包地址无效: %w", err)
+		}
+		return man, "", nil
+	}
+
+	if errors.Is(directErr, errFeedPolicy) || ctx.Err() != nil || !isOfficialGitHubReleaseURL(rawURL) {
+		return server.UpdateManifest{}, "", directErr
+	}
+
+	var lastSigErr error
+	seen := make(map[string]bool, len(updateMirrorPrefixes))
+	for _, rawPrefix := range updateMirrorPrefixes {
+		if ctx.Err() != nil {
+			break
+		}
+		prefix := normalizeUpdateMirrorPrefix(rawPrefix)
+		if prefix == "" || seen[prefix] {
+			continue
+		}
+		seen[prefix] = true
+		mirrored := prefix + rawURL
+
+		var mbuf bytes.Buffer
+		if _, err := a.fetchRemote(ctx, mirrored, maxUpdateManifestBytes, &mbuf); err != nil {
+			if a.log != nil {
+				a.log.Printf("update: manifest mirror %s fetch failed: %v", prefix, err)
+			}
+			continue
+		}
+		man, err := parseUpdateManifest(mbuf.Bytes())
+		if err != nil {
+			if a.log != nil {
+				a.log.Printf("update: manifest mirror %s parse failed: %v", prefix, err)
+			}
+			continue
+		}
+		if strings.TrimSpace(man.ManifestSignature) == "" {
+			lastSigErr = errors.New("镜像返回的发布清单缺少 Ed25519 签名（manifest_signature）")
+			if a.log != nil {
+				a.log.Printf("update: manifest mirror %s rejected: missing manifest_signature", prefix)
+			}
+			continue
+		}
+		if err := verifyManifestSignature(man, pubKeyPath); err != nil {
+			lastSigErr = err
+			if a.log != nil {
+				a.log.Printf("update: manifest mirror %s rejected: %v", prefix, err)
+			}
+			continue
+		}
+		if err := a.validateRemoteURL(man.URL); err != nil {
+			if a.log != nil {
+				a.log.Printf("update: manifest mirror %s rejected invalid package url: %v", prefix, err)
+			}
+			continue
+		}
+		if a.log != nil {
+			a.log.Printf("update: manifest verified via mirror %s", prefix)
+		}
+		return man, prefix, nil
+	}
+	if lastSigErr != nil {
+		return server.UpdateManifest{}, "", lastSigErr
+	}
+	return server.UpdateManifest{}, "", directErr
+}
+
+type updateMirrorCandidate struct {
+	url    string
+	mirror string // empty for canonical direct/proxy origin
+}
+
+// fetchUpdatePackageWithMirrors downloads targetURL into dst. Mirror fallback
+// is enabled ONLY for official GitHub Releases URLs with a valid 64-hex
+// expectedSHA, resetting dst before each retry and rejecting any mirror payload
+// whose SHA-256 does not match expectedSHA.
+func (a *App) fetchUpdatePackageWithMirrors(ctx context.Context, targetURL, expectedSHA, preferredMirror string, dst *os.File) (int64, error) {
+	targetURL = strings.TrimSpace(targetURL)
+	expectedSHA = strings.ToLower(strings.TrimSpace(expectedSHA))
+	preferredMirror = normalizeUpdateMirrorPrefix(preferredMirror)
+
+	var candidates []updateMirrorCandidate
+	seen := make(map[string]bool, len(updateMirrorPrefixes)+2)
+	addCandidate := func(mirror string) {
+		u := targetURL
+		if mirror != "" {
+			u = mirror + targetURL
+		}
+		if seen[u] {
+			return
+		}
+		seen[u] = true
+		candidates = append(candidates, updateMirrorCandidate{url: u, mirror: mirror})
+	}
+
+	if isOfficialGitHubReleaseURL(targetURL) && isSHA256Hex(expectedSHA) {
+		if preferredMirror != "" {
+			addCandidate(preferredMirror)
+		}
+		addCandidate("")
+		for _, rawPrefix := range updateMirrorPrefixes {
+			if prefix := normalizeUpdateMirrorPrefix(rawPrefix); prefix != "" {
+				addCandidate(prefix)
+			}
+		}
+	} else {
+		addCandidate("")
+	}
+
+	var (
+		directErr      error
+		lastCorruptErr error
+		lastErr        error
+	)
+	for i, cand := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		if i > 0 {
+			if !resetRemoteWriter(dst) {
+				return 0, errors.New("无法重置升级包暂存文件")
+			}
+		}
+		n, err := a.fetchRemote(ctx, cand.url, maxSelfUpdatePackage, dst)
+		if err != nil {
+			lastErr = err
+			if cand.mirror == "" {
+				directErr = err
+				if errors.Is(err, errFeedPolicy) {
+					return 0, err
+				}
+			} else if a.log != nil {
+				a.log.Printf("update: package mirror %s fetch failed: %v", cand.mirror, err)
+			}
+			continue
+		}
+		if n <= 0 {
+			if cand.mirror != "" {
+				lastErr = errors.New("安装包为空")
+				if a.log != nil {
+					a.log.Printf("update: package mirror %s returned empty body; trying next source", cand.mirror)
+				}
+				continue
+			}
+			return 0, nil
+		}
+		if expectedSHA != "" {
+			if err := dst.Sync(); err != nil {
+				return 0, err
+			}
+			gotSHA, err := util.SHA256File(dst.Name())
+			if err != nil {
+				return 0, err
+			}
+			if !strings.EqualFold(gotSHA, expectedSHA) {
+				mismatchErr := errors.New("升级包 SHA-256 与预期不一致")
+				if cand.mirror != "" {
+					lastCorruptErr = mismatchErr
+					lastErr = mismatchErr
+					if a.log != nil {
+						a.log.Printf("update: package mirror %s sha256 mismatch (got %s, want %s); trying next source", cand.mirror, gotSHA, expectedSHA)
+					}
+					continue
+				}
+				return 0, mismatchErr
+			}
+		}
+		if cand.mirror != "" && a.log != nil {
+			a.log.Printf("update: package verified via mirror %s (%d bytes)", cand.mirror, n)
+		}
+		return n, nil
+	}
+
+	if lastCorruptErr != nil {
+		return 0, lastCorruptErr
+	}
+	if directErr != nil {
+		return 0, directErr
+	}
+	if lastErr != nil {
+		return 0, lastErr
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return 0, errors.New("下载失败，请检查路由器联网、DNS、时间及 HTTPS 证书")
+}
+
 // CheckUpdate only downloads a small manifest document; it never downloads or
 // applies a package.
 func (a *App) CheckUpdate(ctx context.Context, manifestURL string) (server.UpdateCheck, error) {
@@ -1133,22 +1381,9 @@ func (a *App) CheckUpdate(ctx context.Context, manifestURL string) (server.Updat
 	if rawURL == "" {
 		rawURL = cfg.Update.EffectiveManifestURL()
 	}
-	if err := a.validateRemoteURL(rawURL); err != nil {
-		return server.UpdateCheck{}, err
-	}
-	var buf bytes.Buffer
-	if _, err := a.fetchRemote(ctx, rawURL, maxUpdateManifestBytes, &buf); err != nil {
-		return server.UpdateCheck{}, err
-	}
-	man, err := parseUpdateManifest(buf.Bytes())
+	man, _, err := a.fetchVerifiedUpdateManifest(ctx, rawURL, a.updatePublicKeyPath(cfg))
 	if err != nil {
 		return server.UpdateCheck{}, err
-	}
-	if err := verifyManifestSignature(man, a.updatePublicKeyPath(cfg)); err != nil {
-		return server.UpdateCheck{}, err
-	}
-	if err := a.validateRemoteURL(man.URL); err != nil {
-		return server.UpdateCheck{}, fmt.Errorf("发布清单安装包地址无效: %w", err)
 	}
 	curVer := currentReleaseVersion()
 	cmp := compareReleaseVersions(man.Version, curVer)
@@ -1473,28 +1708,17 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 			rawManifest = cfg.Update.EffectiveManifestURL()
 		}
 		targetURL := strings.TrimSpace(req.URL)
+		preferredMirror := ""
 		if targetURL == "" {
 			if rawManifest == "" {
 				return server.UpdatePreview{}, errors.New("缺少发布清单或安装包地址")
 			}
-			if err := a.validateRemoteURL(rawManifest); err != nil {
-				return server.UpdatePreview{}, err
-			}
-			var buf bytes.Buffer
-			if _, err := a.fetchRemote(ctx, rawManifest, maxUpdateManifestBytes, &buf); err != nil {
-				return server.UpdatePreview{}, err
-			}
-			man, err := parseUpdateManifest(buf.Bytes())
+			man, usedMirror, err := a.fetchVerifiedUpdateManifest(ctx, rawManifest, a.updatePublicKeyPath(cfg))
 			if err != nil {
 				return server.UpdatePreview{}, err
 			}
-			if err := verifyManifestSignature(man, a.updatePublicKeyPath(cfg)); err != nil {
-				return server.UpdatePreview{}, err
-			}
+			preferredMirror = usedMirror
 			manifestVerified = strings.TrimSpace(man.ManifestSignature) != ""
-			if err := a.validateRemoteURL(man.URL); err != nil {
-				return server.UpdatePreview{}, fmt.Errorf("发布清单安装包地址无效: %w", err)
-			}
 			if s := strings.ToLower(strings.TrimSpace(req.SHA256)); s != "" && s != man.SHA256 {
 				return server.UpdatePreview{}, errors.New("预期 SHA-256 与发布清单不一致")
 			}
@@ -1540,7 +1764,7 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 			return server.UpdatePreview{}, err
 		}
 		pkgPath = f.Name()
-		n, err := a.fetchRemote(ctx, targetURL, maxSelfUpdatePackage, f)
+		n, err := a.fetchUpdatePackageWithMirrors(ctx, targetURL, expectedSHA, preferredMirror, f)
 		if err != nil {
 			_ = f.Close()
 			return server.UpdatePreview{}, err

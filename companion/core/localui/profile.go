@@ -25,10 +25,18 @@ type savedProfile struct {
 	MirrorPrefix      string            `json:"mirror_prefix,omitempty"`
 	RememberPassword  bool              `json:"remember_password"`
 	AutoBackup        bool              `json:"auto_backup"`
+	AutoCheckUpdate   *bool             `json:"auto_check_update,omitempty"`
 	ProtectedPassword string            `json:"protected_password,omitempty"`
 	LastBackupDir     string            `json:"last_backup_dir,omitempty"`
 	LastBackupAt      string            `json:"last_backup_at,omitempty"`
 	UpdatedAt         string            `json:"updated_at,omitempty"`
+}
+
+func (p savedProfile) autoCheckUpdateEnabled() bool {
+	if p.AutoCheckUpdate == nil {
+		return true
+	}
+	return *p.AutoCheckUpdate
 }
 
 func (p *savedProfile) hostKeyFor(host string) string {
@@ -107,6 +115,7 @@ type profileView struct {
 	RememberPassword bool   `json:"remember_password"`
 	HasSavedPassword bool   `json:"has_saved_password"`
 	AutoBackup       bool   `json:"auto_backup"`
+	AutoCheckUpdate  bool   `json:"auto_check_update"`
 	LastBackupDir    string `json:"last_backup_dir,omitempty"`
 	LastBackupAt     string `json:"last_backup_at,omitempty"`
 }

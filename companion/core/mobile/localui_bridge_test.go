@@ -273,3 +273,54 @@ func TestStartLocalUINilListenerAndCleanStop(t *testing.T) {
 		t.Fatalf("nil LocalServer Stop(): %v", err)
 	}
 }
+
+type recordingAPKInstaller struct {
+	mu    sync.Mutex
+	paths []string
+}
+
+func (r *recordingAPKInstaller) InstallAPK(apkPath string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.paths = append(r.paths, apkPath)
+	return nil
+}
+
+func TestStartLocalUIWithInstallerReportsCapabilityAndCleansStaleAPKs(t *testing.T) {
+	workDir := filepath.Join(t.TempDir(), "work")
+	profileDir := filepath.Join(t.TempDir(), "profile")
+	staleDir := filepath.Join(workDir, "updates")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleAPK := filepath.Join(staleDir, "old.apk")
+	if err := os.WriteFile(staleAPK, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	installer := &recordingAPKInstaller{}
+	srv, err := StartLocalUIWithInstaller(workDir, profileDir, "1.0.0", nil, installer)
+	if err != nil {
+		t.Fatalf("StartLocalUIWithInstaller: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	if _, err := os.Stat(staleAPK); !os.IsNotExist(err) {
+		t.Fatalf("expected stale APK to be cleaned on startup, err=%v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, srv.BaseURL()+"/api/capabilities", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+srv.Token())
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/capabilities: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"can_install_apk":true`) {
+		t.Fatalf("expected can_install_apk:true, got %d %s", resp.StatusCode, string(body))
+	}
+}
