@@ -360,6 +360,18 @@ cd .. && python -m unittest discover -s tools
 
 ---
 
+## 致谢与上游项目
+
+本项目离不开以下优秀开源项目与社区研究（完整版本、锁定提交与许可证全文见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 [`SOURCE-OFFER.md`](SOURCE-OFFER.md)）：
+
+- **[`meow-rs`](https://github.com/meow-rs/meow-rs)**（Rust · MIT）：默认轻量流量分流核心，由发版 CI 从上游锁定提交自动交叉编译（不直接复制源码入仓）。
+- **[`Dropbear`](https://github.com/mkj/dropbear)**（C · MIT-style）：`ZTEPlus-Tool` 内嵌的轻量 SSH 服务端运行时，实现离线一键固化公钥 SSH。
+- **[`Preact`](https://github.com/preactjs/preact)** & **[`Vite`](https://github.com/vitejs/vite)**（MIT）：构建零外链轻量离线 Web 控制台。
+- **[`MetaCubeX/meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat)** & **[`mihomo`](https://github.com/MetaCubeX/mihomo)**（GPL-3.0）：`.mrs` 紧凑规则格式与备选核心驱动支持。
+- **[`mkst/zte-config-utility`](https://github.com/mkst/zte-config-utility)** 与中兴路由器开源社区：Type-4 `config.bin` 配置容器格式与机型适配研究参考。
+
+---
+
 ## 声明
 
 - 本项目以 **GNU GPL v3.0**（[`LICENSE`](LICENSE)）开源发布，为非商业独立社区项目，与中兴通讯（ZTE）无任何官方关联。
