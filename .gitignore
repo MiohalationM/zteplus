@@ -1,0 +1,46 @@
+# ---- 私有 / 敏感产物（禁止入库） ----
+/keys/
+/backups/
+/private/
+/work/
+/probe/
+/ref/
+/notes/
+/deploy/
+*.key
+*.pem
+*.jks
+*.keystore
+
+# ---- 本机调试脚本（含真实凭据，禁止入库） ----
+tools/_patch.py
+tools/telnet_debug.py
+tools/telnet_trials.py
+
+# ---- 构建产物与缓存 ----
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.out
+*.tmp
+*.bak
+src/**/build/
+src/zteplus/zteplus
+src/zteplus/zteplus.exe
+companion/zteplus-tool
+companion/zteplus-tool.exe
+companion/ZTEPlus-Tool*
+*.exe
+*.app.zip
+*.apk
+*.aar
+*.cpk
+coverage.out
+/dist/
+node_modules/
+.vite/
+
+# ---- 操作系统杂项 ----
+.DS_Store
+Thumbs.db

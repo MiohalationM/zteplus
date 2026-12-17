@@ -1,0 +1,648 @@
+// Package sshclient is a pure-Go SSH client for the router's dropbear service.
+//
+// It generates per-user Ed25519 keys, dials with an automatic username fallback
+// (Z500_w9bZ then root), runs commands, and moves files with an atomic
+// temp-then-rename upload verified by BusyBox sha256sum.
+//
+// No external binaries are ever executed: everything here is
+// golang.org/x/crypto/ssh so the same code runs inside an Android or iOS
+// gomobile binding.
+package sshclient
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// DefaultUsers is the username fallback order used by Dial.
+//
+// `Z500_w9bZ` is the account the stock firmware provisions for its own remote
+// support path; `root` is the account a dropbear bootstrap usually lands on.
+var DefaultUsers = []string{"Z500_w9bZ", "root"}
+
+// DefaultPort is the stock SSH port.
+const DefaultPort = 22
+
+// BusyBoxPath is the ROM BusyBox used for hashing and process management.
+const BusyBoxPath = "/lxc/lxclower/bin/busybox"
+
+var (
+	// ErrNoAuth reports that no credential was supplied.
+	ErrNoAuth = errors.New("sshclient: no authentication method configured")
+	// ErrAuthFailed reports that every user/method combination was refused.
+	ErrAuthFailed = errors.New("sshclient: public key authentication failed")
+	// ErrHostKeyChanged reports a host key that does not match the pin.
+	ErrHostKeyChanged = errors.New("sshclient: host key does not match the pinned fingerprint")
+	// ErrNotConnected reports use of a closed session.
+	ErrNotConnected = errors.New("sshclient: not connected")
+)
+
+// KeyPair is a freshly generated Ed25519 identity.
+type KeyPair struct {
+	// PrivateKeyPEM is the OpenSSH-format, unencrypted private key.
+	PrivateKeyPEM []byte
+	// PublicKeyLine is one `ssh-ed25519 AAAA... comment` authorized_keys line.
+	PublicKeyLine string
+	// Fingerprint is the SHA-256 fingerprint in OpenSSH form (SHA256:...).
+	Fingerprint string
+	// Signer is the parsed private key, ready for ssh.PublicKeys.
+	Signer ssh.Signer
+	// PublicKey is the parsed public key.
+	PublicKey ssh.PublicKey
+}
+
+// GenerateEd25519Keypair creates a brand-new per-user identity.
+//
+// Keys are never shared, never shipped in a binary and never logged: the
+// private key only ever exists in memory and in the caller's key file.
+func GenerateEd25519Keypair(comment string) (*KeyPair, error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("sshclient: cannot generate an ed25519 key: %w", err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, comment)
+	if err != nil {
+		return nil, fmt.Errorf("sshclient: cannot marshal the private key: %w", err)
+	}
+	pemBytes := pem.EncodeToMemory(block)
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		return nil, fmt.Errorf("sshclient: cannot build a signer: %w", err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		return nil, fmt.Errorf("sshclient: cannot build a public key: %w", err)
+	}
+	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	if comment != "" {
+		line += " " + comment
+	}
+	return &KeyPair{
+		PrivateKeyPEM: pemBytes,
+		PublicKeyLine: line,
+		Fingerprint:   ssh.FingerprintSHA256(sshPub),
+		Signer:        signer,
+		PublicKey:     sshPub,
+	}, nil
+}
+
+// AuthorizedKeysLine reduces a public key line to the two fields dropbear needs.
+func AuthorizedKeysLine(publicKey string) (string, error) {
+	parts := strings.Fields(strings.TrimSpace(publicKey))
+	if len(parts) < 2 || parts[0] != "ssh-ed25519" {
+		return "", fmt.Errorf("sshclient: unexpected public key format: %q", truncate(publicKey, 60))
+	}
+	if _, err := base64.StdEncoding.DecodeString(parts[1]); err != nil {
+		return "", fmt.Errorf("sshclient: public key is not valid base64: %w", err)
+	}
+	return parts[0] + " " + parts[1], nil
+}
+
+// WriteKeyFile persists a private key with 0600 permissions (best effort on
+// Windows, exact on POSIX). It refuses to overwrite an existing file.
+func WriteKeyFile(path string, pemBytes []byte) error {
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("sshclient: refusing to overwrite existing key: %s", path)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("sshclient: cannot create the key directory: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("sshclient: cannot create the key file: %w", err)
+	}
+	if _, err := f.Write(pemBytes); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("sshclient: cannot write the key file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("sshclient: cannot close the key file: %w", err)
+	}
+	_ = os.Chmod(path, 0o600)
+	return nil
+}
+
+// LoadKeyFile reads and parses an OpenSSH or PEM private key.
+func LoadKeyFile(path string) (ssh.Signer, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("sshclient: cannot read %s: %w", path, err)
+	}
+	signer, err := ssh.ParsePrivateKey(data)
+	if err != nil {
+		return nil, fmt.Errorf("sshclient: cannot parse %s: %w", path, err)
+	}
+	return signer, nil
+}
+
+// Config configures a connection.
+type Config struct {
+	// Host is the router address.
+	Host string
+	// Port is the SSH port (default 22).
+	Port int
+	// User pins a username. When empty, Users is tried in order.
+	User string
+	// Users overrides DefaultUsers.
+	Users []string
+	// Signer authenticates the session.
+	Signer ssh.Signer
+	// PrivateKeyPEM is parsed when Signer is nil.
+	PrivateKeyPEM []byte
+	// PrivateKeyPath is loaded when both Signer and PrivateKeyPEM are nil.
+	PrivateKeyPath string
+	// Password is optional password auth (bootstrap only). Never logged.
+	Password string
+	// BindAddr is an optional local source address (multi-NIC machines).
+	BindAddr string
+	// Timeout bounds the TCP connect (default 10s).
+	Timeout time.Duration
+	// HostKeyFingerprint, when set, pins the server host key (SHA256:... form).
+	HostKeyFingerprint string
+	// OnHostKey, when set, is called with the verified (or TOFU-captured when
+	// HostKeyFingerprint is empty) server host key fingerprint (SHA256:...)
+	// once Dial establishes an authenticated SSH connection.
+	OnHostKey func(fingerprint string)
+	// InsecureIgnoreHostKey skips host key verification. Callers should prefer
+	// pinning; this exists for first-contact bootstrap.
+	InsecureIgnoreHostKey bool
+}
+
+// Client is a live SSH session.
+type Client struct {
+	cfg                Config
+	client             *ssh.Client
+	user               string
+	hostKeyFingerprint string
+
+	mu     sync.Mutex
+	closed bool
+}
+
+// Dial connects with the automatic username fallback.
+func Dial(ctx context.Context, cfg Config) (*Client, error) {
+	if strings.TrimSpace(cfg.Host) == "" {
+		return nil, errors.New("sshclient: host must not be empty")
+	}
+	if cfg.Port == 0 {
+		cfg.Port = DefaultPort
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 10 * time.Second
+	}
+	auth, err := authMethods(&cfg)
+	if err != nil {
+		return nil, err
+	}
+	var (
+		capturedHostKeyMu sync.Mutex
+		capturedHostKey   string
+	)
+	hkCallback, err := hostKeyCallback(cfg, func(fp string) {
+		capturedHostKeyMu.Lock()
+		capturedHostKey = fp
+		capturedHostKeyMu.Unlock()
+	})
+	if err != nil {
+		return nil, err
+	}
+	users := cfg.Users
+	if cfg.User != "" {
+		users = []string{cfg.User}
+	}
+	if len(users) == 0 {
+		users = DefaultUsers
+	}
+
+	addr := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
+	var lastErr error
+	for _, user := range users {
+		capturedHostKeyMu.Lock()
+		capturedHostKey = ""
+		capturedHostKeyMu.Unlock()
+		sshCfg := &ssh.ClientConfig{
+			User:            user,
+			Auth:            auth,
+			HostKeyCallback: hkCallback,
+			Timeout:         cfg.Timeout,
+		}
+		dialer := &net.Dialer{Timeout: cfg.Timeout}
+		if cfg.BindAddr != "" {
+			local := net.ParseIP(cfg.BindAddr)
+			if local == nil {
+				return nil, fmt.Errorf("sshclient: invalid bind address %q", cfg.BindAddr)
+			}
+			dialer.LocalAddr = &net.TCPAddr{IP: local}
+		}
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			// A TCP-level failure (connection refused / timeout / unreachable)
+			// will not succeed under another username; fail fast instead of
+			// multiplying the connect delay by len(users).
+			return nil, fmt.Errorf("sshclient: cannot connect to %s: %w", addr, err)
+		}
+		type result struct {
+			conn  ssh.Conn
+			chans <-chan ssh.NewChannel
+			reqs  <-chan *ssh.Request
+			err   error
+		}
+		ch := make(chan result, 1)
+		go func() {
+			c, chans, reqs, err := ssh.NewClientConn(conn, addr, sshCfg)
+			if err != nil {
+				_ = conn.Close()
+				ch <- result{err: err}
+				return
+			}
+			ch <- result{conn: c, chans: chans, reqs: reqs}
+		}()
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+			return nil, ctx.Err()
+		case res := <-ch:
+			if res.err != nil {
+				if errors.Is(res.err, ErrHostKeyChanged) {
+					return nil, res.err
+				}
+				lastErr = res.err
+				continue
+			}
+			capturedHostKeyMu.Lock()
+			fp := capturedHostKey
+			capturedHostKeyMu.Unlock()
+			if fp != "" && cfg.OnHostKey != nil {
+				cfg.OnHostKey(fp)
+			}
+			return &Client{
+				cfg:                cfg,
+				client:             ssh.NewClient(res.conn, res.chans, res.reqs),
+				user:               user,
+				hostKeyFingerprint: fp,
+			}, nil
+		}
+	}
+	if lastErr == nil {
+		lastErr = ErrAuthFailed
+	}
+	if isAuthError(lastErr) {
+		return nil, fmt.Errorf("%w (tried %s)", ErrAuthFailed, strings.Join(users, ", "))
+	}
+	return nil, lastErr
+}
+
+func isAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unable to authenticate") ||
+		strings.Contains(msg, "no supported methods") ||
+		strings.Contains(msg, "permission denied")
+}
+
+func authMethods(cfg *Config) ([]ssh.AuthMethod, error) {
+	var methods []ssh.AuthMethod
+	signer := cfg.Signer
+	if signer == nil && len(cfg.PrivateKeyPEM) > 0 {
+		s, err := ssh.ParsePrivateKey(cfg.PrivateKeyPEM)
+		if err != nil {
+			return nil, fmt.Errorf("sshclient: cannot parse the private key: %w", err)
+		}
+		signer = s
+	}
+	if signer == nil && cfg.PrivateKeyPath != "" {
+		s, err := LoadKeyFile(cfg.PrivateKeyPath)
+		if err != nil {
+			return nil, err
+		}
+		signer = s
+	}
+	if signer != nil {
+		methods = append(methods, ssh.PublicKeys(signer))
+	}
+	if cfg.Password != "" {
+		methods = append(methods, ssh.Password(cfg.Password))
+	}
+	if len(methods) == 0 {
+		return nil, ErrNoAuth
+	}
+	return methods, nil
+}
+
+func hostKeyCallback(cfg Config, record func(string)) (ssh.HostKeyCallback, error) {
+	want := strings.TrimSpace(cfg.HostKeyFingerprint)
+	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
+		got := ssh.FingerprintSHA256(key)
+		if want != "" && got != want {
+			return fmt.Errorf("%w: got %s want %s", ErrHostKeyChanged, got, want)
+		}
+		if record != nil {
+			record(got)
+		}
+		return nil
+	}, nil
+}
+
+// User returns the username that authenticated.
+func (c *Client) User() string { return c.user }
+
+// Host returns the configured host.
+func (c *Client) Host() string { return c.cfg.Host }
+
+// HostKeyFingerprint returns the SHA-256 fingerprint of the peer's host key
+// observed during the SSH handshake (SHA256:...).
+func (c *Client) HostKeyFingerprint() string { return c.hostKeyFingerprint }
+
+// ServerVersion returns the peer's SSH banner.
+func (c *Client) ServerVersion() string {
+	if c.client == nil {
+		return ""
+	}
+	return string(c.client.ServerVersion())
+}
+
+// Run executes a command and returns stdout, stderr and the exit code.
+func (c *Client) Run(ctx context.Context, command string) (string, string, int, error) {
+	c.mu.Lock()
+	client := c.client
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || client == nil {
+		return "", "", 1, ErrNotConnected
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		return "", "", 1, fmt.Errorf("sshclient: cannot open a session: %w", err)
+	}
+	defer session.Close()
+
+	var stdout, stderr bytes.Buffer
+	session.Stdout = &stdout
+	session.Stderr = &stderr
+
+	done := make(chan error, 1)
+	go func() { done <- session.Run(command) }()
+	select {
+	case <-ctx.Done():
+		_ = session.Signal(ssh.SIGKILL)
+		_ = session.Close()
+		<-done
+		return stdout.String(), stderr.String(), 1, ctx.Err()
+	case err := <-done:
+		code := 0
+		if err != nil {
+			var exitErr *ssh.ExitError
+			if errors.As(err, &exitErr) {
+				code = exitErr.ExitStatus()
+			} else if errors.Is(err, context.Canceled) {
+				return stdout.String(), stderr.String(), 1, err
+			} else {
+				return stdout.String(), stderr.String(), 1, fmt.Errorf("sshclient: command failed: %w", err)
+			}
+		}
+		return stdout.String(), stderr.String(), code, nil
+	}
+}
+
+// MustRun runs a command and fails when the exit status is non-zero.
+func (c *Client) MustRun(ctx context.Context, command string) (string, error) {
+	out, errOut, code, err := c.Run(ctx, command)
+	if err != nil {
+		return out, err
+	}
+	if code != 0 {
+		detail := strings.TrimSpace(errOut)
+		if detail == "" {
+			detail = strings.TrimSpace(out)
+		}
+		return out, fmt.Errorf("sshclient: remote command failed (rc=%d): %s", code, truncate(detail, 400))
+	}
+	return out, nil
+}
+
+// UploadBytes writes data to remotePath atomically and verifies it with
+// BusyBox sha256sum.
+//
+// The write goes to a temporary sibling and is renamed into place only after the
+// digest matches, so a dropped connection can never leave a half-written file
+// where the device expects a complete one.
+func (c *Client) UploadBytes(ctx context.Context, remotePath string, data []byte, perm uint32) error {
+	dir := path.Dir(remotePath)
+	tmp := remotePath + ".tmp"
+	if _, err := c.MustRun(ctx, "mkdir -p "+shellQuote(dir)); err != nil {
+		return err
+	}
+	if _, err := c.MustRun(ctx, ": > "+shellQuote(tmp)); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	client := c.client
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || client == nil {
+		return ErrNotConnected
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		return fmt.Errorf("sshclient: cannot open an upload session: %w", err)
+	}
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		_ = session.Close()
+		return fmt.Errorf("sshclient: cannot open stdin: %w", err)
+	}
+	var stderr bytes.Buffer
+	session.Stderr = &stderr
+	if err := session.Start("cat > " + shellQuote(tmp)); err != nil {
+		_ = session.Close()
+		return fmt.Errorf("sshclient: cannot start the upload: %w", err)
+	}
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := stdin.Write(data)
+		if closeErr := stdin.Close(); err == nil {
+			err = closeErr
+		}
+		writeErr <- err
+	}()
+	select {
+	case <-ctx.Done():
+		_ = session.Signal(ssh.SIGKILL)
+		_ = session.Close()
+		return ctx.Err()
+	case err := <-writeErr:
+		if err != nil {
+			_ = session.Close()
+			return fmt.Errorf("sshclient: upload stream failed: %w", err)
+		}
+	}
+	if err := session.Wait(); err != nil {
+		_ = session.Close()
+		return fmt.Errorf("sshclient: upload did not complete: %w (%s)", err, truncate(stderr.String(), 200))
+	}
+	_ = session.Close()
+
+	if err := c.VerifySHA256(ctx, tmp, data); err != nil {
+		_, _, _, _ = c.Run(ctx, "rm -f "+shellQuote(tmp))
+		return err
+	}
+	if perm != 0 {
+		if _, err := c.MustRun(ctx, fmt.Sprintf("chmod %04o %s", perm, shellQuote(tmp))); err != nil {
+			return err
+		}
+	}
+	if _, err := c.MustRun(ctx, fmt.Sprintf("mv %s %s", shellQuote(tmp), shellQuote(remotePath))); err != nil {
+		return err
+	}
+	return nil
+}
+
+// VerifySHA256 compares a remote file against the local bytes.
+func (c *Client) VerifySHA256(ctx context.Context, remotePath string, data []byte) error {
+	want := sha256Hex(data)
+	out, _, _, runErr := c.Run(ctx, fmt.Sprintf("%s sha256sum %s 2>/dev/null", BusyBoxPath, shellQuote(remotePath)))
+	if runErr != nil {
+		return runErr
+	}
+	if strings.TrimSpace(out) == "" {
+		out, _, _, runErr = c.Run(ctx, "sha256sum "+shellQuote(remotePath)+" 2>/dev/null")
+		if runErr != nil {
+			return runErr
+		}
+	}
+	got := firstField(lastNonEmptyLine(out))
+	if got == "" {
+		return fmt.Errorf("sshclient: no digest returned for %s", remotePath)
+	}
+	if !strings.EqualFold(got, want) {
+		return fmt.Errorf("sshclient: sha256 mismatch for %s: got %s want %s", remotePath, truncate(got, 12), truncate(want, 12))
+	}
+	return nil
+}
+
+// DownloadBytes reads a remote file into memory.
+func (c *Client) DownloadBytes(ctx context.Context, remotePath string) ([]byte, error) {
+	c.mu.Lock()
+	client := c.client
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || client == nil {
+		return nil, ErrNotConnected
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		return nil, fmt.Errorf("sshclient: cannot open a download session: %w", err)
+	}
+	defer session.Close()
+	var stdout, stderr bytes.Buffer
+	session.Stdout = &stdout
+	session.Stderr = &stderr
+	done := make(chan error, 1)
+	go func() { done <- session.Run("cat " + shellQuote(remotePath)) }()
+	select {
+	case <-ctx.Done():
+		_ = session.Close()
+		return nil, ctx.Err()
+	case err := <-done:
+		if err != nil {
+			return nil, fmt.Errorf("sshclient: cannot read %s: %w (%s)", remotePath, err, truncate(stderr.String(), 200))
+		}
+		return stdout.Bytes(), nil
+	}
+}
+
+// Close tears the session down.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	if c.client == nil {
+		return nil
+	}
+	err := c.client.Close()
+	c.client = nil
+	return err
+}
+
+// ParsePrivateKeyPEM is a thin wrapper so callers (and gomobile bindings) can
+// validate a key without touching the filesystem.
+func ParsePrivateKeyPEM(pemBytes []byte) (ssh.Signer, error) {
+	return ssh.ParsePrivateKey(pemBytes)
+}
+
+// PublicKeyFromSigner returns the authorized_keys line for a signer.
+func PublicKeyFromSigner(signer ssh.Signer) string {
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
+}
+
+// FingerprintFromSigner returns the SHA256 fingerprint for a signer.
+func FingerprintFromSigner(signer ssh.Signer) string {
+	return ssh.FingerprintSHA256(signer.PublicKey())
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(strings.TrimRight(s, "\r\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			return lines[i]
+		}
+	}
+	return ""
+}
+
+func firstField(s string) string {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
+// marshalSSHString is exposed for tests that build wire-format fixtures.
+func marshalSSHString(b []byte) []byte {
+	out := make([]byte, 4+len(b))
+	binary.BigEndian.PutUint32(out, uint32(len(b)))
+	copy(out[4:], b)
+	return out
+}

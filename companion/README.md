@@ -1,0 +1,411 @@
+# ZTEPlus 工具箱（`ZTEPlus-Tool`）
+
+轻量、跨平台、**可完全独立使用**的中兴原厂路由器一键工具箱（**Windows / macOS / Linux / Android**，**不含 iOS**）。
+单一纯 Go 共享核心（`companion/core`）+ 单一内嵌响应式本地界面（`companion/core/localui`）+ 薄平台壳，单文件约 **8 MiB**，零外部 CLI 进程依赖，全部离线可测。
+
+> **无需安装 ZTEPlus 也可单独使用**：即使只想要原厂 `config.bin` 安全冷备、开启 LAN Telnet、固化永久公钥 SSH 或关闭 4 项后台静默升级，也可以直接下载 `ZTEPlus-Tool` 独立完成，ZTEPlus Web 控制台完全是可选项。
+>
+> **现行实测机型**：**中兴巡天 BE5100（ZXSLC SR7100）**，固件 **`V1.0.0.4B8.8000+`**。
+> **其他中兴机型**：通过 `companion/core/ztecfg/profile.go` 的 `DeviceProfile` 扩展，无需改动工作流与 UI，欢迎按 [`docs/DEVICE-ADAPTATION.md`](../docs/DEVICE-ADAPTATION.md) 提交适配 PR。
+> **不支持 iOS**：工具面向局域网原厂 Telnet / SSH 引导与离线文件刷写，桌面三端与 Android 侧载 APK 即可完整覆盖，不做 iOS 构建或 App Store 适配。
+
+<table>
+  <tr>
+    <td width="75%" align="center" valign="top">
+      <a href="../docs/assets/toolbox-desktop.png">
+        <img src="../docs/assets/toolbox-desktop.png" alt="ZTEPlus 工具箱桌面端界面" width="100%" />
+      </a>
+      <br />
+      <b>桌面端（Windows / macOS / Linux）</b>
+    </td>
+    <td width="25%" align="center" valign="top">
+      <a href="../docs/assets/toolbox-mobile.png">
+        <img src="../docs/assets/toolbox-mobile.png" alt="ZTEPlus 工具箱 Android 手机端界面" width="100%" />
+      </a>
+      <br />
+      <b>手机端（Android）</b>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 1. 它做什么
+
+| 功能 | 可独立使用（不装 ZTEPlus） | 说明 |
+|---|:-:|---|
+| **体检** | ✅ | 探测 `:80` / `:23` / `:22` / `:9099`，读取型号、固件、`/Plugin` 剩余空间、NAND 坏块、4 项静默升级开关、`TelnetCfg`、`PluginInfo` 与相关进程 |
+| **冷备与软件内冷备库** | ✅ | 导出原厂 `config.bin`，解码 + 往返校验后写入 `backups/<时间戳>-stock/`（附 `manifest.sha256` 与 `device.json`）；四端界面内置「软件内已保存的原厂冷备」管理卡片，支持一键导出、用于还原与删除 |
+| **Telnet 开关** | ✅ | SSH 可用时走 `sendcmd` 即时生效；否则自动冷备 → 改写 → 往返校验 → 原厂 Web 回灌 → 等待重启 |
+| **一键固化 SSH** | ✅ | 沿用或生成本机专属 Ed25519 密钥（可选重新生成并自动备份旧密钥），开箱即用内置 MIT **Dropbear 2026.94** 运行时，注册 `ssh32` 的 `PluginInfo` 行，**验证登录成功后**才锁定静默升级并关闭明文 Telnet |
+| **原厂自动升级** | ✅ | 可在 SSH 固化时自动关闭，也可随时单独关闭 4 项原厂后台静默升级开关 |
+| **两档恢复原厂** | ✅ | `standard` 卸载 ZTEPlus、清理 `ZTEPLUS_*` 防火墙链，**保留 SSH**；`full` 额外移除 `ssh32`、关闭 Telnet，可选回灌指定 `config.bin`（默认保留宽带与 Wi-Fi） |
+| **可选安装 ZTEPlus** | 可选 | 固件 / 坏块 / 闪存预算三重门禁，上传二进制与生命周期脚本，注册 `zteplus` 行，验证 `:9099` 就绪 |
+| **重置面板密码** | 可选 | 忘记 `:9099` 控制台密码或登录被锁定时，通过 SSH 重设或清空密码并清除现有会话 |
+| **AI 调试与 MCP 桥接** | 可选 | 桌面端内置 `ctl` 诊断控制命令行与 `mcp` Stdio 桥接，合并暴露路由器 `/api/v1/mcp` 工具与 5 个本地工具（`companion_backups_list` / `companion_inspect` / `companion_backup_stock` / `companion_install` / `companion_restore_stock`），即使路由器尚未安装 ZTEPlus 或处于重启期也能离线初始化并执行本地工具 |
+
+---
+
+## 2. 目录结构
+
+```text
+companion/
+├── go.mod                        # 独立模块 module zteplus-companion（仅依赖 golang.org/x/crypto）
+├── core/
+│   ├── ztecfg/                   # Type-4 config.bin 编解码、多机型 DeviceProfile 密钥表、TelnetCfg/PortControl 补丁、往返校验
+│   ├── webclient/                # 原厂 Web HTTP 客户端（加盐 SHA-256 登录、导出/回灌、重启等待）
+│   ├── webadapter/               # webclient → workflow.WebAPI 适配器
+│   ├── telnet/                   # 纯 Go RFC 854 Telnet（IAC 协商、登录、哨兵命令执行、base64 上传）
+│   ├── sshclient/                # 纯 Go SSH（Ed25519 生成、双用户名回退、原子上传 + sha256sum 校验）
+│   ├── shell/                    # 共享 ShellTransport 接口
+│   ├── workflow/                 # 幂等工作流状态机 + 内嵌资产（assets/：dropbear.gz、init.sh、watchdog、china-ip.mrs、ca-certificates.crt）
+│   ├── localui/                  # 四端共享本地 HTTP/SSE 服务、加密档案库、文件上传/备份下载与 HostHooks
+│   │   └── ui/                   # go:embed 零外链响应式中文界面（适配桌面与 390px 手机竖屏）
+│   ├── mcpclient/                # Streamable HTTP MCP 客户端、ai-profile.json (0600) 凭据解析与 Stdio JSON-RPC 2.0 桥接
+│   └── mobile/                   # gomobile 兼容门面（StartLocalUI 本地界面桥接 + JSON Manager API）
+├── cmd/zteplus-tool/             # Windows / macOS / Linux 薄桌面入口（--app= 独立窗口 + --cli + AI ctl / mcp 桥接）
+├── android/                      # 薄 Kotlin / Gradle Android 壳（WebView + WifiNetworkBinder + ForegroundService + SAF）
+└── scripts/
+    ├── package-macos-app.sh      # 将 macOS 二进制打包为可双击的 ZTEPlus Tool.app + README-macOS.txt (.app.zip)
+    └── build-android.sh          # 本地与 CI 通用：gomobile bind (.aar) + Gradle APK + .sha256
+```
+
+---
+
+## 3. 各平台下载与使用
+
+### 3.1 发行产物一览（GitHub Releases）
+
+| 平台 | 架构 | Release 产物（均附 `.sha256`） | 说明 |
+|---|---|---|---|
+| **Windows** | x86_64 | `ZTEPlus-Tool-windows-amd64.exe` | 单文件绿色版，双击即用 |
+| **macOS** | Apple Silicon | `ZTEPlus-Tool-darwin-arm64.app.zip` | 内含 `ZTEPlus Tool.app` + `README-macOS.txt` |
+| **macOS** | Intel | `ZTEPlus-Tool-darwin-amd64.app.zip` | 内含 `ZTEPlus Tool.app` + `README-macOS.txt` |
+| **Linux** | x86_64 | `ZTEPlus-Tool-linux-amd64` | 静态二进制（`CGO_ENABLED=0`） |
+| **Linux** | ARM64 | `ZTEPlus-Tool-linux-arm64` | 静态二进制（`CGO_ENABLED=0`） |
+| **Android** | ARM64 (API 26+) | `ZTEPlus-Tool-android-arm64.apk` | Android 8.0+，内嵌 `zteplus.aar` |
+
+### 3.2 桌面端图形界面（Windows / macOS / Linux）
+
+桌面端采用**独立应用窗口模式（`--app=`）**：双击运行后，程序在 `127.0.0.1:<随机端口>` 启动一次性令牌保护的本地界面，优先通过系统已安装的 Edge / Chrome / Chromium 以无地址栏独立窗口打开，未检测到支持 `--app=` 的浏览器时自动回退到系统默认浏览器（Safari / Firefox / 系统默认）。
+
+- **Windows**：双击 `ZTEPlus-Tool-windows-amd64.exe` 即可运行，无需 Python、Node 或管理员 UAC 权限。
+- **macOS（未签名 Gatekeeper 一行解锁）**：
+  开源 CI 产物未使用付费 Apple Developer ID 签名与公证，经浏览器下载解压后若提示“无法打开”或“已损坏”，在解压目录执行一行命令解除隔离属性即可双击打开：
+  ```bash
+  xattr -dr com.apple.quarantine "ZTEPlus Tool.app"
+  ```
+  - 如 macOS 提示“允许访问本地网络上的设备”，请点击**允许**（用于连接 `192.168.5.1`）；
+  - 使用完毕后在 Dock 右键 **ZTEPlus Tool → 退出**（或 `Cmd+Q`）即可停止本地服务；
+  - 也可在终端直接调用 bundle 内二进制执行 CLI：`"./ZTEPlus Tool.app/Contents/MacOS/zteplus-tool" --cli inspect`。
+- **Linux**：
+  ```bash
+  chmod +x ZTEPlus-Tool-linux-amd64
+  ./ZTEPlus-Tool-linux-amd64
+  ```
+  极简桌面若未安装 `zenity` 等原生文件选择对话框，前端会自动通过浏览器 `<input type="file">` 上传（`POST /api/upload`）并提供「下载备份」（`GET /api/backups/download`），无需额外依赖。
+
+**数据分目录保存（删除或升级软件不丢备份与密钥）**：
+
+| 平台 | 备份与 SSH 私钥目录（`WorkDir`） | 加密配置档案（`ProfileDir`） | 加密方式 |
+|---|---|---|---|
+| **Windows** | `文档\ZTEPlus` | `%LOCALAPPDATA%\ZTEPlus-Tool` | Windows DPAPI（绑定当前用户） |
+| **macOS** | `~/Documents/ZTEPlus` | `~/Library/Application Support/ZTEPlus-Tool` | AES-256-GCM（`0600` 本机密钥） |
+| **Linux** | `~/Documents/ZTEPlus`（无 `Documents` 时为 `~/ZTEPlus`） | `~/.config/ZTEPlus-Tool` | AES-256-GCM（`0600` 本机密钥） |
+| **Android** | 应用外部私有目录 `.../files/ZTEPlus` | `noBackupFilesDir/ZTEPlus-Tool`（不进入云备份） | AES-256-GCM（应用沙箱 `0600` 密钥） |
+
+### 3.3 桌面端命令行参数与 `--cli` 模式
+
+通用启动参数（GUI 与 CLI 均适用）：
+
+```text
+--listen 127.0.0.1:0   本地界面监听地址（仅允许回环地址；--addr 为等价别名）
+--work-dir <路径>       覆盖默认备份与密钥目录（GUI 与 CLI 模式均生效）
+--browser              强制在常规浏览器标签页打开，不使用 --app= 独立窗口
+--no-open              启动本地服务但不自动拉起窗口或浏览器
+--cli                  进入无头命令行模式（不启动 HTTP 服务）
+--version              打印版本号与目标架构
+```
+
+命令行子命令示例：
+
+```bash
+# 只读体检
+ZTEPlus-Tool --cli inspect --host 192.168.5.1 --password '原厂密码'
+
+# 冷备
+ZTEPlus-Tool --cli backup --password '原厂密码' --work-dir ./zteplus-work
+
+# 开启 / 关闭 LAN Telnet
+ZTEPlus-Tool --cli telnet --enable=true  --password '原厂密码'
+ZTEPlus-Tool --cli telnet --enable=false
+
+# 一键固化 SSH（已内置 Dropbear 2026.94，无需指定 --dropbear；--force-key 可重新生成新密钥）
+ZTEPlus-Tool --cli ssh --password '原厂密码' --keep-telnet=false
+
+# 单独关闭原厂 4 项静默升级开关
+ZTEPlus-Tool --cli lock-upgrade
+
+# 重置 ZTEPlus 面板密码
+ZTEPlus-Tool --cli reset-panel-password --panel-password '新面板密码'
+
+# 安装 ZTEPlus（本地包或 GitHub Releases 清单）
+ZTEPlus-Tool --cli install --zteplus-xz dist/zteplus.xz --core-xz dist/meow-rs.xz
+ZTEPlus-Tool --cli install --manifest https://github.com/…/releases/download/v1.0.0/manifest.json
+
+# 恢复
+ZTEPlus-Tool --cli restore --tier standard
+ZTEPlus-Tool --cli restore --tier full --confirm-full \
+  --restore-config backups/20261216-120000-stock/config.bin --password '原厂密码'
+
+# 只生成密钥 / 列出机型
+ZTEPlus-Tool --cli keygen --ssh-key keys/zteplus_ed25519
+ZTEPlus-Tool --cli profiles
+```
+
+追加 `--json` 可将每条进度事件与最终结果以 JSON 输出，便于脚本集成。
+
+### 3.4 AI 调试命令行（`ctl`）与 MCP Stdio 桥接（`mcp`）
+
+桌面端同一二进制内置纯 Go MCP 客户端（`companion/core/mcpclient`），通过局域网 Bearer 令牌直连路由器原生 Streamable HTTP 端点 `/api/v1/mcp`（先在路由器 Web UI「**系统与维护 → AI 与 MCP**」开启开关并生成令牌，或访问 `/ai`、`/mcp` 直达）。
+
+配置解析优先级为：`--url` / `--token` 参数 > 环境变量 `ZTEPLUS_URL` / `ZTEPLUS_AI_TOKEN` > 本机 `<ProfileDir>/ai-profile.json`（`0600` 权限）> 默认地址 `http://192.168.5.1:9099/api/v1/mcp`。
+
+```bash
+# 1) 校验并保存路由器地址与 AI Bearer 令牌（支持 --compact 单行 JSON 输出）
+ZTEPlus-Tool ctl login --url http://192.168.5.1:9099 --token '<AI_TOKEN>'
+
+# 2) 常用只读诊断子命令（均直接调用路由器对应 MCP 工具）
+ZTEPlus-Tool ctl tools                     # 列出路由器当前启用的工具（受分工具/分组与读写开关控制）
+ZTEPlus-Tool ctl status                    # 运行概览（可选 --security --vendors）
+ZTEPlus-Tool ctl doctor                    # 一键健康体检
+ZTEPlus-Tool ctl dns-logs --domain example.com --errors-only
+ZTEPlus-Tool ctl adblock-lookup ads.example.com
+ZTEPlus-Tool ctl connections --rules       # 活动代理连接与规则命中
+ZTEPlus-Tool ctl probe example.com --mode both --http-head
+ZTEPlus-Tool ctl capture --iface br0 --duration 5 --port 53
+ZTEPlus-Tool ctl logs --source core --lines 100
+ZTEPlus-Tool ctl iptables --conntrack
+ZTEPlus-Tool ctl export --out router-snapshot.json
+
+# 3) 通用工具调用（支持全部 29 个路由器 MCP 工具，写入类如 config_push 默认 dry_run: true）
+ZTEPlus-Tool ctl call adblock_status '{}'
+ZTEPlus-Tool ctl call config_push --args-file patch.json
+
+# 4) 清除本地保存的 AI 凭据
+ZTEPlus-Tool ctl logout
+
+# 5) 为仅支持 Stdio 的 MCP 客户端提供 JSON-RPC 2.0 桥接
+#    自动合并路由器工具 + 5 个本地工具（companion_backups_list / companion_inspect /
+#    companion_backup_stock / companion_install / companion_restore_stock）；路由器 MCP 离线时仍可正常初始化并调用本地工具
+ZTEPlus-Tool mcp
+```
+
+支持原生 Streamable HTTP 的客户端（如 Claude Code、Codex、Antigravity 等）也可直接在路由器 Web UI「**系统与维护 → AI 与 MCP**」的 5 标签页配置向导（`通用 mcp.json` / `Claude Code` / `Codex` / `Antigravity` / `CLI / Stdio`）中一键复制接入配置，并搭配 [`skills/zteplus-router/SKILL.md`](../skills/zteplus-router/SKILL.md) 运维技能手册使用。
+
+### 3.5 Android 客户端（`companion/android`）
+
+安装 `ZTEPlus-Tool-android-arm64.apk`（Android 8.0 / API 26+，ARM64）后，手机连接路由器 Wi-Fi 即可使用与桌面端完全一致的中文向导界面。薄 Kotlin 壳额外解决了 4 个移动端关键问题：
+
+1. **强制 Wi-Fi 进程绑定（`WifiNetworkBinder`）**：通过 `ConnectivityManager.NetworkCallback` 请求 `TRANSPORT_WIFI` 且显式移除 `NET_CAPABILITY_INTERNET` 约束，并调用 `bindProcessToNetwork(network)`。即使手机开启 5G 移动数据、且原厂刚重置的路由器**尚未联网**，Go 核心依然可以稳定直连 `192.168.5.1`。
+2. **前台保活服务（`CompanionService`）**：以 `foregroundServiceType="dataSync"` 运行内嵌 Go 服务（`Mobile.startLocalUI`），通过 `ActivityListener.onActivity(busy, summary)` 实时更新常驻通知栏进度，防止刷写 `config.bin` 或固化 SSH 过程中被系统省电策略杀掉；通知栏提供显式退出按钮以便安全停服。
+3. **SAF 文件选择与备份导出（`MainActivity`）**：
+   - `WebView` 的 `onShowFileChooser` 接入 `ActivityResultContracts.OpenDocument`，可直接从手机本地/云盘选择 `zteplus.xz`、`config.bin`、`dropbear` 等离线文件上传到 `127.0.0.1` 的 `/api/upload`；
+   - `DownloadListener` 接入 `ActivityResultContracts.CreateDocument`，将经会话令牌鉴权的 `/api/backups/download` 原厂冷备直接导出到「下载」目录或网盘，避免卸载 App 丢失冷备。
+4. **严格导航隔离与配置持久化**：`WebView` 仅允许导航至 `127.0.0.1:<port>`，外链 `https://` 自动跳转系统浏览器；配置 `configChanges` 避免旋屏重建 WebView 中断 SSE 进度；`network_security_config.xml` 允许回环与局域网路由器明文 HTTP 通信；`profileDir` 位于 `noBackupFilesDir/ZTEPlus-Tool`，防止加密密钥进入 Android 云端自动备份。
+
+---
+
+## 4. 本地构建
+
+### 4.1 前置依赖
+
+- **桌面端**：仅需 Go **1.22+**（CI 使用与 `src/zteplus/go.mod` 一致的 Go 工具链）；零外部运行时依赖（无需 Python / Node / WebView2 / CGO）。
+- **macOS `.app.zip` 打包**：Linux / WSL / macOS 环境下的 `bash`、`zip`、`unzip`。
+- **Android APK**：Go 1.22+、JDK 17、Gradle **8.11.1**、Android SDK（API 35）与 NDK。
+
+```bash
+cd companion
+go build ./...
+go test ./...
+```
+
+### 4.2 桌面全平台交叉编译（Windows / macOS / Linux）
+
+所有桌面目标均为 `CGO_ENABLED=0`，可在 Linux / WSL / macOS 一次全部交叉编译完成：
+
+```bash
+VERSION="1.0.0"
+LDFLAGS="-s -w -X main.buildVersion=${VERSION}"
+mkdir -p dist
+
+# 1) Windows amd64
+(cd companion && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+  go build -trimpath -ldflags "${LDFLAGS}" -o ../dist/ZTEPlus-Tool-windows-amd64.exe ./cmd/zteplus-tool)
+
+# 2) macOS arm64 & amd64 (.app.zip)
+(cd companion && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+  go build -trimpath -ldflags "${LDFLAGS}" -o /tmp/ZTEPlus-Tool-darwin-arm64 ./cmd/zteplus-tool)
+bash companion/scripts/package-macos-app.sh \
+  /tmp/ZTEPlus-Tool-darwin-arm64 dist/ZTEPlus-Tool-darwin-arm64.app.zip "${VERSION}" arm64
+
+(cd companion && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 \
+  go build -trimpath -ldflags "${LDFLAGS}" -o /tmp/ZTEPlus-Tool-darwin-amd64 ./cmd/zteplus-tool)
+bash companion/scripts/package-macos-app.sh \
+  /tmp/ZTEPlus-Tool-darwin-amd64 dist/ZTEPlus-Tool-darwin-amd64.app.zip "${VERSION}" amd64
+
+# 3) Linux amd64 & arm64
+(cd companion && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -trimpath -ldflags "${LDFLAGS}" -o ../dist/ZTEPlus-Tool-linux-amd64 ./cmd/zteplus-tool)
+(cd companion && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+  go build -trimpath -ldflags "${LDFLAGS}" -o ../dist/ZTEPlus-Tool-linux-arm64 ./cmd/zteplus-tool)
+```
+
+### 4.3 Android APK 本地构建（`companion/scripts/build-android.sh`）
+
+脚本会自动检测 `ANDROID_HOME` / `ANDROID_SDK_ROOT` 与 NDK，安装并初始化 `gomobile` / `gobind`，临时解析 `golang.org/x/mobile/bind` 并在退出时自动还原 `companion/go.mod` 与 `companion/go.sum`（绝不污染 Git 工作区），然后编译 `companion/android/app/libs/zteplus.aar` 并调用 Gradle 输出 APK 与 `.sha256`：
+
+```bash
+# 未配置 keystore 时自动构建 debug APK
+bash companion/scripts/build-android.sh dist/ZTEPlus-Tool-android-arm64.apk 1.0.0
+
+# 配置正式签名密钥时自动构建 release APK
+ANDROID_KEYSTORE_PATH=/path/to/zteplus-release.jks \
+ANDROID_KEYSTORE_PASSWORD='...' \
+ANDROID_KEY_ALIAS='zteplus' \
+ANDROID_KEY_PASSWORD='...' \
+  bash companion/scripts/build-android.sh dist/ZTEPlus-Tool-android-arm64.apk 1.0.0
+```
+
+脚本内部执行的 `gomobile` 绑定命令为：
+
+```bash
+gomobile bind \
+  -target=android/arm64 \
+  -androidapi 26 \
+  -javapkg=io.zteplus.core \
+  -ldflags "-s -w" \
+  -o companion/android/app/libs/zteplus.aar \
+  ./core/mobile
+```
+
+Kotlin 侧可直接导入 `io.zteplus.core.mobile.Mobile`、`LocalServer` 与 `ActivityListener`：
+
+```kotlin
+val server = Mobile.startLocalUI(workDir, profileDir, BuildConfig.VERSION_NAME, activityListener)
+val url = server.url() // http://127.0.0.1:<port>/?token=<token>
+```
+
+---
+
+## 5. GitHub Actions CI 与 Release Secrets 配置
+
+### 5.1 CI 流水线（`.github/workflows/ci.yml`）
+
+每次推送 `main` 或发起 PR 自动执行：
+
+- `web`：前端单元测试、构建与体积预算门禁；
+- `go`：路由器本体 `src/zteplus` 零第三方依赖检查、`gofmt`、`go vet`、`-race` 测试与静态 ARM64 交叉编译；
+- `companion`：`gofmt`、`go vet`、`CGO_ENABLED=1 go test -race -count=1 ./...`，以及 `bash -n` / `shellcheck` 校验 `companion/scripts/*.sh`；
+- `companion-desktop`：5 目标交叉编译矩阵（`windows/amd64`、`darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64`），并对两个 macOS 目标实际执行 `package-macos-app.sh` 校验 `.app.zip` 结构与可执行权限；
+- `companion-android`：安装 JDK 17 + Gradle `8.11.1`，运行 `build-android.sh`（`debug` 模式）完整验证 `gomobile bind` + `gradle assembleDebug` 并确认 `companion/go.mod` / `go.sum` 无脏改动；
+- `tools`：Python 工具单元测试。
+
+### 5.2 Release 流水线（`.github/workflows/release.yml`）与 Secrets
+
+推送 `v*` 标签或手动触发 `workflow_dispatch` 时，工作流会一次性产出并发布全部 20 个文件（路由器 ARM64 `zteplus.xz` + `.sha256`、`meow-rs.xz` + `.sha256`、`manifest.json` + `.sig`、许可证包 + `.sha256`、Windows / macOS arm64 & amd64 / Linux amd64 & arm64 共 5 个桌面 `ZTEPlus-Tool` 产物 + `.sha256`、Android ARM64 APK + `.sha256`）。
+
+仓库 **Settings → Secrets and variables → Actions** 可选配置以下 Secrets：
+
+| Secret 名称 | 必填 | 用途 | 未配置时的降级行为 |
+|---|---|---|---|
+| `RELEASE_ED25519_PRIVATE_KEY` | 正式 tag 必填 | 为路由器 `zteplus.xz` 写入内嵌 80 字节 Ed25519 签名尾标并签名 `manifest.json` | 仅手动 `workflow_dispatch` 预览时跳过签名 |
+| `ANDROID_KEYSTORE_B64` | 正式 tag 必填 | Base64 编码的 Android 正式签名 `.jks` / `.keystore` 文件（运行期解码至 `$RUNNER_TEMP` 并在 `if: always()` 步骤强制删除） | 仅手动 `workflow_dispatch` 预览时输出 `ZTEPlus-Tool-android-debug-preview.apk` |
+| `ANDROID_KEYSTORE_PASSWORD` | 配了 B64 时必填 | Android Keystore 密码 | — |
+| `ANDROID_KEY_ALIAS` | 配了 B64 时必填 | Android 签名密钥别名 | — |
+| `ANDROID_KEY_PASSWORD` | 配了 B64 时必填 | Android 签名密钥密码 | — |
+
+生成正式 Android 签名密钥并编码为 `ANDROID_KEYSTORE_B64`：
+
+```bash
+keytool -genkeypair -v \
+  -keystore zteplus-release.jks \
+  -alias zteplus \
+  -keyalg RSA -keysize 2048 -validity 10000
+
+# Linux / WSL
+base64 -w 0 zteplus-release.jks > zteplus-release.jks.b64
+# macOS
+base64 -i zteplus-release.jks | tr -d '\n' > zteplus-release.jks.b64
+```
+
+将 `.b64` 内容填入 `ANDROID_KEYSTORE_B64`，同时设置其余 3 个密码/别名 Secret，本地妥善保管 `.jks` 且**切勿提交入库**。
+
+---
+
+## 6. dropbear 运行时
+
+`ZTEPlus-Tool` 已内置压缩后的 **MIT Dropbear 2026.94** ARM ELF（`core/workflow/assets/dropbear.gz`，约 102 KiB，自动补丁 `authorized_keys` 路径至 `/Plugin/ssh32/dbd`），**零外置文件、离线开箱即用**。`SetupSSH` 按以下优先级解析运行时：
+
+1. `--dropbear <路径>`（或界面中上传/选择的路径）指定的本地目录、ELF 单文件或 `.tar.gz`；
+2. 程序目录 / 当前目录下的 `deploy/ssh32/`；
+3. HTTPS 下载源（需 `DropbearURL` + `DropbearSHA256` 固定校验）；
+4. **内置回退（默认）**：解压内嵌的 Dropbear 2026.94 运行时（`embedded:dropbear-2026.94`）。
+
+---
+
+## 7. 安全红线
+
+工具在代码层面强制执行以下约束（详见 `docs/COMPANION-ARCHITECTURE.md` §4）：
+
+1. **先备份再写入** —— 任何写操作前必须完成并自校验原厂 `config.bin` 冷备（`ErrBackupRequired`）；
+2. **往返校验防变砖** —— 重编码后必须解码回与修改后 XML 逐字节一致才允许上传；
+3. **不碰原厂核心插件行** —— 绝不修改/删除 `uu` / `wanchen`；操作 `ssh32` / `zteplus` 前强制核对 `StartCMD`；
+4. **闪存底线** —— 写入 `/Plugin` 前校验扣除后仍 `>= 2.5 MiB`（`2,621,440 B`）；
+5. **先验 SSH 后关 Telnet** —— 新密钥登录验证失败时保留 Telnet 与已有 `ssh32`，绝不先关救援口；
+6. **本地界面最小攻击面** —— 仅绑定 `127.0.0.1` 回环地址、一次性会话令牌（`X-ZTEPlus-Token` 头或 `HttpOnly; SameSite=Strict` Cookie）、`Host`/`Origin` 回环校验、严格 CSP；上传接口限流 10 MiB 并过滤路径穿越；备份下载严格限定在 `<workDir>/backups/` 内；
+7. **多机型扩展点** —— `ztecfg.DeviceProfile` 注册表（新增机型适配见 [`docs/DEVICE-ADAPTATION.md`](../docs/DEVICE-ADAPTATION.md)）。
+
+**零密钥泄漏**：所有事件、日志与错误都经过 `workflow.Redact`，`TS_UPwd`、`admin password`、`PRIVATE KEY`、`psk` 等标记后的值一律替换为 `***`。Telnet 口令只通过返回值交付一次，从不写入日志或事件。
+
+---
+
+## 8. 测试
+
+全部 Go 测试 **100% 离线**：`httptest.Server`、进程内 SSH 服务器、模拟 TCP Telnet 服务器、`fakeShell` / `fakeWeb` 传输。**没有任何测试会连接真实路由器。**
+
+```bash
+cd companion
+gofmt -l .                       # 必须为空
+go vet ./...                     # 必须通过
+CGO_ENABLED=1 go test -race -count=1 ./...
+```
+
+覆盖重点：
+
+| 包 | 覆盖 |
+|---|---|
+| `core/ztecfg` | 真实 `config.bin` 夹具解码、`EncodeLike` 字节一致、往返校验、CRC/超限/篡改拒绝、`PortControl` 双表补丁、XML 转义、固件比较、Profile 注册表 |
+| `core/webclient` | 加盐 SHA-256 登录、token/Cookie 传播、multipart 导出/回灌帧、`IF_ERRORID != 0` 拒绝、重启等待、XML 解析 |
+| `core/telnet` | IAC WILL/WONT/DO/DONT 协商、分包序列、登录成功/失败、哨兵退出码解析、超时/取消、base64 上传 + sha256 校验 |
+| `core/sshclient` | 密钥生成/落盘/加载、公钥认证、用户名回退、错误密钥拒绝、host key 固定、`Run`、原子上传 + 校验、下载、取消 |
+| `core/workflow` | 全部工作流与安全拒绝：闪存不足、坏块、旧固件、`StartCMD` 漂移、SSH 探测失败时拒绝关 Telnet、写入前必先备份、内嵌脚本与 `src/zteplus/scripts/` 字节一致 |
+| `core/localui` | 令牌/Cookie/`Host`/`Origin` 校验、CSP、SSE 推送与历史回放、`/api/capabilities`、`/api/upload`（限额与路径穿越拒绝）、`/api/backups/download`（目录边界校验）、`OnActivityChange` 回调、加密档案持久化与 UI 零外链 |
+| `core/mcpclient` | Streamable HTTP MCP 客户端握手/工具调用、凭据优先级与 `ai-profile.json`（`0600`）读写、Stdio JSON-RPC 2.0 桥接转发与错误处理 |
+| `core/mobile` | `StartLocalUI` 生命周期 + `ActivityListener` + HTTP 连通性、`Manager` JSON 往返、回调投递、错误信封与并发安全 |
+| `cmd/zteplus-tool` | `--app=` 启动器回退逻辑、`--cli` 全部子命令解析、`ctl` / `mcp` 子命令与参数校验 |
+
+---
+
+## 9. 已知限制
+
+- **压缩字节一致性**：Go 的 `compress/flate` 与 zlib level-9 不保证逐位相同，因此重编码使用 `EncodeLike`——**未改动的分块原样复用原始压缩帧**，只有真正变化的块才重新压缩。未改动的容器重编码后与原始字节完全一致；改动过的容器以「解码回逐字节等于新 XML」作为放行条件。
+- **`config.bin` 回灌会重启**：走原厂 Web 路径的 Telnet 切换与 `restore --restore-config` 都需要约 1–2 分钟重启窗口。
+- **明文 Telnet 默认关闭**：`SetupSSH` 成功后默认关闭；调试时用 `--keep-telnet` 或 UI 勾选保留。
+- **不提供 iOS 版本**：见文首说明。
+
+---
+
+## 10. 许可
+
+与仓库根目录一致：GNU GPL v3.0。本项目为独立社区项目，与中兴通讯无任何官方关联。

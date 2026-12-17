@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "title": "HTTPS 反向代理",
+  "description": "给 NAS / Home Assistant 配独立 HTTPS 域名并自动续期证书。",
+  "sections": [
+    {
+      "id": "site",
+      "title": "站点",
+      "fields": [
+        {
+          "key": "domain",
+          "label": "域名",
+          "type": "text",
+          "required": true,
+          "placeholder": "home.example.com",
+          "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$",
+          "help": "必须已经解析到家庭公网 IPv6 地址"
+        },
+        {
+          "key": "upstream",
+          "label": "后端地址",
+          "type": "text",
+          "default": "http://192.168.5.20:8123",
+          "required": true,
+          "pattern": "^https?://[^\\s]+$"
+        },
+        {
+          "key": "listen_port",
+          "label": "监听端口",
+          "type": "number",
+          "min": 1024,
+          "max": 65535,
+          "default": 9443
+        },
+        {
+          "key": "upstream_insecure",
+          "label": "忽略后端证书",
+          "type": "boolean",
+          "default": false,
+          "help": "仅当后端使用自签名证书时开启"
+        }
+      ]
+    },
+    {
+      "id": "tls",
+      "title": "证书",
+      "fields": [
+        {
+          "key": "acme_email",
+          "label": "ACME 邮箱",
+          "type": "text",
+          "placeholder": "you@example.com",
+          "pattern": "^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$",
+          "help": "留空表示使用 ACME 默认通知策略"
+        },
+        {
+          "key": "acme_enabled",
+          "label": "自动续期",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "key": "hsts",
+          "label": "HSTS",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "key": "basic_auth_user",
+          "label": "基本认证用户",
+          "type": "text",
+          "max_length": 32,
+          "default": ""
+        },
+        {
+          "key": "basic_auth_password",
+          "label": "基本认证口令",
+          "type": "password",
+          "secret": true,
+          "help": "留空表示不启用基本认证"
+        }
+      ]
+    }
+  ]
+}

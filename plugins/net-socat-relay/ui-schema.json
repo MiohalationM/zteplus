@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "title": "IPv6 → IPv4 端口转发",
+  "description": "公网 IPv6 端口转发到仅支持 IPv4 的 NAS/监控/服务。",
+  "fields": [
+    {
+      "key": "listen_port",
+      "label": "监听端口",
+      "type": "number",
+      "min": 1024,
+      "max": 65535,
+      "default": 8443,
+      "required": true,
+      "help": "在公网 IPv6 上开放的端口"
+    },
+    {
+      "key": "target_host",
+      "label": "目标主机",
+      "type": "text",
+      "default": "192.168.5.20",
+      "required": true,
+      "placeholder": "NAS 的 IPv4 地址",
+      "pattern": "^[0-9]{1,3}(\\.[0-9]{1,3}){3}$"
+    },
+    {
+      "key": "target_port",
+      "label": "目标端口",
+      "type": "number",
+      "min": 1,
+      "max": 65535,
+      "default": 443,
+      "required": true
+    },
+    {
+      "key": "proto",
+      "label": "协议",
+      "type": "select",
+      "default": "tcp",
+      "options": [
+        {"value": "tcp", "label": "TCP"},
+        {"value": "udp", "label": "UDP"}
+      ]
+    },
+    {
+      "key": "source_allow",
+      "label": "允许来源",
+      "type": "text",
+      "default": "",
+      "placeholder": "留空表示任意来源",
+      "help": "可填 CIDR（如 2408::/16）只允许特定来源访问"
+    },
+    {
+      "key": "enabled",
+      "label": "启用",
+      "type": "boolean",
+      "default": true
+    }
+  ]
+}

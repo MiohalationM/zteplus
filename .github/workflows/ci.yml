@@ -1,0 +1,197 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Optional Git ref or commit SHA to check out (defaults to caller ref)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Check frontend size budgets
+        run: |
+          node -e '
+          const fs=require("fs"), path=require("path"), zlib=require("zlib");
+          const root="../src/zteplus/web/dist";
+          function walk(d){let r=[];for(const e of fs.readdirSync(d,{withFileTypes:true})){const p=path.join(d,e.name);r.push(...(e.isDirectory()?walk(p):[p]));}return r;}
+          let gz=0, maxJs=0;
+          for(const f of walk(root)){
+            const b=fs.readFileSync(f);
+            gz+=zlib.gzipSync(b,{level:9}).length;
+            if(f.endsWith(".js") && b.length>maxJs) maxJs=b.length;
+          }
+          console.log(`TOTAL_GZ=${gz} (${(gz/1024).toFixed(2)} KiB), MAX_JS=${maxJs} (${(maxJs/1024).toFixed(2)} KiB)`);
+          if(gz > 250*1024) throw new Error("TOTAL_GZ exceeded 250 KiB budget");
+          if(maxJs > 100*1024) throw new Error("MAX_JS exceeded 100 KiB budget");
+          '
+
+  go:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/zteplus
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+      - name: Verify stdlib-only go.mod
+        run: |
+          if grep -qE '^require\b' go.mod; then
+            echo "ERROR: third-party Go dependencies are forbidden in go.mod"
+            exit 1
+          fi
+      - name: Check formatting
+        run: |
+          unfmt=$(gofmt -l .)
+          if [ -n "$unfmt" ]; then
+            echo "Unformatted files:"
+            echo "$unfmt"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: CGO_ENABLED=1 go test -race -count=1 ./...
+      - name: Cross-compile static ARM64 binary
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o /tmp/zteplus .
+
+  companion:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: companion
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache-dependency-path: companion/go.sum
+      - name: Check formatting
+        run: |
+          unfmt=$(gofmt -l .)
+          if [ -n "$unfmt" ]; then
+            echo "Unformatted files:"
+            echo "$unfmt"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: CGO_ENABLED=1 go test -race -count=1 ./...
+      - name: Lint companion packaging & build scripts
+        working-directory: .
+        run: |
+          for s in companion/scripts/*.sh; do
+            bash -n "$s"
+            if command -v shellcheck >/dev/null 2>&1; then
+              shellcheck "$s"
+            fi
+          done
+
+  companion-desktop:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+            artifact: ZTEPlus-Tool-windows-amd64.exe
+          - goos: darwin
+            goarch: arm64
+            artifact: ZTEPlus-Tool-darwin-arm64
+          - goos: darwin
+            goarch: amd64
+            artifact: ZTEPlus-Tool-darwin-amd64
+          - goos: linux
+            goarch: amd64
+            artifact: ZTEPlus-Tool-linux-amd64
+          - goos: linux
+            goarch: arm64
+            artifact: ZTEPlus-Tool-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache-dependency-path: companion/go.sum
+      - name: Cross-compile ${{ matrix.goos }}/${{ matrix.goarch }}
+        working-directory: companion
+        run: |
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath \
+            -ldflags "-s -w -X main.buildVersion=0.0.0-ci" \
+            -o "/tmp/${{ matrix.artifact }}" ./cmd/zteplus-tool
+          test -s "/tmp/${{ matrix.artifact }}"
+      - name: Package & verify macOS .app.zip (${{ matrix.goarch }})
+        if: matrix.goos == 'darwin'
+        run: |
+          bash companion/scripts/package-macos-app.sh \
+            "/tmp/${{ matrix.artifact }}" \
+            "/tmp/${{ matrix.artifact }}.app.zip" \
+            "0.0.0-ci" \
+            "${{ matrix.goarch }}"
+          test -s "/tmp/${{ matrix.artifact }}.app.zip"
+
+  companion-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache-dependency-path: companion/go.sum
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - name: Build Android AAR (gomobile) and Debug APK
+        env:
+          ANDROID_BUILD_TYPE: debug
+        run: |
+          bash companion/scripts/build-android.sh /tmp/ZTEPlus-Tool-android-arm64-debug.apk 0.0.0-ci
+          test -s /tmp/ZTEPlus-Tool-android-arm64-debug.apk
+          test -s /tmp/ZTEPlus-Tool-android-arm64-debug.apk.sha256
+          git diff --exit-code -- companion/go.mod companion/go.sum
+
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tools -v

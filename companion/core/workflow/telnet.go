@@ -1,0 +1,297 @@
+package workflow
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"zteplus-companion/core/sshclient"
+	"zteplus-companion/core/ztecfg"
+)
+
+// SetTelnetResult reports what SetTelnet did.
+type SetTelnetResult struct {
+	// Enabled is the requested final state.
+	Enabled bool `json:"enabled"`
+	// Path is "sendcmd" (instant, SSH) or "config.bin" (web restore + reboot).
+	Path string `json:"path"`
+	// BackupDir is the cold backup taken before any write.
+	BackupDir string `json:"backup_dir,omitempty"`
+	// Changes lists the fields that were written (secrets redacted).
+	Changes []string `json:"changes,omitempty"`
+	// TelnetPassword is the password that is now active. It is returned once to
+	// the caller for display and is never written to a log or an event.
+	TelnetPassword string `json:"telnet_password,omitempty"`
+	// Rebooted is true when the config.bin path rebooted the device.
+	Rebooted bool `json:"rebooted"`
+	// Verified is true when the final state was confirmed.
+	Verified bool `json:"verified"`
+}
+
+// SetTelnet enables or disables LAN Telnet.
+//
+// Two paths, exactly like the reference tooling:
+//
+//   - SSH already works: `sendcmd 1 DB set TelnetCfg ...` applies instantly, no
+//     reboot, no config.bin rewrite.
+//   - SSH does not work yet: take a cold config.bin backup, patch TelnetCfg and
+//     the PortControl TELNET row, round-trip verify, upload through the stock web
+//     UI and wait for the reboot.
+func SetTelnet(ctx context.Context, req Request, deps Deps, enable bool, emit ProgressFunc) (*SetTelnetResult, error) {
+	return setTelnet(ctx, req, deps, enable, nil, emit)
+}
+
+func setTelnet(ctx context.Context, req Request, deps Deps, enable bool, preBackup *BackupResult, emit ProgressFunc) (*SetTelnetResult, error) {
+	host := req.HostOrDefault()
+	profile, err := resolveProfile(req.ProfileID)
+	if err != nil {
+		return nil, err
+	}
+	res := &SetTelnetResult{Enabled: enable}
+
+	// Try the instant path first.
+	if tr, sshErr := deps.openSSH(ctx, req); sshErr == nil && tr != nil {
+		path, cmdErr := setTelnetOverSSH(ctx, tr, enable, emit)
+		_ = tr.Close()
+		if cmdErr == nil {
+			res.Path = "sendcmd"
+			res.Changes = path
+			res.Verified = verifyTelnetPort(ctx, host, enable, deps)
+			Emit(emit, StepDone, TotalSteps, "Telnet 已切换",
+				fmt.Sprintf("Telnet %s（即时生效）", stateWord(enable)), LevelDone, 100)
+			return res, nil
+		}
+		Emit(emit, StepSSH, TotalSteps, "SSH 命令失败，改用原厂 Web 路径", safeErr(cmdErr), LevelWarn, 35)
+	} else if errors.Is(sshErr, sshclient.ErrHostKeyChanged) {
+		return nil, fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝回退到明文 Telnet/Web 路径: %w", sshErr)
+	}
+
+	// Stock web path: backup -> patch -> verify -> upload -> reboot.
+	res.Path = "config.bin"
+	password := req.TelnetPassword
+	if enable && password == "" {
+		password, err = randomPassword(24)
+		if err != nil {
+			return nil, err
+		}
+		res.TelnetPassword = password
+	}
+	if req.WebPassword == "" {
+		return nil, fmt.Errorf("workflow: SSH 不可用时需要原厂管理员密码来改写 config.bin")
+	}
+
+	backup := preBackup
+	if backup == nil || !backup.Verified || backup.ConfigPath == "" || VerifyManifest(backup.Dir) != nil {
+		backup, err = BackupStock(ctx, req, deps, emit)
+		if err != nil {
+			return nil, fmt.Errorf("%w: 冷备失败，已中止: %w", ErrBackupRequired, err)
+		}
+	}
+	res.BackupDir = backup.Dir
+	Emit(emit, StepPatch, TotalSteps, "冷备已保存", backup.Dir, LevelInfo, 40)
+
+	blob, err := os.ReadFile(backup.ConfigPath)
+	if err != nil {
+		return nil, err
+	}
+	edited, changes, container, err := patchedTelnetXML(blob, password, enable, profile)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 改写配置失败: %w", err)
+	}
+	for _, ch := range changes {
+		res.Changes = append(res.Changes, ch.String())
+	}
+	if !enable {
+		res.Changes = changes2Strings(changes)
+	}
+	Emit(emit, StepPatch, TotalSteps, "已改写 Telnet 配置", fmt.Sprintf("%d 处", len(changes)), LevelInfo, 55)
+
+	rebuilt, err := ztecfg.VerifyRoundTripAfterEdit(container, edited)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 往返校验失败，拒绝上传: %w", err)
+	}
+	Emit(emit, StepPatch, TotalSteps, "往返校验通过", fmt.Sprintf("%d 字节", len(rebuilt)), LevelInfo, 65)
+
+	web, webErr := deps.newWeb(req)
+	if webErr != nil {
+		return nil, webErr
+	}
+	defer web.CloseIdleConnections()
+	if err := web.Login(ctx, req.WebPassword); err != nil {
+		return nil, fmt.Errorf("workflow: 原厂 Web 登录失败: %w", err)
+	}
+	Emit(emit, StepUpload, TotalSteps, "回灌 config.bin", "", LevelInfo, 75)
+	if err := web.UploadConfig(ctx, rebuilt); err != nil {
+		return nil, fmt.Errorf("workflow: 回灌被拒绝: %w", err)
+	}
+	Emit(emit, StepReboot, TotalSteps, "等待路由器重启", "约 1-2 分钟", LevelInfo, 85)
+	if err := web.WaitForReboot(ctx, WebPort, func(msg string) {
+		Emit(emit, StepReboot, TotalSteps, "重启中", msg, LevelInfo, 88)
+	}); err != nil {
+		return nil, fmt.Errorf("workflow: 重启等待失败: %w", err)
+	}
+	res.Rebooted = true
+	res.Verified = verifyTelnetPort(ctx, host, enable, deps)
+	Emit(emit, StepDone, TotalSteps, "Telnet 已切换",
+		fmt.Sprintf("Telnet %s（配置回灌）", stateWord(enable)), LevelDone, 100)
+	return res, nil
+}
+
+func changes2Strings(changes []ztecfg.Change) []string {
+	out := make([]string, 0, len(changes))
+	for _, ch := range changes {
+		out = append(out, ch.String())
+	}
+	return out
+}
+
+func stateWord(enabled bool) string {
+	if enabled {
+		return "已开启"
+	}
+	return "已关闭"
+}
+
+// setTelnetOverSSH applies the same field set the config.bin path would.
+func setTelnetOverSSH(ctx context.Context, tr Transport, enable bool, emit ProgressFunc) ([]string, error) {
+	rows := []struct {
+		field string
+		on    string
+		off   string
+		note  string
+	}{
+		{"TS_Enable", "1", "0", ""},
+		{"Lan_Enable", "1", "0", ""},
+		{"Wan_Enable", "0", "0", ""},
+	}
+	var applied []string
+	for _, row := range rows {
+		value := row.off
+		if enable {
+			value = row.on
+		}
+		cmd := fmt.Sprintf("sendcmd 1 DB set TelnetCfg 0 %s %s", row.field, value)
+		if _, errOut, code, err := tr.Run(ctx, cmd); err != nil {
+			return applied, err
+		} else if code != 0 {
+			return applied, fmt.Errorf("sendcmd %s failed (rc=%d): %s", row.field, code, truncate(strings.TrimSpace(errOut), 160))
+		}
+		applied = append(applied, fmt.Sprintf("TelnetCfg.%s=%s", row.field, value))
+	}
+	servMode := "0"
+	if enable {
+		servMode = "1"
+	}
+	// Discover the exact PortControl row whose ServName is TELNET (varies by
+	// firmware build; e.g. row 3 on BE5100 4B8). Never hardcode a row index.
+	if rowIdx, ok := findPortControlTelnetRow(ctx, tr); ok {
+		cmd := fmt.Sprintf("sendcmd 1 DB set PortControl %d ServIPMode %s", rowIdx, servMode)
+		if _, _, code, err := tr.Run(ctx, cmd); err != nil {
+			return applied, err
+		} else if code != 0 {
+			Emit(emit, StepTelnet, TotalSteps, "PortControl 行未更新", "已尝试，继续", LevelWarn, 45)
+		} else {
+			applied = append(applied, fmt.Sprintf("PortControl[TELNET].ServIPMode=%s", servMode))
+		}
+	}
+	if _, _, code, err := tr.Run(ctx, "sendcmd 1 DB save && sync"); err != nil {
+		return applied, err
+	} else if code != 0 {
+		return applied, fmt.Errorf("sendcmd save failed (rc=%d)", code)
+	}
+	if !enable {
+		_, _, _, _ = tr.Run(ctx, BusyBox+" killall telnetd 2>/dev/null || true")
+	}
+	return applied, nil
+}
+
+// findPortControlTelnetRow locates the PortControl row whose ServName is TELNET.
+func findPortControlTelnetRow(ctx context.Context, tr Transport) (int, bool) {
+	out, _, code, err := tr.Run(ctx, "sendcmd 1 DB p PortControl 2>/dev/null")
+	if err != nil || code != 0 || out == "" {
+		return -1, false
+	}
+	curRow := -1
+	for _, line := range strings.Split(out, "\n") {
+		if idx := strings.Index(line, `<Row No="`); idx >= 0 {
+			rest := line[idx+len(`<Row No="`):]
+			if end := strings.IndexByte(rest, '"'); end > 0 {
+				var n int
+				if _, scanErr := fmt.Sscanf(rest[:end], "%d", &n); scanErr == nil {
+					curRow = n
+				}
+			}
+		}
+		if curRow >= 0 && strings.Contains(line, `name="ServName"`) && strings.Contains(line, `val="TELNET"`) {
+			return curRow, true
+		}
+	}
+	return -1, false
+}
+
+// verifyTelnetPort confirms the final listener state.
+func verifyTelnetPort(ctx context.Context, host string, enable bool, deps Deps) bool {
+	// A short retry loop: the listener may take a moment to bind.
+	for attempt := 0; attempt < 5; attempt++ {
+		open := deps.probe(ctx, host, TelnetPort, 1200*time.Millisecond)
+		if open == enable {
+			return true
+		}
+		if err := deps.sleep(ctx, 400*time.Millisecond); err != nil {
+			return false
+		}
+	}
+	return false
+}
+
+// randomPassword builds a strong password from the BE5100-verified safe
+// alphabet (letters, digits, '-' and '_', matching tools/make_candidate.py so
+// embedded ZTE config/telnet parsers never trip over punctuation).
+func randomPassword(n int) (string, error) {
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789-_"
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("workflow: 无法生成随机口令: %w", err)
+	}
+	out := make([]byte, n)
+	for i := range buf {
+		out[i] = alphabet[int(buf[i])%len(alphabet)]
+	}
+	return string(out), nil
+}
+
+// randomHex returns a hex token of n bytes.
+func randomHex(n int) (string, error) {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// writeFileAtomic writes data to path via a temp sibling + rename.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, perm); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}

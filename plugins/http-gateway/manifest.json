@@ -1,0 +1,28 @@
+{
+  "id": "http-gateway",
+  "name": "HTTPS 反向代理",
+  "version": "1.1.0",
+  "description": "给 NAS / Home Assistant / 相册配独立 HTTPS 域名，并自动续期 Let's Encrypt 证书。",
+  "author": "zteplus",
+  "license": "MIT",
+  "firmware_min": "V1.0.0.4B8.8000",
+  "arch": "aarch64",
+  "memory_mb": 18,
+  "entry": "bin",
+  "args": ["--config", "${ZTEPLUS_PLUGIN_CONFIG}"],
+  "ports": [
+    {"port": 9443, "proto": "tcp", "purpose": "https"},
+    {"port": 9080, "proto": "tcp", "purpose": "acme-http01"}
+  ],
+  "provides": ["https-reverse-proxy", "acme-client"],
+  "autostart": true,
+  "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "config_defaults": {
+    "domain": "home.example.com",
+    "upstream": "http://192.168.5.20:8123",
+    "listen_port": 9443,
+    "acme_email": "",
+    "acme_enabled": true,
+    "hsts": true
+  }
+}

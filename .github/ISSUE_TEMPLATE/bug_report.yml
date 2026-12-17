@@ -1,0 +1,39 @@
+name: 问题反馈（Bug Report）
+description: 反馈 ZTEPlus 在路由器上的异常行为或界面问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请尽量附上「系统与维护 → 系统状态 → 导出脱敏诊断包」生成的 JSON 文件（已自动剔除密码、令牌、订阅链接和设备 MAC/IP）。
+        **请勿在 Issue 中粘贴真实订阅直链、管理密码或公网敏感信息。**
+
+  - type: input
+    id: model
+    attributes:
+      label: 路由器型号与原厂固件版本
+      placeholder: 例如：中兴巡天 BE5100 (SR7100) / V1.0.0.4B8.8000
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: ZTEPlus 版本
+      placeholder: 例如：v1.0.0（可在控制台左下角或「关于 ZTEPlus」查看）
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 清晰描述触发条件、预期行为与实际现象
+    validations:
+      required: true
+
+  - type: textarea
+    id: diag
+    attributes:
+      label: 脱敏诊断包 / 日志片段（可选）
+      placeholder: 可直接拖入脱敏诊断包文件，或粘贴关键报错

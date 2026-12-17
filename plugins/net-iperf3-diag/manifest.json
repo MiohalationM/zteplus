@@ -1,0 +1,26 @@
+{
+  "id": "net-iperf3-diag",
+  "name": "iperf3 网络诊断",
+  "version": "3.17.1",
+  "description": "局域网 NAS 千兆 / Wi-Fi 7 实测带宽与丢包诊断，只读运行、无持久化。",
+  "author": "zteplus",
+  "license": "BSD-3-Clause",
+  "firmware_min": "V1.0.0.4B8.8000",
+  "arch": "aarch64",
+  "memory_mb": 6,
+  "entry": "bin",
+  "args": ["--config", "${ZTEPLUS_PLUGIN_CONFIG}"],
+  "ports": [
+    {"port": 5201, "proto": "tcp", "purpose": "iperf3-server"}
+  ],
+  "provides": ["iperf3-server"],
+  "autostart": false,
+  "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "config_defaults": {
+    "listen_port": 5201,
+    "duration": 10,
+    "parallel": 1,
+    "protocol": "tcp",
+    "bind_address": ""
+  }
+}

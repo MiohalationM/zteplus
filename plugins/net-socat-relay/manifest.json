@@ -1,0 +1,27 @@
+{
+  "id": "net-socat-relay",
+  "name": "IPv6 端口转发",
+  "version": "0.9.4",
+  "description": "把公网 IPv6 端口转发到家里仅支持 IPv4 的 NAS、监控或旧服务。",
+  "author": "zteplus",
+  "license": "GPL-2.0",
+  "firmware_min": "V1.0.0.4B8.8000",
+  "arch": "aarch64",
+  "memory_mb": 4,
+  "entry": "bin",
+  "args": ["--config", "${ZTEPLUS_PLUGIN_CONFIG}"],
+  "ports": [
+    {"port": 8443, "proto": "tcp", "purpose": "relay"},
+    {"port": 8443, "proto": "udp", "purpose": "relay"}
+  ],
+  "provides": ["ipv6-port-relay"],
+  "autostart": true,
+  "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "config_defaults": {
+    "listen_port": 8443,
+    "target_host": "192.168.5.20",
+    "target_port": 443,
+    "proto": "tcp",
+    "enabled": true
+  }
+}

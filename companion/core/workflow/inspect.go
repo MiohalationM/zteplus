@@ -1,0 +1,525 @@
+package workflow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"zteplus-companion/core/sshclient"
+	"zteplus-companion/core/ztecfg"
+)
+
+// PortState is one probed TCP port.
+type PortState struct {
+	Port  int    `json:"port"`
+	Open  bool   `json:"open"`
+	Label string `json:"label"`
+}
+
+// SSHFact is one read-only fact collected over SSH.
+type SSHFact struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+	OK    bool   `json:"ok"`
+	Note  string `json:"note,omitempty"`
+}
+
+// InspectResult is the read-only report rendered by the UI.
+type InspectResult struct {
+	Host       string       `json:"host"`
+	ProfileID  string       `json:"profile_id"`
+	Model      string       `json:"model"`
+	Firmware   string       `json:"firmware"`
+	Hardware   string       `json:"hardware"`
+	Serial     string       `json:"serial,omitempty"`
+	WebOK      bool         `json:"web_ok"`
+	WebDetail  string       `json:"web_detail,omitempty"`
+	Ports      []PortState  `json:"ports"`
+	Telnet     TelnetFact   `json:"telnet"`
+	SSH        SSHSection   `json:"ssh"`
+	ZTEPlus    PluginFact   `json:"zteplus"`
+	PluginFree int64        `json:"plugin_free_bytes"`
+	BadBlocks  int          `json:"bad_blocks"`
+	Switches   []SwitchFact `json:"upgrade_switches"`
+	Warnings   []string     `json:"warnings"`
+	Facts      []SSHFact    `json:"facts"`
+}
+
+// TelnetFact reports Telnet state.
+type TelnetFact struct {
+	// Enabled is true when TCP/23 accepts connections.
+	Enabled bool `json:"enabled"`
+	// LanEnabled mirrors TelnetCfg.Lan_Enable when it was readable.
+	LanEnabled bool `json:"lan_enabled"`
+	// Known is false when the config could not be inspected.
+	Known bool `json:"known"`
+}
+
+// SSHSection reports SSH state.
+type SSHSection struct {
+	// Open is true when TCP/22 accepts connections.
+	Open bool `json:"open"`
+	// Authenticated is true when the provided key actually logged in.
+	Authenticated bool   `json:"authenticated"`
+	User          string `json:"user,omitempty"`
+	Detail        string `json:"detail,omitempty"`
+	// HostKeyFingerprint is the SHA-256 fingerprint observed from the SSH server.
+	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
+	// HostKeyChanged is true when SSH rejected the server because its host key
+	// did not match the pinned fingerprint.
+	HostKeyChanged bool `json:"host_key_changed,omitempty"`
+}
+
+// PluginFact reports ZTEPlus install state.
+type PluginFact struct {
+	// ConsoleOpen is true when TCP/9099 accepts connections.
+	ConsoleOpen bool `json:"console_open"`
+	// Installed is true when /Plugin/zteplus exists.
+	Installed bool `json:"installed"`
+	// PluginInfoRow is the row number, or -1.
+	PluginInfoRow int `json:"plugininfo_row"`
+}
+
+// SwitchFact is one silent-upgrade switch.
+type SwitchFact struct {
+	Table string `json:"table"`
+	Field string `json:"field"`
+	Value string `json:"value"`
+	Open  bool   `json:"open"`
+}
+
+// Inspect probes the device without writing anything.
+//
+// HTTP:80, Telnet:23, SSH:22 and ZTEPlus:9099 are always probed. When a web
+// password is supplied the stock identity tags are read. When an SSH key works,
+// flash free space, NAND bad blocks, the four silent-upgrade switches, TelnetCfg,
+// PluginInfo and the running processes are collected too.
+func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*InspectResult, error) {
+	host := req.HostOrDefault()
+	profile, err := resolveProfile(req.ProfileID)
+	if err != nil {
+		return nil, err
+	}
+	res := &InspectResult{
+		Host:      host,
+		ProfileID: profile.ID,
+		Model:     profile.DisplayName,
+		Ports:     []PortState{},
+		Warnings:  []string{},
+		Facts:     []SSHFact{},
+	}
+	Emit(emit, StepPreflight, TotalSteps, "开始检测", host, LevelInfo, 5)
+
+	// 1) TCP reachability for the four services of interest, overlapped with
+	// stock web login + DeviceInfo so initial connect finishes in ~0.4s on LAN.
+	type probe struct {
+		port  int
+		label string
+	}
+	probes := []probe{
+		{WebPort, "原厂 Web"},
+		{TelnetPort, "Telnet"},
+		{SSHPort, "SSH"},
+		{ConsolePort, "ZTEPlus 控制台"},
+	}
+	type probeResult struct {
+		state PortState
+	}
+	results := make(chan probeResult, len(probes))
+	for _, p := range probes {
+		p := p
+		go func() {
+			results <- probeResult{state: PortState{Port: p.port, Label: p.label, Open: deps.probe(ctx, host, p.port, 450*time.Millisecond)}}
+		}()
+	}
+
+	type webOutcome struct {
+		ok       bool
+		detail   string
+		info     WebDeviceInfo
+		warnings []string
+	}
+	var webCh chan webOutcome
+	if req.WebPassword != "" {
+		webCh = make(chan webOutcome, 1)
+		go func() {
+			var out webOutcome
+			web, webErr := deps.newWeb(req)
+			if webErr != nil {
+				out.warnings = append(out.warnings, "未配置 Web 客户端，跳过原厂信息读取")
+				webCh <- out
+				return
+			}
+			defer web.CloseIdleConnections()
+			if err := web.Login(ctx, req.WebPassword); err != nil {
+				out.detail = "登录失败"
+				out.warnings = append(out.warnings, "原厂 Web 登录失败："+safeErr(err))
+				webCh <- out
+				return
+			}
+			out.ok = true
+			info, err := web.DeviceInfo(ctx)
+			if err != nil {
+				out.warnings = append(out.warnings, "读取设备信息失败："+safeErr(err))
+			} else {
+				out.info = info
+			}
+			webCh <- out
+		}()
+	} else {
+		res.WebDetail = "未提供管理员密码"
+	}
+
+	byPort := map[int]bool{}
+	for range probes {
+		r := <-results
+		res.Ports = append(res.Ports, r.state)
+		byPort[r.state.Port] = r.state.Open
+	}
+	sort.Slice(res.Ports, func(i, j int) bool { return res.Ports[i].Port < res.Ports[j].Port })
+
+	res.Telnet.Enabled = byPort[TelnetPort]
+	res.SSH.Open = byPort[SSHPort]
+	res.ZTEPlus.ConsoleOpen = byPort[ConsolePort]
+	res.ZTEPlus.PluginInfoRow = -1
+
+	Emit(emit, StepPreflight, TotalSteps, "端口探测完成",
+		fmt.Sprintf("Web=%v Telnet=%v SSH=%v 控制台=%v",
+			byPort[WebPort], byPort[TelnetPort], byPort[SSHPort], byPort[ConsolePort]),
+		LevelInfo, 30)
+
+	// 2) Collect overlapped stock web identity result.
+	if webCh != nil {
+		w := <-webCh
+		res.WebOK = w.ok
+		if w.detail != "" {
+			res.WebDetail = w.detail
+		}
+		if w.ok {
+			res.Model = firstNonEmpty(w.info.Model, res.Model)
+			res.Firmware = w.info.Firmware
+			res.Hardware = w.info.Hardware
+			res.Serial = w.info.Serial
+		}
+		res.Warnings = append(res.Warnings, w.warnings...)
+	}
+	Emit(emit, StepPreflight, TotalSteps, "原厂信息", firstNonEmpty(res.Firmware, "未读取"), LevelInfo, 55)
+
+	// 3) SSH facts. Skip dialing when a real TCP probe already confirmed port 22
+	// is closed, avoiding multi-second refused-port stalls on stock routers.
+	if deps.Probe == nil && !res.SSH.Open {
+		res.SSH.Detail = "SSH 端口未开启"
+	} else {
+		tr, sshErr := deps.openSSH(ctx, req)
+		if sshErr != nil {
+			res.SSH.Detail = safeErr(sshErr)
+			if errors.Is(sshErr, sshclient.ErrHostKeyChanged) {
+				res.SSH.HostKeyChanged = true
+				res.Warnings = append(res.Warnings, "SSH 主机指纹已变更，与本机已固定记录不一致（若路由器刚重置/重刷过 SSH，可点击重新信任主机指纹）："+safeErr(sshErr))
+			} else if res.SSH.Open {
+				res.Warnings = append(res.Warnings, "SSH 端口开放但无法登录："+safeErr(sshErr))
+			}
+		} else {
+			defer func() { _ = tr.Close() }()
+			res.SSH.Authenticated = true
+			if u, ok := tr.(interface{ User() string }); ok {
+				res.SSH.User = u.User()
+			}
+			if hk, ok := tr.(interface{ HostKeyFingerprint() string }); ok {
+				res.SSH.HostKeyFingerprint = strings.TrimSpace(hk.HostKeyFingerprint())
+			}
+			Emit(emit, StepVerify, TotalSteps, "SSH 已登录", firstNonEmpty(res.SSH.User, "root"), LevelInfo, 75)
+			collectSSHFacts(ctx, tr, res)
+		}
+	}
+
+	// 4) Firmware gate.
+	if res.Firmware == "" {
+		res.Warnings = append(res.Warnings,
+			"无法读取固件版本：请提供原厂管理员密码，或先固化 SSH 以便完整检测")
+	}
+	if res.Firmware != "" && !ztecfg.FirmwareSupported(res.Firmware, profile.FirmwareMin) {
+		res.Warnings = append(res.Warnings,
+			fmt.Sprintf("固件 %s 低于支持基线 %s", res.Firmware, firstNonEmpty(profile.FirmwareMin, ztecfg.FirmwareMin)))
+	}
+	if res.BadBlocks > 0 {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("检测到 %d 个 NAND 坏块", res.BadBlocks))
+	}
+	open := 0
+	for _, sw := range res.Switches {
+		if sw.Open {
+			open++
+		}
+	}
+	if open > 0 {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("仍有 %d 项静默升级开关开启（一键固化 SSH 会关闭）", open))
+	}
+
+	Emit(emit, StepDone, TotalSteps, "检测完成", fmt.Sprintf("%d 条提示", len(res.Warnings)), LevelDone, 100)
+	return res, nil
+}
+
+func collectSSHFacts(ctx context.Context, tr Transport, res *InspectResult) {
+	addFact := func(name, value string, ok bool, note string) {
+		res.Facts = append(res.Facts, SSHFact{Name: name, Value: value, OK: ok, Note: note})
+	}
+
+	// Firmware from /proc (authoritative when the web tags were unavailable).
+	if out, _, code, err := tr.Run(ctx, "cat /proc/zte/verinfo/softVersion 2>/dev/null"); err == nil && code == 0 {
+		if v := strings.TrimSpace(out); v != "" {
+			res.Firmware = v
+			addFact("固件", v, true, "")
+		}
+	}
+	if res.Firmware == "" {
+		if out, _, code, err := tr.Run(ctx, "cat /proc/zte/verinfo/othersoftVersion 2>/dev/null"); err == nil && code == 0 {
+			if v := strings.TrimSpace(out); v != "" {
+				res.Firmware = v
+				addFact("固件", v, true, "othersoftVersion")
+			}
+		}
+	}
+	if out, _, code, err := tr.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null"); err == nil && code == 0 {
+		if v := strings.TrimSpace(out); v != "" {
+			addFact("机型", v, true, "")
+		}
+	}
+
+	// /Plugin free space.
+	if free, err := dfBytes(ctx, tr, PluginRoot); err == nil {
+		res.PluginFree = free
+		addFact("/Plugin 剩余", humanBytes(free), free >= FlashFloorBytes, "")
+	} else {
+		addFact("/Plugin 剩余", "读取失败", false, safeErr(err))
+	}
+
+	// NAND bad blocks.
+	if bad, verified, err := readNANDBadBlocks(ctx, tr); err != nil {
+		res.BadBlocks = -1
+		addFact("NAND 坏块", "读取失败", false, safeErr(err))
+	} else if !verified {
+		res.BadBlocks = -1
+		addFact("NAND 坏块", "无法确认（sysfs 不可读）", false, "未能读取任何 /sys/class/mtd/mtd*/bad_blocks 文件")
+		res.Warnings = append(res.Warnings, "未能读取任何 MTD NAND 坏块计数（/sys/class/mtd 不可读），无法确认坏块为 0")
+	} else {
+		res.BadBlocks = bad
+		addFact("NAND 坏块", strconv.Itoa(bad), bad == 0, "")
+	}
+
+	// Silent-upgrade switches.
+	if switches, err := readUpgradeSwitches(ctx, tr); err == nil {
+		for _, table := range []string{"CloudServer", "TimeUpgrade", "Upgrade"} {
+			for _, field := range []string{"AutoUpgrade", "ScheduledUpgrade", "TimerSwitch", "UpgradeUserCfgEn"} {
+				value, ok := switches[table+"."+field]
+				if !ok {
+					continue
+				}
+				res.Switches = append(res.Switches, SwitchFact{
+					Table: table, Field: field, Value: value, Open: value != "0",
+				})
+			}
+		}
+	}
+
+	// TelnetCfg via sendcmd.
+	if out, _, code, err := tr.Run(ctx, "sendcmd 1 DB p TelnetCfg 2>/dev/null"); err == nil && code == 0 {
+		fields := parseDMFields(out)
+		res.Telnet.Known = true
+		res.Telnet.LanEnabled = fields["Lan_Enable"] == "1"
+		if fields["TS_Enable"] == "1" {
+			res.Telnet.Enabled = true
+		}
+		addFact("TelnetCfg", fmt.Sprintf("TS_Enable=%s Lan_Enable=%s Wan_Enable=%s",
+			firstNonEmpty(fields["TS_Enable"], "?"),
+			firstNonEmpty(fields["Lan_Enable"], "?"),
+			firstNonEmpty(fields["Wan_Enable"], "?")), true, "")
+	}
+
+	// ZTEPlus install state.
+	if out, _, code, err := tr.Run(ctx, "test -e "+PkgDir+" && echo yes || echo no"); err == nil && code == 0 {
+		res.ZTEPlus.Installed = strings.TrimSpace(out) == "yes"
+	}
+	if rows, err := readPluginInfoRows(ctx, tr); err == nil {
+		for _, row := range rows {
+			if row.ID == "zteplus" || row.Name == "zteplus" {
+				res.ZTEPlus.PluginInfoRow = row.Row
+			}
+		}
+		addFact("PluginInfo 行数", strconv.Itoa(len(rows)), true, "")
+	}
+
+	// Running processes of interest.
+	if out, _, code, err := tr.Run(ctx, "ps 2>/dev/null | "+BusyBox+" grep -E 'zteplus|dropbear' | "+BusyBox+" grep -v grep"); err == nil && code == 0 {
+		n := len(nonEmptyLines(out))
+		addFact("相关进程", strconv.Itoa(n), true, "")
+	}
+
+	sort.SliceStable(res.Facts, func(i, j int) bool { return res.Facts[i].Name < res.Facts[j].Name })
+}
+
+func nonEmptyLines(s string) []string {
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		if strings.TrimSpace(line) != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func safeErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return Redact(err.Error())
+}
+
+// dialOK reports whether host:port accepts a TCP connection.
+func dialOK(ctx context.Context, host string, port int, timeout time.Duration) bool {
+	d := net.Dialer{Timeout: timeout}
+	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+// dfBytes parses BusyBox `df -k` free space for a mount point.
+func dfBytes(ctx context.Context, tr Transport, path string) (int64, error) {
+	out, _, code, err := tr.Run(ctx, fmt.Sprintf("df -k %s 2>/dev/null", shellQuote(path)))
+	if err != nil {
+		return 0, err
+	}
+	if code != 0 {
+		return 0, fmt.Errorf("df failed (rc=%d)", code)
+	}
+	lines := nonEmptyLines(out)
+	for i := len(lines) - 1; i >= 0; i-- {
+		fields := strings.Fields(lines[i])
+		if len(fields) < 5 {
+			continue
+		}
+		// BusyBox: [Filesystem] 1K-blocks Used Available Use% Mounted-on
+		// Indexing from the right handles wrapped long filesystem paths where
+		// the continuation line has 5 fields (1K-blocks..Mounted-on).
+		if n, convErr := strconv.ParseInt(fields[len(fields)-3], 10, 64); convErr == nil {
+			return n * 1024, nil
+		}
+	}
+	return 0, fmt.Errorf("cannot parse df output: %q", truncate(strings.TrimSpace(out), 160))
+}
+
+// readNANDBadBlocks sums every readable MTD bad-block counter and also reports
+// whether at least one sysfs counter file was actually readable.
+//
+// Real routers emit "<sum> <readable_count>". When readable_count is 0,
+// verified is false so unreadable sysfs is never silently treated as 0 bad
+// blocks. Single-integer outputs (e.g. "0") from legacy mock transports remain
+// accepted with verified=true.
+func readNANDBadBlocks(ctx context.Context, tr Transport) (int, bool, error) {
+	const cmd = `n=0; c=0; for f in /sys/class/mtd/mtd*/bad_blocks; do ` +
+		`[ -r "$f" ] || continue; v=$(cat "$f" 2>/dev/null) || continue; ` +
+		`case "$v" in ''|*[!0-9]*) continue;; esac; ` +
+		`n=$((n + v)); c=$((c + 1)); done; echo "$n $c"`
+	out, _, code, err := tr.Run(ctx, cmd)
+	if err != nil {
+		return 0, false, err
+	}
+	if code != 0 {
+		return 0, false, fmt.Errorf("bad block scan failed (rc=%d)", code)
+	}
+	lines := nonEmptyLines(out)
+	if len(lines) == 0 {
+		return 0, false, errors.New("bad block scan returned no output")
+	}
+	lastLine := strings.TrimSpace(lines[len(lines)-1])
+	fields := strings.Fields(lastLine)
+	if len(fields) == 0 {
+		return 0, false, errors.New("bad block scan returned no output")
+	}
+	n, convErr := strconv.Atoi(fields[0])
+	if convErr != nil {
+		return 0, false, fmt.Errorf("cannot parse the bad block count: %q", lastLine)
+	}
+	if len(fields) >= 2 {
+		count, countErr := strconv.Atoi(fields[1])
+		if countErr != nil {
+			return 0, false, fmt.Errorf("cannot parse the bad block file count: %q", lastLine)
+		}
+		if count <= 0 {
+			return 0, false, nil
+		}
+	}
+	return n, true, nil
+}
+
+// badBlocks sums every MTD bad-block counter, failing closed when no sysfs
+// counter files were readable.
+func badBlocks(ctx context.Context, tr Transport) (int, error) {
+	bad, verified, err := readNANDBadBlocks(ctx, tr)
+	if err != nil {
+		return 0, err
+	}
+	if !verified {
+		return 0, errors.New("no readable MTD bad_blocks counters in /sys/class/mtd")
+	}
+	return bad, nil
+}
+
+// readUpgradeSwitches returns "table.field" -> value.
+func readUpgradeSwitches(ctx context.Context, tr Transport) (map[string]string, error) {
+	const cmd = `for t in CloudServer TimeUpgrade Upgrade; do sendcmd 1 DB p $t 2>/dev/null; done`
+	out, _, code, err := tr.Run(ctx, cmd)
+	if err != nil {
+		return nil, err
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("sendcmd failed (rc=%d)", code)
+	}
+	result := map[string]string{}
+	table := ""
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if m := tblNameRE.FindStringSubmatch(trimmed); m != nil {
+			table = m[1]
+			continue
+		}
+		if m := dmPairRE.FindStringSubmatch(trimmed); m != nil && table != "" {
+			if UpgradeSwitchFields[m[1]] {
+				result[table+"."+m[1]] = m[2]
+			}
+		}
+	}
+	return result, nil
+}
+
+// humanBytes renders a byte count for display.
+func humanBytes(n int64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < MiB:
+		return fmt.Sprintf("%.1f KiB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%.2f MiB", float64(n)/float64(MiB))
+	}
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ZTEPlus 工具箱</string>
+
+    <string name="notification_channel_name">本地路由管理服务</string>
+    <string name="notification_channel_description">保持 ZTEPlus 工具箱本地服务运行，防止后台执行路由器配置或安装时被系统中断</string>
+    <string name="notification_starting">正在启动本地服务…</string>
+    <string name="notification_running">本地服务运行中 · 仅本机 127.0.0.1 可访问</string>
+    <string name="notification_running_wifi">本地服务运行中 · 已绑定 Wi-Fi 网络</string>
+    <string name="notification_busy_default">正在执行路由器操作，请保持应用运行…</string>
+    <string name="notification_error">本地服务启动失败</string>
+    <string name="notification_action_stop">退出服务</string>
+
+    <string name="loading_service">正在启动本地服务…</string>
+    <string name="error_title">本地服务启动失败</string>
+    <string name="error_unknown">未知错误，请重试</string>
+    <string name="action_retry">重试</string>
+
+    <string name="toast_no_browser">未找到可用的外部浏览器</string>
+    <string name="toast_no_file_picker">无法打开系统文件选择器</string>
+    <string name="toast_download_blocked">仅允许从本地服务导出备份文件</string>
+    <string name="toast_download_saved">备份已保存：%1$s</string>
+    <string name="toast_download_failed">备份导出失败：%1$s</string>
+</resources>

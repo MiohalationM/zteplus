@@ -1,0 +1,60 @@
+name: 新机型适配申请 / 真机信息反馈
+description: 提交其他中兴路由器的脱敏真机信息，协助社区推进 ZTEPlus 工具箱（ZTEPlus-Tool）与 ZTEPlus 适配
+title: "[适配] 机型名称 / 后台型号（固件版本）"
+labels: ["device-adaptation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢提供其他中兴路由器的真机信息！如果你熟悉 Go，也欢迎直接参考 [`docs/DEVICE-ADAPTATION.md`](../../blob/main/docs/DEVICE-ADAPTATION.md) 提交适配 PR。
+
+        > **隐私提醒**：提交前请务必删除或打码真实 MAC、设备 SN、公网 IP、宽带账号以及 Wi-Fi 密码，**请勿直接上传真实 `config.bin` 文件**。
+
+  - type: input
+    id: model
+    attributes:
+      label: 路由器型号与后台标识
+      description: 商品名及管理页显示的型号 / boardtype
+      placeholder: 例如：中兴问天 BE7200 Pro+（ZXSLC SR7410）
+    validations:
+      required: true
+
+  - type: input
+    id: firmware
+    attributes:
+      label: 实测固件版本
+      description: 在原厂管理页「系统信息」中查看
+      placeholder: 例如：V1.0.0.7B4.8000
+    validations:
+      required: true
+
+  - type: dropdown
+    id: tier
+    attributes:
+      label: 期望适配目标
+      options:
+        - "Tier 1：ZTEPlus 工具箱（冷备 / Telnet / 持久公钥 SSH / 还原原厂）"
+        - "Tier 2：完整 ZTEPlus 控制台（含 DNS / 去广告 / 实用工具 / 分流）"
+    validations:
+      required: true
+
+  - type: textarea
+    id: env_snapshot
+    attributes:
+      label: 脱敏后的系统信息（可选，如已获取 Telnet/SSH）
+      description: 可粘贴脱敏后的 `uname -a`、`cat /proc/capability/boardtype`、`df -h`、`free -m`、`iptables -V` 与 `sendcmd 1 DB p PluginInfo` 输出
+      render: text
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: 补充说明或已知线索
+      description: 例如是否已知社区公开的 config.bin Key/IV、能否协助测试构建包等
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 我已确认上述内容不含真实 `config.bin`、宽带/Wi-Fi 密码、SSH 私钥、真实 MAC 或设备 SN
+          required: true

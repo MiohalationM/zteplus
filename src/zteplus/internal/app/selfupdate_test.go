@@ -1,0 +1,2260 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"zteplus/internal/config"
+	"zteplus/internal/plugins"
+	"zteplus/internal/server"
+	"zteplus/internal/util"
+)
+
+type fakeUpdateXZ struct{}
+
+func (fakeUpdateXZ) Decompress(_ context.Context, src string, dst io.Writer) error {
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	const magic = "XZFAKE"
+	if len(b) < 18 || string(b[12:18]) != magic {
+		return errors.New("invalid fake xz payload")
+	}
+	payload := b[18:]
+	if bytes.HasPrefix(payload, []byte("BOMB")) {
+		chunk := make([]byte, 32<<10)
+		remaining := int64(maxSelfUpdateBinary + 2048)
+		for remaining > 0 {
+			n := int64(len(chunk))
+			if remaining < n {
+				n = remaining
+			}
+			if _, err := dst.Write(chunk[:n]); err != nil {
+				return err
+			}
+			remaining -= n
+		}
+		return nil
+	}
+	_, err = dst.Write(payload)
+	return err
+}
+
+func testStaticELF(machine uint16, dynamic bool) []byte {
+	bin := make([]byte, 64+56+16)
+	copy(bin[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	bin[4] = 2
+	bin[5] = 1
+	bin[6] = 1
+	binary.LittleEndian.PutUint16(bin[16:18], 2) // ET_EXEC
+	binary.LittleEndian.PutUint16(bin[18:20], machine)
+	binary.LittleEndian.PutUint64(bin[32:40], 64)
+	binary.LittleEndian.PutUint16(bin[54:56], 56)
+	binary.LittleEndian.PutUint16(bin[56:58], 1)
+	pt := uint32(1) // PT_LOAD
+	if dynamic {
+		pt = 3 // PT_INTERP
+	}
+	binary.LittleEndian.PutUint32(bin[64:68], pt)
+	copy(bin[len(bin)-4:], []byte("TEST"))
+	return bin
+}
+
+func testReleasePackage(payload []byte, flags byte) []byte {
+	// XZ stream header: magic + flags bytes (CRC32 = byte7 low nibble 1).
+	hdr := []byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, flags, 0, 0, 0, 0}
+	out := append(hdr, []byte("XZFAKE")...)
+	return append(out, payload...)
+}
+
+func testBinaryPackage(label string) ([]byte, []byte) {
+	elf := append(testStaticELF(183, false), []byte(label)...)
+	return testReleasePackage(elf, 0x01), elf
+}
+
+func newFeatureApp(t *testing.T, free *atomic.Int64, mutate func(*Options)) *App {
+	t.Helper()
+	if free == nil {
+		free = &atomic.Int64{}
+		free.Store(1 << 30)
+	}
+	dir := t.TempDir()
+	opts := Options{
+		ConfigPath:         filepath.Join(dir, "config", "config.json"),
+		RuntimeDir:         filepath.Join(dir, "run"),
+		BinDir:             filepath.Join(dir, "bin"),
+		Plane:              &fakePlane{guard: true},
+		PluginDir:          filepath.Join(dir, "plugins"),
+		PluginConfigDir:    filepath.Join(dir, "plugin-config"),
+		PluginDecompressor: fakeXZ{},
+		UpdateDecompressor: fakeUpdateXZ{},
+		FreeSpace: func(string) (int64, error) {
+			return free.Load(), nil
+		},
+		RulesReloader: func(context.Context) error { return nil },
+	}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	a, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close(context.Background()) })
+	return a
+}
+
+func seedUpdatePackage(t *testing.T, a *App, pkg []byte) string {
+	t.Helper()
+	if err := os.WriteFile(a.updatePackagePath(), pkg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := util.SHA256Hex(pkg)
+	if err := os.WriteFile(a.updateSHAFile(), []byte(sum+"  zteplus.xz\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return sum
+}
+
+func TestSelfUpdatePreviewApplyConfirmRollback(t *testing.T) {
+	a := newFeatureApp(t, nil, nil)
+	oldPkg, _ := testBinaryPackage("-old")
+	oldSUM := seedUpdatePackage(t, a, oldPkg)
+	newPkg, newELF := testBinaryPackage("-new")
+	newSUM := util.SHA256Hex(newPkg)
+
+	req := server.UpdatePreviewRequest{Action: "upload", Data: newPkg, Version: "0.5.0", Notes: "test notes"}
+	preview, err := a.PreviewUpdate(t.Context(), req)
+	if err != nil {
+		t.Fatalf("PreviewUpdate: %v", err)
+	}
+	if preview.Confirm == "" || preview.PackageSHA256 != newSUM || preview.BinarySHA256 != util.SHA256Hex(newELF) {
+		t.Fatalf("preview=%+v", preview)
+	}
+	if preview.Signed || preview.SignatureState != "unsigned" {
+		t.Fatalf("unexpected signature state: %+v", preview)
+	}
+	if preview.PluginFloorBytes != config.DefaultFlashFloorBytes || preview.PluginFreeAfter >= preview.PluginFreeBytes {
+		t.Fatalf("space preview wrong: %+v", preview)
+	}
+	// Wrong confirm token is rejected without touching the package.
+	if _, err := a.ApplyUpdate(t.Context(), "wrong-token"); err == nil {
+		t.Fatal("bad confirm accepted")
+	}
+	res, err := a.ApplyUpdate(t.Context(), preview.Confirm)
+	if err != nil || !res.OK || !res.Pending || !res.Restart {
+		t.Fatalf("ApplyUpdate=%+v err=%v", res, err)
+	}
+	if res.State.TargetSHA256 != newSUM || res.State.TargetVersion != "0.5.0" || !res.State.Pending {
+		t.Fatalf("state=%+v", res.State)
+	}
+	gotPkg, _ := os.ReadFile(a.updatePackagePath())
+	if !bytes.Equal(gotPkg, newPkg) {
+		t.Fatal("new package not installed")
+	}
+	if readSidecarSHA(a.updateSHAFile()) != newSUM {
+		t.Fatal("sha256 sidecar not updated")
+	}
+	gotPrev, _ := os.ReadFile(a.updateBackupPath())
+	if !bytes.Equal(gotPrev, oldPkg) || readSidecarSHA(a.updateBackupSHAFile()) != oldSUM {
+		t.Fatal(".prev backup mismatch")
+	}
+	nextBin, err := os.ReadFile(filepath.Join(a.Store().Get().RuntimeDir, "bin", "zteplus.next"))
+	if err != nil || !bytes.Equal(nextBin, newELF) {
+		t.Fatalf("zteplus.next mismatch err=%v", err)
+	}
+	if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err == nil {
+		t.Fatal("confirm token was not one-shot")
+	}
+
+	st := a.UpdateStatus()
+	if !st.Pending || st.Backup == nil || !st.Backup.Exists || st.ReclaimableBytes == 0 || st.PackageSHA256 != newSUM {
+		t.Fatalf("status=%+v", st)
+	}
+	if _, err := a.DeleteUpdateBackup(t.Context()); err == nil {
+		t.Fatal("backup deleted while update pending")
+	}
+	confirmed, err := a.ConfirmUpdate(t.Context())
+	if err != nil || confirmed.Pending || confirmed.State.ConfirmedAt == "" {
+		t.Fatalf("ConfirmUpdate=%+v err=%v", confirmed, err)
+	}
+	del, err := a.DeleteUpdateBackup(t.Context())
+	if err != nil || del.FreedBytes <= 0 {
+		t.Fatalf("DeleteUpdateBackup=%+v err=%v", del, err)
+	}
+	if regularFileExists(a.updateBackupPath()) || regularFileExists(a.updateBackupSHAFile()) {
+		t.Fatal("backup files not removed")
+	}
+	if st := a.UpdateStatus(); st.Backup != nil || st.ReclaimableBytes != 0 {
+		t.Fatalf("status after cleanup=%+v", st)
+	}
+
+	// Apply a second release, then roll back to the first.
+	thirdPkg, thirdELF := testBinaryPackage("-third")
+	_ = thirdELF
+	preview2, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: thirdPkg, Version: "0.6.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ApplyUpdate(t.Context(), preview2.Confirm); err != nil {
+		t.Fatal(err)
+	}
+	if readSidecarSHA(a.updateSHAFile()) != util.SHA256Hex(thirdPkg) {
+		t.Fatal("second apply failed")
+	}
+	rb, err := a.RollbackUpdate(t.Context(), "回退测试")
+	if err != nil || !rb.OK || rb.Pending || !rb.Restart {
+		t.Fatalf("RollbackUpdate=%+v err=%v", rb, err)
+	}
+	if rb.State.LastRollbackReason != "回退测试" || rb.State.Pending {
+		t.Fatalf("rollback state=%+v", rb.State)
+	}
+	if got, _ := os.ReadFile(a.updatePackagePath()); !bytes.Equal(got, newPkg) {
+		t.Fatal("rollback did not restore package")
+	}
+	if readSidecarSHA(a.updateSHAFile()) != newSUM {
+		t.Fatal("rollback sha sidecar wrong")
+	}
+	rbBin, err := os.ReadFile(filepath.Join(a.Store().Get().RuntimeDir, "bin", "zteplus.next"))
+	if err != nil || !bytes.Equal(rbBin, newELF) {
+		t.Fatalf("rollback next binary mismatch err=%v", err)
+	}
+	// Corrupted rollback checksum must be refused.
+	if err := os.WriteFile(a.updateBackupSHAFile(), []byte("deadbeef"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.RollbackUpdate(t.Context(), ""); err == nil {
+		t.Fatal("corrupt backup checksum accepted")
+	}
+}
+
+func TestSelfUpdateRejectsBadPackagesAndSpace(t *testing.T) {
+	free := &atomic.Int64{}
+	free.Store(1 << 30)
+	newApp := func() *App { return newFeatureApp(t, free, nil) }
+
+	validPkg, _ := testBinaryPackage("-valid")
+	cases := []struct {
+		name  string
+		build func(t *testing.T) []byte
+		req   func([]byte) server.UpdatePreviewRequest
+		want  string
+	}{
+		{
+			name: "crc64 xz header rejected",
+			build: func(t *testing.T) []byte {
+				elf := testStaticELF(183, false)
+				return testReleasePackage(elf, 0x04)
+			},
+			req:  func(p []byte) server.UpdatePreviewRequest { return server.UpdatePreviewRequest{Data: p} },
+			want: "CRC32",
+		},
+		{
+			name: "non aarch64 ELF rejected",
+			build: func(t *testing.T) []byte {
+				return testReleasePackage(testStaticELF(62, false), 0x01)
+			},
+			req:  func(p []byte) server.UpdatePreviewRequest { return server.UpdatePreviewRequest{Data: p} },
+			want: "AArch64",
+		},
+		{
+			name: "dynamic ELF rejected",
+			build: func(t *testing.T) []byte {
+				return testReleasePackage(testStaticELF(183, true), 0x01)
+			},
+			req:  func(p []byte) server.UpdatePreviewRequest { return server.UpdatePreviewRequest{Data: p} },
+			want: "PT_INTERP",
+		},
+		{
+			name: "non ELF rejected",
+			build: func(t *testing.T) []byte {
+				return testReleasePackage([]byte("not an elf binary"), 0x01)
+			},
+			req:  func(p []byte) server.UpdatePreviewRequest { return server.UpdatePreviewRequest{Data: p} },
+			want: "ELF",
+		},
+		{
+			name: "compression bomb rejected",
+			build: func(t *testing.T) []byte {
+				return testReleasePackage([]byte("BOMB"), 0x01)
+			},
+			req:  func(p []byte) server.UpdatePreviewRequest { return server.UpdatePreviewRequest{Data: p} },
+			want: "24 MiB",
+		},
+		{
+			name: "package over 5 MiB rejected",
+			build: func(t *testing.T) []byte {
+				return bytes.Repeat([]byte{1}, maxSelfUpdatePackage+1)
+			},
+			req:  func(p []byte) server.UpdatePreviewRequest { return server.UpdatePreviewRequest{Data: p} },
+			want: "5 MiB",
+		},
+		{
+			name:  "expected sha mismatch rejected",
+			build: func(t *testing.T) []byte { return validPkg },
+			req: func(p []byte) server.UpdatePreviewRequest {
+				return server.UpdatePreviewRequest{Data: p, SHA256: strings.Repeat("0", 64)}
+			},
+			want: "SHA-256",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp()
+			_, err := a.PreviewUpdate(t.Context(), tc.req(tc.build(t)))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err=%v, want contains %q", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("plugin floor rejected", func(t *testing.T) {
+		a := newApp()
+		free.Store(config.DefaultFlashFloorBytes - 1)
+		defer free.Store(1 << 30)
+		if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: validPkg}); err == nil || !strings.Contains(err.Error(), "闪存空间不足") {
+			t.Fatalf("low flash err=%v", err)
+		}
+	})
+	t.Run("1x peak space boundary checked", func(t *testing.T) {
+		a := newApp()
+		oldPkg, _ := testSizedBinaryPackage("-existing-3m", 3<<20)
+		seedUpdatePackage(t, a, oldPkg)
+		newPkg, _ := testSizedBinaryPackage("-new-3m", 3<<20)
+		need := updatePeakFlashBytes(int64(len(newPkg)), true)
+		defer free.Store(1 << 30)
+
+		// 1 byte short of floor + 1x need must be rejected with human-readable MiB.
+		free.Store(config.DefaultFlashFloorBytes + need - 1)
+		if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg}); err == nil || !strings.Contains(err.Error(), "闪存空间不足") || !strings.Contains(err.Error(), "MiB") {
+			t.Fatalf("expected 1x peak space rejection with MiB, got err=%v", err)
+		}
+		// Exactly floor + 1x need must be accepted (must NOT over-reserve 2x for hardlink backup).
+		free.Store(config.DefaultFlashFloorBytes + need)
+		if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg}); err != nil {
+			t.Fatalf("expected floor+1x need to succeed with existing 3MiB package, got err=%v", err)
+		}
+	})
+}
+
+func TestSelfUpdateSignatureVerification(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "release.pub")
+	if err := os.WriteFile(keyFile, []byte(base64.StdEncoding.EncodeToString(pub)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pkg, _ := testBinaryPackage("-signed")
+	sig := ed25519.Sign(priv, pkg)
+	sigB64 := base64.StdEncoding.EncodeToString(sig)
+	a := newFeatureApp(t, nil, nil)
+	if err := a.Store().Update(func(c *config.Config) error {
+		c.Plugins.PublicKeyPath = keyFile
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg, Signature: sigB64, Version: "0.5.0"})
+	if err != nil {
+		t.Fatalf("signed preview: %v", err)
+	}
+	if !preview.Signed || preview.SignatureState != "verified" {
+		t.Fatalf("signature status=%+v", preview)
+	}
+	// A bad signature is rejected.
+	bad := append([]byte(nil), sig...)
+	bad[0] ^= 0xff
+	if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg, Signature: base64.StdEncoding.EncodeToString(bad)}); err == nil {
+		t.Fatal("invalid signature accepted")
+	}
+	// Signature without a configured public key is rejected (fail closed).
+	b := newFeatureApp(t, nil, nil)
+	if _, err := b.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg, Signature: sigB64}); err == nil {
+		t.Fatal("signature accepted without key")
+	}
+	// Unsigned package still previews when a key is configured.
+	p2, err := b.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg})
+	if err != nil || p2.Signed || p2.SignatureState != "unsigned" {
+		t.Fatalf("unsigned preview=%+v err=%v", p2, err)
+	}
+	// release_pubkey_path alias also works.
+	if err := b.Store().Update(func(c *config.Config) error {
+		c.Update.ReleasePubkeyPath = keyFile
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if p3, err := b.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg, Signature: sigB64}); err != nil || !p3.Signed {
+		t.Fatalf("alias key preview=%+v err=%v", p3, err)
+	}
+}
+
+func TestSelfUpdateBuiltinReleasePublicKey(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origKey := BuiltinReleasePublicKey
+	t.Cleanup(func() { BuiltinReleasePublicKey = origKey })
+
+	pkg, _ := testBinaryPackage("-builtin-sig")
+	sigB64 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, pkg))
+
+	// 1. Default BuiltinReleasePublicKey is valid 32-byte Ed25519.
+	if _, err := plugins.DecodeEd25519PublicKey(origKey); err != nil {
+		t.Fatalf("default BuiltinReleasePublicKey invalid: %v", err)
+	}
+
+	// 2. When BuiltinReleasePublicKey matches, signature verifies without any key file on disk.
+	BuiltinReleasePublicKey = base64.StdEncoding.EncodeToString(pub)
+	a := newFeatureApp(t, nil, nil)
+	p, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg, Signature: sigB64, Version: "0.5.0"})
+	if err != nil || !p.Signed || p.SignatureState != "verified" {
+		t.Fatalf("builtin key verify failed: preview=%+v err=%v", p, err)
+	}
+
+	// 3. When BuiltinReleasePublicKey is empty and no key file is set, fails closed.
+	BuiltinReleasePublicKey = ""
+	if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg, Signature: sigB64}); err == nil {
+		t.Fatal("signature accepted with no builtin or configured key")
+	}
+}
+
+func TestSelfUpdateEmbeddedBinarySignature(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origKey := BuiltinReleasePublicKey
+	t.Cleanup(func() { BuiltinReleasePublicKey = origKey })
+	BuiltinReleasePublicKey = base64.StdEncoding.EncodeToString(pub)
+
+	rawELF := append(testStaticELF(183, false), []byte("-embedded")...)
+	sig := ed25519.Sign(priv, rawELF)
+	signedELF := make([]byte, 0, len(rawELF)+embeddedSigTrailerLen)
+	signedELF = append(signedELF, rawELF...)
+	signedELF = append(signedELF, embeddedSigMagic...)
+	signedELF = append(signedELF, sig...)
+	signedELF = append(signedELF, embeddedSigMagic...)
+
+	signedPkg := testReleasePackage(signedELF, 0x01)
+	a := newFeatureApp(t, nil, nil)
+
+	// 1. Single-file upload with embedded signature verifies cleanly with no separate .sig input.
+	p, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: signedPkg, Version: "0.5.1"})
+	if err != nil || !p.Signed || p.SignatureState != "verified" {
+		t.Fatalf("embedded signature preview failed: preview=%+v err=%v", p, err)
+	}
+
+	// 2. Tampering with any byte inside the signed binary fails closed.
+	tampered := append([]byte(nil), signedPkg...)
+	tampered[len(tampered)-embeddedSigTrailerLen-1] ^= 0x01
+	if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: tampered}); err == nil {
+		t.Fatal("tampered embedded signature was accepted")
+	}
+
+	// 3. Wrong key fails closed.
+	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	BuiltinReleasePublicKey = base64.StdEncoding.EncodeToString(otherPub)
+	if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: signedPkg}); err == nil {
+		t.Fatal("embedded signature verified against wrong public key")
+	}
+
+	// 4. Plain unsigned ELF still previews as unsigned without error.
+	unsignedPkg := testReleasePackage(rawELF, 0x01)
+	pUnsigned, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: unsignedPkg})
+	if err != nil || pUnsigned.Signed || pUnsigned.SignatureState != "unsigned" {
+		t.Fatalf("unsigned preview failed: preview=%+v err=%v", pUnsigned, err)
+	}
+}
+
+func TestSelfUpdateManifestCheckAndFetch(t *testing.T) {
+	// Production URL validator rejects non-HTTPS and private/loopback literals.
+	a := newFeatureApp(t, nil, nil)
+	if _, err := a.CheckUpdate(t.Context(), "http://example.com/release.json"); err == nil {
+		t.Fatal("http manifest URL accepted")
+	}
+	if _, err := a.CheckUpdate(t.Context(), "https://127.0.0.1:4443/release.json"); err == nil {
+		t.Fatal("loopback manifest URL accepted by default validator")
+	}
+
+	newPkg, newELF := testBinaryPackage("-online")
+	newSUM := util.SHA256Hex(newPkg)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, newPkg))
+	keyFile := filepath.Join(t.TempDir(), "release.pub")
+	_ = os.WriteFile(keyFile, []byte(base64.StdEncoding.EncodeToString(pub)+"\n"), 0o600)
+
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/release.json", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(server.UpdateManifest{
+			Version: "9.9.9", Build: "test", PublishedAt: "2026-12-15T00:00:00Z",
+			Notes: "online release", URL: srv.URL + "/pkg.xz", SHA256: newSUM,
+			Size: int64(len(newPkg)), Signature: sig,
+		})
+	})
+	mux.HandleFunc("/bad.json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"version":"9.9.9","url":"` + srv.URL + `/pkg.xz","sha256":"zz","size":1}`))
+	})
+	mux.HandleFunc("/pkg.xz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(newPkg)
+	})
+	mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/pkg.xz", http.StatusFound)
+	})
+	srv = httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	b := newFeatureApp(t, nil, func(o *Options) {
+		o.UpdateHTTPClient = srv.Client()
+		o.UpdateURLValidator = func(raw string) error {
+			if !strings.HasPrefix(raw, "https://") {
+				return errors.New("https required")
+			}
+			return nil
+		}
+	})
+	if err := b.Store().Update(func(c *config.Config) error {
+		c.Update.PublicKeyPath = keyFile
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check, err := b.CheckUpdate(t.Context(), srv.URL+"/release.json")
+	if err != nil {
+		t.Fatalf("CheckUpdate: %v", err)
+	}
+	if !check.HasUpdate || check.Comparison <= 0 || check.LatestVersion != "9.9.9" || check.Notes != "online release" {
+		t.Fatalf("check=%+v", check)
+	}
+	if st := b.UpdateStatus(); st.LastCheck == nil || st.LastCheck.SHA256 != newSUM || st.Pending {
+		t.Fatalf("status after check=%+v", st)
+	}
+	if _, err := b.CheckUpdate(t.Context(), srv.URL+"/bad.json"); err == nil {
+		t.Fatal("invalid manifest accepted")
+	}
+	if _, err := b.CheckUpdate(t.Context(), srv.URL+"/redirect"); err == nil {
+		t.Fatal("redirect manifest accepted")
+	}
+
+	// Fetch preview from the manifest, verify signature and apply.
+	preview, err := b.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Action: "fetch", ManifestURL: srv.URL + "/release.json"})
+	if err != nil {
+		t.Fatalf("fetch preview: %v", err)
+	}
+	if preview.PackageSHA256 != newSUM || preview.Version != "9.9.9" || !preview.Signed || preview.BinarySize != int64(len(newELF)) {
+		t.Fatalf("fetch preview=%+v", preview)
+	}
+	if _, err := b.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+		t.Fatalf("apply fetched: %v", err)
+	}
+	if got, _ := os.ReadFile(b.updatePackagePath()); !bytes.Equal(got, newPkg) {
+		t.Fatal("fetched package not applied")
+	}
+
+	// Direct package URL requires an expected SHA-256.
+	c := newFeatureApp(t, nil, func(o *Options) {
+		o.UpdateHTTPClient = srv.Client()
+		o.UpdateURLValidator = func(raw string) error {
+			if !strings.HasPrefix(raw, "https://") {
+				return errors.New("https required")
+			}
+			return nil
+		}
+	})
+	if _, err := c.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Action: "fetch", URL: srv.URL + "/pkg.xz"}); err == nil {
+		t.Fatal("direct URL without sha accepted")
+	}
+	if p, err := c.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{
+		Action: "fetch", URL: srv.URL + "/pkg.xz", SHA256: newSUM, Version: "9.9.9",
+	}); err != nil || p.PackageSHA256 != newSUM {
+		t.Fatalf("direct URL preview=%+v err=%v", p, err)
+	}
+}
+
+func TestSelfUpdateAutoConfirmTimer(t *testing.T) {
+	pkg, elf := testBinaryPackage("-auto")
+	runningBin := filepath.Join(t.TempDir(), "running-zteplus")
+	if err := os.WriteFile(runningBin, elf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a := newFeatureApp(t, nil, func(o *Options) {
+		o.UpdateConfirmDelay = 25 * time.Millisecond
+		o.UpdateSelfExecutable = func() (string, error) { return runningBin, nil }
+		o.UpdateHealthCheck = func(context.Context) error { return nil }
+	})
+	preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+		t.Fatal(err)
+	}
+	if !a.UpdatePending() {
+		t.Fatal("expected UpdatePending() == true after ApplyUpdate")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a.maybeStartUpdateConfirm(ctx)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := a.UpdateStatus()
+		if !st.Pending && !a.UpdatePending() && st.State.ConfirmedAt != "" {
+			if st.State.BootAttempts == 0 {
+				t.Fatal("boot_attempts not recorded")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("pending update was not auto-confirmed: pendingFlag=%v status=%+v", a.UpdatePending(), a.UpdateStatus())
+}
+
+func TestSelfUpdateSemverAndXZFlagByte6(t *testing.T) {
+	if compareReleaseVersions("0.4.13", "0.4.9") <= 0 {
+		t.Fatal("expected 0.4.13 > 0.4.9")
+	}
+	if compareReleaseVersions("0.4.13", "0.4.13-rc3") <= 0 {
+		t.Fatal("expected 0.4.13 > 0.4.13-rc3")
+	}
+	if compareReleaseVersions("0.4.12", "0.4.13-rc3") >= 0 {
+		t.Fatal("expected 0.4.12 < 0.4.13-rc3")
+	}
+	if compareReleaseVersions("v0.4.13-rc3", "0.4.13-rc3") != 0 {
+		t.Fatal("expected v0.4.13-rc3 == 0.4.13-rc3")
+	}
+	prevStamp := buildStamp
+	t.Cleanup(func() { SetBuildStamp(prevStamp) })
+	SetBuildStamp("0.4.13-rc3+9a0548d")
+	if got := currentReleaseVersion(); got != "0.4.13-rc3" {
+		t.Fatalf("currentReleaseVersion=%q want 0.4.13-rc3", got)
+	}
+
+	// Byte 6 must be 0x00 per XZ spec; (hdr[6]=0x01, hdr[7]=0x00) must be rejected.
+	bad := filepath.Join(t.TempDir(), "bad-flag6.xz")
+	hdr := []byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x01, 0x00, 0, 0, 0, 0}
+	if err := os.WriteFile(bad, hdr, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateXZCRC32Header(bad); err == nil {
+		t.Fatal("XZ header with non-zero byte 6 should be rejected")
+	}
+}
+
+func TestSelfUpdateGitHubRedirectsAndToggles(t *testing.T) {
+	newPkg, _ := testBinaryPackage("-gh302")
+	newSUM := util.SHA256Hex(newPkg)
+	var hits int
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/latest/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/assets/manifest.json", http.StatusFound)
+	})
+	mux.HandleFunc("/assets/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_ = json.NewEncoder(w).Encode(server.UpdateManifest{
+			Version: "9.8.7", Build: "gh-test", PublishedAt: "2026-12-15T00:00:00Z",
+			Notes: "github redirect test", URL: srv.URL + "/latest/zteplus.xz",
+			SHA256: newSUM, Size: int64(len(newPkg)),
+		})
+	})
+	mux.HandleFunc("/latest/zteplus.xz", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/cdn/zteplus.xz", http.StatusFound)
+	})
+	mux.HandleFunc("/cdn/zteplus.xz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(newPkg)
+	})
+	mux.HandleFunc("/bad-redirect", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://insecure.example.com/manifest.json", http.StatusFound)
+	})
+	mux.HandleFunc("/loop", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/loop", http.StatusFound)
+	})
+	srv = httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	a := newFeatureApp(t, nil, func(o *Options) {
+		o.UpdateHTTPClient = srv.Client()
+		o.UpdateURLValidator = func(raw string) error {
+			if strings.HasPrefix(raw, srv.URL) {
+				return nil
+			}
+			return errors.New("rejected redirect target")
+		}
+		o.UpdateCheckInitialDelay = 20 * time.Millisecond
+		o.UpdateCheckInterval = time.Hour
+	})
+
+	// 1. Valid GitHub-style 302 redirect succeeds for both manifest and package.
+	check, err := a.CheckUpdate(t.Context(), srv.URL+"/latest/manifest.json")
+	if err != nil || !check.HasUpdate || check.LatestVersion != "9.8.7" {
+		t.Fatalf("redirect CheckUpdate failed: check=%+v err=%v", check, err)
+	}
+	preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{
+		Action: "fetch", ManifestURL: srv.URL + "/latest/manifest.json",
+	})
+	if err != nil || preview.PackageSHA256 != newSUM {
+		t.Fatalf("redirect PreviewUpdate failed: preview=%+v err=%v", preview, err)
+	}
+
+	// 2. Unsafe redirect target and redirect loops are rejected.
+	if _, err := a.CheckUpdate(t.Context(), srv.URL+"/bad-redirect"); err == nil {
+		t.Fatal("unsafe redirect target was accepted")
+	}
+	if _, err := a.CheckUpdate(t.Context(), srv.URL+"/loop"); err == nil {
+		t.Fatal("redirect loop was accepted")
+	}
+
+	// 3. Disabling OnlineEnabled clears LastCheck, blocks online check/fetch,
+	//    and still allows local offline .xz uploads.
+	f := false
+	st, err := a.UpdateSettings(t.Context(), server.UpdateSettingsPatch{OnlineEnabled: &f})
+	if err != nil || st.OnlineEnabled || st.AutoCheck || st.LastCheck != nil {
+		t.Fatalf("UpdateSettings(false): st=%+v err=%v", st, err)
+	}
+	if _, err := a.CheckUpdate(t.Context(), srv.URL+"/latest/manifest.json"); err == nil {
+		t.Fatal("CheckUpdate succeeded while OnlineEnabled=false")
+	}
+	if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{
+		Action: "fetch", ManifestURL: srv.URL + "/latest/manifest.json",
+	}); err == nil {
+		t.Fatal("online fetch succeeded while OnlineEnabled=false")
+	}
+	if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg}); err != nil {
+		t.Fatalf("offline upload must still work when OnlineEnabled=false: %v", err)
+	}
+
+	// 4. Background auto-check skips silently when disabled, runs once when enabled.
+	beforeHits := hits
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a.maybeStartUpdateCheck(ctx)
+	time.Sleep(60 * time.Millisecond)
+	if hits != beforeHits {
+		t.Fatalf("auto_check made %d requests while disabled", hits-beforeHits)
+	}
+	cancel()
+
+	tr := true
+	urlStr := srv.URL + "/latest/manifest.json"
+	if _, err := a.UpdateSettings(t.Context(), server.UpdateSettingsPatch{
+		OnlineEnabled: &tr, AutoCheck: &tr, ManifestURL: &urlStr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	a.maybeStartUpdateCheck(ctx2)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := a.UpdateStatus(); st.LastCheck != nil && st.LastCheck.LatestVersion == "9.8.7" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("background auto_check did not populate LastCheck: %+v", a.UpdateStatus())
+}
+
+type nonResettableWriter struct {
+	buf bytes.Buffer
+}
+
+func (w *nonResettableWriter) Write(p []byte) (int, error) {
+	return w.buf.Write(p)
+}
+
+func TestFetchRemoteProxyFallbackAndDstRewind(t *testing.T) {
+	a := newFeatureApp(t, nil, nil)
+	cleanPayload := []byte("clean-release-payload-after-proxy-retry")
+
+	var partialMode atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if partialMode.Load() && r.Header.Get("X-Via-Check") == "" {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", 500)
+				return
+			}
+			conn, bw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = bw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\nGARBAGE-PARTIAL-")
+			_ = bw.Flush()
+			_ = conn.Close()
+			return
+		}
+		_, _ = w.Write(cleanPayload)
+	}))
+	defer srv.Close()
+
+	// Dedicated proxy target server serving clean payload.
+	proxyTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(cleanPayload)
+	}))
+	defer proxyTarget.Close()
+
+	var proxyHits atomic.Int32
+	proxySrv := newMockConnectProxy(t, proxyTarget.Listener.Addr().String(), &proxyHits)
+	directTLS := testServerTLSConfig(srv, "example.com")
+	proxyTLS := testServerTLSConfig(proxyTarget, "example.com")
+
+	publicLookup := func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if host == "rebind.example.com" {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+
+	// 1. Direct dial failure cleanly retries via mock proxy into bytes.Buffer.
+	var buf bytes.Buffer
+	opts := remoteFetchOpts{
+		directDial: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("simulated direct timeout")
+		},
+		lookupIP:  publicLookup,
+		proxyURL:  func(context.Context) string { return proxySrv.URL },
+		directTLS: directTLS,
+		proxyTLS:  proxyTLS,
+	}
+	n, err := a.fetchRemoteWithOpts(t.Context(), "https://releases.example.com/zteplus.xz", 1<<20, &buf, opts)
+	if err != nil || n != int64(len(cleanPayload)) || !bytes.Equal(buf.Bytes(), cleanPayload) || proxyHits.Load() != 1 {
+		t.Fatalf("buffer proxy fallback failed: n=%d body=%q hits=%d err=%v", n, buf.String(), proxyHits.Load(), err)
+	}
+
+	// 2. Direct mid-stream failure after partial bytes rewinds BOTH *bytes.Buffer and *os.File cleanly.
+	partialMode.Store(true)
+	midOpts := opts
+	midOpts.directDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+
+	buf.Reset()
+	proxyHits.Store(0)
+	n, err = a.fetchRemoteWithOpts(t.Context(), "https://releases.example.com/zteplus.xz", 1<<20, &buf, midOpts)
+	if err != nil || n != int64(len(cleanPayload)) || !bytes.Equal(buf.Bytes(), cleanPayload) || proxyHits.Load() != 1 {
+		t.Fatalf("mid-stream buffer rewind failed: n=%d body=%q hits=%d err=%v", n, buf.String(), proxyHits.Load(), err)
+	}
+
+	f, err := os.CreateTemp(t.TempDir(), "rewind-*.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	proxyHits.Store(0)
+	n, err = a.fetchRemoteWithOpts(t.Context(), "https://releases.example.com/zteplus.xz", 1<<20, f, midOpts)
+	if err != nil || n != int64(len(cleanPayload)) || proxyHits.Load() != 1 {
+		t.Fatalf("mid-stream file rewind failed: n=%d hits=%d err=%v", n, proxyHits.Load(), err)
+	}
+	gotFile, err := os.ReadFile(f.Name())
+	if err != nil || !bytes.Equal(gotFile, cleanPayload) {
+		t.Fatalf("rewound file mismatch: got=%q want=%q err=%v", gotFile, cleanPayload, err)
+	}
+
+	// 3. Non-resettable dst with partial bytes does NOT retry via proxy (never concatenates).
+	var nonReset nonResettableWriter
+	proxyHits.Store(0)
+	if _, err := a.fetchRemoteWithOpts(t.Context(), "https://releases.example.com/zteplus.xz", 1<<20, &nonReset, midOpts); err == nil || proxyHits.Load() != 0 {
+		t.Fatalf("non-resettable dst retried after partial write: hits=%d err=%v", proxyHits.Load(), err)
+	}
+
+	// 4. SSRF rebinding target NEVER falls back to proxy.
+	buf.Reset()
+	proxyHits.Store(0)
+	if _, err := a.fetchRemoteWithOpts(t.Context(), "https://rebind.example.com/zteplus.xz", 1<<20, &buf, opts); err == nil || !errors.Is(err, errFeedPolicy) || proxyHits.Load() != 0 {
+		t.Fatalf("SSRF rebind hit proxy: hits=%d err=%v", proxyHits.Load(), err)
+	}
+}
+
+func TestSelfUpdateStatusNonBlockingDuringSlowFetch(t *testing.T) {
+	pkg, _ := testBinaryPackage("-slow")
+	pkgSUM := util.SHA256Hex(pkg)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		_, _ = w.Write(pkg)
+	}))
+	defer srv.Close()
+
+	a := newFeatureApp(t, nil, func(o *Options) {
+		o.UpdateHTTPClient = srv.Client()
+		o.UpdateURLValidator = func(raw string) error {
+			if strings.HasPrefix(raw, srv.URL) {
+				return nil
+			}
+			return errors.New("rejected")
+		}
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{
+			Action: "fetch", URL: srv.URL + "/pkg.xz", SHA256: pkgSUM, Version: "0.9.0",
+		})
+		done <- err
+	}()
+
+	<-entered
+	start := time.Now()
+	st := a.UpdateStatus()
+	elapsed := time.Since(start)
+	close(release)
+
+	if err := <-done; err != nil {
+		t.Fatalf("PreviewUpdate: %v", err)
+	}
+	if st.Version == "" || elapsed > 300*time.Millisecond {
+		t.Fatalf("UpdateStatus blocked during slow fetch: elapsed=%v status=%+v", elapsed, st)
+	}
+}
+
+func TestSelfUpdate35sConfirmAndBinaryVersionExtraction(t *testing.T) {
+	if defaultUpdateAutoConfirm != 35*time.Second {
+		t.Fatalf("defaultUpdateAutoConfirm = %v, want 35s", defaultUpdateAutoConfirm)
+	}
+
+	ver, build := parseUpdateBinaryVersion("zteplus 0.5.0 (1693e75) api=v1 firmware>=V1.0.0.4B8.8000\n")
+	if ver != "0.5.0" || build != "0.5.0+1693e75" {
+		t.Fatalf("parseUpdateBinaryVersion = (%q, %q)", ver, build)
+	}
+	if v, b := parseUpdateBinaryVersion("zteplus v0.5.1-rc1\n"); v != "0.5.1-rc1" || b != "" {
+		t.Fatalf("parseUpdateBinaryVersion prerelease = (%q, %q)", v, b)
+	}
+	for _, bad := range []string{"", "not-zteplus 1.0.0", "zteplus invalid-ver", "zteplus"} {
+		if v, _ := parseUpdateBinaryVersion(bad); v != "" {
+			t.Fatalf("parseUpdateBinaryVersion(%q) = %q, want empty", bad, v)
+		}
+	}
+
+	// Probe an executable helper script via runUpdateBinaryVersion (works on Linux WSL).
+	dir := t.TempDir()
+	goodBin := filepath.Join(dir, "fake-zteplus")
+	if err := os.WriteFile(goodBin, []byte("#!/bin/sh\necho 'zteplus 0.5.2 (abc1234) api=v1 firmware>=V1.0.0.4B8.8000'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v, b := runUpdateBinaryVersion(t.Context(), goodBin); v != "0.5.2" || b != "0.5.2+abc1234" {
+		t.Fatalf("runUpdateBinaryVersion(good) = (%q, %q)", v, b)
+	}
+	// Non-runnable dummy ELF falls back cleanly to "" without error.
+	dummyBin := filepath.Join(dir, "dummy-elf")
+	if err := os.WriteFile(dummyBin, testStaticELF(183, false), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v, b := runUpdateBinaryVersion(t.Context(), dummyBin); v != "" || b != "" {
+		t.Fatalf("runUpdateBinaryVersion(dummy) = (%q, %q), want empty", v, b)
+	}
+
+	// Zero-exec static buildinfo parsing works on both semver modules and (devel)+vcs.revision binaries.
+	if v, b := parseBuildInfoVersion(&debug.BuildInfo{
+		Main:     debug.Module{Version: "v0.5.3"},
+		Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "1693e7503e387ad6df342afb437d81bbb1cf42ef"}},
+	}); v != "0.5.3" || b != "0.5.3+1693e75" {
+		t.Fatalf("parseBuildInfoVersion(semver+vcs) = (%q, %q)", v, b)
+	}
+	if v, b := parseBuildInfoVersion(&debug.BuildInfo{
+		Main:     debug.Module{Version: "(devel)"},
+		Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "1693e7503e387ad6df342afb437d81bbb1cf42ef"}},
+	}); v != "" || b != "1693e75" {
+		t.Fatalf("parseBuildInfoVersion(devel+vcs) = (%q, %q)", v, b)
+	}
+	if v, b := parseBuildInfoVersion(&debug.BuildInfo{
+		Main:     debug.Module{Version: "(devel)"},
+		Settings: []debug.BuildSetting{{Key: "-ldflags", Value: "-s -w -X main.buildVersion=0.5.4 -X main.buildCommit=abcdef1"}},
+	}); v != "0.5.4" || b != "0.5.4+abcdef1" {
+		t.Fatalf("parseBuildInfoVersion(ldflags) = (%q, %q)", v, b)
+	}
+	if v, b := extractStaticUpdateBinaryVersion(dummyBin); v != "" || b != "" {
+		t.Fatalf("extractStaticUpdateBinaryVersion(dummy) = (%q, %q), want empty", v, b)
+	}
+}
+
+func TestSelfUpdateUnsignedPreviewNeverExecutesBinary(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "release.pub")
+	if err := os.WriteFile(keyFile, []byte(base64.StdEncoding.EncodeToString(pub)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := newFeatureApp(t, nil, nil)
+	if err := a.Store().Update(func(c *config.Config) error {
+		c.Update.PublicKeyPath = keyFile
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var execCalls atomic.Int32
+	origProbe := probeSignedBinaryVersion
+	probeSignedBinaryVersion = func(context.Context, string) (string, string) {
+		execCalls.Add(1)
+		return "0.5.9", "0.5.9+deadbee"
+	}
+	t.Cleanup(func() { probeSignedBinaryVersion = origProbe })
+
+	// 1. Unsigned offline upload MUST NEVER execute the binary during preview.
+	pkg, _ := testBinaryPackage("-unsigned-noexec")
+	pUnsigned, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg})
+	if err != nil {
+		t.Fatalf("unsigned PreviewUpdate: %v", err)
+	}
+	if pUnsigned.Signed || execCalls.Load() != 0 {
+		t.Fatalf("unsigned upload executed binary: signed=%v execCalls=%d", pUnsigned.Signed, execCalls.Load())
+	}
+
+	// 2. Ed25519-verified offline upload MAY probe --version and populates Version/Build.
+	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, pkg))
+	pSigned, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg, Signature: sig})
+	if err != nil {
+		t.Fatalf("signed PreviewUpdate: %v", err)
+	}
+	if !pSigned.Signed || execCalls.Load() != 1 || pSigned.Version != "0.5.9" || pSigned.Build != "0.5.9+deadbee" {
+		t.Fatalf("signed upload preview mismatch: preview=%+v execCalls=%d", pSigned, execCalls.Load())
+	}
+}
+
+func TestSelfUpdatePendingFlagLifecycleAndNoConfigSnapshot(t *testing.T) {
+	free := &atomic.Int64{}
+	free.Store(1 << 30)
+	dir := t.TempDir()
+	baseOpts := Options{
+		ConfigPath:         filepath.Join(dir, "config", "config.json"),
+		RuntimeDir:         filepath.Join(dir, "run"),
+		BinDir:             filepath.Join(dir, "bin"),
+		Plane:              &fakePlane{guard: true},
+		PluginDir:          filepath.Join(dir, "plugins"),
+		PluginConfigDir:    filepath.Join(dir, "plugin-config"),
+		PluginDecompressor: fakeXZ{},
+		UpdateDecompressor: fakeUpdateXZ{},
+		FreeSpace: func(string) (int64, error) {
+			return free.Load(), nil
+		},
+		RulesReloader: func(context.Context) error { return nil },
+	}
+	a, err := New(baseOpts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close(context.Background()) })
+
+	if a.UpdatePending() || a.Status().UpdatePending {
+		t.Fatal("expected UpdatePending=false on clean boot")
+	}
+
+	oldPkg, _ := testBinaryPackage("-old-ro")
+	seedUpdatePackage(t, a, oldPkg)
+	newPkg, _ := testBinaryPackage("-new-ro")
+	preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg, Version: "0.6.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+		t.Fatal(err)
+	}
+	if !a.UpdatePending() || !a.Status().UpdatePending {
+		t.Fatalf("expected UpdatePending=true after ApplyUpdate: flag=%v status=%v", a.UpdatePending(), a.Status().UpdatePending)
+	}
+	legacyPreUpdate := a.Store().Path() + ".pre-update"
+	if regularFileExists(legacyPreUpdate) {
+		t.Fatal("ApplyUpdate should no longer create config.json.pre-update")
+	}
+
+	// Simulate booting a fresh daemon against the same BinDir while update-state.json has pending=true.
+	restarted, err := New(baseOpts)
+	if err != nil {
+		t.Fatalf("restarted New: %v", err)
+	}
+	t.Cleanup(func() { _ = restarted.Close(context.Background()) })
+	if !restarted.UpdatePending() || !restarted.Status().UpdatePending {
+		t.Fatalf("restarted App did not sync UpdatePending from update-state.json: flag=%v status=%v", restarted.UpdatePending(), restarted.Status().UpdatePending)
+	}
+
+	// Plant a stray legacy config.json.pre-update and confirm: should clear flag and clean up legacy file.
+	if err := os.WriteFile(legacyPreUpdate, []byte(`{"legacy":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := restarted.ConfirmUpdate(t.Context()); err != nil || res.Pending {
+		t.Fatalf("ConfirmUpdate: res=%+v err=%v", res, err)
+	}
+	if restarted.UpdatePending() || restarted.Status().UpdatePending {
+		t.Fatalf("expected UpdatePending=false after ConfirmUpdate: flag=%v status=%v", restarted.UpdatePending(), restarted.Status().UpdatePending)
+	}
+	if regularFileExists(legacyPreUpdate) {
+		t.Fatal("ConfirmUpdate did not clean up stray legacy config.json.pre-update")
+	}
+
+	// Apply another release, plant stray legacy file, and roll back: should clear flag and clean up legacy file.
+	thirdPkg, _ := testBinaryPackage("-third-ro")
+	preview2, err := restarted.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: thirdPkg, Version: "0.7.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.ApplyUpdate(t.Context(), preview2.Confirm); err != nil {
+		t.Fatal(err)
+	}
+	if !restarted.UpdatePending() {
+		t.Fatal("expected UpdatePending=true after second ApplyUpdate")
+	}
+	if err := os.WriteFile(legacyPreUpdate, []byte(`{"legacy":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := restarted.RollbackUpdate(t.Context(), "回退测试"); err != nil || res.Pending || !res.Restart {
+		t.Fatalf("RollbackUpdate: res=%+v err=%v", res, err)
+	}
+	if restarted.UpdatePending() || restarted.Status().UpdatePending {
+		t.Fatalf("expected UpdatePending=false after RollbackUpdate: flag=%v status=%v", restarted.UpdatePending(), restarted.Status().UpdatePending)
+	}
+	if regularFileExists(legacyPreUpdate) {
+		t.Fatal("RollbackUpdate did not clean up stray legacy config.json.pre-update")
+	}
+}
+
+func TestSelfUpdatePendingPausesBackgroundRuleAutoUpdates(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("1.2.3.0/24\n"))
+	}))
+	defer srv.Close()
+
+	a := newFeatureApp(t, nil, func(o *Options) {
+		o.UpdateHTTPClient = srv.Client()
+		o.UpdateURLValidator = func(string) error { return nil }
+	})
+	tr := true
+	if err := a.Store().Update(func(c *config.Config) error {
+		c.Core.ChinaIPAutoUpdate = &tr
+		c.Core.ChinaIPRulesPath = filepath.Join(t.TempDir(), "china-ip.mrs")
+		c.Core.CustomRuleSets = []config.CustomRuleSet{
+			{ID: "ai", Name: "AI", Behavior: "domain", URL: srv.URL + "/ai.mrs", Action: "proxy", Enabled: true},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.rulesMu.Lock()
+	a.rulesNextCheck = time.Now().Add(-time.Hour)
+	a.rulesMu.Unlock()
+
+	a.updatePendingFlag.Store(true)
+	a.runRuleSetAutoUpdateIfDue(t.Context(), ruleSetChinaIP)
+	a.runCustomRuleSetsAutoUpdateIfDue(t.Context())
+	if hits.Load() != 0 {
+		t.Fatalf("background rules auto-update fetched %d times while UpdatePending=true", hits.Load())
+	}
+
+	// Clearing UpdatePending allows custom rules auto-update to proceed normally.
+	a.updatePendingFlag.Store(false)
+	a.runCustomRuleSetsAutoUpdateIfDue(t.Context())
+	if hits.Load() == 0 {
+		t.Fatal("expected custom rules auto-update to run once UpdatePending cleared")
+	}
+}
+
+func testSizedBinaryPackage(label string, targetSize int) ([]byte, []byte) {
+	elf := append(testStaticELF(183, false), []byte(label)...)
+	const headerLen = 18 // 12-byte XZ header + 6-byte "XZFAKE"
+	if pad := targetSize - headerLen - len(elf); pad > 0 {
+		elf = append(elf, bytes.Repeat([]byte{byte(len(label) + 0x21)}, pad)...)
+	}
+	return testReleasePackage(elf, 0x01), elf
+}
+
+func assertNoTempUpdateFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", dir, err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.Contains(name, ".link-") || strings.Contains(name, ".tmp-") {
+			t.Fatalf("unexpected leftover temp file in %s: %s", dir, name)
+		}
+	}
+}
+
+func TestSelfUpdateHardlinkBackupInodeIndependence(t *testing.T) {
+	a := newFeatureApp(t, nil, nil)
+	oldPkg, _ := testSizedBinaryPackage("-old-v1", 256<<10)
+	oldSUM := seedUpdatePackage(t, a, oldPkg)
+
+	// Pre-populate an older .prev backup to prove atomic replacement.
+	olderPkg, _ := testSizedBinaryPackage("-older-v0", 200<<10)
+	if err := os.WriteFile(a.updateBackupPath(), olderPkg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.updateBackupSHAFile(), []byte(util.SHA256Hex(olderPkg)+"  zteplus.xz.prev\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origPkgStat, err := os.Lstat(a.updatePackagePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newPkg, _ := testSizedBinaryPackage("-new-v2", 300<<10)
+	newSUM := util.SHA256Hex(newPkg)
+
+	preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg, Version: "0.5.0"})
+	if err != nil {
+		t.Fatalf("PreviewUpdate: %v", err)
+	}
+	if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+		t.Fatalf("ApplyUpdate: %v", err)
+	}
+
+	newPkgStat, err := os.Lstat(a.updatePackagePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevStat, err := os.Lstat(a.updateBackupPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(origPkgStat, prevStat) {
+		t.Fatal("expected zteplus.xz.prev to preserve original zteplus.xz inode via zero-copy hardlink")
+	}
+	if os.SameFile(newPkgStat, prevStat) {
+		t.Fatal("expected zteplus.xz and zteplus.xz.prev to be independent inodes after atomic replace")
+	}
+
+	gotNew, err := os.ReadFile(a.updatePackagePath())
+	if err != nil || !bytes.Equal(gotNew, newPkg) || util.SHA256Hex(gotNew) != newSUM {
+		t.Fatalf("new package content/sha mismatch err=%v", err)
+	}
+	gotPrev, err := os.ReadFile(a.updateBackupPath())
+	if err != nil || !bytes.Equal(gotPrev, oldPkg) || util.SHA256Hex(gotPrev) != oldSUM {
+		t.Fatalf("backup package content/sha mismatch err=%v", err)
+	}
+	if readSidecarSHA(a.updateBackupSHAFile()) != oldSUM {
+		t.Fatalf("backup sha sidecar mismatch: got=%s want=%s", readSidecarSHA(a.updateBackupSHAFile()), oldSUM)
+	}
+	assertNoTempUpdateFiles(t, a.binDir)
+}
+
+func TestSelfUpdateBE5100TightFlashAndHardlinkRollback(t *testing.T) {
+	// Live BE5100 scenario: 7,507,968 B (~7.16 MiB) free, 2.50 MiB floor,
+	// existing ~3.04 MiB zteplus.xz and ~3.03 MiB zteplus.xz.prev, upgrading to ~3.06 MiB.
+	const be5100Free = int64(7_507_968)
+	free := &atomic.Int64{}
+	free.Store(be5100Free)
+	a := newFeatureApp(t, free, nil)
+
+	oldPkg, oldELF := testSizedBinaryPackage("-be5100-old", 3_187_671)
+	oldSUM := seedUpdatePackage(t, a, oldPkg)
+	olderPrev, _ := testSizedBinaryPackage("-be5100-older-prev", 3_177_185)
+	if err := os.WriteFile(a.updateBackupPath(), olderPrev, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.updateBackupSHAFile(), []byte(util.SHA256Hex(olderPrev)+"  zteplus.xz.prev\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origPkgStat, err := os.Lstat(a.updatePackagePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newPkg, _ := testSizedBinaryPackage("-be5100-new", 3_209_040)
+	newSUM := util.SHA256Hex(newPkg)
+
+	preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg, Version: "0.5.0"})
+	if err != nil {
+		t.Fatalf("BE5100 7.16 MiB free PreviewUpdate failed: %v", err)
+	}
+	wantNeed := updatePeakFlashBytes(int64(len(newPkg)), true)
+	if preview.PluginFreeBytes != be5100Free || preview.PluginFloorBytes != config.DefaultFlashFloorBytes || preview.PluginFreeAfter != be5100Free-wantNeed {
+		t.Fatalf("unexpected preview space accounting: %+v (want freeAfter=%d)", preview, be5100Free-wantNeed)
+	}
+	if preview.PluginFreeAfter < preview.PluginFloorBytes {
+		t.Fatalf("freeAfter (%d) below floor (%d)", preview.PluginFreeAfter, preview.PluginFloorBytes)
+	}
+	if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+		t.Fatalf("BE5100 7.16 MiB free ApplyUpdate failed: %v", err)
+	}
+	if got, _ := os.ReadFile(a.updatePackagePath()); !bytes.Equal(got, newPkg) || readSidecarSHA(a.updateSHAFile()) != newSUM {
+		t.Fatal("new package not installed properly")
+	}
+	if gotPrev, _ := os.ReadFile(a.updateBackupPath()); !bytes.Equal(gotPrev, oldPkg) || readSidecarSHA(a.updateBackupSHAFile()) != oldSUM {
+		t.Fatal("old package not backed up properly")
+	}
+	prevStat, err := os.Lstat(a.updateBackupPath())
+	if err != nil || !os.SameFile(origPkgStat, prevStat) {
+		t.Fatalf("expected hardlink backup inode match err=%v", err)
+	}
+	assertNoTempUpdateFiles(t, a.binDir)
+
+	// Tight flash rollback: only 2.00 MiB free (below both the 3.04 MiB package size and 2.50 MiB floor).
+	// Hardlink rollback consumes 0 extra package bytes and must succeed cleanly.
+	free.Store(2 << 20)
+	rb, err := a.RollbackUpdate(t.Context(), "紧空间回退")
+	if err != nil || !rb.OK || rb.Pending || !rb.Restart {
+		t.Fatalf("tight-flash RollbackUpdate failed: res=%+v err=%v", rb, err)
+	}
+	if got, _ := os.ReadFile(a.updatePackagePath()); !bytes.Equal(got, oldPkg) || readSidecarSHA(a.updateSHAFile()) != oldSUM {
+		t.Fatal("rollback did not restore exact old package")
+	}
+	if rbBin, err := os.ReadFile(filepath.Join(a.Store().Get().RuntimeDir, "bin", "zteplus.next")); err != nil || !bytes.Equal(rbBin, oldELF) {
+		t.Fatalf("rollback next binary mismatch err=%v", err)
+	}
+	pkgAfterRBStat, err := os.Lstat(a.updatePackagePath())
+	if err != nil || !os.SameFile(pkgAfterRBStat, prevStat) {
+		t.Fatalf("expected rollback to hardlink backup inode err=%v", err)
+	}
+	assertNoTempUpdateFiles(t, a.binDir)
+
+	// Re-upgrading right after a hardlink rollback (zteplus.xz and zteplus.xz.prev
+	// already share the same inode) must handle POSIX same-inode rename cleanly
+	// without leaving stray .link-* files behind.
+	free.Store(be5100Free)
+	thirdPkg, _ := testSizedBinaryPackage("-be5100-third", 3_209_040)
+	preview3, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: thirdPkg, Version: "0.5.1"})
+	if err != nil {
+		t.Fatalf("post-rollback PreviewUpdate failed: %v", err)
+	}
+	if _, err := a.ApplyUpdate(t.Context(), preview3.Confirm); err != nil {
+		t.Fatalf("post-rollback ApplyUpdate failed: %v", err)
+	}
+	if got, _ := os.ReadFile(a.updatePackagePath()); !bytes.Equal(got, thirdPkg) {
+		t.Fatal("third package not installed")
+	}
+	if gotPrev, _ := os.ReadFile(a.updateBackupPath()); !bytes.Equal(gotPrev, oldPkg) {
+		t.Fatal("backup lost during post-rollback upgrade")
+	}
+	thirdStat, err := os.Lstat(a.updatePackagePath())
+	prevStat3, err2 := os.Lstat(a.updateBackupPath())
+	if err != nil || err2 != nil || os.SameFile(thirdStat, prevStat3) {
+		t.Fatalf("expected independent inodes after post-rollback upgrade err=%v err2=%v", err, err2)
+	}
+	assertNoTempUpdateFiles(t, a.binDir)
+
+	// Extreme low flash (< 4 KiB metadata reserve) must still reject rollback cleanly.
+	free.Store(512)
+	if _, err := a.RollbackUpdate(t.Context(), "no-meta-space"); err == nil || !strings.Contains(err.Error(), "闪存空间不足") {
+		t.Fatalf("expected rollback rejection when < metaNeed free, got err=%v", err)
+	}
+}
+
+func TestSelfUpdateSpaceErrorMessageAndBackupHint(t *testing.T) {
+	free := &atomic.Int64{}
+	free.Store(4 << 20) // 4.00 MiB free: insufficient for 3.06 MiB pkg + 2.50 MiB floor
+	a := newFeatureApp(t, free, nil)
+	oldPkg, _ := testSizedBinaryPackage("-hint-old", 3_187_671)
+	seedUpdatePackage(t, a, oldPkg)
+	newPkg, _ := testSizedBinaryPackage("-hint-new", 3_209_040)
+
+	// 1. Without existing .prev backup: shows human-readable MiB, no backup cleanup hint.
+	_, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg})
+	if err == nil {
+		t.Fatal("expected insufficient space error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "闪存空间不足") || !strings.Contains(msg, "MiB") || !strings.Contains(msg, "底线") {
+		t.Fatalf("space error missing MiB/floor details: %q", msg)
+	}
+	if strings.Contains(msg, "清理旧版备份") {
+		t.Fatalf("unexpected backup cleanup hint when no backup exists: %q", msg)
+	}
+
+	// 2. With existing .prev backup: appends backup cleanup hint.
+	if err := os.WriteFile(a.updateBackupPath(), oldPkg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg})
+	if err == nil {
+		t.Fatal("expected insufficient space error with backup present")
+	}
+	msg = err.Error()
+	if !strings.Contains(msg, "闪存空间不足") || !strings.Contains(msg, "MiB") || !strings.Contains(msg, "清理旧版备份") {
+		t.Fatalf("space error missing MiB or backup hint: %q", msg)
+	}
+
+	// 3. ApplyUpdate also emits the same human-readable MiB + hint if free drops after preview.
+	free.Store(1 << 30)
+	preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg})
+	if err != nil {
+		t.Fatalf("PreviewUpdate with ample space: %v", err)
+	}
+	free.Store(4 << 20)
+	_, err = a.ApplyUpdate(t.Context(), preview.Confirm)
+	if err == nil || !strings.Contains(err.Error(), "闪存空间不足") || !strings.Contains(err.Error(), "MiB") || !strings.Contains(err.Error(), "清理旧版备份") {
+		t.Fatalf("ApplyUpdate space error mismatch: %v", err)
+	}
+}
+
+func TestSelfUpdateHardlinkFallbackCopyAndSpaceGuard(t *testing.T) {
+	origLink := linkFile
+	linkFile = func(string, string) error { return errors.ErrUnsupported }
+	t.Cleanup(func() { linkFile = origLink })
+
+	free := &atomic.Int64{}
+	free.Store(7_507_968) // Enough for 1x hardlink, NOT enough for 2x copy fallback above 2.5 MiB floor.
+	a := newFeatureApp(t, free, nil)
+	oldPkg, _ := testSizedBinaryPackage("-fb-old", 3_187_671)
+	oldSUM := seedUpdatePackage(t, a, oldPkg)
+	newPkg, _ := testSizedBinaryPackage("-fb-new", 3_209_040)
+
+	// 1. Copy fallback respects JFFS2 floor and refuses when 2x copy would breach floor.
+	preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg, Version: "0.5.0"})
+	if err != nil {
+		t.Fatalf("PreviewUpdate: %v", err)
+	}
+	if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err == nil || !strings.Contains(err.Error(), "闪存空间不足") {
+		t.Fatalf("expected copy fallback space guard error, got: %v", err)
+	}
+	if got, _ := os.ReadFile(a.updatePackagePath()); !bytes.Equal(got, oldPkg) {
+		t.Fatal("old package was modified after failed copy fallback")
+	}
+
+	// 2. With ample flash, copy fallback succeeds cleanly via util.AtomicWriteFile.
+	free.Store(1 << 30)
+	if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+		t.Fatalf("ApplyUpdate copy fallback with ample space failed: %v", err)
+	}
+	if got, _ := os.ReadFile(a.updatePackagePath()); !bytes.Equal(got, newPkg) {
+		t.Fatal("new package not installed via fallback")
+	}
+	if gotPrev, _ := os.ReadFile(a.updateBackupPath()); !bytes.Equal(gotPrev, oldPkg) || readSidecarSHA(a.updateBackupSHAFile()) != oldSUM {
+		t.Fatal("backup mismatch via fallback")
+	}
+
+	// 3. Rollback copy fallback rejects tight flash, succeeds with ample flash.
+	free.Store(3 << 20) // Below floor + 3.04 MiB copy need
+	if _, err := a.RollbackUpdate(t.Context(), "tight-fallback"); err == nil || !strings.Contains(err.Error(), "闪存空间不足") {
+		t.Fatalf("expected rollback copy fallback space error, got: %v", err)
+	}
+	free.Store(1 << 30)
+	if res, err := a.RollbackUpdate(t.Context(), "ample-fallback"); err != nil || !res.OK {
+		t.Fatalf("rollback copy fallback failed: res=%+v err=%v", res, err)
+	}
+	if got, _ := os.ReadFile(a.updatePackagePath()); !bytes.Equal(got, oldPkg) {
+		t.Fatal("rollback copy fallback did not restore old package")
+	}
+}
+
+func TestSelfUpdateHardlinkSharedInodeReclaimableAndFreedBytes(t *testing.T) {
+	a := newFeatureApp(t, nil, nil)
+	oldPkg, _ := testSizedBinaryPackage("-shared-old", 256<<10)
+	seedUpdatePackage(t, a, oldPkg)
+	newPkg, _ := testSizedBinaryPackage("-shared-new", 300<<10)
+
+	preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg, Version: "0.5.0"})
+	if err != nil {
+		t.Fatalf("PreviewUpdate: %v", err)
+	}
+	if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+		t.Fatalf("ApplyUpdate: %v", err)
+	}
+
+	prevSHAInfo, err := os.Stat(a.updateBackupSHAFile())
+	if err != nil {
+		t.Fatalf("stat backup sha: %v", err)
+	}
+	// Before rollback, zteplus.xz and zteplus.xz.prev are distinct inodes, so
+	// ReclaimableBytes includes both the backup package and its .sha256 sidecar.
+	stBefore := a.UpdateStatus()
+	wantIndependent := int64(len(oldPkg)) + prevSHAInfo.Size()
+	if stBefore.ReclaimableBytes != wantIndependent {
+		t.Fatalf("ReclaimableBytes before rollback = %d, want %d", stBefore.ReclaimableBytes, wantIndependent)
+	}
+
+	// Hardlink rollback makes zteplus.xz and zteplus.xz.prev share the same inode.
+	if _, err := a.RollbackUpdate(t.Context(), "shared-inode-test"); err != nil {
+		t.Fatalf("RollbackUpdate: %v", err)
+	}
+	curStat, err := os.Stat(a.updatePackagePath())
+	if err != nil {
+		t.Fatalf("stat current pkg: %v", err)
+	}
+	prevStat, err := os.Stat(a.updateBackupPath())
+	if err != nil {
+		t.Fatalf("stat backup pkg: %v", err)
+	}
+	if !os.SameFile(curStat, prevStat) {
+		t.Fatal("expected hardlink rollback to share inode between zteplus.xz and zteplus.xz.prev")
+	}
+
+	// UpdateStatus must report Backup.Exists + Size, while excluding prevStat.Size()
+	// from ReclaimableBytes because unlinking a shared hardlink frees 0 flash bytes.
+	stAfterRB := a.UpdateStatus()
+	if stAfterRB.Backup == nil || !stAfterRB.Backup.Exists || stAfterRB.Backup.Size != int64(len(oldPkg)) {
+		t.Fatalf("unexpected backup info after rollback: %+v", stAfterRB.Backup)
+	}
+	if stAfterRB.ReclaimableBytes != prevSHAInfo.Size() {
+		t.Fatalf("ReclaimableBytes after hardlink rollback = %d, want %d (sidecar only)", stAfterRB.ReclaimableBytes, prevSHAInfo.Size())
+	}
+
+	// DeleteUpdateBackup must report FreedBytes == sidecar size only, and leave zteplus.xz intact.
+	del, err := a.DeleteUpdateBackup(t.Context())
+	if err != nil {
+		t.Fatalf("DeleteUpdateBackup: %v", err)
+	}
+	if del.FreedBytes != prevSHAInfo.Size() {
+		t.Fatalf("FreedBytes after hardlink rollback = %d, want %d (sidecar only)", del.FreedBytes, prevSHAInfo.Size())
+	}
+	if regularFileExists(a.updateBackupPath()) || regularFileExists(a.updateBackupSHAFile()) {
+		t.Fatal("backup files not removed")
+	}
+	if got, err := os.ReadFile(a.updatePackagePath()); err != nil || !bytes.Equal(got, oldPkg) {
+		t.Fatalf("current zteplus.xz corrupted after unlinking shared backup hardlink: err=%v", err)
+	}
+	if stClean := a.UpdateStatus(); stClean.Backup != nil || stClean.ReclaimableBytes != 0 {
+		t.Fatalf("status after backup cleanup = %+v", stClean)
+	}
+}
+
+func TestSelfUpdateAutoConfirmVerifiesRunningBinaryVersionAndHealth(t *testing.T) {
+	// 1. Mismatched running executable (without .prev backup) refuses auto-confirm and raises alert.
+	t.Run("mismatch_elf_without_backup_refuses_confirm", func(t *testing.T) {
+		wrongBin := filepath.Join(t.TempDir(), "old-zteplus")
+		if err := os.WriteFile(wrongBin, append(testStaticELF(183, false), []byte("-wrong-running")...), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.UpdateConfirmDelay = 20 * time.Millisecond
+			o.UpdateSelfExecutable = func() (string, error) { return wrongBin, nil }
+			o.UpdateHealthCheck = func(context.Context) error { return nil }
+		})
+		pkg, _ := testBinaryPackage("-expected-target")
+		preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.maybeStartUpdateConfirm(ctx)
+		time.Sleep(100 * time.Millisecond)
+
+		st := a.UpdateStatus()
+		if !st.Pending || !a.UpdatePending() || st.State.ConfirmedAt != "" {
+			t.Fatalf("mismatched running binary should NOT auto-confirm: pendingFlag=%v status=%+v", a.UpdatePending(), st)
+		}
+		foundAlert := false
+		for _, al := range a.alerts.Snapshot() {
+			if al.Code == "update_confirm_mismatch" {
+				foundAlert = true
+			}
+		}
+		if !foundAlert {
+			t.Fatal("expected update_confirm_mismatch alert when running binary mismatches target")
+		}
+	})
+
+	// 2. Mismatched running executable WITH valid .prev backup refuses confirm and triggers automatic rollback + restart hook.
+	t.Run("mismatch_elf_with_backup_triggers_auto_rollback", func(t *testing.T) {
+		wrongBin := filepath.Join(t.TempDir(), "old-zteplus")
+		if err := os.WriteFile(wrongBin, append(testStaticELF(183, false), []byte("-old-running")...), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var restarted atomic.Bool
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.UpdateConfirmDelay = 20 * time.Millisecond
+			o.UpdateSelfExecutable = func() (string, error) { return wrongBin, nil }
+			o.UpdateHealthCheck = func(context.Context) error { return nil }
+		})
+		a.SetUpdateRestartHook(func() { restarted.Store(true) })
+
+		oldPkg, _ := testBinaryPackage("-old-backup")
+		oldSUM := seedUpdatePackage(t, a, oldPkg)
+		newPkg, _ := testBinaryPackage("-new-target")
+		preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.maybeStartUpdateConfirm(ctx)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if restarted.Load() {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		st := a.UpdateStatus()
+		if !restarted.Load() {
+			t.Fatalf("expected restart hook on mismatch auto-rollback; status=%+v", st)
+		}
+		if st.State.ConfirmedAt != "" || st.Pending || st.State.LastRollbackReason == "" {
+			t.Fatalf("expected rollback (not confirm) on binary mismatch: state=%+v", st.State)
+		}
+		if got, _ := os.ReadFile(a.updatePackagePath()); !bytes.Equal(got, oldPkg) || readSidecarSHA(a.updateSHAFile()) != oldSUM {
+			t.Fatal("auto-rollback on mismatch did not restore .prev package on flash")
+		}
+	})
+
+	// 3. Mismatched TargetVersion refuses auto-confirm even when ELF SHA matches.
+	t.Run("mismatch_version_refuses_confirm", func(t *testing.T) {
+		pkg, elf := testBinaryPackage("-ver-mismatch")
+		runningBin := filepath.Join(t.TempDir(), "running-zteplus")
+		if err := os.WriteFile(runningBin, elf, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.UpdateConfirmDelay = 20 * time.Millisecond
+			o.UpdateSelfExecutable = func() (string, error) { return runningBin, nil }
+			o.UpdateHealthCheck = func(context.Context) error { return nil }
+		})
+		preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg, Version: "99.99.99"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.maybeStartUpdateConfirm(ctx)
+		time.Sleep(100 * time.Millisecond)
+
+		st := a.UpdateStatus()
+		if !st.Pending || st.State.ConfirmedAt != "" {
+			t.Fatalf("version mismatch should refuse auto-confirm: %+v", st)
+		}
+	})
+
+	// 4. Failed HTTP health probe refuses auto-confirm.
+	t.Run("failed_http_health_refuses_confirm", func(t *testing.T) {
+		pkg, elf := testBinaryPackage("-health-fail")
+		runningBin := filepath.Join(t.TempDir(), "running-zteplus")
+		if err := os.WriteFile(runningBin, elf, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.UpdateConfirmDelay = 20 * time.Millisecond
+			o.UpdateSelfExecutable = func() (string, error) { return runningBin, nil }
+			o.UpdateHealthCheck = func(context.Context) error { return errors.New("bind failed") }
+		})
+		preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.maybeStartUpdateConfirm(ctx)
+		time.Sleep(100 * time.Millisecond)
+
+		st := a.UpdateStatus()
+		if !st.Pending || st.State.ConfirmedAt != "" {
+			t.Fatalf("failed HTTP health check should refuse auto-confirm: %+v", st)
+		}
+	})
+
+	// 5. Embedded ZTEPSIG1 signed trailer strips cleanly so running ELF matches TargetELFSHA256.
+	t.Run("embedded_sig_trailer_matches_and_confirms", func(t *testing.T) {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origKey := BuiltinReleasePublicKey
+		t.Cleanup(func() { BuiltinReleasePublicKey = origKey })
+		BuiltinReleasePublicKey = base64.StdEncoding.EncodeToString(pub)
+
+		rawELF := append(testStaticELF(183, false), []byte("-signed-confirm")...)
+		sig := ed25519.Sign(priv, rawELF)
+		signedELF := make([]byte, 0, len(rawELF)+embeddedSigTrailerLen)
+		signedELF = append(signedELF, rawELF...)
+		signedELF = append(signedELF, embeddedSigMagic...)
+		signedELF = append(signedELF, sig...)
+		signedELF = append(signedELF, embeddedSigMagic...)
+		signedPkg := testReleasePackage(signedELF, 0x01)
+
+		// Running executable has the raw ELF (or signed ELF with trailer) -> both must match!
+		runningBin := filepath.Join(t.TempDir(), "running-signed-zteplus")
+		if err := os.WriteFile(runningBin, signedELF, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		prevStamp := buildStamp
+		t.Cleanup(func() { SetBuildStamp(prevStamp) })
+		SetBuildStamp("0.9.1+abc1234")
+
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.UpdateConfirmDelay = 20 * time.Millisecond
+			o.UpdateSelfExecutable = func() (string, error) { return runningBin, nil }
+			o.UpdateHealthCheck = func(context.Context) error { return nil }
+		})
+		preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: signedPkg, Version: "0.9.1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.maybeStartUpdateConfirm(ctx)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			st := a.UpdateStatus()
+			if !st.Pending && st.State.ConfirmedAt != "" {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("signed binary with embedded ZTEPSIG1 trailer failed to auto-confirm: %+v", a.UpdateStatus())
+	})
+}
+
+func TestSelfUpdateZeroCopyNextRenameTmpfsPrecheckAndRollbackAtomicity(t *testing.T) {
+	// 1. ApplyUpdate moves preview ELF to zteplus.next via zero-copy os.Rename (same inode).
+	t.Run("zero_copy_rename_to_next", func(t *testing.T) {
+		a := newFeatureApp(t, nil, nil)
+		pkg, elf := testBinaryPackage("-zerocopy")
+		preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg, Version: "0.6.1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.updateMu.Lock()
+		previewBinPath := a.updatePending.binPath
+		a.updateMu.Unlock()
+		beforeStat, err := os.Lstat(previewBinPath)
+		if err != nil {
+			t.Fatalf("stat preview bin: %v", err)
+		}
+		if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+			t.Fatalf("ApplyUpdate: %v", err)
+		}
+		nextPath := filepath.Join(a.Store().Get().RuntimeDir, "bin", "zteplus.next")
+		afterStat, err := os.Lstat(nextPath)
+		if err != nil {
+			t.Fatalf("stat zteplus.next: %v", err)
+		}
+		if !os.SameFile(beforeStat, afterStat) {
+			t.Fatal("expected ApplyUpdate to zero-copy rename preview ELF to zteplus.next (same inode)")
+		}
+		if _, err := os.Stat(previewBinPath); !os.IsNotExist(err) {
+			t.Fatalf("preview ELF path still exists after rename: %v", err)
+		}
+		if got, err := os.ReadFile(nextPath); err != nil || !bytes.Equal(got, elf) {
+			t.Fatalf("zteplus.next content mismatch: err=%v", err)
+		}
+	})
+
+	// 2. Tmpfs free-space precheck rejects PreviewUpdate & RollbackUpdate when < need + 4 MiB headroom.
+	t.Run("tmpfs_space_precheck", func(t *testing.T) {
+		rtFree := &atomic.Int64{}
+		rtFree.Store(3 << 20) // below 4 MiB tmpfs headroom
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.RuntimeFreeSpace = func(string) (int64, error) { return rtFree.Load(), nil }
+		})
+		pkg, _ := testSizedBinaryPackage("-tmpfs-tight", 1<<20)
+		if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg}); err == nil || !strings.Contains(err.Error(), "tmpfs") {
+			t.Fatalf("expected tmpfs space error on PreviewUpdate, got: %v", err)
+		}
+
+		// With ample tmpfs space, install + apply succeeds; then dropping tmpfs below 4 MiB blocks RollbackUpdate.
+		rtFree.Store(64 << 20)
+		oldPkg, _ := testSizedBinaryPackage("-tmpfs-old", 1<<20)
+		seedUpdatePackage(t, a, oldPkg)
+		p, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg, Version: "0.6.2"})
+		if err != nil {
+			t.Fatalf("PreviewUpdate with ample tmpfs: %v", err)
+		}
+		if _, err := a.ApplyUpdate(t.Context(), p.Confirm); err != nil {
+			t.Fatalf("ApplyUpdate with ample tmpfs: %v", err)
+		}
+		rtFree.Store(2 << 20)
+		if _, err := a.RollbackUpdate(t.Context(), "tmpfs-tight"); err == nil || !strings.Contains(err.Error(), "tmpfs") {
+			t.Fatalf("expected tmpfs space error on RollbackUpdate, got: %v", err)
+		}
+	})
+
+	// 3. RollbackUpdate stages .next BEFORE mutating flash, and removes .next + restores flash if flash write fails!
+	t.Run("rollback_flash_failure_cleans_next_and_restores_flash", func(t *testing.T) {
+		a := newFeatureApp(t, nil, nil)
+		oldPkg, _ := testBinaryPackage("-rb-old")
+		seedUpdatePackage(t, a, oldPkg)
+		newPkg, _ := testBinaryPackage("-rb-new")
+		newSUM := util.SHA256Hex(newPkg)
+		p, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg, Version: "0.6.3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.ApplyUpdate(t.Context(), p.Confirm); err != nil {
+			t.Fatal(err)
+		}
+		nextPath := filepath.Join(a.Store().Get().RuntimeDir, "bin", "zteplus.next")
+		_ = os.Remove(nextPath) // simulate clean post-exec runtime
+
+		origWriteSHA := writeUpdateSHAFile
+		writeUpdateSHAFile = func(string, []byte, os.FileMode) error {
+			return errors.New("injected flash ENOSPC on sha sidecar")
+		}
+		_, rbErr := a.RollbackUpdate(t.Context(), "flash-fail")
+		writeUpdateSHAFile = origWriteSHA
+		if rbErr == nil {
+			t.Fatal("expected RollbackUpdate to fail on injected sha sidecar error")
+		}
+		// zteplus.next MUST be removed so runtime does not diverge from flash!
+		if _, err := os.Stat(nextPath); !os.IsNotExist(err) {
+			t.Fatalf("zteplus.next was left behind after failed rollback flash write: %v", err)
+		}
+		// Flash package & sidecar MUST be restored to pre-rollback newPkg!
+		if got, err := os.ReadFile(a.updatePackagePath()); err != nil || !bytes.Equal(got, newPkg) {
+			t.Fatalf("flash zteplus.xz diverged after rollback failure: err=%v", err)
+		}
+		if gotSHA := readSidecarSHA(a.updateSHAFile()); gotSHA != newSUM {
+			t.Fatalf("flash zteplus.xz.sha256 diverged: got %q want %q", gotSHA, newSUM)
+		}
+		assertNoTempUpdateFiles(t, a.binDir)
+	})
+}
+
+func TestSelfUpdatePreviewAutoCleanupOnExpiryAndStartupSweep(t *testing.T) {
+	// 1. Preview staging files are automatically deleted when the preview token expires.
+	a := newFeatureApp(t, nil, func(o *Options) {
+		o.UpdatePreviewTTL = 40 * time.Millisecond
+	})
+	pkg1, _ := testBinaryPackage("-expire-1")
+	p1, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.updateMu.Lock()
+	pkg1Path, bin1Path := a.updatePending.pkgPath, a.updatePending.binPath
+	a.updateMu.Unlock()
+	if !regularFileExists(pkg1Path) || !regularFileExists(bin1Path) {
+		t.Fatal("staged preview files missing immediately after PreviewUpdate")
+	}
+
+	// Wait for the expiry timer (40ms + 20ms grace) to fire automatically.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !regularFileExists(pkg1Path) && !regularFileExists(bin1Path) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if regularFileExists(pkg1Path) || regularFileExists(bin1Path) {
+		t.Fatalf("expired preview files were not auto-cleaned: pkg=%v bin=%v", regularFileExists(pkg1Path), regularFileExists(bin1Path))
+	}
+	if _, err := a.ApplyUpdate(t.Context(), p1.Confirm); err == nil {
+		t.Fatal("expired preview token accepted after auto-cleanup")
+	}
+
+	// 2. Token guard: replacing a preview before the old timer fires NEVER wipes the newer preview.
+	b := newFeatureApp(t, nil, func(o *Options) {
+		o.UpdatePreviewTTL = 150 * time.Millisecond
+	})
+	pkgA, _ := testBinaryPackage("-guard-A")
+	if _, err := b.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkgA}); err != nil {
+		t.Fatal(err)
+	}
+	b.updateMu.Lock()
+	oldToken := b.updatePending.token
+	b.updateMu.Unlock()
+	pkgB, _ := testBinaryPackage("-guard-B")
+	if _, err := b.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkgB}); err != nil {
+		t.Fatal(err)
+	}
+	b.updateMu.Lock()
+	newPkgPath, newBinPath := b.updatePending.pkgPath, b.updatePending.binPath
+	b.updateMu.Unlock()
+	// Simulate old timer callback running late with the old token.
+	b.cleanupPendingUpdateToken(oldToken, time.Now().Add(time.Hour))
+	if !regularFileExists(newPkgPath) || !regularFileExists(newBinPath) {
+		t.Fatal("stale preview token wiped newer preview files")
+	}
+
+	// 3. Startup sweep removes orphaned update-preview-*, update-pkg-*, update-bin-*, update-rollback-* files.
+	dir := t.TempDir()
+	rtDir := filepath.Join(dir, "run")
+	rtTmp := filepath.Join(rtDir, "tmp")
+	if err := os.MkdirAll(rtTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orphans := []string{
+		filepath.Join(rtTmp, "update-preview-orphan.bin"),
+		filepath.Join(rtTmp, "update-pkg-orphan.xz"),
+		filepath.Join(rtTmp, "update-bin-orphan.elf"),
+		filepath.Join(rtTmp, "update-rollback-orphan.elf"),
+		filepath.Join(rtDir, "update-preview-root.tmp"),
+	}
+	keepFile := filepath.Join(rtTmp, "unrelated-user.tmp")
+	for _, p := range append(orphans, keepFile) {
+		if err := os.WriteFile(p, []byte("orphan"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := New(Options{
+		ConfigPath:         filepath.Join(dir, "config", "config.json"),
+		RuntimeDir:         rtDir,
+		BinDir:             filepath.Join(dir, "bin"),
+		Plane:              &fakePlane{guard: true},
+		PluginDir:          filepath.Join(dir, "plugins"),
+		PluginConfigDir:    filepath.Join(dir, "plugin-config"),
+		PluginDecompressor: fakeXZ{},
+		UpdateDecompressor: fakeUpdateXZ{},
+	})
+	if err != nil {
+		t.Fatalf("New with orphans: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	for _, p := range orphans {
+		if regularFileExists(p) {
+			t.Fatalf("startup sweep did not remove orphan %s", p)
+		}
+	}
+	if !regularFileExists(keepFile) {
+		t.Fatalf("startup sweep unexpectedly deleted unrelated file %s", keepFile)
+	}
+}
+
+func TestSelfUpdateRollbackHardlinkDisabledSidecarFailure(t *testing.T) {
+	origLink := linkFile
+	linkFile = func(string, string) error { return errors.ErrUnsupported }
+	t.Cleanup(func() { linkFile = origLink })
+
+	free := &atomic.Int64{}
+	free.Store(1 << 30)
+	a := newFeatureApp(t, free, nil)
+	oldPkg, _ := testSizedBinaryPackage("-rb-nohl-old", 256<<10)
+	seedUpdatePackage(t, a, oldPkg)
+	newPkg, _ := testSizedBinaryPackage("-rb-nohl-new", 300<<10)
+	newSUM := util.SHA256Hex(newPkg)
+
+	p, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: newPkg, Version: "0.7.1"})
+	if err != nil {
+		t.Fatalf("PreviewUpdate: %v", err)
+	}
+	if _, err := a.ApplyUpdate(t.Context(), p.Confirm); err != nil {
+		t.Fatalf("ApplyUpdate: %v", err)
+	}
+	nextPath := filepath.Join(a.Store().Get().RuntimeDir, "bin", "zteplus.next")
+	_ = os.Remove(nextPath)
+
+	// 1. Space check aborts rollback BEFORE overwriting pkgPath when hardlink is unavailable
+	//    and free space is enough for 1x backup copy + meta + floor, but NOT enough for
+	//    curPkgStat.Size() + bStat.Size() + metaNeed + floor.
+	floor := a.Store().Get().Plugins.FlashFloorBytes
+	free.Store(floor + int64(len(oldPkg)) + 64<<10)
+	if _, err := a.RollbackUpdate(t.Context(), "nohl-insufficient-space"); err == nil || !strings.Contains(err.Error(), "闪存空间不足") {
+		t.Fatalf("expected insufficient flash error before copy backup, got: %v", err)
+	}
+	if got, err := os.ReadFile(a.updatePackagePath()); err != nil || !bytes.Equal(got, newPkg) {
+		t.Fatalf("active zteplus.xz mutated after space-aborted rollback: err=%v", err)
+	}
+	if gotSHA := readSidecarSHA(a.updateSHAFile()); gotSHA != newSUM {
+		t.Fatalf("active zteplus.xz.sha256 mutated: got %q want %q", gotSHA, newSUM)
+	}
+
+	// 2. Combined fault: hardlink disabled + SHA256 sidecar write fails -> copy backup MUST
+	//    restore active zteplus.xz and zteplus.xz.sha256 cleanly with 100% consistency!
+	free.Store(1 << 30)
+	origWriteSHA := writeUpdateSHAFile
+	writeUpdateSHAFile = func(string, []byte, os.FileMode) error {
+		return errors.New("injected sha256 sidecar write failure")
+	}
+	t.Cleanup(func() { writeUpdateSHAFile = origWriteSHA })
+
+	_, rbErr := a.RollbackUpdate(t.Context(), "combined-nohl-sha-fail")
+	writeUpdateSHAFile = origWriteSHA
+	if rbErr == nil || !strings.Contains(rbErr.Error(), "injected sha256 sidecar write failure") {
+		t.Fatalf("expected injected sha write failure, got: %v", rbErr)
+	}
+	if _, err := os.Stat(nextPath); !os.IsNotExist(err) {
+		t.Fatalf("zteplus.next left behind after failed rollback: %v", err)
+	}
+	gotPkg, err := os.ReadFile(a.updatePackagePath())
+	if err != nil || !bytes.Equal(gotPkg, newPkg) {
+		t.Fatalf("active zteplus.xz diverged after combined hardlink+sha rollback fault: err=%v", err)
+	}
+	gotSHA := readSidecarSHA(a.updateSHAFile())
+	if gotSHA != newSUM || util.SHA256Hex(gotPkg) != gotSHA {
+		t.Fatalf("active zteplus.xz and zteplus.xz.sha256 inconsistent: sidecar=%q pkg=%q want=%q", gotSHA, util.SHA256Hex(gotPkg), newSUM)
+	}
+	assertNoTempUpdateFiles(t, a.binDir)
+	entries, err := os.ReadDir(a.binDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".rb-bak-") {
+			t.Fatalf("leftover rollback backup file in binDir: %s", e.Name())
+		}
+	}
+}
+
+func TestSelfUpdateCanonicalManifestSignature(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "release.pub")
+	if err := os.WriteFile(keyFile, []byte(base64.StdEncoding.EncodeToString(pub)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pkg, _ := testBinaryPackage("-canonical-manifest")
+	pkgSUM := util.SHA256Hex(pkg)
+	coreSUM := strings.Repeat("a", 64)
+
+	var srv *httptest.Server
+	var currentManifest server.UpdateManifest
+	mux := http.NewServeMux()
+	mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(currentManifest)
+	})
+	mux.HandleFunc("/zteplus.xz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(pkg)
+	})
+	srv = httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	baseManifest := server.UpdateManifest{
+		Version:     "9.10.11",
+		Build:       "9.10.11+abc1234",
+		PublishedAt: "2026-12-17T00:00:00Z",
+		Notes:       "canonical signed release",
+		URL:         srv.URL + "/zteplus.xz",
+		SHA256:      strings.ToUpper(pkgSUM), // uppercase in JSON must normalize to lowercase in canonical payload
+		Size:        int64(len(pkg)),
+		// Intentionally unsorted order (zteplus before core) to prove canonical sorting by (kind, name).
+		Files: []server.UpdateManifestFile{
+			{Name: "zteplus.xz", Kind: "zteplus", URL: srv.URL + "/zteplus.xz", SHA256: strings.ToUpper(pkgSUM)},
+			{Name: "meow-rs.xz", Kind: "core", URL: srv.URL + "/meow-rs.xz", SHA256: strings.ToUpper(coreSUM)},
+		},
+	}
+
+	wantPayload := strings.Join([]string{
+		"ZTEPLUS-MANIFEST-V1",
+		"version=9.10.11",
+		"build=9.10.11+abc1234",
+		"published_at=2026-12-17T00:00:00Z",
+		"url=" + srv.URL + "/zteplus.xz",
+		"sha256=" + pkgSUM,
+		"size=" + strings.TrimSpace(string(mustJSONBytes(t, len(pkg)))),
+		"file=core|meow-rs.xz|" + coreSUM + "|" + srv.URL + "/meow-rs.xz",
+		"file=zteplus|zteplus.xz|" + pkgSUM + "|" + srv.URL + "/zteplus.xz",
+		"",
+	}, "\n")
+	gotPayload := string(canonicalManifestPayload(baseManifest))
+	if gotPayload != wantPayload {
+		t.Fatalf("canonicalManifestPayload mismatch:\ngot:\n%s\nwant:\n%s", gotPayload, wantPayload)
+	}
+
+	manSig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(wantPayload)))
+	baseManifest.ManifestSignature = manSig
+	currentManifest = baseManifest
+
+	a := newFeatureApp(t, nil, func(o *Options) {
+		o.UpdateHTTPClient = srv.Client()
+		o.UpdateURLValidator = func(raw string) error {
+			if strings.HasPrefix(raw, srv.URL) {
+				return nil
+			}
+			return errors.New("rejected")
+		}
+	})
+	if err := a.Store().Update(func(c *config.Config) error {
+		c.Update.PublicKeyPath = keyFile
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Valid canonical manifest_signature passes both CheckUpdate and PreviewUpdate(fetch).
+	chk, err := a.CheckUpdate(t.Context(), srv.URL+"/manifest.json")
+	if err != nil || chk.LatestVersion != "9.10.11" || !chk.HasUpdate {
+		t.Fatalf("CheckUpdate with valid manifest_signature failed: chk=%+v err=%v", chk, err)
+	}
+	prev, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{
+		Action: "fetch", ManifestURL: srv.URL + "/manifest.json",
+	})
+	if err != nil || !prev.Signed || prev.SignatureState != "verified" || prev.PackageSHA256 != pkgSUM {
+		t.Fatalf("PreviewUpdate with valid manifest_signature failed: prev=%+v err=%v", prev, err)
+	}
+
+	// 2. Tampering ANY signed metadata field fails closed in both CheckUpdate and PreviewUpdate!
+	tamperCases := []struct {
+		name   string
+		mutate func(*server.UpdateManifest)
+	}{
+		{"tampered_version", func(m *server.UpdateManifest) { m.Version = "9.10.12" }},
+		{"tampered_build", func(m *server.UpdateManifest) { m.Build = "9.10.11+evil000" }},
+		{"tampered_published_at", func(m *server.UpdateManifest) { m.PublishedAt = "2026-12-18T00:00:00Z" }},
+		{"tampered_url", func(m *server.UpdateManifest) { m.URL = srv.URL + "/zteplus.xz?x=1" }},
+		{"tampered_size", func(m *server.UpdateManifest) { m.Size = int64(len(pkg)) + 1 }},
+		{"tampered_file_entry", func(m *server.UpdateManifest) { m.Files[1].SHA256 = strings.Repeat("b", 64) }},
+	}
+	for _, tc := range tamperCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tampered := baseManifest
+			tampered.Files = append([]server.UpdateManifestFile(nil), baseManifest.Files...)
+			tc.mutate(&tampered)
+			currentManifest = tampered
+			if _, err := a.CheckUpdate(t.Context(), srv.URL+"/manifest.json"); err == nil {
+				t.Fatalf("CheckUpdate accepted %s manifest", tc.name)
+			}
+			if _, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{
+				Action: "fetch", ManifestURL: srv.URL + "/manifest.json",
+			}); err == nil {
+				t.Fatalf("PreviewUpdate accepted %s manifest", tc.name)
+			}
+		})
+	}
+
+	// 3. Backward compatibility: legacy manifest without manifest_signature still works.
+	legacy := baseManifest
+	legacy.ManifestSignature = ""
+	legacy.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, pkg))
+	currentManifest = legacy
+	if _, err := a.CheckUpdate(t.Context(), srv.URL+"/manifest.json"); err != nil {
+		t.Fatalf("legacy CheckUpdate failed: %v", err)
+	}
+	if prev2, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{
+		Action: "fetch", ManifestURL: srv.URL + "/manifest.json",
+	}); err != nil || !prev2.Signed {
+		t.Fatalf("legacy PreviewUpdate failed: prev=%+v err=%v", prev2, err)
+	}
+}
+
+func mustJSONBytes(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestSelfUpdateAutoConfirmHealthCheckRetry(t *testing.T) {
+	t.Run("transient_health_failure_retries_and_confirms", func(t *testing.T) {
+		pkg, elf := testBinaryPackage("-health-retry-ok")
+		runningBin := filepath.Join(t.TempDir(), "running-zteplus")
+		if err := os.WriteFile(runningBin, elf, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.UpdateConfirmDelay = 20 * time.Millisecond
+			o.UpdateSelfExecutable = func() (string, error) { return runningBin, nil }
+			o.UpdateHealthCheck = func(context.Context) error {
+				if calls.Add(1) <= 2 {
+					return errors.New("transient local HTTP timeout")
+				}
+				return nil
+			}
+		})
+		preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.maybeStartUpdateConfirm(ctx)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			st := a.UpdateStatus()
+			if !st.Pending && st.State.ConfirmedAt != "" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		st := a.UpdateStatus()
+		if st.Pending || st.State.ConfirmedAt == "" {
+			t.Fatalf("expected auto-confirm after transient health check retry: calls=%d status=%+v", calls.Load(), st)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("expected 3 health check attempts (2 transient failures + 1 success), got %d", calls.Load())
+		}
+		for _, al := range a.alerts.Snapshot() {
+			if al.Code == "update_confirm_health_failed" {
+				t.Fatalf("unexpected update_confirm_health_failed alert after successful retry: %+v", al)
+			}
+		}
+	})
+
+	t.Run("persistent_health_failure_exhausts_retries_and_raises_alert", func(t *testing.T) {
+		pkg, elf := testBinaryPackage("-health-retry-fail")
+		runningBin := filepath.Join(t.TempDir(), "running-zteplus")
+		if err := os.WriteFile(runningBin, elf, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.UpdateConfirmDelay = 20 * time.Millisecond
+			o.UpdateSelfExecutable = func() (string, error) { return runningBin, nil }
+			o.UpdateHealthCheck = func(context.Context) error {
+				calls.Add(1)
+				return errors.New("persistent HTTP 503")
+			}
+		})
+		preview, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Data: pkg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.ApplyUpdate(t.Context(), preview.Confirm); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.maybeStartUpdateConfirm(ctx)
+
+		deadline := time.Now().Add(2 * time.Second)
+		foundAlert := false
+		for time.Now().Before(deadline) {
+			for _, al := range a.alerts.Snapshot() {
+				if al.Code == "update_confirm_health_failed" {
+					foundAlert = true
+					break
+				}
+			}
+			if foundAlert {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !foundAlert {
+			t.Fatalf("expected update_confirm_health_failed alert after exhausting retries (calls=%d)", calls.Load())
+		}
+		if calls.Load() != 4 {
+			t.Fatalf("expected 4 health check attempts (initial + 3 retries), got %d", calls.Load())
+		}
+		st := a.UpdateStatus()
+		if !st.Pending || st.State.ConfirmedAt != "" {
+			t.Fatalf("persistent health failure must refuse auto-confirm: %+v", st)
+		}
+	})
+}

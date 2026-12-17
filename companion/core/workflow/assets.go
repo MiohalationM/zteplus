@@ -1,0 +1,228 @@
+package workflow
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"fmt"
+	"io"
+)
+
+// The router-side lifecycle scripts are embedded verbatim so the desktop tool is
+// a single self-contained binary. They are byte-identical copies of
+// src/zteplus/scripts/init.sh and src/zteplus/scripts/zteplus-watchdog-cleanup.sh;
+// TestAssetsMatchRouterScripts enforces that parity.
+
+//go:embed assets/init.sh
+var initScript []byte
+
+//go:embed assets/zteplus-watchdog-cleanup.sh
+var watchdogScript []byte
+
+//go:embed assets/ca-certificates.crt
+var caCertBundle []byte
+
+//go:embed assets/china-ip.mrs
+var chinaIPRules []byte
+
+//go:embed assets/dropbear.gz
+var dropbearGZ []byte
+
+// InitScript returns the embedded /Plugin/apps/zteplus/init.sh contents.
+func InitScript() []byte { return append([]byte(nil), initScript...) }
+
+// WatchdogScript returns the embedded zteplus-watchdog-cleanup.sh contents.
+func WatchdogScript() []byte { return append([]byte(nil), watchdogScript...) }
+
+// CACertBundle returns the Mozilla root CA bundle deployed to
+// /Plugin/zteplus/config/ca-certificates.crt (stock BE5100 has no /etc/ssl).
+func CACertBundle() []byte { return append([]byte(nil), caCertBundle...) }
+
+// ChinaIPRules returns the compact mainland IP MRS ruleset deployed to
+// /Plugin/zteplus/rules/china-ip.mrs.
+func ChinaIPRules() []byte { return append([]byte(nil), chinaIPRules...) }
+
+// EmbeddedDropbear decompresses the built-in MIT Dropbear 2026.94 ARM ELF
+// binary, verifies the ELF magic header, and ensures the uid-0 authorized_keys
+// directory is patched to /Plugin/ssh32/dbd for BE5100.
+func EmbeddedDropbear() ([]byte, error) {
+	if len(dropbearGZ) == 0 {
+		return nil, fmt.Errorf("workflow: 内置 dropbear 资产为空")
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(dropbearGZ))
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 无法解压内置 dropbear: %w", err)
+	}
+	defer func() { _ = gz.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(gz, maxDropbearBinaryBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 读取内置 dropbear 失败: %w", err)
+	}
+	if int64(len(raw)) > maxDropbearBinaryBytes {
+		return nil, fmt.Errorf("workflow: 内置 dropbear 超过大小限制")
+	}
+	if !isELF(raw) {
+		return nil, fmt.Errorf("workflow: 内置 dropbear 不是有效的 ELF 可执行文件")
+	}
+	return patchDropbearAuthKeysDir(raw), nil
+}
+
+// AssetDigest returns the hex SHA-256 of an embedded asset.
+func AssetDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// controlFile is the PluginInfo control descriptor for a package.
+func controlFile(pluginID, version, vendor string) []byte {
+	return []byte(fmt.Sprintf(
+		"Package: %s\nVersion: %s\nVendor: %s\nArchitecture: all\nStartMode: 1\n"+
+			"StartCMD: /apps/apps/%s/start.sh\nStopCMD: /apps/apps/%s/stop.sh\n",
+		pluginID, version, vendor, pluginID, pluginID))
+}
+
+// startWrapper is the PluginInfo autostart wrapper.
+//
+// Red line: it must only exec the real script in the host mount namespace
+// (StartMode=1); it never contains a self-execing loop.
+func startWrapper(pluginID string) []byte {
+	switch pluginID {
+	case "ssh32":
+		return []byte("#!/bin/sh\n" +
+			"export PATH=/sbin:/bin:/usr/sbin:/usr/bin\n" +
+			"exec /bin/sh /Plugin/ssh32/start.sh\n")
+	default:
+		return []byte("#!/bin/sh\n" +
+			"# 4B8 PluginInfo autostart wrapper for /Plugin/apps/zteplus\n" +
+			"export PATH=/sbin:/bin:/usr/sbin:/usr/bin\n" +
+			"APP_DIR=/Plugin/apps/zteplus\n" +
+			"[ -d /var/log ] || mkdir -p /var/log\n" +
+			"echo \"[$(date)] zteplus-wrapper: invoked pid=$$ ppid=$PPID " +
+			"mnt=$(readlink /proc/self/ns/mnt 2>/dev/null)\" >> /var/log/zteplus-boot.log\n" +
+			"exec /bin/sh \"$APP_DIR/init.sh\"\n")
+	}
+}
+
+// stopWrapper is the PluginInfo stop wrapper.
+func stopWrapper(pluginID string) []byte {
+	if pluginID == "ssh32" {
+		return []byte("#!/bin/sh\n" +
+			"export PATH=/sbin:/bin:/usr/sbin:/usr/bin\n" +
+			"exec /bin/sh /Plugin/ssh32/stop.sh\n")
+	}
+	return []byte("#!/bin/sh\n" +
+		"# 4B8 PluginInfo stop wrapper for /Plugin/apps/zteplus\n" +
+		"export PATH=/sbin:/bin:/usr/sbin:/usr/bin\n" +
+		"APP_DIR=/Plugin/apps/zteplus\n" +
+		"BUSYBOX=/lxc/lxclower/bin/busybox\n" +
+		"if [ -x \"$APP_DIR/zteplus-watchdog-cleanup.sh\" ]; then\n" +
+		"  /bin/sh \"$APP_DIR/zteplus-watchdog-cleanup.sh\"\n" +
+		"fi\n" +
+		"\"$BUSYBOX\" pkill -f '/var/run/zteplus/bin/zteplus' 2>/dev/null || true\n" +
+		"exit 0\n")
+}
+
+// ssh32StartScript is the dropbear runtime launcher, matching deploy/ssh32/start.sh.
+//
+// It creates a private devpts (the factory /dev is on the read-only rootfs) and
+// starts key-only dropbear on the LAN address.
+const ssh32StartScript = `#!/bin/sh
+# BE5100 (ZXSLC SR7100) SSH bootstrap: private devpts + key-only dropbear on the LAN address.
+# Idempotent; safe to run repeatedly. Logs to /var/log/ssh-boot.log.
+
+BASE=/Plugin/ssh32
+LOG=/var/log/ssh-boot.log
+PIDFILE=/var/run/dropbear.pid
+
+[ -d /var/log ] || mkdir -p /var/log
+
+running() {
+    if [ -r "$PIDFILE" ]; then
+        pid=$(cat "$PIDFILE" 2>/dev/null)
+        case "$pid" in
+            ''|*[!0-9]*) ;;
+            *) [ -d "/proc/$pid" ] && return 0 ;;
+        esac
+    fi
+    [ -n "$(pgrep -f "$BASE/dropbear" 2>/dev/null)" ] && return 0
+    return 1
+}
+
+{
+    echo "[$(date)] ssh-boot: begin"
+
+    # The factory /dev lives on the read-only rootfs, so there is no /dev/pts and
+    # dropbear cannot allocate a PTY. devtmpfs gives a writable /dev; devpts then
+    # provides ptmx/pts for interactive sessions.
+    if [ ! -d /dev/pts ]; then
+        mount -t devtmpfs devtmpfs /dev 2>/dev/null
+        [ -d /dev/pts ] || mkdir -p /dev/pts 2>/dev/null
+        mount -t devpts devpts /dev/pts 2>/dev/null
+        echo "devpts: ptmx=$(ls /dev/pts 2>/dev/null | wc -l) entries"
+    fi
+
+    chmod 700 "$BASE/dbd" 2>/dev/null
+    chmod 600 "$BASE/dbd/authorized_keys" 2>/dev/null
+    if [ ! -s "$BASE/host_ed25519" ]; then
+        [ -e "$BASE/dropbearkey" ] || ln -sf dropbear "$BASE/dropbearkey"
+        LD_LIBRARY_PATH=/kmodule/lib /lib/ld-linux.so.3 --library-path /kmodule/lib \
+            "$BASE/dropbearkey" -t ed25519 -f "$BASE/host_ed25519" >>"$LOG" 2>&1
+    fi
+    chmod 600 "$BASE/host_ed25519" 2>/dev/null
+
+    if running; then
+        echo "dropbear: already running"
+    else
+        WAIT=0
+        LANIP=""
+        while [ "$WAIT" -lt 60 ]; do
+            LANIP=$(ifconfig br0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
+            [ -n "$LANIP" ] || LANIP=$(ifconfig br0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p')
+            [ -n "$LANIP" ] && break
+            WAIT=$((WAIT + 1))
+            sleep 1
+        done
+        [ -n "$LANIP" ] || LANIP=192.168.5.1
+        rm -f "$PIDFILE"
+        HOME=/root LD_LIBRARY_PATH=/kmodule/lib setsid \
+            /lib/ld-linux.so.3 --library-path /kmodule/lib \
+            "$BASE/dropbear" -r "$BASE/host_ed25519" \
+            -D "$BASE/dbd" \
+            -p "$LANIP:22" -p 127.0.0.1:22 -s -P "$PIDFILE" \
+            >>"$LOG" 2>&1 &
+        echo "dropbear: start requested on $LANIP:22 (pid $!)"
+    fi
+} >>"$LOG" 2>&1
+`
+
+// ssh32StopScript is the dropbear runtime stopper, matching deploy/ssh32/stop.sh.
+const ssh32StopScript = `#!/bin/sh
+# Stop the SSH service started by start.sh and optionally undo the /dev mounts.
+
+BASE=/Plugin/ssh32
+
+for pid in $(pgrep -f "$BASE/dropbear" 2>/dev/null); do
+    kill "$pid" 2>/dev/null
+done
+sleep 1
+for pid in $(pgrep -f "$BASE/dropbear" 2>/dev/null); do
+    kill -9 "$pid" 2>/dev/null
+done
+rm -f /var/run/dropbear.pid
+echo "dropbear stopped"
+
+if [ "$1" = "--restore-dev" ]; then
+    umount /dev/pts 2>/dev/null && echo "devpts unmounted"
+    umount /dev 2>/dev/null && echo "devtmpfs unmounted (a reboot also restores the factory /dev)"
+fi
+`
+
+// starterAdsTxt keeps config.json's adblock list readable before the user
+// imports a real list.
+const starterAdsTxt = `# zteplus starter adblock list
+# One domain per line; wildcard host files are also supported.
+# Replace this file with a real list (for example from a rules provider).
+`

@@ -1,0 +1,6 @@
+china-ip.mrs (companion/core/workflow/assets/china-ip.mrs)
+Upstream: https://github.com/MetaCubeX/meta-rules-dat
+Pinned Commit: 113ba83fab9e7ac20a4ea7608764270ec7baa662 (geo/geoip/cn.mrs)
+SHA-256: fd433638fa52f50a68faa91e2899899f51c02cf31bb300a4720e976e2873147d
+Repository License: GNU General Public License v3.0 (see bundled LICENSE)
+Note: Verify upstream data attribution/licensing before redistributing or mirroring separately.

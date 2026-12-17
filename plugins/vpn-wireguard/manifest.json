@@ -1,0 +1,26 @@
+{
+  "id": "vpn-wireguard",
+  "name": "WireGuard 远程回家",
+  "version": "1.0.2",
+  "description": "手机 5G 通过家庭公网 IPv6 直连回家，无中转限速；对无 AES-CE 的 Cortex-A53 最友好。",
+  "author": "zteplus",
+  "license": "MIT",
+  "firmware_min": "V1.0.0.4B8.8000",
+  "arch": "aarch64",
+  "memory_mb": 12,
+  "entry": "bin",
+  "args": ["--config", "${ZTEPLUS_PLUGIN_CONFIG}"],
+  "ports": [
+    {"port": 51820, "proto": "udp", "purpose": "wireguard"}
+  ],
+  "provides": ["wireguard-tunnel"],
+  "autostart": false,
+  "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "config_defaults": {
+    "listen_port": 51820,
+    "address": "fd00::1/64",
+    "mtu": 1420,
+    "peer_name": "my-phone",
+    "keepalive": "25"
+  }
+}

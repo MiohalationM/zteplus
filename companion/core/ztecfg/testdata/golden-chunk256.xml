@@ -1,0 +1,23 @@
+<DB>
+<Tbl name="TelnetCfg" RowCount="1">
+<Row No="0">
+<DM name="TS_Enable" val="0"/>
+<DM name="Wan_Enable" val="0"/>
+<DM name="Lan_Enable" val="0"/>
+<DM name="TS_Port" val="23"/>
+<DM name="TS_UName" val="root"/>
+<DM name="TS_UPwd" val="abc123!@#"/>
+</Row>
+</Tbl>
+<Tbl name="PortControl" RowCount="2">
+<Row No="0">
+<DM name="ServName" val="HTTP"/>
+<DM name="ServIPMode" val="3"/>
+</Row>
+<Row No="1">
+<DM name="ServName" val="TELNET"/>
+<DM name="ServIPMode" val="0"/>
+</Row>
+</Tbl>
+<Filler>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</Filler>
+</DB>

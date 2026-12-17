@@ -1,0 +1,133 @@
+package mobile
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"zteplus-companion/core/localui"
+)
+
+const localUIShutdownTimeout = 5 * time.Second
+
+// ActivityListener receives coarse-grained workflow busy/idle notifications
+// from the embedded local UI server.
+//
+// Android uses this to keep its ForegroundService notification updated while
+// router operations are running so the OS does not suspend the process mid-run.
+//
+// gomobile bind constraint: exported interfaces may only use primitive scalar
+// parameters and return values.
+type ActivityListener interface {
+	OnActivity(busy bool, summary string)
+}
+
+// LocalServer wraps a running localui.Instance for gomobile callers.
+//
+// All fields are unexported so gomobile only binds the primitive accessor
+// methods below.
+type LocalServer struct {
+	mu   sync.Mutex
+	inst *localui.Instance
+}
+
+// StartLocalUI starts the loopback-only embedded ZTEPlus web UI server for
+// Android and returns a handle exposing its authenticated URL and shutdown
+// method.
+//
+// ListenAddr is always pinned to "127.0.0.1:0" and Platform is set to
+// "android". A nil listener is allowed.
+func StartLocalUI(workDir, profileDir, version string, listener ActivityListener) (*LocalServer, error) {
+	if version == "" {
+		version = Version
+	}
+
+	var hooks localui.HostHooks
+	if listener != nil {
+		hooks.OnActivityChange = func(busy bool, summary string) {
+			listener.OnActivity(busy, summary)
+		}
+	}
+
+	inst, err := localui.Start(localui.Options{
+		WorkDir:    workDir,
+		ProfileDir: profileDir,
+		ListenAddr: "127.0.0.1:0",
+		Version:    version,
+		Platform:   "android",
+		Hooks:      hooks,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &LocalServer{inst: inst}, nil
+}
+
+// URL returns the full authenticated local UI URL
+// ("http://127.0.0.1:<port>/?token=<token>"), or "" after Stop.
+func (s *LocalServer) URL() string {
+	inst := s.instance()
+	if inst == nil {
+		return ""
+	}
+	return inst.URL()
+}
+
+// BaseURL returns the loopback origin ("http://127.0.0.1:<port>"), or "" after
+// Stop.
+func (s *LocalServer) BaseURL() string {
+	inst := s.instance()
+	if inst == nil {
+		return ""
+	}
+	return inst.BaseURL()
+}
+
+// Token returns the random session token protecting the local server, or ""
+// after Stop.
+func (s *LocalServer) Token() string {
+	inst := s.instance()
+	if inst == nil {
+		return ""
+	}
+	return inst.Token()
+}
+
+// WorkDir returns the effective backup and SSH key directory in use, or ""
+// after Stop.
+func (s *LocalServer) WorkDir() string {
+	inst := s.instance()
+	if inst == nil {
+		return ""
+	}
+	return inst.WorkDir()
+}
+
+// Stop gracefully shuts down the embedded local UI server within a bounded
+// 5-second timeout. Calling Stop more than once is safe and returns nil.
+func (s *LocalServer) Stop() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	inst := s.inst
+	s.inst = nil
+	s.mu.Unlock()
+	if inst == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), localUIShutdownTimeout)
+	defer cancel()
+	return inst.Close(ctx)
+}
+
+func (s *LocalServer) instance() *localui.Instance {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	inst := s.inst
+	s.mu.Unlock()
+	return inst
+}

@@ -1,0 +1,201 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strings"
+
+	"zteplus-companion/core/localui"
+	"zteplus-companion/core/sshclient"
+	"zteplus-companion/core/webadapter"
+	"zteplus-companion/core/workflow"
+)
+
+// cliOptions carries the parsed command line.
+type cliOptions struct {
+	Command            string
+	Host               string
+	WebPassword        string
+	WorkDir            string
+	SSHKey             string
+	SSHUser            string
+	BindAddr           string
+	ProfileID          string
+	TelnetEnable       bool
+	Tier               string
+	ConfirmFull        bool
+	RestoreBin         string
+	ZteplusXZ          string
+	CoreXZ             string
+	ManifestURL        string
+	DropbearPath       string
+	KeepTelnet         bool
+	LockUpgrade        bool
+	ForceKey           bool
+	AutoSSH            bool
+	PanelPassword      string
+	ClearPanelPassword bool
+	JSON               bool
+}
+
+// cliDeps builds the production transports. It is a variable so tests can
+// substitute offline fakes.
+var cliDeps = productionDeps
+
+// productionDeps wires the real web/SSH/Telnet/HTTPS clients.
+func productionDeps(_ workflow.Request) workflow.Deps {
+	return webadapter.DefaultDeps()
+}
+
+// defaultKeyPath prefers <workDir>/keys/zteplus_ed25519, then the legacy
+// keys/be5100_ed25519 next to the executable.
+func defaultKeyPath(req workflow.Request) string {
+	return webadapter.DefaultKeyPath(req)
+}
+
+// runCLI dispatches one CLI subcommand.
+func runCLI(stdout io.Writer, opts cliOptions, stderr io.Writer) error {
+	if opts.Command == "" {
+		return usageError()
+	}
+	req := workflow.Request{
+		Host:        opts.Host,
+		WebPassword: opts.WebPassword,
+		WorkDir:     localui.DefaultWorkDir(opts.WorkDir),
+		SSHKeyPath:  opts.SSHKey,
+		SSHUser:     opts.SSHUser,
+		SSHBindAddr: opts.BindAddr,
+		ProfileID:   opts.ProfileID,
+	}
+	deps := cliDeps(req)
+
+	emit := func(e workflow.Event) {
+		if opts.JSON {
+			data, err := json.Marshal(e)
+			if err == nil {
+				fmt.Fprintln(stdout, string(data))
+			}
+			return
+		}
+		prefix := fmt.Sprintf("[%3d%%] ", e.Percent)
+		fmt.Fprintf(stdout, "%s%s", prefix, e.Title)
+		if e.Detail != "" {
+			fmt.Fprintf(stdout, " — %s", e.Detail)
+		}
+		fmt.Fprintln(stdout)
+	}
+
+	ctx := context.Background()
+	var (
+		result any
+		err    error
+	)
+	switch opts.Command {
+	case "inspect":
+		result, err = workflow.Inspect(ctx, req, deps, emit)
+	case "backup":
+		result, err = workflow.BackupStock(ctx, req, deps, emit)
+	case "telnet":
+		result, err = workflow.SetTelnet(ctx, req, deps, opts.TelnetEnable, emit)
+	case "ssh":
+		localui.EnsureDataDirNotice(req.WorkDir)
+		result, err = workflow.SetupSSH(ctx, req, deps, workflow.SetupSSHOptions{
+			LockUpgrade:  opts.LockUpgrade,
+			KeepTelnet:   opts.KeepTelnet,
+			ForceKey:     opts.ForceKey,
+			DropbearPath: opts.DropbearPath,
+		}, emit)
+	case "lock-upgrade":
+		result, err = workflow.LockUpgradeSwitches(ctx, req, deps, emit)
+	case "install":
+		localui.EnsureDataDirNotice(req.WorkDir)
+		manifest := opts.ManifestURL
+		if (strings.TrimSpace(opts.ZteplusXZ) == "" || strings.TrimSpace(opts.CoreXZ) == "") && manifest == "" {
+			manifest = workflow.DefaultManifestURL
+		}
+		result, err = workflow.InstallZTEPlus(ctx, req, deps, workflow.InstallOptions{
+			ZteplusXZPath:    opts.ZteplusXZ,
+			CoreXZPath:       opts.CoreXZ,
+			ManifestURL:      manifest,
+			SetupSSHIfNeeded: opts.AutoSSH,
+			SSHOptions: workflow.SetupSSHOptions{
+				LockUpgrade:  opts.LockUpgrade,
+				KeepTelnet:   opts.KeepTelnet,
+				ForceKey:     opts.ForceKey,
+				DropbearPath: opts.DropbearPath,
+			},
+		}, emit)
+	case "restore":
+		result, err = workflow.RestoreStock(ctx, req, deps, workflow.RestoreOptions{
+			Tier:             workflow.RestoreTier(opts.Tier),
+			ConfirmFull:      opts.ConfirmFull,
+			RestoreConfigBin: opts.RestoreBin != "",
+			ConfigBinPath:    opts.RestoreBin,
+		}, emit)
+	case "reset-panel-password":
+		result, err = workflow.ResetPanelPassword(ctx, req, deps, workflow.ResetPanelPasswordOptions{
+			NewPassword: opts.PanelPassword,
+			Clear:       opts.ClearPanelPassword,
+		}, emit)
+	case "keygen":
+		kp, keyErr := sshclient.GenerateEd25519Keypair("zteplus-companion")
+		if keyErr != nil {
+			return keyErr
+		}
+		path := firstNonEmpty(opts.SSHKey, filepath.Join(req.WorkDirOrDefault(), "keys", "zteplus_ed25519"))
+		if writeErr := sshclient.WriteKeyFile(path, kp.PrivateKeyPEM); writeErr != nil {
+			return writeErr
+		}
+		result = map[string]string{"key_path": path, "public_key": kp.PublicKeyLine, "fingerprint": kp.Fingerprint}
+	case "profiles":
+		profiles := workflow.Profiles()
+		out := make([]map[string]string, 0, len(profiles))
+		for _, p := range profiles {
+			out = append(out, map[string]string{
+				"id": p.ID, "display_name": p.DisplayName, "model": p.Model, "firmware_min": p.FirmwareMin,
+			})
+		}
+		result = out
+	default:
+		return usageError()
+	}
+	if err != nil {
+		return err
+	}
+	if opts.JSON {
+		data, marshalErr := json.MarshalIndent(map[string]any{"ok": true, "data": result}, "", "  ")
+		if marshalErr != nil {
+			return marshalErr
+		}
+		fmt.Fprintln(stdout, string(data))
+		return nil
+	}
+	data, marshalErr := json.MarshalIndent(result, "", "  ")
+	if marshalErr != nil {
+		return marshalErr
+	}
+	fmt.Fprintln(stdout, string(data))
+	return nil
+}
+
+func usageError() error {
+	return errors.New(`用法:
+  zteplus-tool                       打开本地图形界面（独立应用窗口）
+  zteplus-tool --browser             使用默认浏览器标签页打开本地界面
+  zteplus-tool --cli inspect         只读体检
+  zteplus-tool --cli backup          冷备原厂 config.bin
+  zteplus-tool --cli telnet          开启 LAN Telnet（--enable=false 关闭）
+  zteplus-tool --cli ssh             一键固化 SSH（--force-key 重新生成密钥）
+  zteplus-tool --cli lock-upgrade    单独关闭原厂 4 项静默升级开关
+  zteplus-tool --cli install         安装 ZTEPlus（需 --zteplus-xz/--core-xz 或 --manifest）
+  zteplus-tool --cli restore               恢复原厂（--tier full 需 --confirm-full）
+  zteplus-tool --cli reset-panel-password  重置 ZTEPlus 面板密码（--panel-password 或 --clear-panel-password）
+  zteplus-tool --cli keygen                只生成一对新的 Ed25519 密钥
+  zteplus-tool --cli profiles              列出支持的机型档案
+  zteplus-tool mcp [--url URL] [--token T] 启动 Stdio MCP 桥接（供 AI 客户端调用）
+  zteplus-tool ctl <子命令> [参数]         通过 MCP 接口远程诊断与控制路由器（ctl --help 查看子命令）`)
+}

@@ -1,0 +1,261 @@
+<DB>
+<Tbl name="AcIptv" RowCount="1">
+<Row No="0">
+<DM name="IPTVInterface" val="0"/>
+<DM name="IptvEnable" val="0"/>
+</Row>
+</Tbl>
+<Tbl name="CloudServer" RowCount="1">
+<Row No="0">
+<DM name="AutoUpgrade" val="1"/>
+<DM name="ScheduledUpgrade" val="1"/>
+<DM name="ServerUrl" val=""/>
+</Row>
+</Tbl>
+<Tbl name="PortControl" RowCount="3">
+<Row No="0">
+<DM name="ViewName" val="IGD.PortControl1"/>
+<DM name="ServName" val="HTTP"/>
+<DM name="Protocol" val="TCP"/>
+<DM name="ServIPMode" val="3"/>
+</Row>
+<Row No="1">
+<DM name="ViewName" val="IGD.PortControl2"/>
+<DM name="ServName" val="TELNET"/>
+<DM name="Protocol" val="TCP"/>
+<DM name="ServIPMode" val="0"/>
+<DM name="PortLANEnable" val="1"/>
+</Row>
+<Row No="2">
+<DM name="ViewName" val="IGD.PortControl3"/>
+<DM name="ServName" val="HTTPS"/>
+<DM name="Protocol" val="TCP"/>
+<DM name="ServIPMode" val="3"/>
+</Row>
+</Tbl>
+<Tbl name="TelnetCfg" RowCount="1">
+<Row No="0">
+<DM name="TS_Enable" val="0"/>
+<DM name="Wan_Enable" val="0"/>
+<DM name="Lan_Enable" val="0"/>
+<DM name="TS_Port" val="23"/>
+<DM name="TS_UName" val="root"/>
+<DM name="TS_UPwd" val=""/>
+<DM name="Max_Con_Num" val="5"/>
+<DM name="Max_Auth_Tries" val="3"/>
+<DM name="Auth_Lock_Time" val="60"/>
+</Row>
+</Tbl>
+<Tbl name="TimeUpgrade" RowCount="1">
+<Row No="0">
+<DM name="TimerSwitch" val="1"/>
+<DM name="TimerValue" val="3"/>
+</Row>
+</Tbl>
+<Tbl name="Upgrade" RowCount="1">
+<Row No="0">
+<DM name="UpgradeUserCfgEn" val="1"/>
+<DM name="UpgradeUrl" val=""/>
+</Row>
+</Tbl>
+<Tbl name="Filler0" RowCount="1">
+<Row No="0">
+<DM name="F0" val="payload-0000"/>
+</Row>
+</Tbl>
+<Tbl name="Filler1" RowCount="1">
+<Row No="0">
+<DM name="F1" val="payload-0001"/>
+</Row>
+</Tbl>
+<Tbl name="Filler2" RowCount="1">
+<Row No="0">
+<DM name="F2" val="payload-0002"/>
+</Row>
+</Tbl>
+<Tbl name="Filler3" RowCount="1">
+<Row No="0">
+<DM name="F3" val="payload-0003"/>
+</Row>
+</Tbl>
+<Tbl name="Filler4" RowCount="1">
+<Row No="0">
+<DM name="F4" val="payload-0004"/>
+</Row>
+</Tbl>
+<Tbl name="Filler5" RowCount="1">
+<Row No="0">
+<DM name="F5" val="payload-0005"/>
+</Row>
+</Tbl>
+<Tbl name="Filler6" RowCount="1">
+<Row No="0">
+<DM name="F6" val="payload-0006"/>
+</Row>
+</Tbl>
+<Tbl name="Filler7" RowCount="1">
+<Row No="0">
+<DM name="F7" val="payload-0007"/>
+</Row>
+</Tbl>
+<Tbl name="Filler8" RowCount="1">
+<Row No="0">
+<DM name="F8" val="payload-0008"/>
+</Row>
+</Tbl>
+<Tbl name="Filler9" RowCount="1">
+<Row No="0">
+<DM name="F9" val="payload-0009"/>
+</Row>
+</Tbl>
+<Tbl name="Filler10" RowCount="1">
+<Row No="0">
+<DM name="F10" val="payload-0010"/>
+</Row>
+</Tbl>
+<Tbl name="Filler11" RowCount="1">
+<Row No="0">
+<DM name="F11" val="payload-0011"/>
+</Row>
+</Tbl>
+<Tbl name="Filler12" RowCount="1">
+<Row No="0">
+<DM name="F12" val="payload-0012"/>
+</Row>
+</Tbl>
+<Tbl name="Filler13" RowCount="1">
+<Row No="0">
+<DM name="F13" val="payload-0013"/>
+</Row>
+</Tbl>
+<Tbl name="Filler14" RowCount="1">
+<Row No="0">
+<DM name="F14" val="payload-0014"/>
+</Row>
+</Tbl>
+<Tbl name="Filler15" RowCount="1">
+<Row No="0">
+<DM name="F15" val="payload-0015"/>
+</Row>
+</Tbl>
+<Tbl name="Filler16" RowCount="1">
+<Row No="0">
+<DM name="F16" val="payload-0016"/>
+</Row>
+</Tbl>
+<Tbl name="Filler17" RowCount="1">
+<Row No="0">
+<DM name="F17" val="payload-0017"/>
+</Row>
+</Tbl>
+<Tbl name="Filler18" RowCount="1">
+<Row No="0">
+<DM name="F18" val="payload-0018"/>
+</Row>
+</Tbl>
+<Tbl name="Filler19" RowCount="1">
+<Row No="0">
+<DM name="F19" val="payload-0019"/>
+</Row>
+</Tbl>
+<Tbl name="Filler20" RowCount="1">
+<Row No="0">
+<DM name="F20" val="payload-0020"/>
+</Row>
+</Tbl>
+<Tbl name="Filler21" RowCount="1">
+<Row No="0">
+<DM name="F21" val="payload-0021"/>
+</Row>
+</Tbl>
+<Tbl name="Filler22" RowCount="1">
+<Row No="0">
+<DM name="F22" val="payload-0022"/>
+</Row>
+</Tbl>
+<Tbl name="Filler23" RowCount="1">
+<Row No="0">
+<DM name="F23" val="payload-0023"/>
+</Row>
+</Tbl>
+<Tbl name="Filler24" RowCount="1">
+<Row No="0">
+<DM name="F24" val="payload-0024"/>
+</Row>
+</Tbl>
+<Tbl name="Filler25" RowCount="1">
+<Row No="0">
+<DM name="F25" val="payload-0025"/>
+</Row>
+</Tbl>
+<Tbl name="Filler26" RowCount="1">
+<Row No="0">
+<DM name="F26" val="payload-0026"/>
+</Row>
+</Tbl>
+<Tbl name="Filler27" RowCount="1">
+<Row No="0">
+<DM name="F27" val="payload-0027"/>
+</Row>
+</Tbl>
+<Tbl name="Filler28" RowCount="1">
+<Row No="0">
+<DM name="F28" val="payload-0028"/>
+</Row>
+</Tbl>
+<Tbl name="Filler29" RowCount="1">
+<Row No="0">
+<DM name="F29" val="payload-0029"/>
+</Row>
+</Tbl>
+<Tbl name="Filler30" RowCount="1">
+<Row No="0">
+<DM name="F30" val="payload-0030"/>
+</Row>
+</Tbl>
+<Tbl name="Filler31" RowCount="1">
+<Row No="0">
+<DM name="F31" val="payload-0031"/>
+</Row>
+</Tbl>
+<Tbl name="Filler32" RowCount="1">
+<Row No="0">
+<DM name="F32" val="payload-0032"/>
+</Row>
+</Tbl>
+<Tbl name="Filler33" RowCount="1">
+<Row No="0">
+<DM name="F33" val="payload-0033"/>
+</Row>
+</Tbl>
+<Tbl name="Filler34" RowCount="1">
+<Row No="0">
+<DM name="F34" val="payload-0034"/>
+</Row>
+</Tbl>
+<Tbl name="Filler35" RowCount="1">
+<Row No="0">
+<DM name="F35" val="payload-0035"/>
+</Row>
+</Tbl>
+<Tbl name="Filler36" RowCount="1">
+<Row No="0">
+<DM name="F36" val="payload-0036"/>
+</Row>
+</Tbl>
+<Tbl name="Filler37" RowCount="1">
+<Row No="0">
+<DM name="F37" val="payload-0037"/>
+</Row>
+</Tbl>
+<Tbl name="Filler38" RowCount="1">
+<Row No="0">
+<DM name="F38" val="payload-0038"/>
+</Row>
+</Tbl>
+<Tbl name="Filler39" RowCount="1">
+<Row No="0">
+<DM name="F39" val="payload-0039"/>
+</Row>
+</Tbl>
+</DB>

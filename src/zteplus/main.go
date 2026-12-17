@@ -1,0 +1,421 @@
+// Command zteplus is the single static control-plane daemon for BE5100
+// (ZXSLC SR7100) firmware V1.0.0.4B8.8000+.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"zteplus/internal/app"
+	"zteplus/internal/auth"
+	"zteplus/internal/config"
+	"zteplus/internal/devmock"
+	"zteplus/internal/model"
+	"zteplus/internal/server"
+)
+
+// devMockPassword is the documented --dev-mock console password.
+const devMockPassword = "zteplus-dev-mock"
+
+// Injected at build time:
+//
+//	-ldflags "-X main.buildVersion=... -X zteplus/internal/model.Version=... -X main.buildCommit=... -X zteplus/internal/clock.BuildEpochUnix=..."
+var (
+	buildVersion = "1.0.0"
+	buildCommit  = "unknown"
+)
+
+func main() {
+	if buildVersion != "" {
+		model.Version = buildVersion
+	} else {
+		buildVersion = model.Version
+	}
+	if err := run(); err != nil {
+		log.Printf("fatal: %v", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	// The BE5100 has 512 MiB RAM (~422 MiB usable) shared with the stock
+	// firmware and the proxy core, so cap the Go heap softly at 64 MiB.  An
+	// explicit GOMEMLIMIT from the environment always wins (debug.SetMemoryLimit
+	// only runs when unset).
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(64 << 20)
+	}
+
+	var (
+		cfgPath    = flag.String("config", "", "config file path (default: /Plugin/zteplus/config/config.json)")
+		runtimeDir = flag.String("runtime-dir", "", "64 MiB tmpfs runtime directory")
+		panelDir   = flag.String("panel-dir", "", "directory with pre-gzipped zashboard assets")
+		listen     = flag.String("listen", "", "HTTP listen address (default 0.0.0.0:9099)")
+		coreXZ     = flag.String("core-xz", "", "override the proxy core .xz path")
+		devMock    = flag.Bool("dev-mock", false, "run a fully simulated router on 127.0.0.1:9099")
+		noClock    = flag.Bool("no-clock-write", false, "read-only clock guard: never adjust the system clock or query SNTP (smoke tests)")
+		showVer    = flag.Bool("version", false, "print version and exit")
+		check      = flag.Bool("check", false, "validate the config file and exit")
+	)
+	flag.Parse()
+	if flag.NArg() != 0 {
+		return runControl(*runtimeDir, flag.Args())
+	}
+
+	if *showVer {
+		fmt.Printf("zteplus %s (%s) api=%s firmware>=%s\n",
+			buildVersion, buildCommit, model.APIVersion, model.FirmwareBaseline)
+		return nil
+	}
+
+	logger := log.New(os.Stderr, "zteplus ", log.LstdFlags|log.Lmsgprefix)
+
+	if *devMock {
+		return runDevMock(logger, *listen)
+	}
+
+	if *check {
+		store, err := config.Open(*cfgPath)
+		if err != nil {
+			return err
+		}
+		cfg := store.Get()
+		fmt.Printf("config OK: %s\nmode=%s driver=%s listen=%s runtime=%s\n",
+			store.Path(), cfg.Proxy.Mode, cfg.Core.Driver, cfg.Listen, cfg.RuntimeDir)
+		return nil
+	}
+
+	ensureRuntimeTmpDir(*runtimeDir, logger)
+	a, err := app.New(app.Options{
+		ConfigPath: *cfgPath, RuntimeDir: *runtimeDir, PanelDir: *panelDir,
+		Listen: *listen, CoreXZ: *coreXZ, Logger: logger, NoClockWrite: *noClock,
+	})
+	if err != nil {
+		return err
+	}
+	ensureRuntimeTmpDir(a.Store().Get().RuntimeDir, logger)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	app.SetBuildStamp(buildVersion + "+" + buildCommit)
+	if err := a.Start(ctx); err != nil {
+		return err
+	}
+	if err := a.StartControl(ctx); err != nil {
+		logger.Printf("local control: %v", err)
+	}
+	cfg := a.Store().Get()
+	restart := make(chan struct{}, 1)
+	srv := server.New(a, server.Config{
+		Restart:       func() { restart <- struct{}{} },
+		Listen:        cfg.Listen,
+		PanelDir:      cfg.PanelDir,
+		CoreAPIBase:   "http://127.0.0.1:" + strconv.Itoa(cfg.Proxy.APIPort),
+		CoreAPISecret: cfg.Core.APISecret,
+		SessionTTL:    time.Duration(cfg.Auth.SessionTTLHours) * time.Hour,
+		MaxFailures:   cfg.Auth.LoginMaxFailures,
+		Window:        time.Duration(cfg.Auth.LoginWindowSeconds) * time.Second,
+		Lockout:       time.Duration(cfg.Auth.LoginLockoutSeconds) * time.Second,
+		Logger:        logger,
+	})
+	a.SetAuthResetHook(srv.InvalidateAllSessions)
+	a.SetUpdateHealthCheck(func(checkCtx context.Context) error {
+		return probeLocalConsoleHealth(checkCtx, srv.ListenAddr())
+	})
+	a.SetUpdateRestartHook(func() {
+		select {
+		case restart <- struct{}{}:
+		default:
+		}
+	})
+	logger.Printf("zteplus %s listening on %s (mode=%s driver=%s)", buildVersion, cfg.Listen, cfg.Proxy.Mode, cfg.Core.Driver)
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Start(ctx) }()
+
+	relaunch, runErr := waitDaemon(ctx, stop, restart, errCh, logger)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := a.Close(shutdownCtx); err != nil {
+		logger.Printf("shutdown: %v", err)
+	}
+	if relaunch {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		rtDir := a.Store().Get().RuntimeDir
+		exe, err = promoteNextBinary(rtDir, exe, logger)
+		if err != nil {
+			return err
+		}
+		recordRelaunchUptime(rtDir)
+		args := append([]string(nil), os.Args...)
+		args[0] = exe
+		return syscall.Exec(exe, args, os.Environ())
+	}
+	return runErr
+}
+
+func waitDaemon(ctx context.Context, stop context.CancelFunc, restart <-chan struct{}, errCh <-chan error, logger *log.Logger) (relaunch bool, runErr error) {
+	select {
+	case <-restart:
+		relaunch = true
+		if stop != nil {
+			stop()
+		}
+	case <-ctx.Done():
+		if logger != nil {
+			logger.Printf("shutdown signal received; restoring stock direct path")
+		}
+	case err := <-errCh:
+		if err != nil {
+			if logger != nil {
+				logger.Printf("http server error: %v", err)
+			}
+			runErr = err
+			if stop != nil {
+				stop()
+			}
+		}
+	}
+	return relaunch, runErr
+}
+
+func probeLocalConsoleHealth(ctx context.Context, listenAddr string) error {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil || port == "" {
+		return fmt.Errorf("invalid listen address %q", listenAddr)
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	probeURL := "http://" + net.JoinHostPort(host, port) + "/api/v1/auth/state"
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return err
+	}
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Timeout: 3 * time.Second, Transport: tr}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("console health probe returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// ensureRuntimeTmpDir directs Go's os.TempDir() (used by multipart upload
+// parsing and temp files) to <runtimeDir>/tmp when TMPDIR is unset, keeping
+// uploads off the small 20 MiB root /tmp on OTA-upgraded routers whose older
+// init.sh does not export TMPDIR.
+func ensureRuntimeTmpDir(runtimeDir string, logger *log.Logger) {
+	if os.Getenv("TMPDIR") != "" || runtimeDir == "" {
+		return
+	}
+	tmpDir := filepath.Join(runtimeDir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		if logger != nil {
+			logger.Printf("tmpdir: mkdir %s: %v", tmpDir, err)
+		}
+		return
+	}
+	_ = os.Chmod(tmpDir, 0o700)
+	if err := os.Setenv("TMPDIR", tmpDir); err != nil && logger != nil {
+		logger.Printf("tmpdir: set TMPDIR=%s: %v", tmpDir, err)
+	}
+}
+
+// promoteRename is a package-internal hook for testing rename failures.
+var promoteRename = os.Rename
+
+// promoteNextBinary atomically replaces <RuntimeDir>/bin/zteplus with the
+// pre-validated .next image before syscall.Exec.  Both files live on the same
+// tmpfs, so os.Rename is atomic and the panel can switch binaries after an
+// update or rollback without touching JFFS2.  If zteplus.next exists and cannot
+// be promoted, it returns an error so run() exits non-zero and init.sh triggers
+// automatic rollback instead of silently relaunching the old binary.
+func promoteNextBinary(runtimeDir, current string, logger *log.Logger) (string, error) {
+	next := filepath.Join(runtimeDir, "bin", "zteplus.next")
+	st, err := os.Stat(next)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return current, nil
+		}
+		return "", fmt.Errorf("update: stat zteplus.next: %w", err)
+	}
+	if !st.Mode().IsRegular() || st.Size() == 0 {
+		return "", fmt.Errorf("update: invalid zteplus.next (mode=%v size=%d)", st.Mode(), st.Size())
+	}
+	target := filepath.Join(runtimeDir, "bin", "zteplus")
+	if err := os.Chmod(next, 0o755); err != nil && logger != nil {
+		logger.Printf("update: chmod zteplus.next: %v", err)
+	}
+	if err := promoteRename(next, target); err != nil {
+		if logger != nil {
+			logger.Printf("update: activate zteplus.next failed: %v", err)
+		}
+		return "", fmt.Errorf("update: activate zteplus.next: %w", err)
+	}
+	if logger != nil {
+		logger.Printf("update: activated %s", target)
+	}
+	return target, nil
+}
+
+// recordRelaunchUptime writes the current monotonic /proc/uptime seconds to
+// <RuntimeDir>/bin/.relaunch-uptime right before syscall.Exec so init.sh can
+// accurately measure early crashes after an in-place live self-update.
+func recordRelaunchUptime(runtimeDir string) {
+	if runtimeDir == "" {
+		return
+	}
+	stamp := strconv.FormatInt(time.Now().Unix(), 10)
+	if raw, err := os.ReadFile("/proc/uptime"); err == nil {
+		if fields := strings.Fields(string(raw)); len(fields) > 0 {
+			if sec, _, ok := strings.Cut(fields[0], "."); ok && sec != "" {
+				stamp = sec
+			} else if fields[0] != "" {
+				stamp = fields[0]
+			}
+		}
+	}
+	_ = os.WriteFile(filepath.Join(runtimeDir, "bin", ".relaunch-uptime"), []byte(stamp+"\n"), 0o600)
+}
+
+func runControl(dir string, args []string) error {
+	if dir == "" {
+		dir = config.DefaultRuntimeDir()
+	}
+	if args[0] == "ctl" {
+		args = args[1:]
+	}
+	path := strings.Join(args, "/")
+	method := http.MethodGet
+	var body io.Reader
+	switch path {
+	case "status", "doctor", "metrics", "devices", "plugins", "adblock", "proxy/status", "proxy/test", "proxy/quality", "proxy/chains", "proxy/speed", "adblock/sources":
+	case "proxy/speed/start":
+		path = "proxy/speed"
+		method = http.MethodPost
+	case "proxy/auto", "proxy/daily", "proxy/direct", "adblock/easylistchina", "adblock/easyprivacy":
+		method = http.MethodPost
+	case "auth/reset-password":
+		method = http.MethodPost
+		body = io.LimitReader(os.Stdin, 4096)
+	default:
+		return fmt.Errorf("usage: zteplus ctl status|doctor|metrics|devices|plugins|adblock [sources|easylistchina|easyprivacy]|proxy {status|test|quality|chains|speed [start]|daily|auto|direct}|auth reset-password")
+	}
+	client := http.Client{Timeout: 150 * time.Second, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "control", "ctl.sock"))
+		},
+	}}
+	req, err := http.NewRequest(method, "http://local/"+path, body)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(os.Stdout, resp.Body); err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("control: %s", resp.Status)
+	}
+	return nil
+}
+
+func runDevMock(logger *log.Logger, listen string) error {
+	if listen == "" {
+		listen = "127.0.0.1:9099"
+	}
+	be, err := devmock.New()
+	if err != nil {
+		return err
+	}
+	defer be.Close()
+	// Pre-seed the console password so the mock is immediately usable.  The
+	// value is documented in docs/API-CONTRACT.md and is dev-mock only.
+	hash, err := auth.HashPassword(devMockPassword)
+	if err != nil {
+		return err
+	}
+	if err := be.SetPasswordHash(hash); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	cfg := be.Status()
+	srv := server.New(be, server.Config{
+		Listen:        listen,
+		PanelDir:      devPanelDir(),
+		CoreAPIBase:   be.CoreAPIBase(),
+		CoreAPISecret: "devmock-core-secret",
+		SessionTTL:    12 * time.Hour,
+		MaxFailures:   10,
+		DevMock:       true,
+		Logger:        logger,
+	})
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				be.Tick()
+			}
+		}
+	}()
+	logger.Printf("zteplus %s DEV-MOCK on http://%s  (mode=%s, devices=%d, plugins=%d)",
+		buildVersion, listen, cfg.Mode, cfg.Devices.Total, cfg.Plugins.Installed)
+	logger.Printf("dev-mock password is documented in docs/API-CONTRACT.md; never deploy this build")
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Start(ctx) }()
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-errCh:
+		return err
+	}
+}
+
+func devPanelDir() string {
+	if p := os.Getenv("ZTEPLUS_PANEL_DIR"); p != "" {
+		return p
+	}
+	// Optional local zashboard checkout for /panel/ development.
+	candidate := filepath.Join("work", "panel")
+	if st, err := os.Stat(candidate); err == nil && st.IsDir() {
+		return candidate
+	}
+	return ""
+}
