@@ -85,6 +85,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	tier := fs.String("tier", "standard", "restore 子命令：standard | full")
 	confirmFull := fs.Bool("confirm-full", false, "restore 子命令：确认彻底还原")
 	restoreConfig := fs.String("restore-config", "", "restore 子命令：额外回灌的 config.bin 路径")
+	deletePreExistingSSH := fs.Bool("delete-pre-existing-ssh", false, "restore 子命令：彻底还原时同时移除已有/未知归属的 ssh32（谨慎）")
 	zteplusXZ := fs.String("zteplus-xz", "", "install 子命令：本地 zteplus.xz")
 	coreXZ := fs.String("core-xz", "", "install 子命令：本地 meow-rs.xz")
 	manifestURL := fs.String("manifest", "", "install 子命令：GitHub Releases manifest.json")
@@ -106,29 +107,30 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	if *cli {
 		return runCLI(stdout, cliOptions{
-			Command:            fs.Arg(0),
-			Host:               *host,
-			WebPassword:        firstNonEmpty(*webPassword, os.Getenv("ROUTER_PW")),
-			WorkDir:            *workDir,
-			SSHKey:             *sshKey,
-			SSHUser:            *sshUser,
-			BindAddr:           *bindAddr,
-			ProfileID:          *profileID,
-			TelnetEnable:       *telnetEnable,
-			Tier:               *tier,
-			ConfirmFull:        *confirmFull,
-			RestoreBin:         *restoreConfig,
-			ZteplusXZ:          *zteplusXZ,
-			CoreXZ:             *coreXZ,
-			ManifestURL:        *manifestURL,
-			DropbearPath:       *dropbearPath,
-			KeepTelnet:         *keepTelnet,
-			LockUpgrade:        !*noLockUpgrade,
-			ForceKey:           *forceKey,
-			AutoSSH:            *autoSSH,
-			PanelPassword:      firstNonEmpty(*panelPassword, os.Getenv("ZTEPLUS_NEW_PW")),
-			ClearPanelPassword: *clearPanelPassword,
-			JSON:               *asJSON,
+			Command:              fs.Arg(0),
+			Host:                 *host,
+			WebPassword:          firstNonEmpty(*webPassword, os.Getenv("ROUTER_PW")),
+			WorkDir:              *workDir,
+			SSHKey:               *sshKey,
+			SSHUser:              *sshUser,
+			BindAddr:             *bindAddr,
+			ProfileID:            *profileID,
+			TelnetEnable:         *telnetEnable,
+			Tier:                 *tier,
+			ConfirmFull:          *confirmFull,
+			RestoreBin:           *restoreConfig,
+			DeletePreExistingSSH: *deletePreExistingSSH,
+			ZteplusXZ:            *zteplusXZ,
+			CoreXZ:               *coreXZ,
+			ManifestURL:          *manifestURL,
+			DropbearPath:         *dropbearPath,
+			KeepTelnet:           *keepTelnet,
+			LockUpgrade:          !*noLockUpgrade,
+			ForceKey:             *forceKey,
+			AutoSSH:              *autoSSH,
+			PanelPassword:        firstNonEmpty(*panelPassword, os.Getenv("ZTEPLUS_NEW_PW")),
+			ClearPanelPassword:   *clearPanelPassword,
+			JSON:                 *asJSON,
 		}, stderr)
 	}
 	listenAddr := firstNonEmpty(*addr, *listen, "127.0.0.1:0")

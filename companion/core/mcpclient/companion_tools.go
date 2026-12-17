@@ -165,6 +165,7 @@ func CompanionTools(cfg CompanionToolConfig) []LocalTool {
 						"restore_config_bin": {"type": "boolean", "description": "When true with tier='full', also upload config_bin_path through stock web UI (reboots router)."},
 						"config_bin_path": {"type": "string", "description": "Path or backup folder name of a verified config.bin cold backup to restore."},
 						"keep_ssh": {"type": "boolean", "description": "Keep ssh32 even during full restore (debug escape hatch, default false)."},
+						"delete_pre_existing_ssh": {"type": "boolean", "description": "Explicitly allow tier='full' to remove pre-existing or unknown-ownership ssh32 (default false; use with caution)."},
 						"dry_run": {"type": "boolean", "description": "Preview mode: verifies target config.bin backup locally and reports planned steps without connecting to or mutating the router."},
 						"host": {"type": "string", "description": "Router IP or hostname (default from saved profile or 192.168.5.1)."},
 						"web_password": {"type": "string", "description": "Stock router admin password (needed when restore_config_bin=true)."},
@@ -399,17 +400,18 @@ func (r *companionRunner) handleInstall(ctx context.Context, rawArgs json.RawMes
 
 func (r *companionRunner) handleRestoreStock(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	var args struct {
-		Tier             string `json:"tier"`
-		ConfirmFull      bool   `json:"confirm_full"`
-		RestoreConfigBin bool   `json:"restore_config_bin"`
-		ConfigBinPath    string `json:"config_bin_path"`
-		KeepSSH          bool   `json:"keep_ssh"`
-		DryRun           bool   `json:"dry_run"`
-		Host             string `json:"host"`
-		WebPassword      string `json:"web_password"`
-		SSHKeyPath       string `json:"ssh_key_path"`
-		WorkDir          string `json:"work_dir"`
-		ProfileID        string `json:"profile_id"`
+		Tier                 string `json:"tier"`
+		ConfirmFull          bool   `json:"confirm_full"`
+		RestoreConfigBin     bool   `json:"restore_config_bin"`
+		ConfigBinPath        string `json:"config_bin_path"`
+		KeepSSH              bool   `json:"keep_ssh"`
+		DeletePreExistingSSH bool   `json:"delete_pre_existing_ssh"`
+		DryRun               bool   `json:"dry_run"`
+		Host                 string `json:"host"`
+		WebPassword          string `json:"web_password"`
+		SSHKeyPath           string `json:"ssh_key_path"`
+		WorkDir              string `json:"work_dir"`
+		ProfileID            string `json:"profile_id"`
 	}
 	if err := decodeToolArgs(rawArgs, &args); err != nil {
 		return nil, err
@@ -431,15 +433,16 @@ func (r *companionRunner) handleRestoreStock(ctx context.Context, rawArgs json.R
 	}
 
 	if args.DryRun {
-		return previewRestoreStock(req, tier, args.ConfirmFull, restoreBin, resolvedConfigPath, args.KeepSSH)
+		return previewRestoreStock(req, tier, args.ConfirmFull, restoreBin, resolvedConfigPath, args.KeepSSH, args.DeletePreExistingSSH)
 	}
 
 	opts := workflow.RestoreOptions{
-		Tier:             tier,
-		ConfirmFull:      args.ConfirmFull,
-		RestoreConfigBin: restoreBin,
-		ConfigBinPath:    resolvedConfigPath,
-		KeepSSH:          args.KeepSSH,
+		Tier:                 tier,
+		ConfirmFull:          args.ConfirmFull,
+		RestoreConfigBin:     restoreBin,
+		ConfigBinPath:        resolvedConfigPath,
+		KeepSSH:              args.KeepSSH,
+		DeletePreExistingSSH: args.DeletePreExistingSSH,
 	}
 	res, err := workflow.RestoreStock(ctx, req, r.depsFor(req), opts, nil)
 	if err != nil {
@@ -455,6 +458,7 @@ func previewRestoreStock(
 	restoreConfigBin bool,
 	configBinPath string,
 	keepSSH bool,
+	deletePreExistingSSH bool,
 ) (map[string]any, error) {
 	steps := []string{
 		"停止 ZTEPlus 守护进程与代理核心并执行 watchdog 清理",
@@ -468,8 +472,10 @@ func previewRestoreStock(
 	if tier == workflow.RestoreFull {
 		if keepSSH {
 			steps = append(steps, "按 keep_ssh=true 保留 ssh32 救援 SSH 通道")
+		} else if deletePreExistingSSH {
+			steps = append(steps, "按 delete_pre_existing_ssh=true 强制移除 ssh32（含已有或未知归属 SSH）并在最后停止 dropbear")
 		} else {
-			steps = append(steps, "删除 ssh32 PluginInfo 行与 /Plugin/ssh32 目录，并在最后停止 dropbear")
+			steps = append(steps, "删除本工具创建的 ssh32 PluginInfo 行与 /Plugin/ssh32 目录（已有/未知归属 SSH 默认保留），并在最后停止 dropbear")
 		}
 		steps = append(steps, "关闭 TelnetCfg 与 PortControl 中的 Telnet 开关并停止 telnetd")
 		if !confirmFull {
@@ -480,13 +486,14 @@ func previewRestoreStock(
 	}
 
 	out := map[string]any{
-		"dry_run":            true,
-		"host":               req.HostOrDefault(),
-		"tier":               string(tier),
-		"confirm_full":       confirmFull,
-		"keep_ssh":           keepSSH || tier == workflow.RestoreStandard,
-		"restore_config_bin": restoreConfigBin,
-		"config_bin_path":    configBinPath,
+		"dry_run":                 true,
+		"host":                    req.HostOrDefault(),
+		"tier":                    string(tier),
+		"confirm_full":            confirmFull,
+		"keep_ssh":                keepSSH || tier == workflow.RestoreStandard,
+		"delete_pre_existing_ssh": deletePreExistingSSH,
+		"restore_config_bin":      restoreConfigBin,
+		"config_bin_path":         configBinPath,
 	}
 
 	if restoreConfigBin || configBinPath != "" {

@@ -4,18 +4,26 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"zteplus/internal/config"
 	"zteplus/internal/core"
+	"zteplus/internal/dataplane"
 	"zteplus/internal/dnsguard"
 	"zteplus/internal/model"
 	"zteplus/internal/server"
+	"zteplus/internal/stewards"
+	"zteplus/internal/supervisor"
 )
 
 // dnsTestConfig returns a config with one domestic DoH upstream enabled.
@@ -929,5 +937,243 @@ func TestSplitDNSDirectDomainsRoutesAndExtractUpstreams(t *testing.T) {
 	}
 	if st := a.DNS(); st.Config.AutoProbeHours != 0 || st.Config.AutoApply || st.NextAutoProbeAt != "" {
 		t.Fatalf("partial PATCH auto_probe_hours=0 did not reset auto_apply=false: %+v next=%q", st.Config, st.NextAutoProbeAt)
+	}
+}
+
+func TestUpdateDNSRollbackWhenBypassGuardsFailKeepsStateConsistent(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	runner := newMemIPTablesRunner()
+	dpOpts := dataplane.DefaultOptions()
+	dpOpts.AntiDOT = false
+	dpOpts.QuicReject = true
+	dpOpts.StateFile = filepath.Join(dir, "run", "ipforward-owned")
+	dp := dataplane.New(runner, noopSysctl{}, dpOpts)
+
+	a, err := New(Options{
+		ConfigPath:         filepath.Join(dir, "config", "config.json"),
+		RuntimeDir:         filepath.Join(dir, "run"),
+		Plane:              dp,
+		PluginDir:          filepath.Join(dir, "plugins"),
+		PluginConfigDir:    filepath.Join(dir, "pconf"),
+		PluginDecompressor: fakeXZ{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.ip6 = stewards.NewIPv6Guard(&fakeCmdRunner{})
+	a.sidestore = stewards.NewSideStoreReflector(&fakeCmdRunner{}, "br0")
+	t.Cleanup(func() { _ = a.Close(context.Background()) })
+
+	if err := a.Store().Update(func(c *config.Config) error {
+		c.Proxy.Mode = model.ModeHybrid
+		c.DNS = dnsTestConfig()
+		c.Dataplane.AntiDOT = false
+		c.Dataplane.QuicReject = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dp.Apply(ctx, model.ModeHybrid, dataplane.Policy{DefaultRole: model.RoleSmart}); err != nil {
+		t.Fatalf("initial dp.Apply: %v", err)
+	}
+
+	// Fail the first attempt to populate ZTEPLUS_FWD_GUARD during SetBypassGuards
+	// so SetBypassGuards fails and atomically restores both in-memory options and rules.
+	failedOnce := false
+	runner.mu.Lock()
+	runner.failHook = func(name string, args []string) error {
+		if !failedOnce && name == "iptables" && strings.Contains(strings.Join(args, " "), "-A "+dataplane.ChainFwdGuard) {
+			failedOnce = true
+			return errors.New("injected fwd guard failure")
+		}
+		return nil
+	}
+	runner.mu.Unlock()
+
+	on, off := true, false
+	race := "race"
+	if err := a.UpdateDNS(ctx, server.DNSPatch{
+		Strategy:   &race,
+		AntiDOT:    &on,
+		QuicReject: &off,
+	}); err == nil {
+		t.Fatal("expected UpdateDNS to fail when SetBypassGuards fails")
+	}
+
+	// Config, resolver, and kernel dataplane rules must all stay on before state.
+	got := a.Store().Get()
+	if got.DNS.Strategy != "fastest" || got.Dataplane.AntiDOT || !got.Dataplane.QuicReject {
+		t.Fatalf("config not rolled back cleanly: dns=%+v dp=%+v", got.DNS, got.Dataplane)
+	}
+	if chk := dp.Check(ctx); !chk.OK {
+		t.Fatalf("dataplane unhealthy after SetBypassGuards rollback: %+v", chk)
+	}
+	fwdJoined := strings.Join(runner.chainRules("filter", dataplane.ChainFwdGuard), "\n")
+	if strings.Contains(fwdJoined, "--dport 853") {
+		t.Fatalf("stale AntiDOT rule present after failed UpdateDNS:\n%s", fwdJoined)
+	}
+	if !strings.Contains(fwdJoined, "--dport 443") {
+		t.Fatalf("original QuicReject rule lost after failed UpdateDNS:\n%s", fwdJoined)
+	}
+
+	// Subsequent retry to enable AntiDOT MUST actually apply rules (proving
+	// dataplane in-memory options were reverted, not stuck at AntiDOT=true).
+	if err := a.UpdateDNS(ctx, server.DNSPatch{AntiDOT: &on}); err != nil {
+		t.Fatalf("retry UpdateDNS(AntiDOT=true) failed: %v", err)
+	}
+	fwdJoined = strings.Join(runner.chainRules("filter", dataplane.ChainFwdGuard), "\n")
+	if !strings.Contains(fwdJoined, "--dport 853") {
+		t.Fatalf("retry UpdateDNS(AntiDOT=true) did not install AntiDOT rule (stale in-memory option?):\n%s", fwdJoined)
+	}
+}
+
+type failOnceApplyPlane struct {
+	*decouplePlane
+	failNext atomic.Int32
+}
+
+func (p *failOnceApplyPlane) Apply(ctx context.Context, mode model.Mode, policy dataplane.Policy) error {
+	if p.failNext.Load() > 0 && p.failNext.Add(-1) >= 0 {
+		return errors.New("injected step5 sync failure")
+	}
+	return p.decouplePlane.Apply(ctx, mode, policy)
+}
+
+func TestUpdateDNSRollbackReloadsPreviousCoreConfigOnStep5Failure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/sh dummy core helper process")
+	}
+
+	for _, mode := range []model.Mode{model.ModeHybrid, model.ModeExplicit} {
+		t.Run(string(mode), func(t *testing.T) {
+			ctx := context.Background()
+			a, basePlane := newDecoupleApp(t)
+			plane := &failOnceApplyPlane{decouplePlane: basePlane}
+			a.dp = plane
+
+			var (
+				ctrlMu       sync.Mutex
+				reloadYAMLs  []string
+				selectedNode = "[S1] HK"
+				selectCalls  []string
+			)
+			cfgFile := filepath.Join(a.Store().Get().RuntimeDir, "core", "core.yaml")
+			ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/version":
+					_, _ = w.Write([]byte(`{"version":"v0.31.1","meta":true}`))
+				case r.URL.Path == "/configs" && r.Method == http.MethodPut:
+					raw, _ := os.ReadFile(cfgFile)
+					ctrlMu.Lock()
+					reloadYAMLs = append(reloadYAMLs, string(raw))
+					selectedNode = "REJECT" // simulate meow-rs resetting selectors on reload
+					ctrlMu.Unlock()
+					w.WriteHeader(http.StatusNoContent)
+				case r.URL.Path == "/configs":
+					_, _ = w.Write([]byte(`{"tun":{"stack":"system"}}`))
+				case r.URL.Path == "/proxies/PROXY" && r.Method == http.MethodPut:
+					ctrlMu.Lock()
+					selectedNode = "[S1] HK"
+					selectCalls = append(selectCalls, "[S1] HK")
+					ctrlMu.Unlock()
+					w.WriteHeader(http.StatusNoContent)
+				case r.URL.Path == "/proxies/PROXY":
+					ctrlMu.Lock()
+					now := selectedNode
+					ctrlMu.Unlock()
+					_, _ = w.Write([]byte(`{"all":["REJECT","DIRECT","[S1] HK"],"now":"` + now + `"}`))
+				default:
+					w.WriteHeader(http.StatusNoContent)
+				}
+			}))
+			defer ctrl.Close()
+
+			var port int
+			if _, err := parseHostPortInt(ctrl.Listener.Addr().String(), &port); err != nil {
+				t.Fatal(err)
+			}
+			cfg := a.Store().Get()
+			binPath := filepath.Join(cfg.RuntimeDir, "bin", "meow-rs")
+			if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			a.drv = core.New(core.DriverConfig{
+				Name: "meow-rs", BinDir: filepath.Join(cfg.RuntimeDir, "bin"),
+				ConfigDir: filepath.Join(cfg.RuntimeDir, "core"), LogDir: filepath.Join(cfg.RuntimeDir, "logs"),
+				RuntimeDir: cfg.RuntimeDir, APIPort: port, APISecret: cfg.Core.APISecret,
+				PinCPU: -1, Runner: noopCoreRunner{}, HTTPClient: ctrl.Client(),
+			})
+			a.sup = supervisor.New(supervisor.Options{
+				Runtime: &runtimeAdapter{drv: a.drv}, Dataplane: &dataplaneAdapter{dp: a.dp, a: a},
+				OnReady: a.onCoreReady, RuntimeDir: cfg.RuntimeDir, ConfigDir: filepath.Join(cfg.RuntimeDir, "core"),
+				ConfirmWindow: 80 * time.Millisecond, ProbeInterval: 5 * time.Millisecond,
+				CoreVersion: "meow-rs", SkipInitialLKG: true,
+			})
+			t.Cleanup(func() { _ = a.sup.Stop(context.Background()) })
+
+			// Seed initial DNS config (223.5.5.5) and start the core with it.
+			if err := a.Store().Update(func(c *config.Config) error {
+				c.Proxy.Mode = mode
+				c.Proxy.Selected = "[S1] HK"
+				c.DNS = dnsTestConfig()
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			initialYAML, err := a.buildCoreConfig(a.Store().Get())
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.sup.SetActiveMode(string(mode))
+			if err := a.sup.Start(ctx, initialYAML); err != nil {
+				t.Fatalf("sup.Start(%s): %v", mode, err)
+			}
+			if err := a.applyDNS(a.Store().Get()); err != nil {
+				t.Fatal(err)
+			}
+
+			// Fail the next dp.Apply (step 5 syncLocalDNSLocked) ONCE so step 4
+			// reloads core successfully, step 5 fails, and rollback must reload
+			// the previous core config back into meow-rs!
+			plane.failNext.Store(1)
+			err = a.UpdateDNS(ctx, server.DNSPatch{
+				Upstreams: &[]server.DNSUpstreamView{
+					{ID: "dnspod-doh", Name: "腾讯", Address: "https://1.12.12.12/dns-query", Role: "domestic", Enabled: true},
+				},
+			})
+			if err == nil || !strings.Contains(err.Error(), "injected step5 sync failure") {
+				t.Fatalf("UpdateDNS(%s) err=%v, want injected step5 sync failure", mode, err)
+			}
+
+			ctrlMu.Lock()
+			reloads := append([]string(nil), reloadYAMLs...)
+			sels := append([]string(nil), selectCalls...)
+			ctrlMu.Unlock()
+			if len(reloads) < 2 {
+				t.Fatalf("%s expected >=2 core reloads (apply + rollback), got %d", mode, len(reloads))
+			}
+			if !strings.Contains(reloads[0], "1.12.12.12") {
+				t.Fatalf("%s first reload did not contain candidate upstream:\n%s", mode, reloads[0])
+			}
+			lastReload := reloads[len(reloads)-1]
+			if !strings.Contains(lastReload, "223.5.5.5") || strings.Contains(lastReload, "1.12.12.12") {
+				t.Fatalf("%s rollback reload did not restore previous core DNS config:\n%s", mode, lastReload)
+			}
+			activeDoc := string(a.sup.ActiveConfig())
+			if !strings.Contains(activeDoc, "223.5.5.5") || strings.Contains(activeDoc, "1.12.12.12") {
+				t.Fatalf("%s supervisor ActiveConfig was not rolled back:\n%s", mode, activeDoc)
+			}
+			diskDoc, err := os.ReadFile(cfgFile)
+			if err != nil || !strings.Contains(string(diskDoc), "223.5.5.5") || strings.Contains(string(diskDoc), "1.12.12.12") {
+				t.Fatalf("%s on-disk core config was not rolled back: err=%v\n%s", mode, err, diskDoc)
+			}
+			if got := a.Store().Get().DNS.Upstreams; len(got) != 2 || got[0].Address != "https://223.5.5.5/dns-query" {
+				t.Fatalf("%s persisted DNS config not rolled back: %+v", mode, got)
+			}
+			if mode == model.ModeExplicit && len(sels) < 2 {
+				t.Fatalf("explicit rollback did not restore live PROXY selector (selectCalls=%v)", sels)
+			}
+		})
 	}
 }

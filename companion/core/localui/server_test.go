@@ -1081,7 +1081,7 @@ func (restorePartialFakeShell) Run(_ context.Context, cmd string) (string, strin
 			"<Row No=\"0\"><DM name=\"ID\" val=\"zteplus\"/><DM name=\"StartCMD\" val=\"/bin/sh /apps/apps/zteplus/start.sh\"/></Row>\n" +
 			"<Row No=\"1\"><DM name=\"ID\" val=\"ssh32\"/><DM name=\"StartCMD\" val=\"/bin/sh /apps/apps/ssh32/start.sh\"/></Row>\n" +
 			"</Tbl>\n", "", 0, nil
-	case strings.HasPrefix(cmd, "echo iptables="):
+	case strings.HasPrefix(cmd, "rc=0; if n=$(iptables -t nat -S"):
 		return "iptables=0\nip6tables=0\npkg=0\napp=0\nmount=0\n", "", 0, nil
 	default:
 		return "", "", 0, nil
@@ -1154,5 +1154,169 @@ func TestHandleRestoreReturnsPartialResultOnError(t *testing.T) {
 	}
 	if len(resp.Data.Warnings) == 0 || len(resp.Data.Executed) == 0 {
 		t.Fatalf("expected warnings & executed in partial data: %+v", resp.Data)
+	}
+}
+
+type restoreResidueFakeShell struct{}
+
+func (restoreResidueFakeShell) Run(_ context.Context, cmd string) (string, string, int, error) {
+	switch {
+	case strings.HasPrefix(cmd, "sendcmd 1 DB p PluginInfo"):
+		return "<Tbl name=\"PluginInfo\" RowCount=\"1\">\n" +
+			"<Row No=\"0\"><DM name=\"ID\" val=\"zteplus\"/><DM name=\"StartCMD\" val=\"/bin/sh /apps/apps/zteplus/start.sh\"/></Row>\n" +
+			"</Tbl>\n", "", 0, nil
+	case strings.HasPrefix(cmd, "rc=0; if n=$(iptables -t nat -S"):
+		return "iptables=1\nip6tables=0\npkg=1\napp=0\nmount=0\n", "", 0, nil
+	default:
+		return "", "", 0, nil
+	}
+}
+func (restoreResidueFakeShell) UploadBytes(context.Context, string, []byte, uint32) error { return nil }
+func (restoreResidueFakeShell) DownloadBytes(context.Context, string) ([]byte, error) {
+	return nil, errors.New("not found")
+}
+func (restoreResidueFakeShell) Close() error { return nil }
+
+func TestHandleRestoreStandardPartialPassThroughAndUIWarnBadge(t *testing.T) {
+	srv := newTestServer(t)
+	srv.setConfig(serverConfig{Host: "192.168.5.1", WorkDir: t.TempDir()})
+	deps := offlineDeps()
+	deps.OpenSSH = func(context.Context, workflow.Request) (workflow.Transport, error) {
+		return restoreResidueFakeShell{}, nil
+	}
+	srv.deps = deps
+
+	rec := do(t, srv.routes(), http.MethodPost, "/api/restore", strings.NewReader(`{"tier":"standard"}`), map[string]string{
+		"X-ZTEPlus-Token": srv.token,
+		"Content-Type":    "application/json",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/restore(standard) = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		OK   bool                    `json:"ok"`
+		Data *workflow.RestoreResult `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, rec.Body.String())
+	}
+	if !resp.OK || resp.Data == nil || !resp.Data.Partial {
+		t.Fatalf("expected ok=true with partial=true, got %+v (%s)", resp, rec.Body.String())
+	}
+	if len(resp.Data.Residue) != 2 || resp.Data.Residue[0] != "iptables" || resp.Data.Residue[1] != "pkg" {
+		t.Fatalf("unexpected residue = %v", resp.Data.Residue)
+	}
+	if len(resp.Data.Warnings) == 0 {
+		t.Fatalf("expected residue warnings in response: %+v", resp.Data)
+	}
+
+	jsBytes, err := uiFiles.ReadFile("ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(jsBytes)
+	for _, want := range []string{
+		`res.data && res.data.partial`,
+		`"部分完成（存在残留）"`,
+		`"部分完成（存在告警）"`,
+		`res.data.residue`,
+		`res.data.warnings`,
+		`delete_pre_existing_ssh`,
+		`deletePreExistingSSH`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("ui/app.js missing F4/S1 handling %q", want)
+		}
+	}
+
+	htmlBytes, err := uiFiles.ReadFile("ui/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(htmlBytes), `id="deletePreExistingSSH"`) {
+		t.Error(`ui/index.html missing checkbox id="deletePreExistingSSH"`)
+	}
+}
+
+type restoreDeletePreSSHFakeShell struct {
+	removedSSH32 bool
+}
+
+func (s *restoreDeletePreSSHFakeShell) Run(_ context.Context, cmd string) (string, string, int, error) {
+	switch {
+	case strings.HasPrefix(cmd, "sendcmd 1 DB p PluginInfo"):
+		return "<Tbl name=\"PluginInfo\" RowCount=\"2\">\n" +
+			"<Row No=\"0\"><DM name=\"ID\" val=\"zteplus\"/><DM name=\"StartCMD\" val=\"/bin/sh /apps/apps/zteplus/start.sh\"/></Row>\n" +
+			"<Row No=\"1\"><DM name=\"ID\" val=\"ssh32\"/><DM name=\"StartCMD\" val=\"/bin/sh /apps/apps/ssh32/start.sh\"/></Row>\n" +
+			"</Tbl>\n", "", 0, nil
+	case strings.HasPrefix(cmd, "rc=0; if n=$(iptables -t nat -S"):
+		return "iptables=0\nip6tables=0\npkg=0\napp=0\nmount=0\n", "", 0, nil
+	case strings.Contains(cmd, "rm -rf "+workflow.SSH32Dir):
+		s.removedSSH32 = true
+		return "", "", 0, nil
+	default:
+		return "", "", 0, nil
+	}
+}
+func (*restoreDeletePreSSHFakeShell) UploadBytes(context.Context, string, []byte, uint32) error {
+	return nil
+}
+func (*restoreDeletePreSSHFakeShell) DownloadBytes(context.Context, string) ([]byte, error) {
+	return nil, errors.New("not found")
+}
+func (*restoreDeletePreSSHFakeShell) Close() error { return nil }
+
+func TestHandleRestoreDeletePreExistingSSHPassThrough(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		body        string
+		wantSSHKept bool
+		wantRemoved bool
+	}{
+		{
+			name:        "default_false_preserves_unknown_ssh32",
+			body:        `{"tier":"full","confirm_full":true}`,
+			wantSSHKept: true,
+			wantRemoved: false,
+		},
+		{
+			name:        "explicit_true_deletes_unknown_ssh32",
+			body:        `{"tier":"full","confirm_full":true,"delete_pre_existing_ssh":true}`,
+			wantSSHKept: false,
+			wantRemoved: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sh := &restoreDeletePreSSHFakeShell{}
+			srv := newTestServer(t)
+			srv.setConfig(serverConfig{Host: "192.168.5.1", WorkDir: t.TempDir()})
+			deps := offlineDeps()
+			deps.OpenSSH = func(context.Context, workflow.Request) (workflow.Transport, error) {
+				return sh, nil
+			}
+			srv.deps = deps
+
+			rec := do(t, srv.routes(), http.MethodPost, "/api/restore", strings.NewReader(tc.body), map[string]string{
+				"X-ZTEPlus-Token": srv.token,
+				"Content-Type":    "application/json",
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST /api/restore = %d: %s", rec.Code, rec.Body.String())
+			}
+			var resp struct {
+				OK   bool                    `json:"ok"`
+				Data *workflow.RestoreResult `json:"data"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if !resp.OK || resp.Data == nil {
+				t.Fatalf("unexpected response: %s", rec.Body.String())
+			}
+			if resp.Data.SSHKept != tc.wantSSHKept || sh.removedSSH32 != tc.wantRemoved {
+				t.Fatalf("SSHKept=%v (want %v) removedSSH32=%v (want %v)",
+					resp.Data.SSHKept, tc.wantSSHKept, sh.removedSSH32, tc.wantRemoved)
+			}
+		})
 	}
 }

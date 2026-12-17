@@ -96,6 +96,8 @@ type InstallResult struct {
 	Firmware string `json:"firmware,omitempty"`
 	// BadBlocks is the detected NAND bad-block count.
 	BadBlocks int `json:"bad_blocks"`
+	// Warnings holds non-fatal post-install warnings (such as low free space).
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // coreSizes are the documented on-flash sizes of the proxy cores (from
@@ -160,24 +162,387 @@ func PlanBudget(core string, freeBefore, panelBytes int64) BudgetPlan {
 }
 
 // actualFlashPeak computes the strict peak flash cost of the actual downloaded
-// binaries plus embedded assets and staging/config/script headroom.
+// binaries plus embedded assets, lifecycle scripts, and staging/config headroom.
 func actualFlashPeak(daemonBytes, coreBytes, panelBytes int64) int64 {
-	peak := daemonBytes + coreBytes + int64(len(CACertBundle())) + int64(len(ChinaIPRules())) + 262144
+	peak := daemonBytes + coreBytes +
+		int64(len(CACertBundle())) +
+		int64(len(ChinaIPRules())) +
+		int64(len(InitScript())) +
+		int64(len(WatchdogScript())) +
+		int64(len(starterAdsTxt)) +
+		262144
 	if panelBytes > 0 {
 		peak += panelBytes
 	}
 	return peak
 }
 
+type installPreflightState struct {
+	firmware          string
+	badBlocks         int
+	existingPluginRow *PluginInfoRow
+	freeBefore        int64
+	budgetBytes       int64
+	actualPeak        int64
+	daemon            []byte
+	core              []byte
+	hasCore           bool
+	manifestVersion   string
+	hasExistingConfig bool
+	hasExistingAds    bool
+	preserveConfig    bool
+}
+
+type stagedInstallArtifacts struct {
+	daemon          []byte
+	core            []byte
+	hasCore         bool
+	manifestVersion string
+}
+
+// stageInstallArtifacts loads local .xz files or downloads manifest + remote
+// artifacts into memory without requiring a router shell session.
+func stageInstallArtifacts(ctx context.Context, deps Deps, opts InstallOptions, emit ProgressFunc) (*stagedInstallArtifacts, error) {
+	out := &stagedInstallArtifacts{}
+	var (
+		manifest    *releaseManifest
+		daemonEntry *releaseEntry
+		coreEntry   *releaseEntry
+		err         error
+	)
+	if opts.ZteplusXZPath != "" {
+		out.daemon, err = os.ReadFile(opts.ZteplusXZPath)
+		if err != nil {
+			return nil, fmt.Errorf("workflow: 无法读取 %s: %w", opts.ZteplusXZPath, err)
+		}
+	} else if opts.ManifestURL != "" && deps.DownloadArtifact != nil {
+		m, fetchErr := fetchManifest(ctx, deps, opts.ManifestURL, opts)
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		manifest = &m
+		entry, ok := m.pick("zteplus")
+		if !ok {
+			return nil, fmt.Errorf("workflow: 发布清单中没有 zteplus 产物")
+		}
+		if !isValidSHA256Hex(entry.SHA256) {
+			return nil, fmt.Errorf("workflow: 发布清单中 zteplus 缺少有效的 64 位 SHA-256 校验值")
+		}
+		entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
+		daemonEntry = &entry
+		if v := strings.TrimSpace(m.Version); v != "" && !strings.ContainsAny(v, "\r\n") {
+			out.manifestVersion = v
+		}
+	} else {
+		return nil, fmt.Errorf(
+			"workflow: 缺少 zteplus 产物。请选择本地文件，或配置 GitHub Releases 清单地址。")
+	}
+
+	if opts.CoreXZPath != "" {
+		out.core, err = os.ReadFile(opts.CoreXZPath)
+		if err != nil {
+			return nil, fmt.Errorf("workflow: 无法读取 %s: %w", opts.CoreXZPath, err)
+		}
+		out.hasCore = true
+	} else {
+		if manifest == nil && opts.ManifestURL != "" && deps.DownloadArtifact != nil {
+			m, fetchErr := fetchManifest(ctx, deps, opts.ManifestURL, opts)
+			if fetchErr != nil {
+				if errors.Is(fetchErr, ErrManifestSignature) {
+					return nil, fetchErr
+				}
+			} else {
+				manifest = &m
+			}
+		}
+		if manifest != nil {
+			if entry, ok := manifest.pick("core"); ok {
+				if !isValidSHA256Hex(entry.SHA256) {
+					return nil, fmt.Errorf("workflow: 发布清单中代理核心 %s 缺少有效的 64 位 SHA-256 校验值", entry.Name)
+				}
+				entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
+				coreEntry = &entry
+				out.hasCore = true
+			}
+		}
+	}
+
+	if out.daemon == nil && daemonEntry != nil {
+		Emit(emit, StepUpload, TotalSteps, "下载发布产物", daemonEntry.Name, LevelInfo, 18)
+		out.daemon, err = deps.DownloadArtifact(ctx, daemonEntry.URL, daemonEntry.SHA256)
+		if err != nil {
+			return nil, fmt.Errorf("workflow: 下载 %s 失败: %w", daemonEntry.Name, err)
+		}
+	}
+	if out.hasCore && out.core == nil && coreEntry != nil {
+		Emit(emit, StepUpload, TotalSteps, "下载发布产物", coreEntry.Name, LevelInfo, 19)
+		out.core, err = deps.DownloadArtifact(ctx, coreEntry.URL, coreEntry.SHA256)
+		if err != nil {
+			return nil, fmt.Errorf("workflow: 下载 %s 失败: %w", coreEntry.Name, err)
+		}
+	}
+	return out, nil
+}
+
+// runInstallPreflight performs all read-only ZTEPlus install gates (firmware,
+// NAND bad blocks, PluginInfo ownership, config preservation probe, artifact
+// resolution, and flash budget including optional reservedBytes for ssh32)
+// BEFORE any router mutation occurs.
+func runInstallPreflight(
+	ctx context.Context,
+	req Request,
+	deps Deps,
+	opts *InstallOptions,
+	tr Transport,
+	backupDir string,
+	configMode string,
+	reservedBytes int64,
+	preStaged *stagedInstallArtifacts,
+	emit ProgressFunc,
+) (*installPreflightState, error) {
+	pf := &installPreflightState{}
+
+	// 1) Firmware gate.
+	firmware := ""
+	if out, _, code, err := tr.Run(ctx, "cat /proc/zte/verinfo/softVersion 2>/dev/null"); err == nil && code == 0 {
+		firmware = strings.TrimSpace(out)
+	}
+	if firmware == "" {
+		return nil, fmt.Errorf("workflow: 无法读取固件版本，拒绝安装")
+	}
+	profile, _ := resolveProfile(req.ProfileID)
+	minimum := firstNonEmpty(profile.FirmwareMin, FirmwareMin)
+	if !firmwareAtLeast(firmware, minimum) {
+		return nil, fmt.Errorf("workflow: 固件 %s 低于支持的基线 %s，拒绝安装", firmware, minimum)
+	}
+	pf.firmware = firmware
+	Emit(emit, StepPreflight, TotalSteps, "固件检查通过", firmware, LevelInfo, 30)
+
+	// 2) Bad blocks (honest sysfs check: refuse when zero MTD counters were readable).
+	bad, badVerified, err := readNANDBadBlocks(ctx, tr)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 无法读取 NAND 坏块计数: %w", err)
+	}
+	if !badVerified {
+		return nil, fmt.Errorf("workflow: 未能读取任何 MTD NAND 坏块计数（/sys/class/mtd 不可读），拒绝按 0 坏块安装")
+	}
+	pf.badBlocks = bad
+	if bad != 0 {
+		return nil, fmt.Errorf("workflow: 检测到 %d 个 NAND 坏块，拒绝安装", bad)
+	}
+	Emit(emit, StepPreflight, TotalSteps, "NAND 坏块检查通过", "0", LevelInfo, 35)
+
+	// 3) PluginInfo ownership gate (S2): refuse drifted/empty/duplicate zteplus
+	// rows before stopping any daemon, mutating switches, or uploading files.
+	rows, err := readPluginInfoRows(ctx, tr)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 无法读取 PluginInfo，拒绝安装: %w", err)
+	}
+	existingRow, err := resolvePluginRow(rows, "zteplus")
+	if err != nil {
+		return nil, err
+	}
+	pf.existingPluginRow = existingRow
+
+	// 4) Strict 3-state config.json & ads.txt detection before writing anything.
+	cfgState, cfgProbeErr := probeRemoteFileState(ctx, tr, ConfigPath)
+	if cfgProbeErr != nil {
+		if configMode != "reset" {
+			return nil, fmt.Errorf("workflow: 无法确认路由器现有配置状态，已中止安装以防误覆盖: %w", cfgProbeErr)
+		}
+		Emit(emit, StepPreflight, TotalSteps, "无法探测现有配置状态，按重置模式继续", safeErr(cfgProbeErr), LevelWarn, 36)
+		if existingCfg, dlErr := tr.DownloadBytes(ctx, ConfigPath); dlErr == nil && len(existingCfg) > 0 {
+			if wErr := writeFileAtomic(filepath.Join(backupDir, "zteplus-config.json.bak"), existingCfg, 0o600); wErr != nil {
+				return nil, fmt.Errorf("workflow: 重置模式保存现有 config.json 备份失败，已中止: %w", wErr)
+			}
+		}
+	} else if configMode == "preserve" {
+		if cfgState == "absent" {
+			return nil, fmt.Errorf("workflow: 未检测到现有 ZTEPlus 配置，无法按保留配置模式修复，请改用首次安装或重置模式")
+		}
+		if cfgState == "empty" {
+			return nil, fmt.Errorf("workflow: 检测到路由器 config.json 为空，无法按保留配置模式修复，请改用重置模式")
+		}
+	}
+	adsState, adsProbeErr := probeRemoteFileState(ctx, tr, RulesDir+"/ads.txt")
+	if adsProbeErr != nil && configMode != "reset" {
+		return nil, fmt.Errorf("workflow: 无法确认路由器现有配置状态，已中止安装以防误覆盖: %w", adsProbeErr)
+	}
+	pf.hasExistingConfig = cfgState == "exists"
+	pf.hasExistingAds = adsState == "exists" || adsState == "empty"
+	pf.preserveConfig = pf.hasExistingConfig && configMode != "reset"
+	if pf.hasExistingConfig {
+		existingCfg, dlErr := tr.DownloadBytes(ctx, ConfigPath)
+		if dlErr != nil || len(existingCfg) == 0 {
+			if configMode == "reset" {
+				if dlErr == nil {
+					dlErr = errors.New("读取到的 config.json 为空")
+				}
+				return nil, fmt.Errorf("workflow: 重置模式需先备份现有 config.json，但备份读取失败，已中止: %w", dlErr)
+			}
+			Emit(emit, StepPreflight, TotalSteps, "备份现有 config.json 失败（保留模式不会改写原文件）", safeErr(dlErr), LevelWarn, 36)
+		} else if wErr := writeFileAtomic(filepath.Join(backupDir, "zteplus-config.json.bak"), existingCfg, 0o600); wErr != nil {
+			if configMode == "reset" {
+				return nil, fmt.Errorf("workflow: 重置模式保存现有 config.json 备份失败，已中止: %w", wErr)
+			}
+			Emit(emit, StepPreflight, TotalSteps, "保存现有 config.json 备份失败", safeErr(wErr), LevelWarn, 36)
+		}
+	}
+	if pf.preserveConfig {
+		Emit(emit, StepPreflight, TotalSteps, "检测到已有配置，按保留模式修复（原密码、订阅、DNS 与 HA 令牌保持不变）", ConfigPath, LevelInfo, 36)
+	}
+
+	// 5) Read /Plugin free space and resolve manifest / local artifacts.
+	free, err := dfBytes(ctx, tr, PluginRoot)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 无法读取 /Plugin 剩余空间: %w", err)
+	}
+	pf.freeBefore = free
+
+	var (
+		manifest    *releaseManifest
+		daemonEntry *releaseEntry
+		coreEntry   *releaseEntry
+	)
+	if preStaged != nil {
+		pf.daemon = preStaged.daemon
+		pf.core = preStaged.core
+		pf.hasCore = preStaged.hasCore
+		pf.manifestVersion = preStaged.manifestVersion
+	} else {
+		if opts.ZteplusXZPath != "" {
+			pf.daemon, err = os.ReadFile(opts.ZteplusXZPath)
+			if err != nil {
+				return nil, fmt.Errorf("workflow: 无法读取 %s: %w", opts.ZteplusXZPath, err)
+			}
+		} else if opts.ManifestURL != "" && deps.DownloadArtifact != nil {
+			m, fetchErr := fetchManifest(ctx, deps, opts.ManifestURL, *opts)
+			if fetchErr != nil {
+				return nil, fetchErr
+			}
+			manifest = &m
+			entry, ok := m.pick("zteplus")
+			if !ok {
+				return nil, fmt.Errorf("workflow: 发布清单中没有 zteplus 产物")
+			}
+			if !isValidSHA256Hex(entry.SHA256) {
+				return nil, fmt.Errorf("workflow: 发布清单中 zteplus 缺少有效的 64 位 SHA-256 校验值")
+			}
+			entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
+			daemonEntry = &entry
+			if v := strings.TrimSpace(m.Version); v != "" && !strings.ContainsAny(v, "\r\n") {
+				pf.manifestVersion = v
+			}
+		} else {
+			return nil, fmt.Errorf(
+				"workflow: 缺少 zteplus 产物。请选择本地文件，或配置 GitHub Releases 清单地址。")
+		}
+
+		if opts.CoreXZPath != "" {
+			pf.core, err = os.ReadFile(opts.CoreXZPath)
+			if err != nil {
+				return nil, fmt.Errorf("workflow: 无法读取 %s: %w", opts.CoreXZPath, err)
+			}
+			pf.hasCore = true
+		} else {
+			if manifest == nil && opts.ManifestURL != "" && deps.DownloadArtifact != nil {
+				m, fetchErr := fetchManifest(ctx, deps, opts.ManifestURL, *opts)
+				if fetchErr != nil {
+					if errors.Is(fetchErr, ErrManifestSignature) {
+						return nil, fetchErr
+					}
+				} else {
+					manifest = &m
+				}
+			}
+			if manifest != nil {
+				if entry, ok := manifest.pick("core"); ok {
+					if !isValidSHA256Hex(entry.SHA256) {
+						return nil, fmt.Errorf("workflow: 发布清单中代理核心 %s 缺少有效的 64 位 SHA-256 校验值", entry.Name)
+					}
+					entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
+					coreEntry = &entry
+					pf.hasCore = true
+				}
+			}
+		}
+	}
+
+	budgetCore := opts.CoreName
+	if !pf.hasCore {
+		budgetCore = ""
+		if !pf.preserveConfig {
+			opts.Mode = "bypass"
+		}
+		Emit(emit, StepPreflight, TotalSteps, "未提供代理核心，将以独立模式安装",
+			"仅启用 DNS/广告拦截/Hosts、Web 控制台与 MCP（可稍后在控制台导入核心）", LevelInfo, 38)
+	}
+
+	// 6) Estimated budget gate (including any reservedBytes for pending ssh32 install).
+	effectiveFree := free - reservedBytes
+	plan := PlanBudget(budgetCore, effectiveFree, opts.PanelBytes)
+	pf.budgetBytes = plan.Total
+	if !plan.OK {
+		if reservedBytes > 0 {
+			return nil, fmt.Errorf("%w: 剩余 %s，扣除 ssh32（%s）与 ZTEPlus 计划占用（%s）后仅剩 %s（底线 %s）",
+				ErrFlashFloor, humanBytes(free), humanBytes(reservedBytes), humanBytes(plan.Total),
+				humanBytes(plan.FreeAfter), humanBytes(FlashFloorBytes))
+		}
+		return nil, fmt.Errorf("%w: 剩余 %s，计划占用 %s，安装后仅剩 %s（底线 %s）",
+			ErrFlashFloor, humanBytes(free), humanBytes(plan.Total), humanBytes(plan.FreeAfter), humanBytes(FlashFloorBytes))
+	}
+	Emit(emit, StepPreflight, TotalSteps, "闪存预算通过",
+		fmt.Sprintf("剩余 %s → 安装后 %s", humanBytes(free), humanBytes(plan.FreeAfter)), LevelInfo, 40)
+
+	// 7) Download any remote artifacts resolved from the manifest.
+	if pf.daemon == nil && daemonEntry != nil {
+		if !isValidSHA256Hex(daemonEntry.SHA256) {
+			return nil, fmt.Errorf("workflow: %s 缺少有效的 SHA-256 校验值，拒绝下载", daemonEntry.Name)
+		}
+		Emit(emit, StepUpload, TotalSteps, "下载发布产物", daemonEntry.Name, LevelInfo, 45)
+		pf.daemon, err = deps.DownloadArtifact(ctx, daemonEntry.URL, daemonEntry.SHA256)
+		if err != nil {
+			return nil, fmt.Errorf("workflow: 下载 %s 失败: %w", daemonEntry.Name, err)
+		}
+	}
+	if pf.hasCore && pf.core == nil && coreEntry != nil {
+		if !isValidSHA256Hex(coreEntry.SHA256) {
+			return nil, fmt.Errorf("workflow: %s 缺少有效的 SHA-256 校验值，拒绝下载", coreEntry.Name)
+		}
+		Emit(emit, StepUpload, TotalSteps, "下载发布产物", coreEntry.Name, LevelInfo, 48)
+		pf.core, err = deps.DownloadArtifact(ctx, coreEntry.URL, coreEntry.SHA256)
+		if err != nil {
+			return nil, fmt.Errorf("workflow: 下载 %s 失败: %w", coreEntry.Name, err)
+		}
+	}
+
+	// 8) Strict actual-byte peak flash budget check BEFORE any router write.
+	pf.actualPeak = actualFlashPeak(int64(len(pf.daemon)), int64(len(pf.core)), opts.PanelBytes)
+	if pf.actualPeak > pf.budgetBytes {
+		pf.budgetBytes = pf.actualPeak
+	}
+	if effectiveFree-pf.actualPeak < FlashFloorBytes {
+		if reservedBytes > 0 {
+			return nil, fmt.Errorf("%w: 实际安装包峰值占用 %s（含 ssh32 %s），/Plugin 剩余 %s，安装后仅剩 %s（底线 %s）",
+				ErrFlashFloor, humanBytes(pf.actualPeak), humanBytes(reservedBytes), humanBytes(free),
+				humanBytes(effectiveFree-pf.actualPeak), humanBytes(FlashFloorBytes))
+		}
+		return nil, fmt.Errorf("%w: 实际安装包峰值占用 %s，/Plugin 剩余 %s，安装后仅剩 %s（底线 %s）",
+			ErrFlashFloor, humanBytes(pf.actualPeak), humanBytes(free), humanBytes(free-pf.actualPeak), humanBytes(FlashFloorBytes))
+	}
+	return pf, nil
+}
+
 // InstallZTEPlus installs the optional ZTEPlus plugin.
 //
 // Gates, in order:
 //  1. cold backup (red line 1);
-//  2. SSH must work (optionally bootstrapped automatically);
-//  3. firmware >= V1.0.0.4B8.8000;
-//  4. NAND bad blocks == 0;
-//  5. free - planned >= 2.5 MiB before download AND free - actualPeak >= 2.5 MiB
-//     after download/read before touching /Plugin (red line 4).
+//  2. read-only preflight (firmware >= V1.0.0.4B8.8000, NAND bad blocks == 0,
+//     PluginInfo ownership, combined flash budget >= 2.5 MiB) BEFORE writing
+//     ssh32 (when auto-bootstrapping SSH) or touching /Plugin;
+//  3. SSH transport ready (optionally bootstrapped automatically after preflight);
+//  4. transactional upload, PluginInfo registration, startup & health probe,
+//     with full rollback on failure.
 func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOptions, emit ProgressFunc) (*InstallResult, error) {
 	configMode := strings.ToLower(strings.TrimSpace(opts.ConfigMode))
 	switch configMode {
@@ -213,13 +578,33 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		preExistingSSHDir bool
 		preExistingSSHRow bool
 		originalSwitches  map[string]string
+		pf                *installPreflightState
 	)
 	if sshErr != nil || tr == nil {
 		if !opts.SetupSSHIfNeeded {
 			return nil, fmt.Errorf("workflow: 安装 ZTEPlus 需要可用的 SSH（勾选“自动固化 SSH”即可一键完成）: %v", sshErr)
 		}
 		Emit(emit, StepSSH, TotalSteps, "SSH 尚不可用，先自动固化", "", LevelInfo, 20)
-		sshRes, setupErr := setupSSH(ctx, req, deps, opts.SSHOptions, backup, emit)
+		// Stage local/remote ZTEPlus artifacts BEFORE opening Telnet so slow
+		// network downloads never keep an idle Telnet session open (or reboot
+		// the router unnecessarily when artifacts cannot be fetched).
+		preStaged, stageErr := stageInstallArtifacts(ctx, deps, opts, emit)
+		if stageErr != nil {
+			return nil, stageErr
+		}
+		var preflightErr error
+		sshRes, setupErr := setupSSH(ctx, req, deps, opts.SSHOptions, backup, func(ctx context.Context, write Transport, sshPeak int64) error {
+			var err error
+			pf, err = runInstallPreflight(ctx, req, deps, &opts, write, backup.Dir, configMode, sshPeak, preStaged, emit)
+			if err != nil {
+				preflightErr = err
+				return err
+			}
+			return nil
+		}, emit)
+		if preflightErr != nil {
+			return nil, preflightErr
+		}
 		if setupErr != nil {
 			return nil, fmt.Errorf("workflow: 自动固化 SSH 失败: %w", setupErr)
 		}
@@ -280,243 +665,98 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 			}
 		}
 	}
-
-	// 3) Firmware gate (read-only preflight; do not mutate router switches yet).
-	firmware := ""
-	if out, _, code, err := tr.Run(ctx, "cat /proc/zte/verinfo/softVersion 2>/dev/null"); err == nil && code == 0 {
-		firmware = strings.TrimSpace(out)
-	}
-	res.Firmware = firmware
-	if firmware == "" {
-		return nil, fmt.Errorf("workflow: 无法读取固件版本，拒绝安装")
-	}
-	profile, _ := resolveProfile(req.ProfileID)
-	minimum := firstNonEmpty(profile.FirmwareMin, FirmwareMin)
-	if !firmwareAtLeast(firmware, minimum) {
-		return nil, fmt.Errorf("workflow: 固件 %s 低于支持的基线 %s，拒绝安装", firmware, minimum)
-	}
-	Emit(emit, StepPreflight, TotalSteps, "固件检查通过", firmware, LevelInfo, 30)
-
-	// 4) Bad blocks (honest sysfs check: refuse when zero MTD counters were readable).
-	bad, badVerified, err := readNANDBadBlocks(ctx, tr)
-	if err != nil {
-		return nil, fmt.Errorf("workflow: 无法读取 NAND 坏块计数: %w", err)
-	}
-	if !badVerified {
-		return nil, fmt.Errorf("workflow: 未能读取任何 MTD NAND 坏块计数（/sys/class/mtd 不可读），拒绝按 0 坏块安装")
-	}
-	res.BadBlocks = bad
-	if bad != 0 {
-		return nil, fmt.Errorf("workflow: 检测到 %d 个 NAND 坏块，拒绝安装", bad)
-	}
-	Emit(emit, StepPreflight, TotalSteps, "NAND 坏块检查通过", "0", LevelInfo, 35)
-
-	// 4b) Strict 3-state config.json & ads.txt detection before writing anything.
-	cfgState, cfgProbeErr := probeRemoteFileState(ctx, tr, ConfigPath)
-	if cfgProbeErr != nil {
-		if configMode != "reset" {
-			return nil, fmt.Errorf("workflow: 无法确认路由器现有配置状态，已中止安装以防误覆盖: %w", cfgProbeErr)
-		}
-		Emit(emit, StepPreflight, TotalSteps, "无法探测现有配置状态，按重置模式继续", safeErr(cfgProbeErr), LevelWarn, 36)
-		if existingCfg, dlErr := tr.DownloadBytes(ctx, ConfigPath); dlErr == nil && len(existingCfg) > 0 {
-			if wErr := writeFileAtomic(filepath.Join(backup.Dir, "zteplus-config.json.bak"), existingCfg, 0o600); wErr != nil {
-				return nil, fmt.Errorf("workflow: 重置模式保存现有 config.json 备份失败，已中止: %w", wErr)
-			}
-		}
-	} else if configMode == "preserve" {
-		if cfgState == "absent" {
-			return nil, fmt.Errorf("workflow: 未检测到现有 ZTEPlus 配置，无法按保留配置模式修复，请改用首次安装或重置模式")
-		}
-		if cfgState == "empty" {
-			return nil, fmt.Errorf("workflow: 检测到路由器 config.json 为空，无法按保留配置模式修复，请改用重置模式")
+	// Preserve original switch snapshot recorded by an earlier install or
+	// standalone LockUpgradeSwitches (S5) before falling back to live switches.
+	if len(originalSwitches) == 0 {
+		if localRec := readLocalInstallRecordFallback(req.WorkDirOrDefault(), host); localRec != nil && len(localRec.OriginalSwitches) > 0 {
+			originalSwitches = cloneStringMap(localRec.OriginalSwitches)
 		}
 	}
-	adsState, adsProbeErr := probeRemoteFileState(ctx, tr, RulesDir+"/ads.txt")
-	if adsProbeErr != nil && configMode != "reset" {
-		return nil, fmt.Errorf("workflow: 无法确认路由器现有配置状态，已中止安装以防误覆盖: %w", adsProbeErr)
-	}
-	hasExistingConfig := cfgState == "exists"
-	hasExistingAds := adsState == "exists" || adsState == "empty"
-	preserveConfig := hasExistingConfig && configMode != "reset"
-	if hasExistingConfig {
-		existingCfg, dlErr := tr.DownloadBytes(ctx, ConfigPath)
-		if dlErr != nil || len(existingCfg) == 0 {
-			if configMode == "reset" {
-				if dlErr == nil {
-					dlErr = errors.New("读取到的 config.json 为空")
-				}
-				return nil, fmt.Errorf("workflow: 重置模式需先备份现有 config.json，但备份读取失败，已中止: %w", dlErr)
-			}
-			Emit(emit, StepPreflight, TotalSteps, "备份现有 config.json 失败（保留模式不会改写原文件）", safeErr(dlErr), LevelWarn, 36)
-		} else if wErr := writeFileAtomic(filepath.Join(backup.Dir, "zteplus-config.json.bak"), existingCfg, 0o600); wErr != nil {
-			if configMode == "reset" {
-				return nil, fmt.Errorf("workflow: 重置模式保存现有 config.json 备份失败，已中止: %w", wErr)
-			}
-			Emit(emit, StepPreflight, TotalSteps, "保存现有 config.json 备份失败", safeErr(wErr), LevelWarn, 36)
+	if len(originalSwitches) == 0 {
+		if localSw := readLocalUpgradeSwitchesFallback(req.WorkDirOrDefault(), host); len(localSw) > 0 {
+			originalSwitches = cloneStringMap(localSw)
 		}
 	}
-	if preserveConfig {
-		res.ConfigPreserved = true
-		Emit(emit, StepPreflight, TotalSteps, "检测到已有配置，按保留模式修复（原密码、订阅、DNS 与 HA 令牌保持不变）", ConfigPath, LevelInfo, 36)
-	}
 
-	// 5) Resolve manifest / local artifacts so the budget reflects whether a
-	// proxy core is actually being installed.
-	free, err := dfBytes(ctx, tr, PluginRoot)
-	if err != nil {
-		return nil, fmt.Errorf("workflow: 无法读取 /Plugin 剩余空间: %w", err)
-	}
-	res.FreeBefore = free
-
-	var (
-		manifest        *releaseManifest
-		daemon          []byte
-		daemonEntry     *releaseEntry
-		core            []byte
-		coreEntry       *releaseEntry
-		hasCore         bool
-		manifestVersion string
-	)
-	if opts.ZteplusXZPath != "" {
-		daemon, err = os.ReadFile(opts.ZteplusXZPath)
+	// 3-7) Run read-only preflight on the existing-SSH path, or re-check live
+	// /Plugin free space after ssh32 landed on the auto-SSH path.
+	if pf == nil {
+		pf, err = runInstallPreflight(ctx, req, deps, &opts, tr, backup.Dir, configMode, 0, nil, emit)
 		if err != nil {
-			return nil, fmt.Errorf("workflow: 无法读取 %s: %w", opts.ZteplusXZPath, err)
-		}
-	} else if opts.ManifestURL != "" && deps.DownloadArtifact != nil {
-		m, fetchErr := fetchManifest(ctx, deps, opts.ManifestURL, opts)
-		if fetchErr != nil {
-			return nil, fetchErr
-		}
-		manifest = &m
-		entry, ok := m.pick("zteplus")
-		if !ok {
-			return nil, fmt.Errorf("workflow: 发布清单中没有 zteplus 产物")
-		}
-		if !isValidSHA256Hex(entry.SHA256) {
-			return nil, fmt.Errorf("workflow: 发布清单中 zteplus 缺少有效的 64 位 SHA-256 校验值")
-		}
-		entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
-		daemonEntry = &entry
-		if v := strings.TrimSpace(m.Version); v != "" && !strings.ContainsAny(v, "\r\n") {
-			manifestVersion = v
+			return nil, err
 		}
 	} else {
-		return nil, fmt.Errorf(
-			"workflow: 缺少 zteplus 产物。请选择本地文件，或配置 GitHub Releases 清单地址。")
-	}
-
-	if opts.CoreXZPath != "" {
-		core, err = os.ReadFile(opts.CoreXZPath)
-		if err != nil {
-			return nil, fmt.Errorf("workflow: 无法读取 %s: %w", opts.CoreXZPath, err)
+		free, dfErr := dfBytes(ctx, tr, PluginRoot)
+		if dfErr != nil {
+			return nil, fmt.Errorf("workflow: 无法读取 /Plugin 剩余空间: %w", dfErr)
 		}
-		hasCore = true
-	} else {
-		if manifest == nil && opts.ManifestURL != "" && deps.DownloadArtifact != nil {
-			m, fetchErr := fetchManifest(ctx, deps, opts.ManifestURL, opts)
-			if fetchErr != nil {
-				if errors.Is(fetchErr, ErrManifestSignature) {
-					return nil, fetchErr
-				}
-			} else {
-				manifest = &m
-			}
-		}
-		if manifest != nil {
-			if entry, ok := manifest.pick("core"); ok {
-				if !isValidSHA256Hex(entry.SHA256) {
-					return nil, fmt.Errorf("workflow: 发布清单中代理核心 %s 缺少有效的 64 位 SHA-256 校验值", entry.Name)
-				}
-				entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
-				coreEntry = &entry
-				hasCore = true
-			}
+		pf.freeBefore = free
+		if free-pf.actualPeak < FlashFloorBytes {
+			return nil, fmt.Errorf("%w: 实际安装包峰值占用 %s，/Plugin 剩余 %s，安装后仅剩 %s（底线 %s）",
+				ErrFlashFloor, humanBytes(pf.actualPeak), humanBytes(free), humanBytes(free-pf.actualPeak), humanBytes(FlashFloorBytes))
 		}
 	}
 
-	budgetCore := opts.CoreName
-	if !hasCore {
-		budgetCore = ""
-		if !preserveConfig {
-			opts.Mode = "bypass"
-		}
-		Emit(emit, StepPreflight, TotalSteps, "未提供代理核心，将以独立模式安装",
-			"仅启用 DNS/广告拦截/Hosts、Web 控制台与 MCP（可稍后在控制台导入核心）", LevelInfo, 38)
-	}
-
-	// 6) Estimated budget gate (checked before downloading large binaries or
-	// stopping any running daemon).
-	plan := PlanBudget(budgetCore, free, opts.PanelBytes)
-	res.BudgetBytes = plan.Total
-	if !plan.OK {
-		return nil, fmt.Errorf("%w: 剩余 %s，计划占用 %s，安装后仅剩 %s（底线 %s）",
-			ErrFlashFloor, humanBytes(free), humanBytes(plan.Total), humanBytes(plan.FreeAfter), humanBytes(FlashFloorBytes))
-	}
-	Emit(emit, StepPreflight, TotalSteps, "闪存预算通过",
-		fmt.Sprintf("剩余 %s → 安装后 %s", humanBytes(free), humanBytes(plan.FreeAfter)), LevelInfo, 40)
-
-	// 7) Download any remote artifacts resolved from the manifest.
-	if daemon == nil && daemonEntry != nil {
-		if !isValidSHA256Hex(daemonEntry.SHA256) {
-			return nil, fmt.Errorf("workflow: %s 缺少有效的 SHA-256 校验值，拒绝下载", daemonEntry.Name)
-		}
-		Emit(emit, StepUpload, TotalSteps, "下载发布产物", daemonEntry.Name, LevelInfo, 45)
-		daemon, err = deps.DownloadArtifact(ctx, daemonEntry.URL, daemonEntry.SHA256)
-		if err != nil {
-			return nil, fmt.Errorf("workflow: 下载 %s 失败: %w", daemonEntry.Name, err)
-		}
-	}
-	if hasCore && core == nil && coreEntry != nil {
-		if !isValidSHA256Hex(coreEntry.SHA256) {
-			return nil, fmt.Errorf("workflow: %s 缺少有效的 SHA-256 校验值，拒绝下载", coreEntry.Name)
-		}
-		Emit(emit, StepUpload, TotalSteps, "下载发布产物", coreEntry.Name, LevelInfo, 48)
-		core, err = deps.DownloadArtifact(ctx, coreEntry.URL, coreEntry.SHA256)
-		if err != nil {
-			return nil, fmt.Errorf("workflow: 下载 %s 失败: %w", coreEntry.Name, err)
-		}
-	}
-
-	// 7b) Strict actual-byte peak flash budget check BEFORE mutating router
-	// switches, stopping any daemon, or writing anything to /Plugin.
-	actualPeak := actualFlashPeak(int64(len(daemon)), int64(len(core)), opts.PanelBytes)
-	if actualPeak > res.BudgetBytes {
-		res.BudgetBytes = actualPeak
-	}
-	if free-actualPeak < FlashFloorBytes {
-		return nil, fmt.Errorf("%w: 实际安装包峰值占用 %s，/Plugin 剩余 %s，安装后仅剩 %s（底线 %s）",
-			ErrFlashFloor, humanBytes(actualPeak), humanBytes(free), humanBytes(free-actualPeak), humanBytes(FlashFloorBytes))
-	}
+	res.Firmware = pf.firmware
+	res.BadBlocks = pf.badBlocks
+	res.FreeBefore = pf.freeBefore
+	res.BudgetBytes = pf.budgetBytes
+	res.ConfigPreserved = pf.preserveConfig
 
 	version := "1.0.0"
-	if manifestVersion != "" {
-		version = manifestVersion
+	if pf.manifestVersion != "" {
+		version = pf.manifestVersion
 	}
 
-	// Prepare transactional rollback for swapped binaries (.install-bak-<txID>)
-	// and upgrade switches. Registered after `defer tr.Close()` so LIFO runs
-	// rollback while the SSH transport is still open.
+	// Fail closed when inspecting pre-existing directories so a transient SSH
+	// error can never make rollback misclassify an upgrade as a fresh install.
+	existedPkgDir, err := remoteDirExists(ctx, tr, PkgDir)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 无法确认 %s 目录状态，已中止安装: %w", PkgDir, err)
+	}
+	existedAppDir, err := remoteDirExists(ctx, tr, AppDir)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 无法确认 %s 目录状态，已中止安装: %w", AppDir, err)
+	}
+	existedPkgDir = existedPkgDir || pf.hasExistingConfig || pf.hasExistingAds
+
+	// Prepare lightweight transactional rollback for binaries, scripts/configs,
+	// newly created directories, newly registered PluginInfo row, upgrade
+	// switches, and restarting a previously running service on upgrade failure.
+	// Registered after `defer tr.Close()` so LIFO runs rollback while SSH is open.
 	txID, err := randomHex(4)
 	if err != nil {
 		return nil, fmt.Errorf("workflow: 无法生成安装事务编号: %w", err)
 	}
-	var (
-		swappedBinaries   []swappedBinary
-		switchesModified  bool
-		switchesToRestore map[string]string
-		installCommitted  bool
-	)
+	tx := installTx{
+		txID:             txID,
+		wasRunning:       deps.probe(ctx, host, ConsolePort, 500*time.Millisecond),
+		existedPkgDir:    existedPkgDir,
+		existedAppDir:    existedAppDir,
+		existedPluginRow: pf.existingPluginRow != nil,
+	}
+	installCommitted := false
 	defer func() {
 		if installCommitted {
 			return
 		}
-		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		rollbackSwappedBinaries(rbCtx, tr, swappedBinaries)
-		if switchesModified && len(switchesToRestore) > 0 {
-			_, _ = restoreUpgradeSwitches(rbCtx, tr, switchesToRestore)
-		}
+		rollbackInstallTx(rbCtx, tr, deps, host, &tx)
 	}()
+
+	recordPreRec := func(rec installRecord) error {
+		recPath := filepath.Join(backup.Dir, RecordName)
+		_, statErr := os.Stat(recPath)
+		existed := statErr == nil
+		if err := writeInstallRecordFile(backup.Dir, rec); err != nil {
+			return err
+		}
+		if !existed && tx.preRecPath == "" {
+			tx.preRecPath = recPath
+		}
+		return nil
+	}
 
 	// 7c) All read-only preflight gates passed. For existing-SSH installs, read
 	// original switches and persist install-record.json locally BEFORE mutating
@@ -530,7 +770,7 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		res.OriginalSwitches = cloneStringMap(originalSwitches)
 		res.PreExistingSSH = preExistingSSH
 		preRec := buildInstallRecord(req, res, opts, version, preExistingSSH, preExistingSSHDir, preExistingSSHRow)
-		if err := writeInstallRecordFile(backup.Dir, preRec); err != nil {
+		if err := recordPreRec(preRec); err != nil {
 			Emit(emit, StepSSH, TotalSteps, "预写本地安装记录失败", safeErr(err), LevelWarn, 50)
 		}
 
@@ -539,13 +779,13 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 			originalSwitches = cloneStringMap(origSw)
 			res.OriginalSwitches = cloneStringMap(originalSwitches)
 			preRec = buildInstallRecord(req, res, opts, version, preExistingSSH, preExistingSSHDir, preExistingSSHRow)
-			_ = writeInstallRecordFile(backup.Dir, preRec)
+			_ = recordPreRec(preRec)
 		}
 		for _, sw := range UpgradeSwitches {
 			key, want := sw[0]+"."+sw[2], sw[3]
 			if cur, ok := origSw[key]; ok && cur != want {
-				switchesModified = true
-				switchesToRestore = cloneStringMap(origSw)
+				tx.switchesModified = true
+				tx.switchesToRestore = cloneStringMap(origSw)
 				break
 			}
 		}
@@ -559,7 +799,7 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		res.OriginalSwitches = cloneStringMap(originalSwitches)
 		res.PreExistingSSH = preExistingSSH
 		preRec := buildInstallRecord(req, res, opts, version, preExistingSSH, preExistingSSHDir, preExistingSSHRow)
-		_ = writeInstallRecordFile(backup.Dir, preRec)
+		_ = recordPreRec(preRec)
 	}
 
 	// 8) Stop any running ZTEPlus instance before overwriting binaries so the
@@ -584,9 +824,11 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 	if !stopped {
 		return nil, fmt.Errorf("workflow: 旧版 ZTEPlus 控制台（:%d）未能停止，已中止安装", ConsolePort)
 	}
+	tx.stoppedOldDaemon = true
 
 	// 9) Create the layout and upload binaries via atomic staged swap (.new -> verify -> mv)
 	// with isolated .install-bak-<txID> rollback backups (never touching self-update .prev).
+	tx.createdDirs = true
 	dirs := []string{PkgDir, BinDir, CoreDir, PanelDir, ConfigDir, RulesDir, AppDir,
 		PkgDir + "/plugins", PkgDir + "/plugin-config"}
 	for _, dir := range dirs {
@@ -598,23 +840,23 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 	}
 
 	// Stage, verify on-router SHA-256, and atomically swap zteplus.xz + .sha256.
-	daemonSHA := AssetDigest(daemon)
-	daemonSwap, err := uploadStagedBinary(ctx, tr, DaemonXZ, DaemonSHA, ZteplusXZ, daemon, daemonSHA, txID)
+	daemonSHA := AssetDigest(pf.daemon)
+	daemonSwap, err := uploadStagedBinary(ctx, tr, DaemonXZ, DaemonSHA, ZteplusXZ, pf.daemon, daemonSHA, txID)
 	if err != nil {
 		return nil, err
 	}
-	swappedBinaries = append(swappedBinaries, daemonSwap)
+	tx.swappedBinaries = append(tx.swappedBinaries, daemonSwap)
 	res.Uploaded = append(res.Uploaded, DaemonXZ, DaemonSHA)
 
-	if hasCore {
-		coreSHA := AssetDigest(core)
+	if pf.hasCore {
+		coreSHA := AssetDigest(pf.core)
 		coreTarget := CoreDir + "/" + opts.CoreName + ".xz"
 		coreSHATarget := coreTarget + ".sha256"
-		coreSwap, err := uploadStagedBinary(ctx, tr, coreTarget, coreSHATarget, opts.CoreName+".xz", core, coreSHA, txID)
+		coreSwap, err := uploadStagedBinary(ctx, tr, coreTarget, coreSHATarget, opts.CoreName+".xz", pf.core, coreSHA, txID)
 		if err != nil {
 			return nil, err
 		}
-		swappedBinaries = append(swappedBinaries, coreSwap)
+		tx.swappedBinaries = append(tx.swappedBinaries, coreSwap)
 		res.Uploaded = append(res.Uploaded, coreTarget, coreSHATarget)
 	}
 
@@ -624,7 +866,7 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		perm uint32
 	}
 	var uploads []upload
-	if !preserveConfig {
+	if !pf.preserveConfig {
 		haToken, err := randomHex(24)
 		if err != nil {
 			return nil, err
@@ -634,14 +876,14 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 			return nil, err
 		}
 		res.HAToken = haToken
-		configJSON, err := buildConfigJSON(opts, host, apiSecret, haToken, firmware)
+		configJSON, err := buildConfigJSON(opts, host, apiSecret, haToken, pf.firmware)
 		if err != nil {
 			return nil, err
 		}
 		uploads = append(uploads, upload{ConfigPath, configJSON, 0o600})
 	}
 	uploads = append(uploads, upload{ConfigDir + "/ca-certificates.crt", CACertBundle(), 0o644})
-	if !preserveConfig || !hasExistingAds {
+	if !pf.preserveConfig || !pf.hasExistingAds {
 		uploads = append(uploads, upload{RulesDir + "/ads.txt", []byte(starterAdsTxt), 0o644})
 	}
 	uploads = append(uploads,
@@ -653,8 +895,12 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		upload{AppDir + "/stop.sh", stopWrapper("zteplus"), 0o755},
 	)
 	for _, u := range uploads {
-		if err := tr.UploadBytes(ctx, u.path, u.data, u.perm); err != nil {
-			return nil, fmt.Errorf("workflow: 上传 %s 失败: %w", u.path, err)
+		uf, upErr := uploadTransactionalFile(ctx, tr, u.path, u.data, u.perm, txID)
+		if uf.path != "" {
+			tx.uploadedFiles = append(tx.uploadedFiles, uf)
+		}
+		if upErr != nil {
+			return nil, fmt.Errorf("workflow: 上传 %s 失败: %w", u.path, upErr)
 		}
 		res.Uploaded = append(res.Uploaded, u.path)
 	}
@@ -666,17 +912,29 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		return nil, err
 	}
 	res.PluginInfoRow = row
+	if !tx.existedPluginRow {
+		tx.registeredNewPluginRow = true
+	}
 	Emit(emit, StepPlugin, TotalSteps, "已注册 zteplus PluginInfo", fmt.Sprintf("行 %d", row), LevelInfo, 75)
 
-	// Persist install-record.json on the router before starting the daemon so
-	// RestoreStock can always restore original switches and SSH ownership even
-	// if startup fails later.
+	// Persist install-record.json on the router transactionally before starting
+	// the daemon so RestoreStock can recover original switches and SSH ownership,
+	// while failed first installs still clean it up on rollback.
 	rec := buildInstallRecord(req, res, opts, version, preExistingSSH, preExistingSSHDir, preExistingSSHRow)
-	if err := writeRemoteInstallRecord(ctx, tr, rec); err != nil {
-		Emit(emit, StepPlugin, TotalSteps, "写入路由器安装记录失败", safeErr(err), LevelWarn, 78)
+	if recData, mErr := json.MarshalIndent(rec, "", "  "); mErr != nil {
+		Emit(emit, StepPlugin, TotalSteps, "序列化路由器安装记录失败", safeErr(mErr), LevelWarn, 78)
+	} else {
+		uf, wErr := uploadTransactionalFile(ctx, tr, RemoteRecordPath, append(recData, '\n'), 0o600, txID)
+		if uf.path != "" {
+			tx.uploadedFiles = append(tx.uploadedFiles, uf)
+		}
+		if wErr != nil {
+			Emit(emit, StepPlugin, TotalSteps, "写入路由器安装记录失败", safeErr(wErr), LevelWarn, 78)
+		}
 	}
 
 	// 11) Start and verify the console.
+	tx.startedNewDaemon = true
 	if _, _, code, err := tr.Run(ctx, fmt.Sprintf("%s nohup /bin/sh %s/start.sh </dev/null >/dev/null 2>&1 &", BusyBox, AppDir)); err != nil {
 		return nil, err
 	} else if code != 0 {
@@ -712,21 +970,24 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 	// All uploads, PluginInfo registration, daemon launch, and health checks
 	// succeeded: clean up isolated .install-bak-<txID> backups (never touching
 	// router self-update .prev files) and commit the transaction.
-	cleanupSwappedBackups(ctx, tr, swappedBinaries)
+	cleanupInstallBackups(ctx, tr, tx.swappedBinaries, tx.uploadedFiles)
 	installCommitted = true
 
 	res.Installed = true
 	res.Version = version
 
-	// 12) Report the post-install free space.
+	// 12) Report the post-install free space after rollback backups are cleared.
 	if after, err := dfBytes(ctx, tr, PluginRoot); err == nil {
 		res.FreeAfter = after
 		if after < FlashFloorBytes {
-			Emit(emit, StepVerify, TotalSteps, "安装后闪存低于底线", humanBytes(after), LevelWarn, 95)
+			warn := fmt.Sprintf("安装后 /Plugin 实测剩余空间 %s 低于 %s 安全底线，建议检查是否有冗余文件占用闪存",
+				humanBytes(after), humanBytes(FlashFloorBytes))
+			res.Warnings = append(res.Warnings, warn)
+			Emit(emit, StepVerify, TotalSteps, "安装后闪存低于底线", warn, LevelWarn, 95)
 		}
 	}
 
-	// 13) Write the install record next to the backup (and refresh on router).
+	// 13) Write the install record next to the backup.
 	rec = buildInstallRecord(req, res, opts, version, preExistingSSH, preExistingSSHDir, preExistingSSHRow)
 	if err := writeInstallRecordFile(backup.Dir, rec); err != nil {
 		Emit(emit, StepVerify, TotalSteps, "写安装记录失败", safeErr(err), LevelWarn, 96)
@@ -777,24 +1038,168 @@ func extractUpgradeSwitches(all map[string]string) map[string]string {
 	return out
 }
 
+// installTx holds lightweight rollback state for a single InstallZTEPlus call.
+type installTx struct {
+	txID                   string
+	wasRunning             bool
+	stoppedOldDaemon       bool
+	existedPkgDir          bool
+	existedAppDir          bool
+	existedPluginRow       bool
+	createdDirs            bool
+	registeredNewPluginRow bool
+	startedNewDaemon       bool
+	switchesModified       bool
+	switchesToRestore      map[string]string
+	preRecPath             string
+	swappedBinaries        []swappedBinary
+	uploadedFiles          []uploadedFileTx
+}
+
+type uploadedFileTx struct {
+	path          string
+	bakPath       string
+	existedBefore bool
+}
+
+// remoteDirExists checks whether dir exists on the router and fails closed on
+// transport errors, non-zero exit codes, or unexpected output.
+func remoteDirExists(ctx context.Context, tr Transport, dir string) (bool, error) {
+	out, _, code, err := tr.Run(ctx, "test -d "+dir+" && echo yes || echo no")
+	if err != nil {
+		return false, err
+	}
+	if code != 0 {
+		return false, fmt.Errorf("检查目录 %s 状态失败（rc=%d）", dir, code)
+	}
+	switch strings.TrimSpace(out) {
+	case "yes":
+		return true, nil
+	case "no":
+		return false, nil
+	default:
+		return false, fmt.Errorf("检查目录 %s 状态返回异常输出: %q", dir, truncate(strings.TrimSpace(out), 80))
+	}
+}
+
+// uploadTransactionalFile backs up any existing file to path.install-bak-<txID>
+// before uploading new bytes so failed installs can either restore the prior
+// version or remove newly created files.
+func uploadTransactionalFile(ctx context.Context, tr Transport, remotePath string, data []byte, perm uint32, txID string) (uploadedFileTx, error) {
+	bakPath := remotePath + ".install-bak-" + txID
+	prepCmd := fmt.Sprintf(
+		`p=%s; b=%s; rm -f "$b"; `+
+			`if [ -f "$p" ]; then ln -f "$p" "$b" 2>/dev/null || cp "$p" "$b" || exit 1; echo existed; else echo new; fi`,
+		shellQuote(remotePath), shellQuote(bakPath),
+	)
+	out, errOut, code, err := tr.Run(ctx, prepCmd)
+	if err != nil {
+		return uploadedFileTx{}, err
+	}
+	if code != 0 {
+		return uploadedFileTx{}, fmt.Errorf("备份现有 %s 失败（rc=%d）: %s", remotePath, code, truncate(strings.TrimSpace(errOut), 160))
+	}
+	uf := uploadedFileTx{
+		path:          remotePath,
+		bakPath:       bakPath,
+		existedBefore: strings.TrimSpace(out) == "existed",
+	}
+	if err := tr.UploadBytes(ctx, remotePath, data, perm); err != nil {
+		return uf, err
+	}
+	return uf, nil
+}
+
 // swappedBinary records one atomically swapped binary pair and its isolated
 // per-install backup paths so failed installs can roll back cleanly without
 // ever colliding with router self-update .prev backups.
 type swappedBinary struct {
-	targetXZ  string
-	targetSHA string
-	bakXZ     string
-	bakSHA    string
+	targetXZ         string
+	targetSHA        string
+	bakXZ            string
+	bakSHA           string
+	existedBefore    bool
+	shaExistedBefore bool
+}
+
+func rollbackInstallTx(ctx context.Context, tr Transport, deps Deps, host string, tx *installTx) {
+	if tx.startedNewDaemon {
+		_, _, _, _ = tr.Run(ctx, "/bin/sh "+AppDir+"/stop.sh 2>/dev/null || true")
+		_, _, _, _ = tr.Run(ctx, BusyBox+" pkill -f '/Plugin/apps/zteplus/[i]nit\\.sh' 2>/dev/null || true; "+
+			BusyBox+" pkill -f '/var/run/zteplus/bin/[z]teplus' 2>/dev/null || true")
+	}
+	if tx.registeredNewPluginRow {
+		_, _ = deletePluginInfo(ctx, tr, "zteplus")
+	}
+	rollbackUploadedFiles(ctx, tr, tx.uploadedFiles)
+	rollbackSwappedBinaries(ctx, tr, tx.swappedBinaries)
+	if !tx.existedAppDir && tx.createdDirs {
+		_, _, _, _ = tr.Run(ctx, "rm -rf "+AppDir)
+	}
+	if !tx.existedPkgDir && tx.createdDirs {
+		_, _, _, _ = tr.Run(ctx, "rm -rf "+PkgDir)
+	}
+	switchesRestored := true
+	if tx.switchesModified && len(tx.switchesToRestore) > 0 {
+		if _, swErr := restoreUpgradeSwitches(ctx, tr, tx.switchesToRestore); swErr != nil {
+			switchesRestored = false
+		}
+	}
+	if switchesRestored && tx.preRecPath != "" {
+		_ = os.Remove(tx.preRecPath)
+	}
+	if tx.wasRunning && tx.stoppedOldDaemon && tx.existedAppDir {
+		if tx.startedNewDaemon {
+			for attempt := 0; attempt < 3; attempt++ {
+				if !deps.probe(ctx, host, ConsolePort, 500*time.Millisecond) {
+					break
+				}
+				if err := deps.sleep(ctx, 500*time.Millisecond); err != nil {
+					break
+				}
+			}
+		}
+		_, _, _, _ = tr.Run(ctx, fmt.Sprintf("%s nohup /bin/sh %s/start.sh </dev/null >/dev/null 2>&1 &", BusyBox, AppDir))
+	}
+}
+
+func rollbackUploadedFiles(ctx context.Context, tr Transport, files []uploadedFileTx) {
+	for i := len(files) - 1; i >= 0; i-- {
+		uf := files[i]
+		var cmd string
+		if uf.existedBefore {
+			// Restore prior version if backup exists; never delete a pre-existing
+			// file if its backup is unexpectedly absent.
+			cmd = fmt.Sprintf(
+				`p=%s; b=%s; if [ -f "$b" ]; then mv -f "$b" "$p" 2>/dev/null || true; fi; rm -f "$b"`,
+				shellQuote(uf.path), shellQuote(uf.bakPath),
+			)
+		} else {
+			cmd = fmt.Sprintf(
+				`p=%s; b=%s; if [ -f "$b" ]; then mv -f "$b" "$p" 2>/dev/null || true; else rm -f "$p"; fi; rm -f "$b"`,
+				shellQuote(uf.path), shellQuote(uf.bakPath),
+			)
+		}
+		_, _, _, _ = tr.Run(ctx, cmd)
+	}
+	if len(files) > 0 {
+		_, _, _, _ = tr.Run(ctx, "sync")
+	}
 }
 
 func rollbackSwappedBinaries(ctx context.Context, tr Transport, swapped []swappedBinary) {
 	for i := len(swapped) - 1; i >= 0; i-- {
 		sb := swapped[i]
+		xzBranch := `if [ -f "$bx" ]; then mv -f "$bx" "$p" 2>/dev/null || true; else rm -f "$p"; fi; `
+		if sb.existedBefore {
+			xzBranch = `if [ -f "$bx" ]; then mv -f "$bx" "$p" 2>/dev/null || true; fi; `
+		}
+		shaBranch := `if [ -f "$bs" ]; then mv -f "$bs" "$s" 2>/dev/null || true; else rm -f "$s"; fi; `
+		if sb.shaExistedBefore {
+			shaBranch = `if [ -f "$bs" ]; then mv -f "$bs" "$s" 2>/dev/null || true; fi; `
+		}
 		cmd := fmt.Sprintf(
-			`p=%s; s=%s; bx=%s; bs=%s; `+
-				`if [ -f "$bx" ]; then mv -f "$bx" "$p" 2>/dev/null || true; fi; `+
-				`if [ -f "$bs" ]; then mv -f "$bs" "$s" 2>/dev/null || true; fi; `+
-				`rm -f "$bx" "$bs"; sync`,
+			`p=%s; s=%s; bx=%s; bs=%s; `+xzBranch+shaBranch+`rm -f "$bx" "$bs"; sync`,
 			shellQuote(sb.targetXZ), shellQuote(sb.targetSHA),
 			shellQuote(sb.bakXZ), shellQuote(sb.bakSHA),
 		)
@@ -802,13 +1207,18 @@ func rollbackSwappedBinaries(ctx context.Context, tr Transport, swapped []swappe
 	}
 }
 
-func cleanupSwappedBackups(ctx context.Context, tr Transport, swapped []swappedBinary) {
-	if len(swapped) == 0 {
-		return
-	}
-	args := make([]string, 0, len(swapped)*2)
+func cleanupInstallBackups(ctx context.Context, tr Transport, swapped []swappedBinary, files []uploadedFileTx) {
+	args := make([]string, 0, len(swapped)*2+len(files))
 	for _, sb := range swapped {
 		args = append(args, shellQuote(sb.bakXZ), shellQuote(sb.bakSHA))
+	}
+	for _, uf := range files {
+		if uf.bakPath != "" {
+			args = append(args, shellQuote(uf.bakPath))
+		}
+	}
+	if len(args) == 0 {
+		return
 	}
 	_, _, _, _ = tr.Run(ctx, "rm -f "+strings.Join(args, " ")+" && sync")
 }
@@ -873,21 +1283,33 @@ func uploadStagedBinary(ctx context.Context, tr Transport, targetXZ, targetSHA, 
 	// until the full install & health check succeed (or restoring on failure).
 	swapCmd := fmt.Sprintf(
 		`p=%s; s=%s; pn=%s; sn=%s; bx=%s; bs=%s; `+
-			`rm -f "$bx" "$bs"; `+
-			`if [ -f "$p" ]; then ln -f "$p" "$bx" 2>/dev/null || cp "$p" "$bx" || { rm -f "$pn" "$sn" "$bx"; exit 1; }; fi; `+
-			`if [ -f "$s" ]; then ln -f "$s" "$bs" 2>/dev/null || cp "$s" "$bs" || { rm -f "$pn" "$sn" "$bx" "$bs"; exit 1; }; fi; `+
-			`if mv -f "$pn" "$p" && mv -f "$sn" "$s"; then sync; `+
-			`else [ -f "$bx" ] && mv -f "$bx" "$p" 2>/dev/null || true; [ -f "$bs" ] && mv -f "$bs" "$s" 2>/dev/null || true; rm -f "$pn" "$sn"; exit 1; fi`,
+			`rm -f "$bx" "$bs"; existed=0; sexisted=0; `+
+			`if [ -f "$p" ]; then existed=1; ln -f "$p" "$bx" 2>/dev/null || cp "$p" "$bx" || { rm -f "$pn" "$sn" "$bx"; exit 1; }; fi; `+
+			`if [ -f "$s" ]; then sexisted=1; ln -f "$s" "$bs" 2>/dev/null || cp "$s" "$bs" || { rm -f "$pn" "$sn" "$bx" "$bs"; exit 1; }; fi; `+
+			`if mv -f "$pn" "$p" && mv -f "$sn" "$s"; then sync; echo "$existed $sexisted"; `+
+			`else if [ -f "$bx" ]; then mv -f "$bx" "$p" 2>/dev/null || true; elif [ "$existed" = "0" ]; then rm -f "$p"; fi; `+
+			`if [ -f "$bs" ]; then mv -f "$bs" "$s" 2>/dev/null || true; elif [ "$sexisted" = "0" ]; then rm -f "$s"; fi; `+
+			`rm -f "$pn" "$sn"; exit 1; fi`,
 		shellQuote(targetXZ), shellQuote(targetSHA),
 		shellQuote(stagedXZ), shellQuote(stagedSHA),
 		shellQuote(bakXZ), shellQuote(bakSHA),
 	)
-	if _, errOut, swapCode, swapErr := tr.Run(ctx, swapCmd); swapErr != nil {
+	swapOut, errOut, swapCode, swapErr := tr.Run(ctx, swapCmd)
+	if swapErr != nil {
 		cleanupNew()
 		return swappedBinary{}, fmt.Errorf("workflow: 原子替换 %s 失败: %w", targetXZ, swapErr)
 	} else if swapCode != 0 {
 		cleanupNew()
 		return swappedBinary{}, fmt.Errorf("workflow: 原子替换 %s 失败（rc=%d）: %s", targetXZ, swapCode, truncate(strings.TrimSpace(errOut), 160))
+	}
+	fields := strings.Fields(strings.TrimSpace(swapOut))
+	if len(fields) >= 1 {
+		swapped.existedBefore = fields[0] == "1" || fields[0] == "existed"
+	}
+	if len(fields) >= 2 {
+		swapped.shaExistedBefore = fields[1] == "1" || fields[1] == "existed"
+	} else {
+		swapped.shaExistedBefore = swapped.existedBefore
 	}
 	return swapped, nil
 }
@@ -1126,14 +1548,6 @@ func writeInstallRecordFile(dir string, rec installRecord) error {
 	return writeFileAtomic(filepath.Join(dir, RecordName), append(data, '\n'), 0o600)
 }
 
-func writeRemoteInstallRecord(ctx context.Context, tr Transport, rec installRecord) error {
-	data, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		return err
-	}
-	return tr.UploadBytes(ctx, RemoteRecordPath, append(data, '\n'), 0o600)
-}
-
 func readRemoteInstallRecord(ctx context.Context, tr Transport) (*installRecord, error) {
 	raw, err := tr.DownloadBytes(ctx, RemoteRecordPath)
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
@@ -1142,6 +1556,9 @@ func readRemoteInstallRecord(ctx context.Context, tr Transport) (*installRecord,
 	var rec installRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return nil, err
+	}
+	if rec.SchemaVersion <= 0 && strings.TrimSpace(rec.Product) == "" {
+		return nil, errors.New("incomplete install record")
 	}
 	return &rec, nil
 }

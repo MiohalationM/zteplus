@@ -362,7 +362,7 @@ func (fakeMCPShell) Run(_ context.Context, cmd string) (string, string, int, err
 		return "no\n", "", 0, nil
 	case strings.HasPrefix(cmd, "sendcmd 1 DB p PluginInfo"):
 		return "<Tbl name=\"PluginInfo\" RowCount=\"1\">\n<Row No=\"0\"><DM name=\"ID\" val=\"uu\"/></Row>\n</Tbl>\n", "", 0, nil
-	case strings.HasPrefix(cmd, "echo iptables="):
+	case strings.HasPrefix(cmd, "rc=0; if n=$(iptables -t nat -S"):
 		return "iptables=0\nip6tables=0\npkg=0\napp=0\nmount=0\n", "", 0, nil
 	}
 	return "", "", 0, nil
@@ -555,4 +555,102 @@ func (h *hookMCPShell) Run(ctx context.Context, cmd string) (string, string, int
 		h.onStart()
 	}
 	return h.fakeMCPShell.Run(ctx, cmd)
+}
+
+type restoreSSHMCPShell struct {
+	removedSSH32 bool
+}
+
+func (s *restoreSSHMCPShell) Run(_ context.Context, cmd string) (string, string, int, error) {
+	switch {
+	case strings.HasPrefix(cmd, "sendcmd 1 DB p PluginInfo"):
+		return "<Tbl name=\"PluginInfo\" RowCount=\"1\">\n" +
+			"<Row No=\"0\"><DM name=\"ID\" val=\"ssh32\"/><DM name=\"StartCMD\" val=\"/bin/sh /apps/apps/ssh32/start.sh\"/></Row>\n" +
+			"</Tbl>\n", "", 0, nil
+	case strings.HasPrefix(cmd, "rc=0; if n=$(iptables -t nat -S"):
+		return "iptables=0\nip6tables=0\npkg=0\napp=0\nmount=0\n", "", 0, nil
+	case strings.Contains(cmd, "rm -rf "+workflow.SSH32Dir):
+		s.removedSSH32 = true
+		return "", "", 0, nil
+	default:
+		return "", "", 0, nil
+	}
+}
+func (*restoreSSHMCPShell) UploadBytes(context.Context, string, []byte, uint32) error { return nil }
+func (*restoreSSHMCPShell) DownloadBytes(context.Context, string) ([]byte, error) {
+	return nil, errors.New("not found")
+}
+func (*restoreSSHMCPShell) Close() error { return nil }
+
+func TestCompanionRestoreStockDeletePreExistingSSH(t *testing.T) {
+	// 1) Schema exposes delete_pre_existing_ssh.
+	var restoreTool LocalTool
+	for _, lt := range CompanionTools(CompanionToolConfig{WorkDir: t.TempDir(), ProfileDir: t.TempDir()}) {
+		if lt.Definition.Name == "companion_restore_stock" {
+			restoreTool = lt
+		}
+	}
+	if !strings.Contains(string(restoreTool.Definition.InputSchema), `"delete_pre_existing_ssh"`) {
+		t.Fatalf("companion_restore_stock schema missing delete_pre_existing_ssh: %s", string(restoreTool.Definition.InputSchema))
+	}
+
+	// 2) Dry run preview reflects delete_pre_existing_ssh.
+	prevVal, err := restoreTool.Handler(context.Background(), json.RawMessage(`{"tier":"full","confirm_full":true,"delete_pre_existing_ssh":true,"dry_run":true}`))
+	if err != nil {
+		t.Fatalf("dry_run preview: %v", err)
+	}
+	prevMap := prevVal.(map[string]any)
+	if prevMap["delete_pre_existing_ssh"] != true {
+		t.Fatalf("dry_run preview did not echo delete_pre_existing_ssh=true: %+v", prevMap)
+	}
+
+	// 3) Live execution preserves unknown ssh32 by default and deletes it when explicitly requested.
+	for _, tc := range []struct {
+		name        string
+		args        string
+		wantSSHKept bool
+		wantRemoved bool
+	}{
+		{
+			name:        "default_false_preserves_unknown_ssh32",
+			args:        `{"tier":"full","confirm_full":true}`,
+			wantSSHKept: true,
+			wantRemoved: false,
+		},
+		{
+			name:        "explicit_true_deletes_unknown_ssh32",
+			args:        `{"tier":"full","confirm_full":true,"delete_pre_existing_ssh":true}`,
+			wantSSHKept: false,
+			wantRemoved: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sh := &restoreSSHMCPShell{}
+			var tool LocalTool
+			for _, lt := range CompanionTools(CompanionToolConfig{
+				WorkDir:    t.TempDir(),
+				ProfileDir: t.TempDir(),
+				Deps: func(workflow.Request) workflow.Deps {
+					return workflow.Deps{
+						OpenSSH: func(context.Context, workflow.Request) (workflow.Transport, error) { return sh, nil },
+						Probe:   func(context.Context, string, int, time.Duration) bool { return false },
+						Sleep:   func(context.Context, time.Duration) error { return nil },
+					}
+				},
+			}) {
+				if lt.Definition.Name == "companion_restore_stock" {
+					tool = lt
+				}
+			}
+			val, err := tool.Handler(context.Background(), json.RawMessage(tc.args))
+			if err != nil {
+				t.Fatalf("companion_restore_stock: %v", err)
+			}
+			res := val.(*workflow.RestoreResult)
+			if res.SSHKept != tc.wantSSHKept || sh.removedSSH32 != tc.wantRemoved {
+				t.Fatalf("SSHKept=%v (want %v) removedSSH32=%v (want %v)",
+					res.SSHKept, tc.wantSSHKept, sh.removedSSH32, tc.wantRemoved)
+			}
+		})
+	}
 }

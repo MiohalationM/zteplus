@@ -103,28 +103,45 @@ func findPluginRow(rows []PluginInfoRow, pluginID string) *PluginInfoRow {
 	return nil
 }
 
-// resolvePluginRow returns the row and refuses to act when StartCMD drifted.
+// resolvePluginRow returns the unique row for pluginID and refuses to act when
+// duplicate rows exist or StartCMD is empty/drifted.
 //
 // Red line 3: a row that does not point at the exact script this installer owns
 // belongs to somebody else and is left untouched.
 func resolvePluginRow(rows []PluginInfoRow, pluginID string) (*PluginInfoRow, error) {
-	row := findPluginRow(rows, pluginID)
-	if row == nil {
+	var matches []*PluginInfoRow
+	for i := range rows {
+		if rows[i].ID == pluginID || rows[i].Name == pluginID {
+			matches = append(matches, &rows[i])
+		}
+	}
+	if len(matches) == 0 {
 		return nil, nil
 	}
+	if len(matches) > 1 {
+		rowNos := make([]string, 0, len(matches))
+		for _, m := range matches {
+			rowNos = append(rowNos, strconv.Itoa(m.Row))
+		}
+		return nil, fmt.Errorf(
+			"PluginInfo 中存在 %d 条同名 %q 插件行（行 %s）；拒绝改动",
+			len(matches), pluginID, strings.Join(rowNos, ", "))
+	}
+	row := matches[0]
 	want := ExpectedStartCMD(pluginID)
-	if row.StartCMD != "" && row.StartCMD != want {
+	if strings.TrimSpace(row.StartCMD) != want {
 		return nil, fmt.Errorf(
 			"PluginInfo 行 %d 的 StartCMD 为 %q，期望 %q；拒绝改动该行", row.Row, row.StartCMD, want)
 	}
 	return row, nil
 }
 
-// parseDMFields flattens the first table block into field -> value.
+// parseDMFields flattens the first table block into field -> value, handling
+// multiple <DM .../> elements on the same line.
 func parseDMFields(out string) map[string]string {
 	fields := map[string]string{}
 	for _, raw := range strings.Split(out, "\n") {
-		if m := dmPairRE.FindStringSubmatch(strings.TrimSpace(raw)); m != nil {
+		for _, m := range dmPairRE.FindAllStringSubmatch(strings.TrimSpace(raw), -1) {
 			fields[m[1]] = m[2]
 		}
 	}

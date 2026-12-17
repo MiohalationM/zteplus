@@ -663,33 +663,50 @@ func installFixtures(t *testing.T) (string, string) {
 func TestInstallZTEPlusHappyPath(t *testing.T) {
 	env := newTestEnv(t)
 	daemon, core := installFixtures(t)
-	// Make the console "come up" once the start command runs.
-	env.shell.commands["/lxc/lxclower/bin/busybox nohup /bin/sh "+AppDir+"/start.sh </dev/null >/dev/null 2>&1 &"] =
-		fakeResult{stdout: "", code: 0}
-	// dialOK cannot see a real listener, so the readiness loop would spin 30
-	// times; the injected Sleep makes that instant.
+	started := false
+	httpChecked := false
+	env.deps.Probe = func(_ context.Context, _ string, port int, _ time.Duration) bool {
+		return port == ConsolePort && started
+	}
+	env.deps.ProbeConsoleHTTP = func(_ context.Context, _ string, port int, _ time.Duration) error {
+		httpChecked = true
+		return nil
+	}
+	env.deps.OpenSSH = func(context.Context, Request) (Transport, error) {
+		return &hookShell{
+			fakeShell: env.shell,
+			onRun: func(cmd string) {
+				if strings.Contains(cmd, AppDir+"/start.sh") {
+					started = true
+				}
+			},
+		}, nil
+	}
 	res, err := InstallZTEPlus(context.Background(), env.req(), env.deps, InstallOptions{
 		ZteplusXZPath: daemon,
 		CoreXZPath:    core,
 		CoreName:      "meow-rs",
 	}, env.emit())
-	// The console readiness probe is a real TCP dial and will fail offline; the
-	// install must then report a clear error rather than pretending success.
-	if err == nil && !res.Installed {
-		t.Fatal("Installed=true but no error")
-	}
 	if err != nil {
-		if !strings.Contains(err.Error(), "控制台未在") {
-			t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("InstallZTEPlus: %v", err)
+	}
+	if !res.Installed || !httpChecked {
+		t.Fatalf("expected committed install with HTTP readiness check: res=%+v httpChecked=%v", res, httpChecked)
+	}
+	for _, path := range []string{DaemonXZ, DaemonSHA, CoreDir + "/meow-rs.xz", CoreDir + "/meow-rs.xz.sha256",
+		ConfigPath, AppDir + "/init.sh", AppDir + "/zteplus-watchdog-cleanup.sh",
+		AppDir + "/control", AppDir + "/start.sh", AppDir + "/stop.sh", RemoteRecordPath} {
+		if !env.shell.has(path) {
+			t.Fatalf("%s was not present after committed install", path)
 		}
-		// Everything before the readiness probe must have happened.
-		for _, path := range []string{DaemonXZ, DaemonSHA, ConfigPath, AppDir + "/init.sh",
-			AppDir + "/zteplus-watchdog-cleanup.sh", AppDir + "/control", AppDir + "/start.sh", AppDir + "/stop.sh"} {
-			if !env.shell.has(path) {
-				t.Fatalf("%s was not uploaded before the readiness probe", path)
-			}
+	}
+	if findPluginRow(env.shell.pluginRows, "zteplus") == nil {
+		t.Fatal("zteplus PluginInfo row was not registered")
+	}
+	for p := range env.shell.files {
+		if strings.Contains(p, ".install-bak-") {
+			t.Fatalf("leftover rollback backup after commit: %s", p)
 		}
-		return
 	}
 }
 
@@ -798,21 +815,29 @@ func TestInstallZTEPlusOnlineManifest(t *testing.T) {
 		}
 		return nil, errors.New("unexpected url")
 	}
-	// Force the console probe to stay closed so the readiness loop must fail.
+	// Console comes up once start.sh runs so the online manifest install commits.
+	started := false
 	env.deps.Probe = func(ctx context.Context, host string, port int, timeout time.Duration) bool {
-		return false
+		return port == ConsolePort && started
 	}
-	_, err := InstallZTEPlus(context.Background(), env.req(), env.deps, InstallOptions{
+	env.deps.OpenSSH = func(context.Context, Request) (Transport, error) {
+		return &hookShell{
+			fakeShell: env.shell,
+			onRun: func(cmd string) {
+				if strings.Contains(cmd, AppDir+"/start.sh") {
+					started = true
+				}
+			},
+		}, nil
+	}
+	res, err := InstallZTEPlus(context.Background(), env.req(), env.deps, InstallOptions{
 		ManifestURL: "https://example/manifest.json",
 	}, nil)
-	if err == nil {
-		t.Fatal("expected a readiness failure offline")
+	if err != nil {
+		t.Fatalf("InstallZTEPlus(online manifest): %v", err)
 	}
-	if !strings.Contains(err.Error(), "控制台未在") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !env.shell.has(DaemonXZ) {
-		t.Fatal("the daemon was not uploaded before the readiness probe")
+	if !res.Installed || res.Version != "0.4.0" {
+		t.Fatalf("unexpected install result: %+v", res)
 	}
 	if !env.shell.has(DaemonXZ) || !env.shell.has(CoreDir+"/meow-rs.xz") {
 		t.Fatal("online artifacts were not uploaded")
@@ -1017,6 +1042,9 @@ func TestRestoreFullRemovesEverything(t *testing.T) {
 		{Row: 0, ID: "zteplus", StartCMD: ExpectedStartCMD("zteplus"), Fields: map[string]string{"ID": "zteplus", "StartCMD": ExpectedStartCMD("zteplus")}},
 		{Row: 1, ID: "ssh32", StartCMD: ExpectedStartCMD("ssh32"), Fields: map[string]string{"ID": "ssh32", "StartCMD": ExpectedStartCMD("ssh32")}},
 	}
+	// Seed companion-owned SSH metadata (as created by SetupSSH/InstallZTEPlus).
+	metaBytes, _ := json.Marshal(sshCompanionMeta{SchemaVersion: 1, PreExistingSSH: false})
+	env.shell.files[SSHMetaPath] = metaBytes
 	res, err := RestoreStock(context.Background(), env.req(), env.deps,
 		RestoreOptions{Tier: RestoreFull, ConfirmFull: true}, env.emit())
 	if err != nil {
@@ -1137,7 +1165,7 @@ func TestCheckResidue(t *testing.T) {
 	// Swap in a shell that reports residue. A prefix override keeps the test
 	// independent of the exact command string.
 	env.shell.prefixes = append([]fakePrefix{{
-		prefix: "echo iptables=",
+		prefix: "rc=0; if n=$(iptables -t nat -S",
 		result: fakeResult{stdout: "iptables=2\nip6tables=0\npkg=1\napp=0\nmount=1\n"},
 	}}, env.shell.prefixes...)
 	residue, err = checkResidue(context.Background(), env.shell)
@@ -1355,6 +1383,8 @@ func TestRestoreH4OrderingAndCompleteness(t *testing.T) {
 			{Row: 0, ID: "zteplus", StartCMD: ExpectedStartCMD("zteplus"), Fields: map[string]string{"ID": "zteplus", "StartCMD": ExpectedStartCMD("zteplus")}},
 			{Row: 1, ID: "ssh32", StartCMD: ExpectedStartCMD("ssh32"), Fields: map[string]string{"ID": "ssh32", "StartCMD": ExpectedStartCMD("ssh32")}},
 		}
+		metaBytes, _ := json.Marshal(sshCompanionMeta{SchemaVersion: 1, PreExistingSSH: false})
+		env.shell.files[SSHMetaPath] = metaBytes
 		env.shell.commands["sendcmd 1 DB p PortControl 2>/dev/null"] = fakeResult{
 			stdout: "<Tbl name=\"PortControl\" RowCount=\"2\">\n" +
 				"<Row No=\"0\">\n<DM name=\"ServName\" val=\"HTTP\"/>\n<DM name=\"ServIPMode\" val=\"3\"/>\n</Row>\n" +
@@ -1396,7 +1426,7 @@ func TestRestoreH4OrderingAndCompleteness(t *testing.T) {
 
 		// 2) Residue check must inspect nat, mangle, filter, ip6tables for ZTEPLUS_ and 10.7.0.1
 		// and run BEFORE killall dropbear.
-		residueIdx := env.shell.commandIndex("echo iptables=")
+		residueIdx := env.shell.commandIndex("rc=0; if n=$(iptables -t nat -S")
 		dropbearIdx := env.shell.commandIndex("killall dropbear")
 		if residueIdx < 0 || dropbearIdx < 0 || residueIdx >= dropbearIdx {
 			t.Fatalf("residue check must precede killall dropbear: residue=%d dropbear=%d", residueIdx, dropbearIdx)
@@ -1423,6 +1453,8 @@ func TestRestoreH4OrderingAndCompleteness(t *testing.T) {
 			{Row: 0, ID: "zteplus", StartCMD: ExpectedStartCMD("zteplus"), Fields: map[string]string{"ID": "zteplus", "StartCMD": ExpectedStartCMD("zteplus")}},
 			{Row: 1, ID: "ssh32", StartCMD: ExpectedStartCMD("ssh32"), Fields: map[string]string{"ID": "ssh32", "StartCMD": ExpectedStartCMD("ssh32")}},
 		}
+		metaBytes, _ := json.Marshal(sshCompanionMeta{SchemaVersion: 1, PreExistingSSH: false})
+		env.shell.files[SSHMetaPath] = metaBytes
 		dir := t.TempDir()
 		binPath := filepath.Join(dir, "config.bin")
 		if err := os.WriteFile(binPath, env.configBin, 0o600); err != nil {
@@ -1438,7 +1470,7 @@ func TestRestoreH4OrderingAndCompleteness(t *testing.T) {
 			return &countingWebAPI{
 				inner: origNewWeb(req),
 				onUpload: func() {
-					residueBeforeUpload = env.shell.commandIndex("echo iptables=") >= 0
+					residueBeforeUpload = env.shell.commandIndex("rc=0; if n=$(iptables -t nat -S") >= 0
 					sshDeletedBeforeUpload = env.shell.wroteCommand("rm -rf " + SSH32Dir)
 					dropbearKilledBeforeUpload = env.shell.wroteCommand("killall dropbear")
 					telnetClosedBeforeUpload = env.shell.wroteCommand("sendcmd 1 DB set TelnetCfg 0 TS_Enable 0")
@@ -1842,9 +1874,11 @@ func TestRestoreFullResidueKeepsRescueSSHAndTelnetOpen(t *testing.T) {
 				{Row: 0, ID: "zteplus", StartCMD: ExpectedStartCMD("zteplus"), Fields: map[string]string{"ID": "zteplus", "StartCMD": ExpectedStartCMD("zteplus")}},
 				{Row: 1, ID: "ssh32", StartCMD: ExpectedStartCMD("ssh32"), Fields: map[string]string{"ID": "ssh32", "StartCMD": ExpectedStartCMD("ssh32")}},
 			}
+			metaBytes, _ := json.Marshal(sshCompanionMeta{SchemaVersion: 1, PreExistingSSH: false})
+			env.shell.files[SSHMetaPath] = metaBytes
 			env.shell.telnetCfg["TS_Enable"] = "1"
 			env.shell.prefixes = append([]fakePrefix{{
-				prefix: "echo iptables=",
+				prefix: "rc=0; if n=$(iptables -t nat -S",
 				result: tc.result,
 			}}, env.shell.prefixes...)
 
@@ -2611,6 +2645,19 @@ func TestAudit07LockUpgradeAfterPreflightRollbackAndLocalFallback(t *testing.T) 
 		}
 		env.shell.failUploads[AppDir+"/init.sh"] = true
 
+		// Capture local install-record.json at the exact moment switches are about to be mutated.
+		var preLockLocalRec *installRecord
+		env.deps.OpenSSH = func(context.Context, Request) (Transport, error) {
+			return &hookShell{
+				fakeShell: env.shell,
+				onRun: func(cmd string) {
+					if preLockLocalRec == nil && strings.Contains(cmd, "sendcmd 1 DB set CloudServer") {
+						preLockLocalRec = readLocalInstallRecordFallback(env.workDir, env.req().HostOrDefault())
+					}
+				},
+			}, nil
+		}
+
 		_, err := InstallZTEPlus(context.Background(), env.req(), env.deps, InstallOptions{
 			ZteplusXZPath: daemon,
 			CoreXZPath:    core,
@@ -2620,6 +2667,14 @@ func TestAudit07LockUpgradeAfterPreflightRollbackAndLocalFallback(t *testing.T) 
 		if err == nil {
 			t.Fatal("expected upload failure")
 		}
+		// install-record.json must have been persisted inside the backup dir BEFORE mutating switches.
+		if preLockLocalRec == nil {
+			t.Fatal("local install-record.json was not written before mutating switches")
+		}
+		if !preLockLocalRec.PreExistingSSH || preLockLocalRec.OriginalSwitches["CloudServer.AutoUpgrade"] != "1" ||
+			preLockLocalRec.OriginalSwitches["CloudServer.ScheduledUpgrade"] != "0" {
+			t.Fatalf("unexpected pre-lock local install-record.json: %+v", preLockLocalRec)
+		}
 		// Original switches must be restored cleanly after post-lock failure.
 		if env.shell.switches["CloudServer.AutoUpgrade"] != "1" ||
 			env.shell.switches["CloudServer.ScheduledUpgrade"] != "0" ||
@@ -2627,14 +2682,10 @@ func TestAudit07LockUpgradeAfterPreflightRollbackAndLocalFallback(t *testing.T) 
 			env.shell.switches["Upgrade.UpgradeUserCfgEn"] != "1" {
 			t.Fatalf("switches were not restored after upload failure: %+v", env.shell.switches)
 		}
-		// install-record.json must have been persisted inside the backup dir before mutating switches.
-		localRec := readLocalInstallRecordFallback(env.workDir, env.req().HostOrDefault())
-		if localRec == nil {
-			t.Fatal("local install-record.json was not written before mutating switches")
-		}
-		if !localRec.PreExistingSSH || localRec.OriginalSwitches["CloudServer.AutoUpgrade"] != "1" ||
-			localRec.OriginalSwitches["CloudServer.ScheduledUpgrade"] != "0" {
-			t.Fatalf("unexpected local install-record.json: %+v", localRec)
+		// After clean switch rollback, the uncommitted local install-record.json is cleaned up
+		// so it never shadows an older committed install record.
+		if afterRec := readLocalInstallRecordFallback(env.workDir, env.req().HostOrDefault()); afterRec != nil {
+			t.Fatalf("uncommitted local install-record.json was not removed after clean rollback: %+v", afterRec)
 		}
 	})
 

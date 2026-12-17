@@ -95,11 +95,41 @@ type SSHResult struct {
 //  4. deploy /Plugin/ssh32 + /Plugin/apps/ssh32 + the PluginInfo row;
 //  5. start dropbear and prove a real key login;
 //  6. only then lock the silent-upgrade switches and close plaintext Telnet.
-func SetupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions, emit ProgressFunc) (*SSHResult, error) {
-	return setupSSH(ctx, req, deps, opts, nil, emit)
+type sshPreflightFunc func(ctx context.Context, tr Transport, sshPeak int64) error
+
+// ssh32FlashPeak computes the on-flash peak bytes needed to deploy /Plugin/ssh32
+// and /Plugin/apps/ssh32, including wrappers, authorized_keys, host key,
+// metadata, JFFS2 alignment headroom, and the transient .b64 staging peak when
+// uploading the largest file over Telnet (base64 expands bytes by ~4/3).
+func ssh32FlashPeak(files []dropbearFile, authBytes int64) int64 {
+	var peak, maxFile int64
+	for _, f := range files {
+		sz := int64(len(f.Data))
+		peak += sz
+		if sz > maxFile {
+			maxFile = sz
+		}
+	}
+	peak += int64(len(controlFile("ssh32", "1.0.0", "Local")))
+	peak += int64(len(startWrapper("ssh32")))
+	peak += int64(len(stopWrapper("ssh32")))
+	if authBytes < 1024 {
+		authBytes = 1024
+	}
+	peak += authBytes
+	// Transient Telnet base64 staging file (<remote>.b64) for the largest file.
+	if maxFile > 0 {
+		peak += (maxFile*4 + 2) / 3
+	}
+	peak += 64 * 1024 // host_ed25519, companion-meta.json, symlinks, JFFS2 headroom
+	return peak
 }
 
-func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions, preBackup *BackupResult, emit ProgressFunc) (*SSHResult, error) {
+func SetupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions, emit ProgressFunc) (*SSHResult, error) {
+	return setupSSH(ctx, req, deps, opts, nil, nil, emit)
+}
+
+func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions, preBackup *BackupResult, preflight sshPreflightFunc, emit ProgressFunc) (*SSHResult, error) {
 	if _, err := resolveProfile(req.ProfileID); err != nil {
 		return nil, err
 	}
@@ -123,7 +153,48 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 	}
 	defer func() { _ = write.Close() }()
 
-	// 3) Reuse an existing per-user key or generate a fresh one.
+	// 3) Read-only router inspection & dropbear staging BEFORE creating keys or
+	// writing anything to /Plugin.
+	rowsBefore, err := readPluginInfoRows(ctx, write)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 无法读取 PluginInfo，拒绝继续: %w", err)
+	}
+	existingRow, err := resolvePluginRow(rowsBefore, "ssh32")
+	if err != nil {
+		return nil, err
+	}
+	res.PreExistingRow = existingRow != nil
+	if existingRow != nil {
+		res.PluginInfoRow = existingRow.Row
+	}
+	dirOut, _, dirCode, _ := write.Run(ctx, "test -d "+SSH32Dir+" && echo yes || echo no")
+	res.PreExistingDir = dirCode == 0 && strings.TrimSpace(dirOut) == "yes"
+	existingMeta, _ := readSSHCompanionMeta(ctx, write)
+
+	dropbear, source, err := resolveDropbear(ctx, deps, opts, emit)
+	if err != nil {
+		return nil, err
+	}
+	res.DropbearSource = source
+
+	sshPeak := ssh32FlashPeak(dropbear, 1024)
+	if preflight != nil {
+		if err := preflight(ctx, write, sshPeak); err != nil {
+			return nil, err
+		}
+	}
+
+	// Red line 4: independently enforce /Plugin >= 2.5 MiB floor before any ssh32 write.
+	free, dfErr := dfBytes(ctx, write, PluginRoot)
+	if dfErr != nil {
+		return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
+	}
+	if free-sshPeak < FlashFloorBytes {
+		return nil, fmt.Errorf("%w: 部署 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
+			ErrFlashFloor, humanBytes(sshPeak), humanBytes(free), humanBytes(free-sshPeak), humanBytes(FlashFloorBytes))
+	}
+
+	// 4) Reuse an existing per-user key or generate a fresh one.
 	// When rotating an existing key (ForceKey), generate the new keypair in a
 	// temporary sibling first and keep the old key untouched until the router
 	// has accepted and verified the new key.
@@ -174,41 +245,23 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		Emit(emit, StepSSH, TotalSteps, "已生成本机专属 SSH 密钥", kp.Fingerprint, LevelInfo, 35)
 	}
 
-	// 4) Inspect the existing state so we never clobber somebody else's rows.
-	rowsBefore, err := readPluginInfoRows(ctx, write)
-	if err != nil {
-		return nil, fmt.Errorf("workflow: 无法读取 PluginInfo，拒绝继续: %w", err)
-	}
-	existingRow, err := resolvePluginRow(rowsBefore, "ssh32")
+	authorizedLine, err := sshclient.AuthorizedKeysLine(kp.PublicKeyLine)
 	if err != nil {
 		return nil, err
 	}
-	res.PreExistingRow = existingRow != nil
-	if existingRow != nil {
-		res.PluginInfoRow = existingRow.Row
+	// Re-verify peak if authorizedLine is unusually large.
+	if exactPeak := ssh32FlashPeak(dropbear, int64(len(authorizedLine)+1)); exactPeak > sshPeak && free-exactPeak < FlashFloorBytes {
+		return nil, fmt.Errorf("%w: 部署 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
+			ErrFlashFloor, humanBytes(exactPeak), humanBytes(free), humanBytes(free-exactPeak), humanBytes(FlashFloorBytes))
 	}
-	dirOut, _, dirCode, _ := write.Run(ctx, "test -d "+SSH32Dir+" && echo yes || echo no")
-	res.PreExistingDir = dirCode == 0 && strings.TrimSpace(dirOut) == "yes"
-	existingMeta, _ := readSSHCompanionMeta(ctx, write)
 
-	// 5) Stage the dropbear runtime.
-	dropbear, source, err := resolveDropbear(ctx, deps, opts, emit)
-	if err != nil {
-		return nil, err
-	}
-	res.DropbearSource = source
-
-	// Back up an existing tree into tmpfs so a failed probe is recoverable.
+	// 5) Back up an existing tree into tmpfs so a failed probe is recoverable, then deploy.
 	if res.PreExistingDir {
 		if _, _, code, err := write.Run(ctx, "rm -rf /tmp/zteplus-ssh32.prev && cp -a "+SSH32Dir+" /tmp/zteplus-ssh32.prev"); err != nil || code != 0 {
 			return nil, fmt.Errorf("workflow: 无法备份已存在的 %s，拒绝覆盖", SSH32Dir)
 		}
 	}
 
-	authorizedLine, err := sshclient.AuthorizedKeysLine(kp.PublicKeyLine)
-	if err != nil {
-		return nil, err
-	}
 	Emit(emit, StepUpload, TotalSteps, "正在上传 dropbear 运行时", "首次通过 Telnet 传输约需 15-30 秒", LevelInfo, 45)
 	if err := uploadSSH32Tree(ctx, write, dropbear, authorizedLine, opts.ReplaceAllKeys, emit); err != nil {
 		return nil, err
@@ -335,7 +388,12 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 			meta.OriginalSwitches = cloneStringMap(existingMeta.OriginalSwitches)
 		}
 	}
-	if len(meta.OriginalSwitches) > 0 && len(res.OriginalSwitches) == 0 {
+	if localSw := readLocalUpgradeSwitchesFallback(req.WorkDirOrDefault(), req.HostOrDefault()); len(localSw) > 0 {
+		if existingMeta == nil || len(existingMeta.OriginalSwitches) == 0 {
+			meta.OriginalSwitches = cloneStringMap(localSw)
+		}
+	}
+	if len(meta.OriginalSwitches) > 0 {
 		res.OriginalSwitches = cloneStringMap(meta.OriginalSwitches)
 	}
 	_ = writeSSHCompanionMeta(ctx, verify, meta)
@@ -849,7 +907,11 @@ func registerPluginInfo(ctx context.Context, tr Transport, pluginID string) (int
 	if err != nil {
 		return -1, err
 	}
-	if existing := findPluginRow(before, pluginID); existing != nil {
+	existing, err := resolvePluginRow(before, pluginID)
+	if err != nil {
+		return -1, err
+	}
+	if existing != nil {
 		return existing.Row, nil
 	}
 	if _, _, code, err := tr.Run(ctx, "sendcmd 1 DB addr PluginInfo"); err != nil {
@@ -954,6 +1016,9 @@ func readSSHCompanionMeta(ctx context.Context, tr Transport) (*sshCompanionMeta,
 	var m sshCompanionMeta
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, err
+	}
+	if m.SchemaVersion <= 0 {
+		return nil, errors.New("incomplete ssh companion metadata")
 	}
 	return &m, nil
 }

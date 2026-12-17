@@ -2853,6 +2853,10 @@ func (s *Server) handleConfigPushTool(ctx context.Context, raw json.RawMessage) 
 				validationErrors = append(validationErrors, fmt.Sprintf("devices[%d] (%s): invalid role %q", i, mac, *d.Role))
 				continue
 			}
+			if d.PauseMinutes != 0 {
+				validationErrors = append(validationErrors, fmt.Sprintf("devices[%d] (%s): pause_minutes 临时暂停为非持久化运行态，不支持在 config_push 中批量下发，请改用单步 device_update", i, mac))
+				continue
+			}
 			if d.Paused != nil && *d.Paused && callerIP != nil && targetDev != nil && callerIP.Equal(net.ParseIP(targetDev.IP)) {
 				validationErrors = append(validationErrors, fmt.Sprintf("devices[%d] (%s): 请使用另一台设备管理当前终端的上网权限", i, mac))
 				continue

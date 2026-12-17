@@ -258,31 +258,25 @@ func (f *fakeShell) Run(ctx context.Context, command string) (string, string, in
 		}
 		return "no\n", "", 0, nil
 
-	case strings.HasPrefix(command, "test -d /Plugin/ssh32"), strings.HasPrefix(command, "test -e /Plugin/zteplus"):
-		target := "/Plugin/ssh32"
-		if strings.Contains(command, "/Plugin/zteplus") {
-			target = "/Plugin/zteplus"
-		}
-		if _, ok := f.files[target]; ok {
-			return "yes\n", "", 0, nil
-		}
-		if f.hasPrefix(target + "/") {
-			return "yes\n", "", 0, nil
+	case strings.HasPrefix(command, "test -d "), strings.HasPrefix(command, "test -e "):
+		fields := strings.Fields(command)
+		if len(fields) >= 3 {
+			target := strings.Trim(fields[2], "'\"")
+			if _, ok := f.files[target]; ok {
+				return "yes\n", "", 0, nil
+			}
+			if f.hasPrefix(target + "/") {
+				return "yes\n", "", 0, nil
+			}
 		}
 		return "no\n", "", 0, nil
 
 	case strings.HasPrefix(command, "p=") && strings.Contains(command, `if mv -f "$pn" "$p" && mv -f "$sn" "$s";`):
 		// Atomic staged binary swap command from uploadStagedBinary.
-		vars := map[string]string{}
-		for _, part := range strings.Split(command, ";") {
-			part = strings.TrimSpace(part)
-			if eq := strings.IndexByte(part, '='); eq > 0 && eq <= 2 {
-				k := part[:eq]
-				v := strings.Trim(part[eq+1:], "'\"")
-				vars[k] = v
-			}
-		}
+		vars := parseShellAssignments(command)
 		p, s, pn, sn, bx, bs := vars["p"], vars["s"], vars["pn"], vars["sn"], vars["bx"], vars["bs"]
+		_, existed := f.files[p]
+		_, sExisted := f.files[s]
 		if bx != "" {
 			delete(f.files, bx)
 			if pData, ok := f.files[p]; ok {
@@ -303,27 +297,53 @@ func (f *fakeShell) Run(ctx context.Context, command string) (string, string, in
 			f.files[s] = snData
 			delete(f.files, sn)
 		}
+		eBit, seBit := 0, 0
+		if existed {
+			eBit = 1
+		}
+		if sExisted {
+			seBit = 1
+		}
+		return fmt.Sprintf("%d %d\n", eBit, seBit), "", 0, nil
+
+	case strings.HasPrefix(command, "p=") && strings.Contains(command, "b=") && strings.Contains(command, "echo existed; else echo new"):
+		// Transactional file backup prep from uploadTransactionalFile.
+		vars := parseShellAssignments(command)
+		p, b := vars["p"], vars["b"]
+		delete(f.files, b)
+		if pData, ok := f.files[p]; ok {
+			f.files[b] = append([]byte(nil), pData...)
+			return "existed\n", "", 0, nil
+		}
+		return "new\n", "", 0, nil
+
+	case strings.HasPrefix(command, "p=") && strings.Contains(command, `if [ -f "$b" ]; then mv -f "$b" "$p"`):
+		// Rollback command from rollbackUploadedFiles.
+		vars := parseShellAssignments(command)
+		p, b := vars["p"], vars["b"]
+		if bData, ok := f.files[b]; ok {
+			f.files[p] = bData
+			delete(f.files, b)
+		} else if strings.Contains(command, `else rm -f "$p"`) {
+			delete(f.files, p)
+		}
 		return "", "", 0, nil
 
 	case strings.HasPrefix(command, "p=") && strings.Contains(command, `if [ -f "$bx" ]; then mv -f "$bx" "$p"`):
 		// Rollback command from rollbackSwappedBinaries.
-		vars := map[string]string{}
-		for _, part := range strings.Split(command, ";") {
-			part = strings.TrimSpace(part)
-			if eq := strings.IndexByte(part, '='); eq > 0 && eq <= 2 {
-				k := part[:eq]
-				v := strings.Trim(part[eq+1:], "'\"")
-				vars[k] = v
-			}
-		}
+		vars := parseShellAssignments(command)
 		p, s, bx, bs := vars["p"], vars["s"], vars["bx"], vars["bs"]
 		if bxData, ok := f.files[bx]; ok {
 			f.files[p] = bxData
 			delete(f.files, bx)
+		} else if strings.Contains(command, `else rm -f "$p"`) {
+			delete(f.files, p)
 		}
 		if bsData, ok := f.files[bs]; ok {
 			f.files[s] = bsData
 			delete(f.files, bs)
+		} else if strings.Contains(command, `else rm -f "$s"`) {
+			delete(f.files, s)
 		}
 		return "", "", 0, nil
 
@@ -337,8 +357,24 @@ func (f *fakeShell) Run(ctx context.Context, command string) (string, string, in
 		}
 		return "", "", 0, nil
 
+	case strings.HasPrefix(command, "rm -rf "):
+		rest := strings.TrimPrefix(command, "rm -rf ")
+		if idx := strings.Index(rest, " && "); idx >= 0 {
+			rest = rest[:idx]
+		}
+		for _, arg := range shellArgs(rest) {
+			delete(f.files, arg)
+			prefix := strings.TrimRight(arg, "/") + "/"
+			for k := range f.files {
+				if strings.HasPrefix(k, prefix) {
+					delete(f.files, k)
+				}
+			}
+		}
+		return "", "", 0, nil
+
 	case strings.HasPrefix(command, "mkdir -p "), strings.HasPrefix(command, "chmod "),
-		strings.HasPrefix(command, ": > "), strings.HasPrefix(command, "rm -rf "),
+		strings.HasPrefix(command, ": > "),
 		strings.HasPrefix(command, "umount "),
 		strings.HasPrefix(command, "sendcmd"), strings.Contains(command, "pkill"):
 		return "", "", 0, nil
@@ -388,7 +424,7 @@ func (f *fakeShell) Run(ctx context.Context, command string) (string, string, in
 		}
 		return "", "", 1, nil
 
-	case strings.HasPrefix(command, "echo iptables="):
+	case strings.HasPrefix(command, "rc=0; if n=$(iptables -t nat -S"):
 		return "iptables=0\nip6tables=0\npkg=0\napp=0\nmount=0\n", "", 0, nil
 
 	case strings.Contains(command, "ps 2>/dev/null"):
@@ -477,6 +513,19 @@ func (f *fakeShell) uploadedIndex(path string) int {
 		}
 	}
 	return -1
+}
+
+func parseShellAssignments(command string) map[string]string {
+	vars := map[string]string{}
+	for _, part := range strings.Split(command, ";") {
+		part = strings.TrimSpace(part)
+		if eq := strings.IndexByte(part, '='); eq > 0 && eq <= 2 {
+			k := part[:eq]
+			v := strings.Trim(part[eq+1:], "'\"")
+			vars[k] = v
+		}
+	}
+	return vars
 }
 
 func shellArgs(s string) []string {

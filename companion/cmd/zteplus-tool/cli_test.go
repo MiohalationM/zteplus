@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -200,6 +202,105 @@ func TestCLIInstallDefaultsManifestWhenEitherArtifactMissing(t *testing.T) {
 			_ = runCLI(&out, opts, &errOut)
 			if seenURL != workflow.DefaultManifestURL {
 				t.Fatalf("manifest URL fetched = %q, want %q", seenURL, workflow.DefaultManifestURL)
+			}
+		})
+	}
+}
+
+type cliRestoreFakeShell struct {
+	removedSSH32 bool
+}
+
+func (s *cliRestoreFakeShell) Run(_ context.Context, cmd string) (string, string, int, error) {
+	switch {
+	case strings.HasPrefix(cmd, "sendcmd 1 DB p PluginInfo"):
+		return "<Tbl name=\"PluginInfo\" RowCount=\"1\">\n" +
+			"<Row No=\"0\"><DM name=\"ID\" val=\"ssh32\"/><DM name=\"StartCMD\" val=\"/bin/sh /apps/apps/ssh32/start.sh\"/></Row>\n" +
+			"</Tbl>\n", "", 0, nil
+	case strings.HasPrefix(cmd, "rc=0; if n=$(iptables -t nat -S"):
+		return "iptables=0\nip6tables=0\npkg=0\napp=0\nmount=0\n", "", 0, nil
+	case strings.Contains(cmd, "rm -rf "+workflow.SSH32Dir):
+		s.removedSSH32 = true
+		return "", "", 0, nil
+	default:
+		return "", "", 0, nil
+	}
+}
+func (*cliRestoreFakeShell) UploadBytes(context.Context, string, []byte, uint32) error { return nil }
+func (*cliRestoreFakeShell) DownloadBytes(context.Context, string) ([]byte, error) {
+	return nil, errors.New("not found")
+}
+func (*cliRestoreFakeShell) Close() error { return nil }
+
+func TestCLIRestoreDeletePreExistingSSHFlag(t *testing.T) {
+	origDeps := cliDeps
+	t.Cleanup(func() { cliDeps = origDeps })
+
+	for _, tc := range []struct {
+		name        string
+		extraFlags  []string
+		wantSSHKept bool
+		wantRemoved bool
+	}{
+		{
+			name:        "without_flag_keeps_unknown_ssh32",
+			extraFlags:  nil,
+			wantSSHKept: true,
+			wantRemoved: false,
+		},
+		{
+			name:        "with_flag_removes_unknown_ssh32",
+			extraFlags:  []string{"--delete-pre-existing-ssh"},
+			wantSSHKept: false,
+			wantRemoved: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sh := &cliRestoreFakeShell{}
+			cliDeps = func(workflow.Request) workflow.Deps {
+				return workflow.Deps{
+					OpenSSH: func(context.Context, workflow.Request) (workflow.Transport, error) { return sh, nil },
+					Probe:   func(context.Context, string, int, time.Duration) bool { return false },
+					Sleep:   func(context.Context, time.Duration) error { return nil },
+				}
+			}
+			args := []string{
+				"--cli", "--json",
+				"--host", "192.168.5.1",
+				"--work-dir", t.TempDir(),
+				"--tier", "full",
+				"--confirm-full",
+			}
+			args = append(args, tc.extraFlags...)
+			args = append(args, "restore")
+
+			var out, errOut bytes.Buffer
+			if err := run(args, &out, &errOut); err != nil {
+				t.Fatalf("run(%v): %v (stderr=%s)", args, err, errOut.String())
+			}
+			// --json emits NDJSON progress events followed by the final {"ok":true,"data":{...}} object.
+			dec := json.NewDecoder(&out)
+			var lastObj json.RawMessage
+			for dec.More() {
+				var raw json.RawMessage
+				if err := dec.Decode(&raw); err != nil {
+					t.Fatalf("decode CLI JSON stream: %v", err)
+				}
+				lastObj = raw
+			}
+			var env struct {
+				OK   bool                   `json:"ok"`
+				Data workflow.RestoreResult `json:"data"`
+			}
+			if err := json.Unmarshal(lastObj, &env); err != nil {
+				t.Fatalf("unmarshal CLI final output: %v (%s)", err, string(lastObj))
+			}
+			if !env.OK {
+				t.Fatalf("CLI returned ok=false: %s", string(lastObj))
+			}
+			if env.Data.SSHKept != tc.wantSSHKept || sh.removedSSH32 != tc.wantRemoved {
+				t.Fatalf("SSHKept=%v (want %v) removedSSH32=%v (want %v)",
+					env.Data.SSHKept, tc.wantSSHKept, sh.removedSSH32, tc.wantRemoved)
 			}
 		})
 	}

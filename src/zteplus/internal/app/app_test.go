@@ -1155,17 +1155,23 @@ func TestVerifyEngineFailureKeepsAppInBypassAndBlocksDataplaneMutations(t *testi
 }
 
 type appFakeSupRuntime struct {
-	mu     sync.Mutex
-	alive  bool
-	starts int
-	stops  int
+	mu        sync.Mutex
+	alive     bool
+	starts    int
+	stops     int
+	active    []byte
+	startFail string
 }
 
-func (r *appFakeSupRuntime) Start(context.Context, []byte) error {
+func (r *appFakeSupRuntime) Start(_ context.Context, cfg []byte) error {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.startFail != "" && strings.Contains(string(cfg), r.startFail) {
+		return errors.New("injected start failure")
+	}
 	r.starts++
 	r.alive = true
-	r.mu.Unlock()
+	r.active = append([]byte(nil), cfg...)
 	return nil
 }
 
@@ -1351,4 +1357,665 @@ func TestSideStoreBlockedWhenDPEngineFailed(t *testing.T) {
 	if len(allSSCalls) != 0 {
 		t.Fatalf("expected zero sidestore runner commands while dpBlocked, got %v", allSSCalls)
 	}
+}
+
+// memIPTablesRunner is a minimal stateful in-memory iptables/ip runner for
+// exercising real *dataplane.Manager behavior inside package app tests.
+type memIPTablesRunner struct {
+	mu       sync.Mutex
+	tables   map[string]map[string][][]string
+	calls    []string
+	failHook func(name string, args []string) error
+}
+
+func newMemIPTablesRunner() *memIPTablesRunner {
+	return &memIPTablesRunner{
+		tables: map[string]map[string][][]string{
+			"filter": {"INPUT": nil, "FORWARD": nil, "OUTPUT": nil},
+			"nat":    {"PREROUTING": nil, "POSTROUTING": nil, "OUTPUT": nil},
+			"mangle": {"PREROUTING": nil, "POSTROUTING": nil, "INPUT": nil, "OUTPUT": nil, "FORWARD": nil},
+		},
+	}
+}
+
+func (r *memIPTablesRunner) Run(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, name+" "+strings.Join(args, " "))
+	if r.failHook != nil {
+		if err := r.failHook(name, args); err != nil {
+			return nil, []byte(err.Error()), err
+		}
+	}
+	if name == "ip6tables" {
+		return nil, []byte("ip6tables unavailable"), errors.New("ip6tables unavailable")
+	}
+	if name == "ip" {
+		return nil, nil, nil
+	}
+	if name != "iptables" || len(args) == 0 {
+		return nil, []byte("unsupported"), errors.New("unsupported")
+	}
+	if args[0] == "--version" {
+		return []byte("iptables v1.4.13 (legacy)"), nil, nil
+	}
+	table := "filter"
+	idx := 0
+	if args[0] == "-t" && len(args) >= 2 {
+		table = args[1]
+		idx = 2
+	}
+	t, ok := r.tables[table]
+	if !ok || idx >= len(args) {
+		return nil, []byte("bad table"), errors.New("bad table")
+	}
+	op := args[idx]
+	rest := args[idx+1:]
+	switch op {
+	case "-S":
+		if len(rest) == 0 {
+			return nil, nil, nil
+		}
+		chain := rest[0]
+		rules, exists := t[chain]
+		if !exists {
+			return nil, []byte("No chain"), errors.New("no chain")
+		}
+		var b strings.Builder
+		if chain != "INPUT" && chain != "FORWARD" && chain != "OUTPUT" && chain != "PREROUTING" && chain != "POSTROUTING" {
+			b.WriteString("-N " + chain + "\n")
+		}
+		for _, rule := range rules {
+			b.WriteString("-A " + chain + " " + strings.Join(rule, " ") + "\n")
+		}
+		return []byte(b.String()), nil, nil
+	case "-N":
+		chain := rest[0]
+		if _, exists := t[chain]; exists {
+			return nil, []byte("exists"), errors.New("exists")
+		}
+		t[chain] = nil
+		return nil, nil, nil
+	case "-A":
+		chain := rest[0]
+		if _, exists := t[chain]; !exists {
+			return nil, []byte("no chain"), errors.New("no chain")
+		}
+		t[chain] = append(t[chain], append([]string(nil), rest[1:]...))
+		return nil, nil, nil
+	case "-I":
+		chain := rest[0]
+		if _, exists := t[chain]; !exists {
+			return nil, []byte("no chain"), errors.New("no chain")
+		}
+		t[chain] = append([][]string{append([]string(nil), rest[1:]...)}, t[chain]...)
+		return nil, nil, nil
+	case "-D":
+		chain := rest[0]
+		want := strings.Join(rest[1:], " ")
+		rules, exists := t[chain]
+		if !exists {
+			return nil, []byte("no chain"), errors.New("no chain")
+		}
+		for i, rule := range rules {
+			if strings.Join(rule, " ") == want {
+				t[chain] = append(rules[:i], rules[i+1:]...)
+				return nil, nil, nil
+			}
+		}
+		return nil, []byte("no rule"), errors.New("no rule")
+	case "-X":
+		chain := rest[0]
+		if _, exists := t[chain]; !exists {
+			return nil, []byte("no chain"), errors.New("no chain")
+		}
+		for _, rules := range t {
+			for _, rule := range rules {
+				for i := 0; i < len(rule)-1; i++ {
+					if (rule[i] == "-j" || rule[i] == "--jump") && rule[i+1] == chain {
+						return nil, []byte("chain in use"), errors.New("in use")
+					}
+				}
+			}
+		}
+		delete(t, chain)
+		return nil, nil, nil
+	default:
+		return nil, []byte("unsupported op"), errors.New("unsupported op")
+	}
+}
+
+func (r *memIPTablesRunner) hasChain(table, chain string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.tables[table][chain]
+	return ok
+}
+
+func (r *memIPTablesRunner) chainRules(table, chain string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, rule := range r.tables[table][chain] {
+		out = append(out, strings.Join(rule, " "))
+	}
+	return out
+}
+
+func (r *memIPTablesRunner) callList() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.calls...)
+}
+
+type reconcileSpyPlane struct {
+	fakePlane
+	reconcileCalls int
+	secGuardCalls  int
+}
+
+func (p *reconcileSpyPlane) EnsureSecGuard(ctx context.Context) error {
+	p.mu.Lock()
+	p.secGuardCalls++
+	p.mu.Unlock()
+	return p.fakePlane.EnsureSecGuard(ctx)
+}
+
+func (p *reconcileSpyPlane) Reconcile(context.Context) error {
+	p.mu.Lock()
+	p.reconcileCalls++
+	p.mu.Unlock()
+	return nil
+}
+
+func TestSafeModeBypassFailureAndReconcileNeverReattachesCapture(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("real_dataplane_safe_mode_partial_bypass_then_reconcile", func(t *testing.T) {
+		dir := t.TempDir()
+		runner := newMemIPTablesRunner()
+		dpOpts := dataplane.DefaultOptions()
+		dpOpts.StateFile = filepath.Join(dir, "run", "ipforward-owned")
+		dp := dataplane.New(runner, noopSysctl{}, dpOpts)
+		a, err := New(Options{
+			ConfigPath:         filepath.Join(dir, "config", "config.json"),
+			RuntimeDir:         filepath.Join(dir, "run"),
+			Plane:              dp,
+			PluginDir:          filepath.Join(dir, "plugins"),
+			PluginConfigDir:    filepath.Join(dir, "pconf"),
+			PluginDecompressor: fakeXZ{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.ip6 = stewards.NewIPv6Guard(&fakeCmdRunner{})
+		a.sidestore = stewards.NewSideStoreReflector(&fakeCmdRunner{}, "br0")
+		t.Cleanup(func() { _ = a.Close(context.Background()) })
+
+		if err := dp.Apply(ctx, model.ModeHybrid, dataplane.Policy{DefaultRole: model.RoleSmart}); err != nil {
+			t.Fatalf("initial Apply(hybrid): %v", err)
+		}
+		if !runner.hasChain("nat", dataplane.ChainTCPRedir) || !runner.hasChain("nat", dataplane.ChainDNSRedir) {
+			t.Fatal("initial hybrid capture chains missing")
+		}
+
+		// Fail deleting ZTEPLUS_TCP_REDIR jump while entering safe mode (3 crashes).
+		runner.mu.Lock()
+		runner.failHook = func(name string, args []string) error {
+			if name == "iptables" && strings.Contains(strings.Join(args, " "), "-D PREROUTING") &&
+				strings.Contains(strings.Join(args, " "), dataplane.ChainTCPRedir) {
+				return errors.New("injected tcp jump delete failure")
+			}
+			return nil
+		}
+		runner.mu.Unlock()
+
+		for range 3 {
+			a.SimulateCrash(ctx)
+		}
+		if !a.sup.SafeMode() {
+			t.Fatal("expected safe mode after 3 crashes")
+		}
+		if dp.Mode() != model.ModeBypass {
+			t.Fatalf("dataplane mode=%q want bypass even after partial teardown failure", dp.Mode())
+		}
+
+		// Recover iptables runner and trigger reconcile tick: MUST only clean up
+		// remaining capture chains and NEVER rebuild ZTEPLUS_TCP_REDIR / ZTEPLUS_DNS_REDIR!
+		runner.mu.Lock()
+		runner.failHook = nil
+		callsBefore := len(runner.calls)
+		runner.mu.Unlock()
+
+		if err := a.reconcileDataplane(ctx); err != nil {
+			t.Fatalf("reconcileDataplane: %v", err)
+		}
+		for _, call := range runner.callList()[callsBefore:] {
+			if strings.Contains(call, "-N "+dataplane.ChainTCPRedir) ||
+				strings.Contains(call, "-N "+dataplane.ChainDNSRedir) ||
+				strings.Contains(call, "-A PREROUTING") {
+				t.Fatalf("reconcileDataplane re-attached proxy capture in safe mode: %s", call)
+			}
+		}
+		if runner.hasChain("nat", dataplane.ChainTCPRedir) || runner.hasChain("nat", dataplane.ChainDNSRedir) || runner.hasChain("filter", dataplane.ChainFwdGuard) {
+			t.Fatal("reconcileDataplane left capture chains behind in safe mode")
+		}
+		if !runner.hasChain("filter", dataplane.ChainSecGuard) {
+			t.Fatal("reconcileDataplane removed ZTEPLUS_SEC_GUARD")
+		}
+		if chk := dp.Check(ctx); !chk.OK || !chk.SecGuard {
+			t.Fatalf("dataplane Check failed after safe-mode reconcile: %+v", chk)
+		}
+	})
+
+	t.Run("double_defense_bypasses_stale_proxy_capture_in_safe_or_stopped_state", func(t *testing.T) {
+		dir := t.TempDir()
+		plane := &reconcileSpyPlane{fakePlane: fakePlane{mode: model.ModeHybrid, guard: true}}
+		a, err := New(Options{
+			ConfigPath:         filepath.Join(dir, "config", "config.json"),
+			RuntimeDir:         filepath.Join(dir, "run"),
+			Plane:              plane,
+			PluginDir:          filepath.Join(dir, "plugins"),
+			PluginConfigDir:    filepath.Join(dir, "pconf"),
+			PluginDecompressor: fakeXZ{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = a.Close(context.Background()) })
+
+		// 1. Supervisor is stopped while plane unexpectedly reports ModeHybrid.
+		if err := a.reconcileDataplane(ctx); err != nil {
+			t.Fatalf("reconcileDataplane (stopped): %v", err)
+		}
+		plane.mu.Lock()
+		bypass1, sec1, rec1, mode1 := plane.bypass, plane.secGuardCalls, plane.reconcileCalls, plane.mode
+		plane.mu.Unlock()
+		if bypass1 != 1 || sec1 != 1 || rec1 != 0 || mode1 != model.ModeBypass {
+			t.Fatalf("stopped double-defense mismatch: bypass=%d sec=%d rec=%d mode=%s", bypass1, sec1, rec1, mode1)
+		}
+
+		// 2. Enter safe mode and force plane back into ModeHybrid to test safe-mode guard.
+		for range 3 {
+			a.SimulateCrash(ctx)
+		}
+		plane.mu.Lock()
+		plane.mode = model.ModeHybrid
+		bypassBefore := plane.bypass
+		secBefore := plane.secGuardCalls
+		recBefore := plane.reconcileCalls
+		plane.mu.Unlock()
+
+		if err := a.reconcileDataplane(ctx); err != nil {
+			t.Fatalf("reconcileDataplane (safe_mode): %v", err)
+		}
+		plane.mu.Lock()
+		bypass2, sec2, rec2, mode2 := plane.bypass, plane.secGuardCalls, plane.reconcileCalls, plane.mode
+		plane.mu.Unlock()
+		if bypass2 != bypassBefore+1 || sec2 != secBefore+1 || rec2 != recBefore || mode2 != model.ModeBypass {
+			t.Fatalf("safe_mode double-defense mismatch: bypass=%d->%d sec=%d->%d rec=%d->%d mode=%s",
+				bypassBefore, bypass2, secBefore, sec2, recBefore, rec2, mode2)
+		}
+	})
+}
+
+func TestExplicitModeCoreCrashRecoveryAndRollbackRestoreStandaloneDNS(t *testing.T) {
+	ctx := context.Background()
+	a, plane := newDecoupleApp(t)
+	rt := &appFakeSupRuntime{}
+	a.sup = supervisor.New(supervisor.Options{
+		Runtime:        rt,
+		Dataplane:      &dataplaneAdapter{dp: plane, a: a},
+		Notifier:       notifierFunc(a.notifyEvent),
+		OnReady:        a.onCoreReady,
+		RuntimeDir:     a.store.Get().RuntimeDir,
+		ConfigDir:      filepath.Join(a.store.Get().RuntimeDir, "core"),
+		ConfirmWindow:  50 * time.Millisecond,
+		ProbeInterval:  5 * time.Millisecond,
+		CoreVersion:    "meow-rs",
+		SkipInitialLKG: true,
+	})
+	t.Cleanup(func() { _ = a.sup.Stop(context.Background()) })
+
+	// Configure ModeExplicit with standalone DNS enabled (LAN host + adblock).
+	if err := a.Store().Update(func(c *config.Config) error {
+		c.Proxy.Mode = model.ModeExplicit
+		c.Adblock.Enabled = true
+		c.DNS.Hosts = []config.DNSHost{{Domain: "nas.lan", IP: "192.168.5.10", Enabled: true}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.applyDNSHosts(a.Store().Get())
+	a.modeMu.Lock()
+	if err := a.syncLocalDNSLocked(ctx, a.Store().Get()); err != nil {
+		a.modeMu.Unlock()
+		t.Fatalf("initial syncLocalDNSLocked: %v", err)
+	}
+	a.modeMu.Unlock()
+	if !a.dns.Running() || !plane.DNSCaptureActive() || plane.CaptureActive() {
+		t.Fatalf("initial explicit standalone DNS state wrong: running=%v dnsCap=%v cap=%v",
+			a.dns.Running(), plane.DNSCaptureActive(), plane.CaptureActive())
+	}
+
+	a.sup.SetActiveMode(string(model.ModeExplicit))
+	if err := a.sup.Start(ctx, []byte("EXPLICIT-GOOD")); err != nil {
+		t.Fatalf("sup.Start explicit: %v", err)
+	}
+
+	// 1. Core crash auto-restart: Bypass tears down capture first, then onCoreReady
+	//    MUST restore ModeExplicit + StandaloneDNS=true without transparent proxy capture.
+	rt.mu.Lock()
+	rt.alive = false
+	rt.mu.Unlock()
+	plane.mu.Lock()
+	bypassBefore := plane.bypass
+	plane.mu.Unlock()
+
+	a.SimulateCrash(ctx)
+
+	if a.sup.State() != "running" || !rt.Alive() {
+		t.Fatalf("explicit crash recovery failed: state=%q alive=%v", a.sup.State(), rt.Alive())
+	}
+	mode, pol, _, _, _ := plane.state()
+	plane.mu.Lock()
+	bypassAfter := plane.bypass
+	plane.mu.Unlock()
+	if bypassAfter <= bypassBefore {
+		t.Fatalf("expected Bypass during crash recovery: %d -> %d", bypassBefore, bypassAfter)
+	}
+	if mode != model.ModeExplicit || !pol.StandaloneDNS || plane.CaptureActive() || !plane.DNSCaptureActive() {
+		t.Fatalf("standalone DNS not restored after explicit crash recovery: mode=%s pol=%+v cap=%v dnsCap=%v",
+			mode, pol, plane.CaptureActive(), plane.DNSCaptureActive())
+	}
+
+	// 2. Candidate UpdateConfig failure triggers rollback: Bypass tears down rules,
+	//    fallback restarts, and onCoreReady MUST restore ModeExplicit + StandaloneDNS=true.
+	rt.mu.Lock()
+	rt.startFail = "EXPLICIT-BAD"
+	rt.mu.Unlock()
+	var rbErr *supervisor.RollbackError
+	if err := a.sup.UpdateConfig(ctx, []byte("EXPLICIT-BAD")); !errors.As(err, &rbErr) {
+		t.Fatalf("expected RollbackError on bad explicit candidate, got %v", err)
+	}
+	if a.sup.State() != "running" || !rt.Alive() {
+		t.Fatalf("explicit rollback state wrong: state=%q alive=%v", a.sup.State(), rt.Alive())
+	}
+	mode, pol, _, _, _ = plane.state()
+	if mode != model.ModeExplicit || !pol.StandaloneDNS || plane.CaptureActive() || !plane.DNSCaptureActive() {
+		t.Fatalf("standalone DNS not restored after explicit rollback: mode=%s pol=%+v cap=%v dnsCap=%v",
+			mode, pol, plane.CaptureActive(), plane.DNSCaptureActive())
+	}
+
+	// 3. Three crashes entering SafeMode MUST NOT restore standalone DNS.
+	rt.mu.Lock()
+	rt.startFail = ""
+	rt.mu.Unlock()
+	for range 3 {
+		a.SimulateCrash(ctx)
+	}
+	if !a.sup.SafeMode() {
+		t.Fatal("expected safe mode after 3 crashes")
+	}
+	mode, pol, _, _, _ = plane.state()
+	if mode != model.ModeBypass || pol.StandaloneDNS || plane.DNSCaptureActive() || plane.CaptureActive() {
+		t.Fatalf("safe mode must keep standalone DNS off: mode=%s pol=%+v cap=%v dnsCap=%v",
+			mode, pol, plane.CaptureActive(), plane.DNSCaptureActive())
+	}
+}
+
+type hookedDecouplePlane struct {
+	*decouplePlane
+	hookMu  sync.Mutex
+	onApply func(mode model.Mode, policy dataplane.Policy)
+}
+
+func (p *hookedDecouplePlane) Apply(ctx context.Context, mode model.Mode, policy dataplane.Policy) error {
+	p.hookMu.Lock()
+	fn := p.onApply
+	p.hookMu.Unlock()
+	if fn != nil {
+		fn(mode, policy)
+	}
+	return p.decouplePlane.Apply(ctx, mode, policy)
+}
+
+func TestOnCoreReadyRaceWithSetAdblockDisabledNeverLeavesOrphanDNSCapture(t *testing.T) {
+	ctx := context.Background()
+
+	setupExplicitAdblockOnly := func(t *testing.T) (*App, *hookedDecouplePlane) {
+		t.Helper()
+		a, basePlane := newDecoupleApp(t)
+		hp := &hookedDecouplePlane{decouplePlane: basePlane}
+		a.dp = hp
+		rt := &appFakeSupRuntime{}
+		a.sup = supervisor.New(supervisor.Options{
+			Runtime:        rt,
+			Dataplane:      &dataplaneAdapter{dp: hp, a: a},
+			Notifier:       notifierFunc(a.notifyEvent),
+			OnReady:        a.onCoreReady,
+			RuntimeDir:     a.store.Get().RuntimeDir,
+			ConfigDir:      filepath.Join(a.store.Get().RuntimeDir, "core"),
+			ConfirmWindow:  50 * time.Millisecond,
+			ProbeInterval:  5 * time.Millisecond,
+			CoreVersion:    "meow-rs",
+			SkipInitialLKG: true,
+		})
+		t.Cleanup(func() { _ = a.sup.Stop(context.Background()) })
+
+		if err := a.Store().Update(func(c *config.Config) error {
+			c.Proxy.Mode = model.ModeExplicit
+			c.Adblock.Enabled = true
+			c.DNS.Upstreams = nil
+			c.DNS.Hosts = nil
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.sup.SetActiveMode(string(model.ModeExplicit))
+		a.modeMu.Lock()
+		if err := a.syncLocalDNSLocked(ctx, a.Store().Get()); err != nil {
+			a.modeMu.Unlock()
+			t.Fatal(err)
+		}
+		a.modeMu.Unlock()
+		if !a.dns.Running() || !hp.DNSCaptureActive() {
+			t.Fatalf("setup failed: dnsRunning=%v dnsCap=%v", a.dns.Running(), hp.DNSCaptureActive())
+		}
+		return a, hp
+	}
+
+	t.Run("adblock_disable_interleaved_during_onCoreReady", func(t *testing.T) {
+		a, hp := setupExplicitAdblockOnly(t)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		hp.hookMu.Lock()
+		hp.onApply = func(_ model.Mode, pol dataplane.Policy) {
+			if pol.StandaloneDNS {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+		}
+		hp.hookMu.Unlock()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			a.onCoreReady(ctx)
+		}()
+		<-entered
+		go func() {
+			defer wg.Done()
+			if _, err := a.SetAdblockEnabled(ctx, false); err != nil {
+				t.Errorf("SetAdblockEnabled(false): %v", err)
+			}
+		}()
+		// Give SetAdblockEnabled time to update store and block on dnsSyncMu.
+		time.Sleep(25 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		if a.dns.Running() || hp.DNSCaptureActive() {
+			t.Fatalf("orphan DNS capture after concurrent onCoreReady + SetAdblockEnabled(false): dnsRunning=%v dnsCap=%v",
+				a.dns.Running(), hp.DNSCaptureActive())
+		}
+	})
+
+	t.Run("onCoreReady_arrives_mid_SetAdblockEnabled_false", func(t *testing.T) {
+		a, hp := setupExplicitAdblockOnly(t)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		hp.hookMu.Lock()
+		hp.onApply = func(_ model.Mode, pol dataplane.Policy) {
+			if !pol.StandaloneDNS {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+		}
+		hp.hookMu.Unlock()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, err := a.SetAdblockEnabled(ctx, false); err != nil {
+				t.Errorf("SetAdblockEnabled(false): %v", err)
+			}
+		}()
+		<-entered
+		go func() {
+			defer wg.Done()
+			a.onCoreReady(ctx)
+		}()
+		// Give onCoreReady time to reach dnsSyncMu while :1054 is still stopping.
+		time.Sleep(25 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		if a.dns.Running() || hp.DNSCaptureActive() {
+			t.Fatalf("onCoreReady re-attached DNS capture to stopped :1054: dnsRunning=%v dnsCap=%v",
+				a.dns.Running(), hp.DNSCaptureActive())
+		}
+	})
+
+	t.Run("concurrent_stress_loop", func(t *testing.T) {
+		a, hp := setupExplicitAdblockOnly(t)
+		for i := range 20 {
+			if i > 0 {
+				if _, err := a.SetAdblockEnabled(ctx, true); err != nil {
+					t.Fatalf("iter %d enable adblock: %v", i, err)
+				}
+			}
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				a.onCoreReady(ctx)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, err := a.SetAdblockEnabled(ctx, false); err != nil {
+					t.Errorf("iter %d SetAdblockEnabled(false): %v", i, err)
+				}
+			}()
+			close(start)
+			wg.Wait()
+			if a.dns.Running() || hp.DNSCaptureActive() {
+				t.Fatalf("iter %d left orphan DNS capture: dnsRunning=%v dnsCap=%v", i, a.dns.Running(), hp.DNSCaptureActive())
+			}
+		}
+	})
+}
+
+func TestReconcileDataplaneCleansOrphanStandaloneDNSCapture(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("stopped_dns_listener_in_explicit_mode", func(t *testing.T) {
+		dir := t.TempDir()
+		runner := newMemIPTablesRunner()
+		dpOpts := dataplane.DefaultOptions()
+		dpOpts.StateFile = filepath.Join(dir, "run", "ipforward-owned")
+		dp := dataplane.New(runner, noopSysctl{}, dpOpts)
+		a, err := New(Options{
+			ConfigPath:         filepath.Join(dir, "config", "config.json"),
+			RuntimeDir:         filepath.Join(dir, "run"),
+			Plane:              dp,
+			PluginDir:          filepath.Join(dir, "plugins"),
+			PluginConfigDir:    filepath.Join(dir, "pconf"),
+			PluginDecompressor: fakeXZ{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.ip6 = stewards.NewIPv6Guard(&fakeCmdRunner{})
+		a.sidestore = stewards.NewSideStoreReflector(&fakeCmdRunner{}, "br0")
+		t.Cleanup(func() { _ = a.Close(context.Background()) })
+
+		if err := a.Store().Update(func(c *config.Config) error {
+			c.Proxy.Mode = model.ModeExplicit
+			c.Adblock.Enabled = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Force standalone DNS capture while :1054 is NOT running (simulated blackhole).
+		if err := dp.Apply(ctx, model.ModeExplicit, dataplane.Policy{StandaloneDNS: true, DefaultRole: model.RoleSmart}); err != nil {
+			t.Fatalf("dp.Apply standalone: %v", err)
+		}
+		if !dp.Snapshot().DNSCapture || !runner.hasChain("nat", dataplane.ChainDNSRedir) {
+			t.Fatal("expected initial standalone DNS capture to be installed")
+		}
+		if a.dns.Running() {
+			t.Fatal("expected :1054 listener to be stopped")
+		}
+
+		if err := a.reconcileDataplane(ctx); err != nil {
+			t.Fatalf("reconcileDataplane: %v", err)
+		}
+		if dp.Snapshot().DNSCapture || runner.hasChain("nat", dataplane.ChainDNSRedir) {
+			t.Fatalf("reconcileDataplane did not tear down orphan DNS capture: snap=%+v", dp.Snapshot())
+		}
+		if !runner.hasChain("filter", dataplane.ChainSecGuard) {
+			t.Fatal("reconcileDataplane removed ZTEPLUS_SEC_GUARD")
+		}
+	})
+
+	t.Run("local_dns_disabled_in_config_clears_capture", func(t *testing.T) {
+		a, plane := newDecoupleApp(t)
+		if err := a.Store().Update(func(c *config.Config) error {
+			c.Proxy.Mode = model.ModeExplicit
+			c.Adblock.Enabled = false
+			c.DNS.Upstreams = nil
+			c.DNS.Hosts = nil
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.dns.Start(); err != nil {
+			t.Fatalf("start ephemeral dns listener: %v", err)
+		}
+		if err := plane.Apply(ctx, model.ModeExplicit, dataplane.Policy{StandaloneDNS: true, DefaultRole: model.RoleSmart}); err != nil {
+			t.Fatal(err)
+		}
+		if !plane.DNSCaptureActive() {
+			t.Fatal("expected DNSCaptureActive before reconcile")
+		}
+
+		if err := a.reconcileDataplane(ctx); err != nil {
+			t.Fatalf("reconcileDataplane: %v", err)
+		}
+		if plane.DNSCaptureActive() {
+			t.Fatal("reconcileDataplane kept standalone DNS capture even though localDNSNeeded is false")
+		}
+	})
 }

@@ -723,10 +723,21 @@ func (a *App) UpdateDNS(ctx context.Context, patch server.DNSPatch) error {
 	}
 	guardApplied := false
 	localDNSSynced := false
+	var (
+		coreReloadedMode model.Mode
+		prevCore         []byte
+		prevExplicitSel  string
+	)
 	guardSetter, hasGuardSetter := a.dp.(interface {
 		SetBypassGuards(context.Context, bool, bool) error
 	})
 	rollback := func(cause error) error {
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 10*time.Second)
+		defer cancel()
 		revert := a.store.Update(func(c *config.Config) error {
 			c.DNS = before.DNS
 			c.Dataplane.AntiDOT = before.Dataplane.AntiDOT
@@ -736,13 +747,41 @@ func (a *App) UpdateDNS(ctx context.Context, patch server.DNSPatch) error {
 		restoreErr := a.applyDNS(before)
 		var guardErr error
 		if guardApplied && hasGuardSetter {
-			guardErr = guardSetter.SetBypassGuards(ctx, before.Dataplane.AntiDOT, before.Dataplane.QuicReject)
+			guardErr = guardSetter.SetBypassGuards(rbCtx, before.Dataplane.AntiDOT, before.Dataplane.QuicReject)
+		}
+		var coreErr error
+		if coreReloadedMode != "" {
+			prevRaw := prevCore
+			if len(prevRaw) == 0 {
+				var buildErr error
+				prevRaw, buildErr = a.buildCoreConfig(before)
+				if buildErr != nil {
+					coreErr = buildErr
+				}
+			}
+			if coreErr == nil && len(prevRaw) > 0 {
+				switch coreReloadedMode {
+				case model.ModeHybrid, model.ModeTunOnly:
+					coreErr = a.applyCoreConfigLocked(rbCtx, prevRaw)
+				case model.ModeExplicit:
+					if err := a.drv.WriteConfig(prevRaw); err != nil {
+						coreErr = err
+					} else if err := a.drv.ReloadConfig(rbCtx, a.drv.ConfigPath()); err != nil {
+						coreErr = err
+					} else {
+						if prevExplicitSel != "" && prevExplicitSel != "REJECT" {
+							_ = a.drv.Select(rbCtx, prevExplicitSel)
+						}
+						a.sup.SyncActive(prevRaw)
+					}
+				}
+			}
 		}
 		var syncErr error
 		if localDNSSynced {
-			syncErr = a.syncLocalDNSLocked(ctx, before)
+			syncErr = a.syncLocalDNSLocked(rbCtx, before)
 		}
-		return errors.Join(cause, revert, restoreErr, guardErr, syncErr)
+		return errors.Join(cause, revert, restoreErr, guardErr, coreErr, syncErr)
 	}
 	// 2. Hot-swap the :1054 resolver.
 	if err := a.applyDNS(next); err != nil {
@@ -767,9 +806,14 @@ func (a *App) UpdateDNS(ctx context.Context, patch server.DNSPatch) error {
 			if err := a.validateCoreCandidate(ctx, raw); err != nil {
 				return rollback(fmt.Errorf("代理核心拒绝了新的 DNS 配置: %w", err))
 			}
+			prevCore = a.sup.ActiveConfig()
+			if len(prevCore) == 0 {
+				prevCore, _ = a.buildCoreConfig(before)
+			}
 			if err := a.applyCoreConfigLocked(ctx, raw); err != nil {
 				return rollback(fmt.Errorf("代理核心重载 DNS 配置失败: %w", err))
 			}
+			coreReloadedMode = next.Proxy.Mode
 		} else if next.Proxy.Mode == model.ModeExplicit && next.Core.Driver == "meow-rs" && a.drv != nil && a.drv.Alive() && !a.sup.SafeMode() {
 			raw, err := a.buildCoreConfig(next)
 			if err != nil {
@@ -778,24 +822,27 @@ func (a *App) UpdateDNS(ctx context.Context, patch server.DNSPatch) error {
 			if err := a.validateCoreCandidate(ctx, raw); err != nil {
 				return rollback(fmt.Errorf("代理核心拒绝了新的 DNS 配置: %w", err))
 			}
-			prev := a.sup.ActiveConfig()
-			var liveSel string
+			prevCore = a.sup.ActiveConfig()
+			if len(prevCore) == 0 {
+				prevCore, _ = a.buildCoreConfig(before)
+			}
 			if sel, err := a.drv.Selector(ctx); err == nil {
-				liveSel = sel.Now
+				prevExplicitSel = sel.Now
 			}
 			if err := a.drv.WriteConfig(raw); err != nil {
 				return rollback(fmt.Errorf("代理核心写入 DNS 配置失败: %w", err))
 			}
 			if err := a.drv.ReloadConfig(ctx, a.drv.ConfigPath()); err != nil {
-				if len(prev) > 0 {
-					_ = a.drv.WriteConfig(prev)
+				if len(prevCore) > 0 {
+					_ = a.drv.WriteConfig(prevCore)
 				}
 				return rollback(fmt.Errorf("代理核心重载 DNS 配置失败: %w", err))
 			}
-			if liveSel != "" && liveSel != "REJECT" {
-				_ = a.drv.Select(ctx, liveSel)
+			if prevExplicitSel != "" && prevExplicitSel != "REJECT" {
+				_ = a.drv.Select(ctx, prevExplicitSel)
 			}
 			a.sup.SyncActive(raw)
+			coreReloadedMode = model.ModeExplicit
 		}
 	}
 	// 5. Converge dynamic :1054 / :1055 listeners and dataplane capture rules.

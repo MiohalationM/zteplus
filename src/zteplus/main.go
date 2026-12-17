@@ -152,16 +152,11 @@ func run() error {
 		logger.Printf("shutdown: %v", err)
 	}
 	if relaunch {
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
 		rtDir := a.Store().Get().RuntimeDir
-		exe, err = promoteNextBinary(rtDir, exe, logger)
+		exe, err := prepareRelaunch(rtDir, os.Executable, logger)
 		if err != nil {
 			return err
 		}
-		recordRelaunchUptime(rtDir)
 		args := append([]string(nil), os.Args...)
 		args[0] = exe
 		return syscall.Exec(exe, args, os.Environ())
@@ -282,9 +277,22 @@ func promoteNextBinary(runtimeDir, current string, logger *log.Logger) (string, 
 	return target, nil
 }
 
+// prepareRelaunch records the relaunch uptime BEFORE resolving or promoting
+// zteplus.next so that a promotion failure after long daemon uptime still
+// triggers init.sh's 60 s early-crash automatic rollback to .prev.
+func prepareRelaunch(runtimeDir string, executable func() (string, error), logger *log.Logger) (string, error) {
+	recordRelaunchUptime(runtimeDir)
+	exe, err := executable()
+	if err != nil {
+		return "", err
+	}
+	return promoteNextBinary(runtimeDir, exe, logger)
+}
+
 // recordRelaunchUptime writes the current monotonic /proc/uptime seconds to
-// <RuntimeDir>/bin/.relaunch-uptime right before syscall.Exec so init.sh can
-// accurately measure early crashes after an in-place live self-update.
+// <RuntimeDir>/bin/.relaunch-uptime before promoting zteplus.next and calling
+// syscall.Exec so init.sh accurately measures early crashes or switch failures
+// after an in-place live self-update.
 func recordRelaunchUptime(runtimeDir string) {
 	if runtimeDir == "" {
 		return

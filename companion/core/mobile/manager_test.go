@@ -60,7 +60,7 @@ func (f *fakeTransport) Run(ctx context.Context, command string) (string, string
 		return "<Tbl name=\"PluginInfo\" RowCount=\"1\">\n<Row No=\"0\"><DM name=\"ID\" val=\"uu\"/></Row>\n</Tbl>\n", "", 0, nil
 	case strings.HasPrefix(command, "test -e "), strings.HasPrefix(command, "test -d "):
 		return "no\n", "", 0, nil
-	case strings.HasPrefix(command, "echo iptables="):
+	case strings.HasPrefix(command, "rc=0; if n=$(iptables -t nat -S"):
 		return "iptables=0\nip6tables=0\npkg=0\napp=0\nmount=0\n", "", 0, nil
 	}
 	return "", "", 0, nil

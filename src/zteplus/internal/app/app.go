@@ -149,11 +149,16 @@ type App struct {
 	deviceReads chan struct{}
 
 	// modeMu serialises every operation that changes capture/core state.
-	modeMu    sync.Mutex
-	pauseMu   sync.RWMutex // reads must stay responsive during core updates
-	temporary map[string]time.Time
-	ip6Mu     sync.Mutex
-	manualMu  sync.Mutex
+	// Lock hierarchy: snapMu -> feedMu -> modeMu -> sup.opMu -> dnsSyncMu -> leaf locks.
+	// Code holding dnsSyncMu must never acquire modeMu or call any supervisor
+	// method that acquires opMu.
+	modeMu      sync.Mutex
+	dnsSyncMu   sync.Mutex
+	pauseMu     sync.RWMutex // reads must stay responsive during core updates
+	temporary   map[string]time.Time
+	accessDirty bool // protected by modeMu; true when ZTEPLUS_PAUSED may be out of sync
+	ip6Mu       sync.Mutex
+	manualMu    sync.Mutex
 	// attachMode is the not-yet-persisted target mode used by the supervisor
 	// attach callback during a transactional SetMode switch.
 	attachMode model.Mode
@@ -379,7 +384,7 @@ func New(opts Options) (*App, error) {
 		Runtime:     &runtimeAdapter{drv: a.drv},
 		Dataplane:   &dataplaneAdapter{dp: a.dp, a: a},
 		Notifier:    notifierFunc(a.notifyEvent),
-		OnReady:     a.restoreOutlet,
+		OnReady:     a.onCoreReady,
 		RuntimeDir:  cfg.RuntimeDir,
 		ConfigDir:   filepath.Join(cfg.RuntimeDir, "core"),
 		CoreVersion: cfg.Core.Driver,
@@ -656,8 +661,8 @@ func (a *App) Close(ctx context.Context) error {
 			_ = a.sidestore.Stop(ctx)
 		}
 		a.modeMu.Lock()
-		if !a.dpEngineFailed.Load() {
-			if p, ok := a.dp.(accessPlane); ok && (len(pausedDevices(a.store.Get())) > 0 || len(a.temporary) > 0) {
+		if !a.dpBlocked() {
+			if p, ok := a.dp.(accessPlane); ok && (a.accessDirty || len(pausedDevices(a.store.Get())) > 0 || len(a.temporary) > 0) {
 				_ = p.SyncAccess(ctx, nil)
 			}
 		}
@@ -1278,6 +1283,13 @@ func (a *App) buildDevicePolicy(cfg config.Config, ports [5]int, standaloneDNS b
 // BEFORE iptables convergence so LAN clients never hit an unbound port.
 // Caller holds a.modeMu.
 func (a *App) prepareLocalDNSListenersLocked(ctx context.Context, cfg config.Config, forceStartLocal bool) error {
+	a.dnsSyncMu.Lock()
+	defer a.dnsSyncMu.Unlock()
+	return a.prepareLocalDNSListenersDNSSynced(ctx, cfg, forceStartLocal)
+}
+
+// prepareLocalDNSListenersDNSSynced runs under both a.modeMu and a.dnsSyncMu.
+func (a *App) prepareLocalDNSListenersDNSSynced(ctx context.Context, cfg config.Config, forceStartLocal bool) error {
 	if err := a.dpEngineBlockedErr(); err != nil {
 		return err
 	}
@@ -1335,6 +1347,13 @@ func (a *App) prepareLocalDNSListenersLocked(ctx context.Context, cfg config.Con
 // needed AFTER iptables redirection has been converged away from them.
 // Caller holds a.modeMu.
 func (a *App) stopUnusedLocalDNSLocked(ctx context.Context, cfg config.Config) {
+	a.dnsSyncMu.Lock()
+	defer a.dnsSyncMu.Unlock()
+	a.stopUnusedLocalDNSListenersDNSSynced(ctx, cfg)
+}
+
+// stopUnusedLocalDNSListenersDNSSynced runs under both a.modeMu and a.dnsSyncMu.
+func (a *App) stopUnusedLocalDNSListenersDNSSynced(ctx context.Context, cfg config.Config) {
 	needLocal := a.localDNSNeeded(cfg)
 	needSmart := (cfg.Proxy.Mode == model.ModeHybrid || cfg.Proxy.Mode == model.ModeTunOnly) && a.smartDNSNeeded(cfg)
 	if !needSmart && a.smartDNS != nil && a.smartDNS.Running() {
@@ -1359,10 +1378,12 @@ func (a *App) stopUnusedLocalDNSLocked(ctx context.Context, cfg config.Config) {
 // syncLocalDNSLocked converges local DNS filtering, dynamic :1054 / :1055
 // listeners, and dataplane capture rules for cfg.  Caller holds a.modeMu.
 func (a *App) syncLocalDNSLocked(ctx context.Context, cfg config.Config) error {
+	a.dnsSyncMu.Lock()
+	defer a.dnsSyncMu.Unlock()
 	if err := a.dpEngineBlockedErr(); err != nil {
 		return err
 	}
-	startErr := a.prepareLocalDNSListenersLocked(ctx, cfg, false)
+	startErr := a.prepareLocalDNSListenersDNSSynced(ctx, cfg, false)
 	var dpErr error
 	if !a.sup.SafeMode() {
 		switch cfg.Proxy.Mode {
@@ -1375,7 +1396,7 @@ func (a *App) syncLocalDNSLocked(ctx context.Context, cfg config.Config) error {
 			}
 		}
 	}
-	a.stopUnusedLocalDNSLocked(ctx, cfg)
+	a.stopUnusedLocalDNSListenersDNSSynced(ctx, cfg)
 	if dpErr != nil {
 		return dpErr
 	}
@@ -1465,6 +1486,75 @@ func (a *App) deviceLoop(ctx context.Context) {
 	}
 }
 
+func isProxyCaptureMode(mode model.Mode) bool {
+	return mode == model.ModeHybrid || mode == model.ModeTunOnly
+}
+
+// onCoreReady runs from Supervisor.OnReady (under Supervisor.opMu) after the
+// proxy core starts, restarts, or rolls back and probes healthy.  It must NOT
+// acquire a.modeMu (which precedes Supervisor.opMu in the lock hierarchy);
+// instead it serializes config/listener/dataplane convergence under a.dnsSyncMu.
+func (a *App) onCoreReady(ctx context.Context) {
+	a.restoreOutlet(ctx)
+	a.dnsSyncMu.Lock()
+	defer a.dnsSyncMu.Unlock()
+	if a.dpBlocked() || a.sup.SafeMode() {
+		return
+	}
+	if a.sup.ActiveMode() != string(model.ModeExplicit) {
+		return
+	}
+	cfg := a.store.Get()
+	if cfg.Proxy.Mode != model.ModeExplicit {
+		return
+	}
+	if !a.localDNSNeeded(cfg) || a.dns == nil || !a.dns.Running() {
+		return
+	}
+	if err := a.dp.Apply(ctx, model.ModeExplicit, a.buildDevicePolicy(cfg, [5]int{}, true)); err != nil {
+		a.log.Printf("standalone dns restore after explicit core ready: %v", err)
+	}
+}
+
+func (a *App) reconcileDataplane(ctx context.Context) error {
+	a.modeMu.Lock()
+	defer a.modeMu.Unlock()
+	if a.dpBlocked() {
+		return nil
+	}
+	a.dnsSyncMu.Lock()
+	defer a.dnsSyncMu.Unlock()
+	dpMode := a.dp.Mode()
+	supSt := a.sup.Status()
+	cfg := a.store.Get()
+	shouldBypass := false
+	if supSt.SafeMode {
+		// Safe mode must never retain proxy capture or standalone DNS capture.
+		shouldBypass = isProxyCaptureMode(dpMode) || a.dp.Snapshot().DNSCapture
+	} else if isProxyCaptureMode(dpMode) && !supSt.Updating {
+		switch {
+		case !isProxyCaptureMode(cfg.Proxy.Mode):
+			shouldBypass = true
+		case supSt.State == "stopped" || supSt.State == "bypass" || supSt.State == "safe_mode":
+			shouldBypass = true
+		case supSt.State == "degraded" && (a.drv == nil || !a.drv.Alive()):
+			shouldBypass = true
+		}
+	} else if !isProxyCaptureMode(dpMode) && a.dp.Snapshot().DNSCapture &&
+		(!a.localDNSNeeded(cfg) || a.dns == nil || !a.dns.Running()) {
+		// Standalone DNS capture pointing at a stopped or unneeded :1054 would
+		// blackhole LAN DNS; tear down capture while preserving SEC_GUARD.
+		shouldBypass = true
+	}
+	if shouldBypass {
+		if err := a.dp.Bypass(ctx); err != nil {
+			return err
+		}
+		return a.dp.EnsureSecGuard(ctx)
+	}
+	return a.dp.Reconcile(ctx)
+}
+
 func (a *App) reconcileLoop(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
@@ -1476,7 +1566,7 @@ func (a *App) reconcileLoop(ctx context.Context) {
 			// Reconcile verifies and repairs the guard. Security() reads
 			// firmware upgrade switches on demand for the system page.
 			if !a.dpBlocked() {
-				if err := a.dp.Reconcile(ctx); err != nil {
+				if err := a.reconcileDataplane(ctx); err != nil {
 					a.raiseAlert(model.Alert{ID: "reconcile", Level: "warn", Code: "dataplane_reconcile", Message: err.Error()})
 				}
 				a.syncAccess(ctx, false)
@@ -1879,33 +1969,66 @@ func pausedDevices(cfg config.Config) []string {
 	return paused
 }
 
-// All writes to temporary also hold modeMu. A failed expiry is retried by
-// the next reconcile tick, including when this was the last paused device.
+// effectivePausedLocked computes the deduplicated, sorted list of MACs that
+// should currently be blocked in ZTEPLUS_PAUSED (permanent config pauses plus
+// unexpired temporary pauses).  Caller holds a.modeMu.
+func (a *App) effectivePausedLocked(cfg config.Config, now time.Time) []string {
+	seen := make(map[string]bool)
+	for _, mac := range pausedDevices(cfg) {
+		seen[mac] = true
+	}
+	a.pauseMu.RLock()
+	for mac, until := range a.temporary {
+		if now.Before(until) {
+			seen[mac] = true
+		}
+	}
+	a.pauseMu.RUnlock()
+	if len(seen) == 0 {
+		return nil
+	}
+	paused := make([]string, 0, len(seen))
+	for mac := range seen {
+		paused = append(paused, mac)
+	}
+	sort.Strings(paused)
+	return paused
+}
+
+// pruneExpiredTemporaryLocked drops expired temporary pauses once the firewall
+// has been synced cleanly.  Caller holds a.modeMu.
+func (a *App) pruneExpiredTemporaryLocked(now time.Time) {
+	a.pauseMu.Lock()
+	for mac, until := range a.temporary {
+		if !now.Before(until) {
+			delete(a.temporary, mac)
+		}
+	}
+	a.pauseMu.Unlock()
+}
+
+// All writes to temporary also hold modeMu. A failed expiry or failed restore
+// sync is retried by the next reconcile tick, including when the last paused
+// device was cleared.
 func (a *App) syncAccess(ctx context.Context, startup bool) {
 	a.modeMu.Lock()
 	defer a.modeMu.Unlock()
-	if a.dpEngineFailed.Load() {
+	if a.dpBlocked() {
 		return
 	}
-	paused := pausedDevices(a.store.Get())
 	now := time.Now()
-	for mac, until := range a.temporary {
-		if now.Before(until) {
-			paused = append(paused, mac)
-		}
-	}
-	if p, ok := a.dp.(accessPlane); ok && (startup || len(paused) > 0 || len(a.temporary) > 0) && ctx.Err() == nil {
+	paused := a.effectivePausedLocked(a.store.Get(), now)
+	a.pauseMu.RLock()
+	hasTemp := len(a.temporary) > 0
+	a.pauseMu.RUnlock()
+	if p, ok := a.dp.(accessPlane); ok && (startup || a.accessDirty || len(paused) > 0 || hasTemp) && ctx.Err() == nil {
 		if err := p.SyncAccess(ctx, paused); err != nil {
+			a.accessDirty = true
 			a.raiseAlert(model.Alert{ID: "access", Level: "error", Code: "access_failed", Message: "设备上网限制恢复失败，请检查设备策略"})
 			return
 		}
-		a.pauseMu.Lock()
-		for mac, until := range a.temporary {
-			if !now.Before(until) {
-				delete(a.temporary, mac)
-			}
-		}
-		a.pauseMu.Unlock()
+		a.accessDirty = false
+		a.pruneExpiredTemporaryLocked(now)
 	}
 }
 
@@ -2030,6 +2153,7 @@ func (a *App) UpdateDevice(mac string, patch server.DevicePatch) (model.Device, 
 		return model.Device{}, errors.New("请单独调整上网权限")
 	}
 	var rollback func() error
+	var accessSyncNow time.Time
 	if patch.Paused != nil {
 		if err := a.dpEngineBlockedErr(); err != nil {
 			return model.Device{}, err
@@ -2039,10 +2163,8 @@ func (a *App) UpdateDevice(mac string, patch server.DevicePatch) (model.Device, 
 			return model.Device{}, errors.New("当前系统不支持暂停上网")
 		}
 		cfg := a.store.Get()
-		before := pausedDevices(cfg)
-		for mac := range a.temporary {
-			before = append(before, mac)
-		}
+		accessSyncNow = time.Now()
+		before := a.effectivePausedLocked(cfg, accessSyncNow)
 		var after []string
 		for _, mac := range before {
 			if mac != norm {
@@ -2052,8 +2174,15 @@ func (a *App) UpdateDevice(mac string, patch server.DevicePatch) (model.Device, 
 		if *patch.Paused {
 			after = append(after, norm)
 		}
-		rollback = func() error { return p.SyncAccess(context.Background(), before) }
+		rollback = func() error {
+			rbErr := p.SyncAccess(context.Background(), before)
+			if rbErr != nil {
+				a.accessDirty = true
+			}
+			return rbErr
+		}
 		if err := p.SyncAccess(context.Background(), after); err != nil {
+			a.accessDirty = true
 			return model.Device{}, errors.Join(err, rollback())
 		}
 	}
@@ -2082,12 +2211,18 @@ func (a *App) UpdateDevice(mac string, patch server.DevicePatch) (model.Device, 
 		if a.temporary == nil {
 			a.temporary = make(map[string]time.Time)
 		}
+		for m, exp := range a.temporary {
+			if m != norm && !accessSyncNow.Before(exp) {
+				delete(a.temporary, m)
+			}
+		}
 		if until.IsZero() {
 			delete(a.temporary, norm)
 		} else {
 			a.temporary[norm] = until
 		}
 		a.pauseMu.Unlock()
+		a.accessDirty = false
 	}
 	dev := cur
 	if expiry, ok := a.temporary[norm]; ok {
@@ -2123,23 +2258,28 @@ func (a *App) UpdateDevice(mac string, patch server.DevicePatch) (model.Device, 
 		if curBefore.RouteSlot > 0 && cfg.Proxy.Mode == model.ModeHybrid && deviceTargets(cfg)[curBefore.RouteSlot] == "" {
 			_ = a.drv.SelectGroup(context.Background(), core.DeviceGroup(curBefore.RouteSlot), "REJECT")
 		}
-	} else if (cfg.Proxy.Mode == model.ModeBypass || cfg.Proxy.Mode == model.ModeExplicit) && !a.sup.SafeMode() && a.localDNSNeeded(cfg) && a.dns.Running() {
-		p := a.buildDevicePolicy(cfg, [5]int{}, true)
-		if err := a.dp.Apply(context.Background(), cfg.Proxy.Mode, p); err != nil {
-			revertErr := a.store.Update(func(c *config.Config) error {
-				if existed {
-					c.Devices[norm] = beforeDevice
-				} else {
-					delete(c.Devices, norm)
+	} else if cfg.Proxy.Mode == model.ModeBypass || cfg.Proxy.Mode == model.ModeExplicit {
+		a.dnsSyncMu.Lock()
+		if !a.sup.SafeMode() && a.localDNSNeeded(cfg) && a.dns != nil && a.dns.Running() {
+			p := a.buildDevicePolicy(cfg, [5]int{}, true)
+			if err := a.dp.Apply(context.Background(), cfg.Proxy.Mode, p); err != nil {
+				revertErr := a.store.Update(func(c *config.Config) error {
+					if existed {
+						c.Devices[norm] = beforeDevice
+					} else {
+						delete(c.Devices, norm)
+					}
+					return nil
+				})
+				if revertErr == nil {
+					_, _, _ = a.devs.Update(norm, deviceOverride(curBefore))
+					revertErr = a.dp.Apply(context.Background(), cfg.Proxy.Mode, a.buildDevicePolicy(a.store.Get(), [5]int{}, true))
 				}
-				return nil
-			})
-			if revertErr == nil {
-				_, _, _ = a.devs.Update(norm, deviceOverride(curBefore))
-				revertErr = a.dp.Apply(context.Background(), cfg.Proxy.Mode, a.buildDevicePolicy(a.store.Get(), [5]int{}, true))
+				a.dnsSyncMu.Unlock()
+				return dev, errors.Join(errors.New("应用设备 DNS 策略失败"), err, revertErr)
 			}
-			return dev, errors.Join(errors.New("应用设备 DNS 策略失败"), err, revertErr)
 		}
+		a.dnsSyncMu.Unlock()
 	}
 	return dev, nil
 }
@@ -3451,7 +3591,10 @@ func (d *dataplaneAdapter) Attach(ctx context.Context) error {
 		mode = cfg.Proxy.Mode
 	}
 	if mode == model.ModeExplicit || mode == model.ModeBypass {
-		standalone := !d.a.sup.SafeMode() && d.a.localDNSNeeded(cfg) && d.a.dns.Running()
+		d.a.dnsSyncMu.Lock()
+		defer d.a.dnsSyncMu.Unlock()
+		cfg = d.a.store.Get()
+		standalone := !d.a.sup.SafeMode() && d.a.localDNSNeeded(cfg) && d.a.dns != nil && d.a.dns.Running()
 		return d.dp.Apply(ctx, mode, d.a.buildDevicePolicy(cfg, [5]int{}, standalone))
 	}
 	return d.a.applyDevicePolicy(ctx, mode)

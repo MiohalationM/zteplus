@@ -28,6 +28,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -294,10 +295,26 @@ func WriteManifest(dir string, m Manifest) error {
 }
 
 // VerifyManifest re-hashes every file and compares it with the recorded digest.
+// If manifest.sha256 is present in dir, it also verifies manifest.json against
+// manifest.sha256 so tampering with either file is rejected.
 func VerifyManifest(dir string) error {
 	data, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	if err != nil {
 		return fmt.Errorf("workflow: cannot read the manifest: %w", err)
+	}
+	if shaRaw, shaErr := os.ReadFile(filepath.Join(dir, "manifest.sha256")); shaErr == nil {
+		fields := strings.Fields(strings.TrimSpace(string(shaRaw)))
+		if len(fields) == 0 {
+			return fmt.Errorf("workflow: manifest.sha256 is empty")
+		}
+		sum := sha256.Sum256(data)
+		got := hex.EncodeToString(sum[:])
+		if !strings.EqualFold(fields[0], got) {
+			return fmt.Errorf("workflow: manifest.sha256 digest mismatch: got %s want %s",
+				truncate(got, 12), truncate(fields[0], 12))
+		}
+	} else if !errors.Is(shaErr, os.ErrNotExist) {
+		return fmt.Errorf("workflow: cannot read manifest.sha256: %w", shaErr)
 	}
 	var m Manifest
 	if err := json.Unmarshal(data, &m); err != nil {

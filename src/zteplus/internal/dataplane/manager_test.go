@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"zteplus/internal/model"
 )
@@ -1256,4 +1257,269 @@ func TestVerifyEngineFailureBlocksAllDataplaneMutations(t *testing.T) {
 	if err := m.Apply(ctx, model.ModeHybrid, testPolicy()); err != nil {
 		t.Fatalf("Apply after VerifyEngine recovery failed: %v", err)
 	}
+}
+
+func TestBypassPartialTeardownFailureNeverReattachesOnReconcile(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("hybrid_partial_jump_delete_failure", func(t *testing.T) {
+		m, k := newTestManager(t)
+		if err := m.Apply(ctx, model.ModeHybrid, testPolicy()); err != nil {
+			t.Fatalf("apply hybrid: %v", err)
+		}
+
+		// Allow deleting the first jump (ZTEPLUS_DNS_REDIR), then fail on
+		// deleting ZTEPLUS_TCP_REDIR jump to simulate a partial teardown.
+		k.mu.Lock()
+		k.failHook = func(name string, args []string) error {
+			if name == "iptables" && strings.Contains(strings.Join(args, " "), "-D PREROUTING") && strings.Contains(strings.Join(args, " "), ChainTCPRedir) {
+				return fmt.Errorf("injected transient delete failure")
+			}
+			return nil
+		}
+		k.mu.Unlock()
+
+		if err := m.Bypass(ctx); err == nil {
+			t.Fatal("expected Bypass to return partial teardown error")
+		}
+		if got := m.Mode(); got != model.ModeBypass {
+			t.Fatalf("mode after failed Bypass = %q, want %q", got, model.ModeBypass)
+		}
+		if m.CaptureActive() || m.DNSCaptureActive() {
+			t.Fatalf("failed Bypass must clear capture active bits: cap=%v dns=%v", m.CaptureActive(), m.DNSCaptureActive())
+		}
+		if snap := m.Snapshot(); snap.Applied || snap.Aborted {
+			t.Fatalf("snapshot after failed Bypass = %+v, want Applied=false Aborted=false", snap)
+		}
+		if chk := m.Check(ctx); chk.OK {
+			t.Fatalf("Check should detect leftover capture after partial Bypass failure: %+v", chk)
+		}
+
+		// Recover the runner and invoke Reconcile: it MUST only finish cleaning
+		// up leftover capture objects and MUST NEVER re-create proxy capture!
+		k.mu.Lock()
+		k.failHook = nil
+		callsBeforeReconcile := len(k.calls)
+		k.mu.Unlock()
+
+		if err := m.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile after runner recovery: %v", err)
+		}
+		for _, call := range k.callList()[callsBeforeReconcile:] {
+			if strings.Contains(call, "-N "+ChainTCPRedir) ||
+				strings.Contains(call, "-N "+ChainDNSRedir) ||
+				strings.Contains(call, "-A PREROUTING") {
+				t.Fatalf("Reconcile unexpectedly re-attached proxy capture after failed Bypass: %s", call)
+			}
+		}
+		for _, c := range captureChains {
+			if k.hasChain(c.Table, c.Chain) {
+				t.Fatalf("Reconcile left capture chain %s/%s behind", c.Table, c.Chain)
+			}
+		}
+		if !k.hasChain("filter", ChainSecGuard) {
+			t.Fatal("Reconcile must preserve ZTEPLUS_SEC_GUARD")
+		}
+		if snap := m.Snapshot(); !snap.Applied || snap.Aborted || snap.Mode != model.ModeBypass {
+			t.Fatalf("snapshot after Reconcile cleanup = %+v, want Applied=true Aborted=false Mode=bypass", snap)
+		}
+		if chk := m.Check(ctx); !chk.OK || !chk.SecGuard {
+			t.Fatalf("Check after Reconcile cleanup failed: %+v", chk)
+		}
+	})
+
+	t.Run("tun_only_reservation_cleanup_failure_retried_by_reconcile", func(t *testing.T) {
+		m, k := newTestManager(t)
+		if err := m.Apply(ctx, model.ModeTunOnly, testPolicy()); err != nil {
+			t.Fatalf("apply tun_only: %v", err)
+		}
+		// Let all iptables jumps/chains be removed, but fail `ip rule del`.
+		k.mu.Lock()
+		k.failHook = func(name string, args []string) error {
+			if name == "ip" && len(args) >= 2 && args[0] == "rule" && args[1] == "del" {
+				return fmt.Errorf("injected ip rule del failure")
+			}
+			return nil
+		}
+		k.mu.Unlock()
+
+		if err := m.Bypass(ctx); err == nil {
+			t.Fatal("expected Bypass to fail on ip rule del")
+		}
+		if chk := m.Check(ctx); chk.OK {
+			t.Fatalf("Check should fail while reservation teardown is pending: %+v", chk)
+		}
+
+		k.mu.Lock()
+		k.failHook = nil
+		k.mu.Unlock()
+		if err := m.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile retry of reservation teardown: %v", err)
+		}
+		if len(k.ipRules) != 0 || k.ipForward() != "0" {
+			t.Fatalf("Reconcile did not complete tun_only reservation cleanup: rules=%v ip_forward=%s", k.ipRules, k.ipForward())
+		}
+		if chk := m.Check(ctx); !chk.OK {
+			t.Fatalf("Check after reservation cleanup failed: %+v", chk)
+		}
+	})
+
+	t.Run("non_direct_target_teardown_failure_marks_aborted", func(t *testing.T) {
+		m, k := newTestManager(t)
+		if err := m.Apply(ctx, model.ModeHybrid, testPolicy()); err != nil {
+			t.Fatalf("apply hybrid: %v", err)
+		}
+		k.mu.Lock()
+		k.failHook = func(name string, args []string) error {
+			if name == "iptables" && strings.Contains(strings.Join(args, " "), "-D PREROUTING") && strings.Contains(strings.Join(args, " "), ChainTCPRedir) {
+				return fmt.Errorf("injected teardown failure")
+			}
+			return nil
+		}
+		k.mu.Unlock()
+
+		if err := m.Apply(ctx, model.ModeTunOnly, testPolicy()); err == nil {
+			t.Fatal("expected Apply(tun_only) to fail when teardownCaptureLocked fails")
+		}
+		snap := m.Snapshot()
+		if snap.Applied || !snap.Aborted || snap.Mode != model.ModeTunOnly {
+			t.Fatalf("non-direct target teardown failure left inconsistent snapshot: %+v", snap)
+		}
+	})
+}
+
+func TestSetBypassGuardsFailureRestoresOptionsAndRules(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("hybrid_transient_failure_restores_options_and_rules", func(t *testing.T) {
+		m, k := newTestManager(t)
+		// DefaultOptions: AntiDOT=false, QuicReject=true.
+		if err := m.Apply(ctx, model.ModeHybrid, testPolicy()); err != nil {
+			t.Fatalf("apply hybrid: %v", err)
+		}
+		if ruleHas(k.chainRules("filter", ChainFwdGuard), "--dport", "853") {
+			t.Fatal("initial hybrid rules unexpectedly contain AntiDOT")
+		}
+		if !ruleHas(k.chainRules("filter", ChainFwdGuard), "--dport", "443") {
+			t.Fatal("initial hybrid rules missing QuicReject")
+		}
+
+		// Fail the first attempt to add rules to ZTEPLUS_FWD_GUARD, then allow
+		// the atomic rollback applyLocked to succeed.
+		failedOnce := false
+		k.mu.Lock()
+		k.failHook = func(name string, args []string) error {
+			if !failedOnce && name == "iptables" && strings.Contains(strings.Join(args, " "), "-A "+ChainFwdGuard) {
+				failedOnce = true
+				return fmt.Errorf("injected fwd guard failure")
+			}
+			return nil
+		}
+		k.mu.Unlock()
+
+		if err := m.SetBypassGuards(ctx, true, false); err == nil {
+			t.Fatal("expected SetBypassGuards to return error on failed applyLocked")
+		}
+		if m.o.AntiDOT != false || m.o.QuicReject != true {
+			t.Fatalf("options not restored after failed SetBypassGuards: AntiDOT=%v QuicReject=%v", m.o.AntiDOT, m.o.QuicReject)
+		}
+		if snap := m.Snapshot(); !snap.Applied || snap.Aborted {
+			t.Fatalf("rollback should restore healthy applied state: %+v", snap)
+		}
+		if chk := m.Check(ctx); !chk.OK {
+			t.Fatalf("Check after SetBypassGuards rollback failed: %+v", chk)
+		}
+		fwd := k.chainRules("filter", ChainFwdGuard)
+		if ruleHas(fwd, "--dport", "853") {
+			t.Fatalf("stale AntiDOT rule survived rollback: %v", fwd)
+		}
+		if !ruleHas(fwd, "--dport", "443") {
+			t.Fatalf("previous QuicReject rule lost after rollback: %v", fwd)
+		}
+	})
+
+	t.Run("persistent_failure_still_restores_in_memory_options", func(t *testing.T) {
+		m, k := newTestManager(t)
+		if err := m.Apply(ctx, model.ModeHybrid, testPolicy()); err != nil {
+			t.Fatalf("apply hybrid: %v", err)
+		}
+		k.mu.Lock()
+		k.failAdd = true
+		k.mu.Unlock()
+
+		err := m.SetBypassGuards(ctx, true, false)
+		if err == nil {
+			t.Fatal("expected SetBypassGuards to fail when all adds fail")
+		}
+		if m.o.AntiDOT != false || m.o.QuicReject != true {
+			t.Fatalf("in-memory options leaked new values on double failure: AntiDOT=%v QuicReject=%v", m.o.AntiDOT, m.o.QuicReject)
+		}
+	})
+
+	t.Run("standalone_dns_failure_restores_antidot_false", func(t *testing.T) {
+		m, k := newTestManager(t)
+		p := Policy{StandaloneDNS: true, AdblockFiltering: true, DefaultRole: model.RoleSmart}
+		if err := m.Apply(ctx, model.ModeBypass, p); err != nil {
+			t.Fatalf("apply standalone: %v", err)
+		}
+		failedOnce := false
+		k.mu.Lock()
+		k.failHook = func(name string, args []string) error {
+			if !failedOnce && name == "iptables" && strings.Contains(strings.Join(args, " "), "-A "+ChainFwdGuard) {
+				failedOnce = true
+				return fmt.Errorf("injected standalone fwd guard failure")
+			}
+			return nil
+		}
+		k.mu.Unlock()
+
+		if err := m.SetBypassGuards(ctx, true, false); err == nil {
+			t.Fatal("expected SetBypassGuards to fail in standalone DNS")
+		}
+		if m.o.AntiDOT != false || m.o.QuicReject != true {
+			t.Fatalf("standalone options not restored: AntiDOT=%v QuicReject=%v", m.o.AntiDOT, m.o.QuicReject)
+		}
+		if k.hasChain("filter", ChainFwdGuard) {
+			t.Fatal("rollback left ZTEPLUS_FWD_GUARD behind when AntiDOT=false")
+		}
+		if !k.hasChain("nat", ChainDNSRedir) || !m.DNSCaptureActive() {
+			t.Fatal("rollback did not preserve standalone DNS capture")
+		}
+	})
+
+	t.Run("nearly_expired_parent_context_still_completes_rollback", func(t *testing.T) {
+		m, k := newTestManager(t)
+		if err := m.Apply(ctx, model.ModeHybrid, testPolicy()); err != nil {
+			t.Fatalf("apply hybrid: %v", err)
+		}
+
+		// Cancel parent ctx right as the first apply fails, simulating an
+		// almost-expired caller deadline that expires before rollback runs.
+		reqCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		failedOnce := false
+		k.mu.Lock()
+		k.failHook = func(name string, args []string) error {
+			if !failedOnce && name == "iptables" && strings.Contains(strings.Join(args, " "), "-A "+ChainFwdGuard) {
+				failedOnce = true
+				cancel()
+				return fmt.Errorf("injected timeout failure")
+			}
+			return nil
+		}
+		k.mu.Unlock()
+
+		if err := m.SetBypassGuards(reqCtx, true, false); err == nil {
+			t.Fatal("expected SetBypassGuards to fail when parent ctx cancelled")
+		}
+		if m.o.AntiDOT != false || m.o.QuicReject != true {
+			t.Fatalf("options not restored under cancelled parent ctx: AntiDOT=%v QuicReject=%v", m.o.AntiDOT, m.o.QuicReject)
+		}
+		if snap := m.Snapshot(); !snap.Applied || snap.Aborted {
+			t.Fatalf("rollback did not recover under cancelled parent ctx: %+v", snap)
+		}
+		if chk := m.Check(ctx); !chk.OK {
+			t.Fatalf("Check failed after rollback under cancelled parent ctx: %+v", chk)
+		}
+	})
 }

@@ -359,3 +359,124 @@ fi`, relaunchPath, relaunchPath)
 		}
 	})
 }
+
+func TestInitScriptRollbackAfterLongUptimePromotionFailure(t *testing.T) {
+	setupLongUptimeEnv := func(t *testing.T) initTestEnv {
+		t.Helper()
+		env := setupInitEnv(t)
+		uptimeCalls := filepath.Join(env.root, "uptime-calls")
+		// Wrap busybox so the first uptime_sec read returns 1000 and subsequent
+		// reads return 1600, simulating an old daemon that ran for 600s (10m)
+		// before attempting an online binary switch.
+		bb := fmt.Sprintf(`#!/bin/sh
+cmd=$1
+shift
+next_uptime() {
+  n=$(cat "%s" 2>/dev/null || echo 0)
+  n=$((n + 1))
+  echo "$n" > "%s"
+  if [ "$n" -eq 1 ]; then
+    echo 1000
+  else
+    echo 1600
+  fi
+}
+case "$cmd" in
+  xzcat)
+    file=$1
+    if tail -c +9 "$file" | head -c 6 | grep -q '^FAILXZ'; then
+      exit 1
+    fi
+    tail -c +9 "$file"
+    ;;
+  mountpoint) exit 0 ;;
+  mount) exit 0 ;;
+  awk)
+    if [ "${2:-}" = "/proc/uptime" ]; then
+      next_uptime
+      exit 0
+    fi
+    exec awk "$@"
+    ;;
+  date)
+    if [ "${1:-}" = "+%%s" ]; then
+      next_uptime
+      exit 0
+    fi
+    exec date "$@"
+    ;;
+  *) exec "$cmd" "$@" ;;
+esac
+`, uptimeCalls, uptimeCalls)
+		if err := os.WriteFile(env.busybox, []byte(bb), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return env
+	}
+
+	t.Run("relaunch_uptime_written_before_promote_failure_triggers_rollback", func(t *testing.T) {
+		env := setupLongUptimeEnv(t)
+		oldMarker := filepath.Join(env.root, "old-long-uptime-ran")
+		oldPkg := fakeXZPayload(daemonScript("old", oldMarker, 0, ""))
+		oldSHA := util.SHA256Hex(oldPkg)
+		writeFakeBackup(t, env, oldPkg, []byte(oldSHA+"  zteplus.xz.prev\n"))
+
+		// Old daemon starts cleanly (not pending), runs 600s, stages an online
+		// self-update (pending=true), writes .relaunch-uptime=1600 BEFORE
+		// promoteNextBinary fails, and exits non-zero (rc=1).
+		statePath := filepath.Join(env.pkgDir, "bin", "update-state.json")
+		relaunchPath := filepath.Join(env.runDir, "bin", ".relaunch-uptime")
+		liveScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "zteplus long-uptime"
+  exit 0
+fi
+printf '{\n  "pending": true,\n  "previous_sha256": "%s",\n  "previous_version": "0.4.0",\n  "target_sha256": "%s",\n  "boot_attempts": 0,\n  "last_rollback_reason": ""\n}\n' > "%s"
+echo 1600 > "%s"
+exit 1
+`, oldSHA, strings.Repeat("c", 64), statePath, relaunchPath)
+		livePkg := fakeXZPayload([]byte(liveScript))
+		liveSHA := util.SHA256Hex(livePkg)
+		writeFakePackage(t, env, livePkg, []byte(liveSHA+"  zteplus.xz\n"))
+
+		logOut, err := runInitScript(t, env)
+		if err != nil {
+			t.Fatalf("init.sh failed to roll back after long-uptime promotion failure: %v\n%s", err, logOut)
+		}
+		if got, _ := os.ReadFile(oldMarker); !strings.Contains(string(got), "old") {
+			t.Fatalf("old daemon did not start after rollback: %q out=%s", got, logOut)
+		}
+		if got, _ := os.ReadFile(filepath.Join(env.pkgDir, "bin", "zteplus.xz")); !bytes.Equal(got, oldPkg) {
+			t.Fatal("zteplus.xz was not restored from .prev")
+		}
+		checkRolledBackState(t, env, "early exit rc=1")
+	})
+
+	t.Run("missing_relaunch_uptime_after_600s_skips_rollback", func(t *testing.T) {
+		env := setupLongUptimeEnv(t)
+		oldMarker := filepath.Join(env.root, "old-should-not-run")
+		oldPkg := fakeXZPayload(daemonScript("old", oldMarker, 0, ""))
+		oldSHA := util.SHA256Hex(oldPkg)
+		writeFakeBackup(t, env, oldPkg, []byte(oldSHA+"  zteplus.xz.prev\n"))
+
+		statePath := filepath.Join(env.pkgDir, "bin", "update-state.json")
+		liveScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "zteplus long-uptime-no-stamp"
+  exit 0
+fi
+printf '{\n  "pending": true,\n  "previous_sha256": "%s",\n  "previous_version": "0.4.0",\n  "target_sha256": "%s",\n  "boot_attempts": 0,\n  "last_rollback_reason": ""\n}\n' > "%s"
+exit 1
+`, oldSHA, strings.Repeat("d", 64), statePath)
+		livePkg := fakeXZPayload([]byte(liveScript))
+		liveSHA := util.SHA256Hex(livePkg)
+		writeFakePackage(t, env, livePkg, []byte(liveSHA+"  zteplus.xz\n"))
+
+		if _, err := runInitScript(t, env); err == nil {
+			t.Fatal("expected init.sh to exit non-zero when 600s elapsed without .relaunch-uptime")
+		}
+		if _, statErr := os.Stat(oldMarker); !os.IsNotExist(statErr) {
+			t.Fatal("old daemon unexpectedly ran without .relaunch-uptime")
+		}
+	})
+}

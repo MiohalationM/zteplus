@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -161,5 +162,53 @@ func TestEnsureRuntimeTmpDir(t *testing.T) {
 	ensureRuntimeTmpDir(t.TempDir(), logger)
 	if got := os.Getenv("TMPDIR"); got != custom {
 		t.Fatalf("existing TMPDIR overwritten: got %q want %q", got, custom)
+	}
+}
+
+func TestPrepareRelaunchWritesUptimeBeforePromoteFailure(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	current := filepath.Join(binDir, "zteplus")
+	next := filepath.Join(binDir, "zteplus.next")
+	if err := os.WriteFile(current, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(next, []byte("new-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origRename := promoteRename
+	promoteRename = func(string, string) error {
+		return errors.New("injected EXDEV rename failure")
+	}
+	t.Cleanup(func() { promoteRename = origRename })
+
+	logger := log.New(io.Discard, "", 0)
+	if _, err := prepareRelaunch(dir, func() (string, error) { return current, nil }, logger); err == nil {
+		t.Fatal("expected prepareRelaunch to return promotion error")
+	}
+
+	uptimePath := filepath.Join(binDir, ".relaunch-uptime")
+	raw, err := os.ReadFile(uptimePath)
+	if err != nil {
+		t.Fatalf(".relaunch-uptime must be written before promoteNextBinary fails: %v", err)
+	}
+	sec, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || sec <= 0 {
+		t.Fatalf("invalid .relaunch-uptime content %q: err=%v", string(raw), err)
+	}
+
+	// Even os.Executable failure must leave .relaunch-uptime on disk.
+	if err := os.Remove(uptimePath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareRelaunch(dir, func() (string, error) { return "", errors.New("exe lookup failed") }, logger); err == nil {
+		t.Fatal("expected prepareRelaunch to return executable lookup error")
+	}
+	if _, err := os.Stat(uptimePath); err != nil {
+		t.Fatalf(".relaunch-uptime missing after executable lookup error: %v", err)
 	}
 }

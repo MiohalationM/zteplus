@@ -1301,4 +1301,48 @@ func TestMCPConfigPushFailClosedAndAutoRollback(t *testing.T) {
 			t.Fatalf("unexpected rollback_warnings[0]: %v", warns)
 		}
 	})
+
+	t.Run("rejects_ephemeral_pause_minutes_without_mutating_state", func(t *testing.T) {
+		fb, ts, tok := newFaultTestServer(t)
+		devs := fb.Devices()
+		if len(devs) == 0 {
+			t.Fatal("expected devmock to expose at least one device")
+		}
+		targetMAC := devs[0].MAC
+
+		for _, dryRun := range []bool{true, false} {
+			code, payload, isErr, raw := mcpCallTool(t, ts, tok, "config_push", map[string]any{
+				"dry_run": dryRun,
+				"devices": []map[string]any{
+					{"mac": targetMAC, "internet_paused": true, "pause_minutes": 15},
+				},
+				"sidestore": map[string]any{"enabled": true},
+			})
+			if code != http.StatusOK || payload["valid"] != false {
+				t.Fatalf("dry_run=%v expected pause_minutes validation failure: code=%d isErr=%v raw=%s", dryRun, code, isErr, raw)
+			}
+			if !dryRun && (!isErr || payload["applied"] != false) {
+				t.Fatalf("dry_run=false expected isErr=true and applied=false when pause_minutes rejected: %s", raw)
+			}
+			vErrs, _ := payload["validation_errors"].([]any)
+			found := false
+			for _, item := range vErrs {
+				if s, ok := item.(string); ok && strings.Contains(s, "pause_minutes") && strings.Contains(s, "device_update") {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("dry_run=%v expected clear pause_minutes/device_update validation error, got: %s", dryRun, raw)
+			}
+			if fb.SideStore().Enabled {
+				t.Fatalf("dry_run=%v mutated sidestore despite pause_minutes rejection", dryRun)
+			}
+			for _, d := range fb.Devices() {
+				if d.MAC == targetMAC && d.Paused {
+					t.Fatalf("dry_run=%v mutated device pause state despite pause_minutes rejection", dryRun)
+				}
+			}
+		}
+	})
 }

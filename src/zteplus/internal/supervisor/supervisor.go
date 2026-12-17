@@ -776,7 +776,11 @@ func (s *Supervisor) enterSafeMode(reason string) error {
 	s.lastAction = "safe mode: " + reason
 	s.mu.Unlock()
 	_ = s.rt.Stop(context.Background())
-	_ = s.dp.Bypass(context.Background())
+	if err := s.dp.Bypass(context.Background()); err != nil {
+		s.mu.Lock()
+		s.lastErr = "safe mode bypass failed: " + err.Error()
+		s.mu.Unlock()
+	}
 	payload := fmt.Sprintf("time=%s\nreason=%s\n", s.now().Format(time.RFC3339), reason)
 	if err := util.AtomicWriteFile(s.safeModeFile(), []byte(payload), 0o600); err != nil {
 		return err

@@ -153,21 +153,22 @@ const errEngineCheckFailedMsg = "iptables 引擎校验失败，已禁止写入�
 // Manager serialises all dataplane mutations with a mutex.  zteplus runs a
 // single goroutine that applies changes; readers only call Snapshot/Check.
 type Manager struct {
-	mu           sync.Mutex
-	r            Runner
-	sys          Sysctl
-	o            Options
-	mode         model.Mode
-	policy       Policy
-	paused       map[string]bool
-	applied      bool
-	aborted      bool
-	lastErr      string
-	last         time.Time
-	ipOwned      bool
-	alert        func(string)
-	engineFailed bool
-	engineErr    string
+	mu              sync.Mutex
+	r               Runner
+	sys             Sysctl
+	o               Options
+	mode            model.Mode
+	policy          Policy
+	paused          map[string]bool
+	applied         bool
+	aborted         bool
+	teardownPending bool
+	lastErr         string
+	last            time.Time
+	ipOwned         bool
+	alert           func(string)
+	engineFailed    bool
+	engineErr       string
 }
 
 // New creates a dataplane manager.
@@ -240,6 +241,7 @@ func (m *Manager) VerifyEngine(ctx context.Context) error {
 		m.mode = model.ModeBypass
 		m.applied = false
 		m.aborted = true
+		m.teardownPending = false
 		m.lastErr = errEngineCheckFailedMsg + ": " + err.Error()
 		m.mu.Unlock()
 		return err
@@ -252,6 +254,7 @@ func (m *Manager) VerifyEngine(ctx context.Context) error {
 		m.mode = model.ModeBypass
 		m.applied = false
 		m.aborted = true
+		m.teardownPending = false
 		m.lastErr = errEngineCheckFailedMsg + ": " + verErr.Error()
 		m.mu.Unlock()
 		return verErr
@@ -323,12 +326,29 @@ func (m *Manager) applyLocked(ctx context.Context, mode model.Mode, policy Polic
 	// the emergency bypass path below.
 	secErr := m.ensureSecGuardLocked(ctx)
 
+	isDirectTarget := (mode == model.ModeBypass || mode == model.ModeExplicit) && !policy.StandaloneDNS
+	if isDirectTarget {
+		// Record the direct/bypass target BEFORE teardown so even if
+		// teardownCaptureLocked partially fails, m.mode is no longer a proxy
+		// capture mode and subsequent Reconcile calls only retry cleanup.
+		m.mode = mode
+		m.policy = policy
+		m.applied = false
+		m.aborted = false
+		m.teardownPending = true
+	}
+
 	// Starting from a clean capture state avoids stale per-MAC rules after a
 	// device role edit and guarantees that bypass is always a full revert.
 	if err := m.teardownCaptureLocked(ctx); err != nil {
 		m.lastErr = err.Error()
+		m.last = time.Now()
+		if !isDirectTarget {
+			m.mode, m.policy, m.applied, m.aborted = mode, policy, false, true
+		}
 		return err
 	}
+	m.teardownPending = false
 
 	switch mode {
 	case model.ModeBypass, model.ModeExplicit:
@@ -770,23 +790,35 @@ func (m *Manager) SetDNSGuardEnabled(enabled bool) {
 
 // SetBypassGuards updates the anti-DoT / QUIC-reject switches.  When capture is
 // currently applied the rules are regenerated immediately so the change takes
-// effect without a mode switch.
+// effect without a mode switch.  If rule regeneration fails, the previous
+// options and kernel rules are restored atomically.
 func (m *Manager) SetBypassGuards(ctx context.Context, antiDOT, quicReject bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.o.AntiDOT == antiDOT && m.o.QuicReject == quicReject {
 		return nil
 	}
-	prevAntiDOT := m.o.AntiDOT
+	prevAntiDOT, prevQuicReject := m.o.AntiDOT, m.o.QuicReject
 	m.o.AntiDOT, m.o.QuicReject = antiDOT, quicReject
 	if !m.applied || m.aborted {
 		return nil
 	}
-	if m.isProxyCaptureLocked() {
-		return m.applyLocked(ctx, m.mode, m.policy)
+	needApply := m.isProxyCaptureLocked() || (m.isStandaloneDNSLocked() && prevAntiDOT != antiDOT)
+	if !needApply {
+		return nil
 	}
-	if m.isStandaloneDNSLocked() && prevAntiDOT != antiDOT {
-		return m.applyLocked(ctx, m.mode, m.policy)
+	if err := m.applyLocked(ctx, m.mode, m.policy); err != nil {
+		m.o.AntiDOT, m.o.QuicReject = prevAntiDOT, prevQuicReject
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 10*time.Second)
+		defer cancel()
+		if rbErr := m.applyLocked(rbCtx, m.mode, m.policy); rbErr != nil {
+			return errors.Join(err, rbErr)
+		}
+		return err
 	}
 	return nil
 }
@@ -1120,6 +1152,8 @@ func (m *Manager) TeardownAll(ctx context.Context) error {
 	if err := m.teardownCaptureLocked(ctx); err != nil {
 		return err
 	}
+	m.teardownPending = false
+	m.applied = false
 	if err := m.deleteJumpRulesLocked(ctx, "filter", "INPUT", ChainSecGuard); err != nil {
 		return err
 	}
@@ -1518,6 +1552,9 @@ func (m *Manager) Check(ctx context.Context) CheckResult {
 			}
 		}
 	default:
+		if m.teardownPending {
+			res.Issues = append(res.Issues, "pending capture teardown")
+		}
 		for _, j := range captureJumps {
 			out, err := m.iptCtx(ctx, j.Table, "-S", j.Parent)
 			if err != nil {
@@ -1621,24 +1658,37 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		}
 	case !m.aborted:
 		// bypass / explicit without standalone DNS must never leave stale capture
-		// jumps behind, e.g. after an interrupted switch.  Remove only our own objects.
-		for _, j := range captureJumps {
-			out, err := m.iptCtx(ctx, j.Table, "-S", j.Parent)
-			if err != nil {
-				continue
-			}
-			stale := false
-			for _, line := range splitRules(out) {
-				if jumpTarget(strings.Fields(line)) == j.Chain {
-					stale = true
+		// jumps, chains, or reservations behind, e.g. after a partially failed
+		// bypass or interrupted switch.  Remove only our own objects.
+		needTeardown := m.teardownPending
+		if !needTeardown {
+			for _, j := range captureJumps {
+				out, err := m.iptCtx(ctx, j.Table, "-S", j.Parent)
+				if err != nil {
+					continue
+				}
+				for _, line := range splitRules(out) {
+					if jumpTarget(strings.Fields(line)) == j.Chain {
+						needTeardown = true
+						break
+					}
+				}
+				if needTeardown {
 					break
 				}
 			}
-			if stale {
-				if err := m.teardownCaptureLocked(ctx); err != nil {
-					retErr = err
+		}
+		if needTeardown {
+			if err := m.teardownCaptureLocked(ctx); err != nil {
+				m.lastErr = err.Error()
+				retErr = err
+			} else {
+				m.teardownPending = false
+				m.applied = true
+				m.last = time.Now()
+				if retErr == nil {
+					m.lastErr = ""
 				}
-				break
 			}
 		}
 	}

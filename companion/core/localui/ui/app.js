@@ -865,13 +865,22 @@
           );
         case "restore-full":
           var cfgBin = $("restoreConfig").value.trim();
-          var desc = "将卸载 ZTEPlus、移除 SSH 固化并关闭 Telnet。" +
+          var delPreSSH = !!($("deletePreExistingSSH") && $("deletePreExistingSSH").checked);
+          var desc = "将卸载 ZTEPlus、" +
+            (delPreSSH ? "强制移除全部 SSH 固化（含已有/未知归属）" : "移除本工具创建的 SSH 固化") +
+            "并关闭 Telnet。" +
             (cfgBin ? ("随后会回灌所选冷备文件（" + cfgBin + "）并重启路由器。") : "当前宽带拨号与 Wi-Fi 配置保留不变。") +
             "本机已保存的冷备与私钥会继续保留，不会自动删除。";
           return confirmThen(
             "彻底恢复原厂",
             desc,
-            { tier: "full", confirm_full: true, restore_config: !!cfgBin, config_bin_path: cfgBin },
+            {
+              tier: "full",
+              confirm_full: true,
+              restore_config: !!cfgBin,
+              config_bin_path: cfgBin,
+              delete_pre_existing_ssh: delPreSSH,
+            },
             true
           );
         default:
@@ -902,9 +911,27 @@
           if ($("quickResetConfig")) { $("quickResetConfig").checked = false; }
           if ($("resetConfig")) { $("resetConfig").checked = false; }
         }
+        if (kind === "restore-full" && $("deletePreExistingSSH")) {
+          $("deletePreExistingSSH").checked = false;
+        }
         setPercent(100);
-        setRunBadge("已完成", "ok");
-        appendLog("操作完成");
+        if (res.data && res.data.partial) {
+          var hasResidue = Array.isArray(res.data.residue) && res.data.residue.length > 0;
+          setRunBadge(hasResidue ? "部分完成（存在残留）" : "部分完成（存在告警）", "warn");
+          appendLog(hasResidue ? "提示: 操作部分完成，检测到以下残留项：" : "提示: 操作部分完成，请检查以下告警项：");
+          if (hasResidue) {
+            appendLog("残留项: " + res.data.residue.join(", "));
+          }
+          if (Array.isArray(res.data.warnings) && res.data.warnings.length) {
+            res.data.warnings.forEach(function (w) { appendLog("提示: " + w); });
+          }
+        } else {
+          setRunBadge("已完成", "ok");
+          if (res.data && Array.isArray(res.data.warnings) && res.data.warnings.length) {
+            res.data.warnings.forEach(function (w) { appendLog("提示: " + w); });
+          }
+          appendLog("操作完成");
+        }
         var after = [refreshFiles(), refreshBackups(), discoverLocal(false)];
         if (shouldRefreshInspect) {
           after.push(quietInspect(refreshDelay));

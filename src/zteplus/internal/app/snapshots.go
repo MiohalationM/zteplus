@@ -625,8 +625,24 @@ func (a *App) RestoreSnapshot(ctx context.Context, id, clientIP string) (server.
 		}
 	}
 
-	// 5. Replace live device overrides in DeviceRegistry.
+	// 5. Replace live device overrides in DeviceRegistry and sync paused-device
+	// firewall rules BEFORE syncLocalDNSLocked/dp.Apply so clearing the last
+	// paused device immediately releases ZTEPLUS_PAUSED instead of re-applying
+	// stale m.paused state.
 	a.devs.ReplaceOverrides(afterCfg.Devices)
+	if !a.dpBlocked() {
+		if p, ok := a.dp.(accessPlane); ok {
+			now := time.Now()
+			targetPaused := a.effectivePausedLocked(afterCfg, now)
+			if err := p.SyncAccess(ctx, targetPaused); err != nil {
+				a.accessDirty = true
+				warnings = append(warnings, "设备上网暂停规则同步失败: "+err.Error())
+			} else {
+				a.accessDirty = false
+				a.pruneExpiredTemporaryLocked(now)
+			}
+		}
+	}
 
 	// 6. Stage custom .mrs rulesets from flash to runtime dir.
 	a.stageCustomRuleSets(afterCfg)

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,8 +14,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"zteplus/internal/config"
+	"zteplus/internal/dataplane"
 	"zteplus/internal/model"
 	"zteplus/internal/server"
 	"zteplus/internal/stewards"
@@ -620,5 +623,297 @@ func TestRestoreSnapshotAutoProtectRollingAndSelfRestore(t *testing.T) {
 	}
 	if len(resAllPinned.Warnings) == 0 {
 		t.Fatalf("expected warning when auto-before-restore could not allocate a slot among 5 pinned snapshots")
+	}
+}
+
+func newRealDataplaneSnapshotApp(t *testing.T, ssRunner stewards.CmdRunner) (*App, *memIPTablesRunner) {
+	t.Helper()
+	dir := t.TempDir()
+	runner := newMemIPTablesRunner()
+	dpOpts := dataplane.DefaultOptions()
+	dpOpts.StateFile = filepath.Join(dir, "run", "ipforward-owned")
+	dp := dataplane.New(runner, noopSysctl{}, dpOpts)
+	a, err := New(Options{
+		ConfigPath:         filepath.Join(dir, "config", "config.json"),
+		RuntimeDir:         filepath.Join(dir, "run"),
+		Plane:              dp,
+		PluginDir:          filepath.Join(dir, "plugins"),
+		PluginConfigDir:    filepath.Join(dir, "plugin-config"),
+		PluginDecompressor: fakeXZ{},
+		FreeSpace:          func(string) (int64, error) { return 32 << 20, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.ip6 = stewards.NewIPv6Guard(&fakeCmdRunner{})
+	if ssRunner == nil {
+		ssRunner = &fakeCmdRunner{}
+	}
+	a.sidestore = stewards.NewSideStoreReflector(ssRunner, a.store.Get().Dataplane.BrIface)
+	t.Cleanup(func() { _ = a.Close(context.Background()) })
+	return a, runner
+}
+
+func TestRestoreSnapshotClearsLastPausedDeviceAndRetriesOnFailure(t *testing.T) {
+	ctx := t.Context()
+	a, runner := newRealDataplaneSnapshotApp(t, nil)
+
+	const mac = "02:aa:bb:cc:dd:22"
+	if err := a.store.Update(func(c *config.Config) error {
+		c.Proxy.Mode = model.ModeBypass
+		c.Adblock.Enabled = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	on := true
+	if _, err := a.UpdateDevice(mac, server.DevicePatch{Known: &on}); err != nil {
+		t.Fatalf("register device: %v", err)
+	}
+
+	// Snapshot with 0 paused devices.
+	cleanSnap, err := a.CreateSnapshot(ctx, server.SnapshotCreateRequest{
+		Name: "baseline-unpaused", Source: "manual", Pinned: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+
+	// Permanently pause the single device (no temporary pauses).
+	if _, err := a.UpdateDevice(mac, server.DevicePatch{Paused: &on}); err != nil {
+		t.Fatalf("UpdateDevice pause: %v", err)
+	}
+	if !runner.hasChain("filter", "ZTEPLUS_PAUSED") {
+		t.Fatal("expected ZTEPLUS_PAUSED chain after pausing device")
+	}
+	if len(a.temporary) != 0 {
+		t.Fatalf("expected zero temporary pauses, got %v", a.temporary)
+	}
+
+	// 1. Hot-restore cleanSnap: SyncAccess MUST be called with empty list BEFORE
+	//    syncLocalDNSLocked/dp.Apply so ZTEPLUS_PAUSED is completely cleared.
+	res, err := a.RestoreSnapshot(ctx, cleanSnap.ID, "")
+	if err != nil {
+		t.Fatalf("RestoreSnapshot: %v", err)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings on clean restore: %v", res.Warnings)
+	}
+	if runner.hasChain("filter", "ZTEPLUS_PAUSED") {
+		t.Fatalf("ZTEPLUS_PAUSED survived snapshot restore: rules=%v", runner.chainRules("filter", "ZTEPLUS_PAUSED"))
+	}
+	for _, parent := range []string{"FORWARD", "INPUT"} {
+		for _, rule := range runner.chainRules("filter", parent) {
+			if strings.Contains(rule, "ZTEPLUS_PAUSED") {
+				t.Fatalf("stale %s jump to ZTEPLUS_PAUSED survived restore: %s", parent, rule)
+			}
+		}
+	}
+	if a.store.Get().Devices[mac].Paused {
+		t.Fatal("store still marks device paused after restore")
+	}
+	if a.accessDirty {
+		t.Fatal("accessDirty should be false after clean restore")
+	}
+
+	// 2. Pause again, then fail SyncAccess during restore -> warning emitted +
+	//    accessDirty=true, and subsequent syncAccess(ctx, false) retries & clears it.
+	if _, err := a.UpdateDevice(mac, server.DevicePatch{Paused: &on}); err != nil {
+		t.Fatalf("re-pause device: %v", err)
+	}
+	if !runner.hasChain("filter", "ZTEPLUS_PAUSED") {
+		t.Fatal("expected ZTEPLUS_PAUSED chain after re-pause")
+	}
+	runner.mu.Lock()
+	runner.failHook = func(name string, args []string) error {
+		cmd := strings.Join(args, " ")
+		if name == "iptables" && strings.Contains(cmd, "ZTEPLUS_PAUSED") &&
+			(strings.Contains(cmd, "-D ") || strings.Contains(cmd, "-X ")) {
+			return errors.New("injected ZTEPLUS_PAUSED failure")
+		}
+		return nil
+	}
+	runner.mu.Unlock()
+
+	resWarn, err := a.RestoreSnapshot(ctx, cleanSnap.ID, "")
+	if err != nil {
+		t.Fatalf("RestoreSnapshot with SyncAccess failure: %v", err)
+	}
+	foundWarn := false
+	for _, w := range resWarn.Warnings {
+		if strings.Contains(w, "设备上网暂停规则同步失败") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected SyncAccess failure warning, got warnings=%v", resWarn.Warnings)
+	}
+	if !a.accessDirty {
+		t.Fatal("expected accessDirty=true after SyncAccess failure in RestoreSnapshot")
+	}
+	if !runner.hasChain("filter", "ZTEPLUS_PAUSED") {
+		t.Fatal("ZTEPLUS_PAUSED unexpectedly gone despite injected failure")
+	}
+
+	// Recover runner and run normal reconcile syncAccess(ctx, false): MUST retry
+	// even though permanent paused and temporary maps are both empty!
+	runner.mu.Lock()
+	runner.failHook = nil
+	runner.mu.Unlock()
+	a.syncAccess(ctx, false)
+
+	if runner.hasChain("filter", "ZTEPLUS_PAUSED") {
+		t.Fatalf("syncAccess(false) did not retry and clear ZTEPLUS_PAUSED: rules=%v", runner.chainRules("filter", "ZTEPLUS_PAUSED"))
+	}
+	if a.accessDirty {
+		t.Fatal("accessDirty not cleared after successful syncAccess retry")
+	}
+}
+
+type failingSideStoreRunner struct{}
+
+func (failingSideStoreRunner) Run(context.Context, string, ...string) ([]byte, []byte, error) {
+	return nil, []byte("simulated sidestore failure"), errors.New("simulated sidestore failure")
+}
+
+func TestMCPConfigPushRollbackSyncsPausedDeviceAndReportsWarnings(t *testing.T) {
+	ctx := t.Context()
+	a, runner := newRealDataplaneSnapshotApp(t, failingSideStoreRunner{})
+
+	const mac = "02:aa:bb:cc:dd:33"
+	arp := filepath.Join(t.TempDir(), "arp")
+	if err := os.WriteFile(arp, []byte("IP address HW type Flags HW address Mask Device\n192.168.5.33 0x1 0x2 "+mac+" * br0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.devs = stewards.NewDeviceRegistry(arp, "", a.store.Get().Devices, time.Now)
+	a.devs.Refresh()
+	if err := a.store.Update(func(c *config.Config) error {
+		c.Proxy.Mode = model.ModeBypass
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	on := true
+	aiSt, err := a.UpdateAI(server.AIPatch{Enabled: &on, AllowWrite: &on})
+	if err != nil || aiSt.Token == "" {
+		t.Fatalf("enable AI MCP: st=%+v err=%v", aiSt, err)
+	}
+
+	srv := server.New(a, server.Config{Listen: "127.0.0.1:0"})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	callConfigPush := func() (map[string]any, bool, string) {
+		t.Helper()
+		reqBody, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "config_push",
+				"arguments": map[string]any{
+					"dry_run": false,
+					"devices": []map[string]any{
+						{"mac": mac, "internet_paused": true},
+					},
+					"sidestore": map[string]any{"enabled": true},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/mcp", bytes.NewReader(reqBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+aiSt.Token)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("MCP HTTP %d: %s", resp.StatusCode, raw)
+		}
+		var env struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal MCP response: %v (%s)", err, raw)
+		}
+		var payload map[string]any
+		if len(env.Result.Content) > 0 {
+			_ = json.Unmarshal([]byte(env.Result.Content[0].Text), &payload)
+		}
+		return payload, env.Result.IsError, string(raw)
+	}
+
+	// 1. Partial failure (devices pause succeeds, sidestore fails) -> auto-rollback
+	//    MUST remove ZTEPLUS_PAUSED and report rolled_back_cleanly=true.
+	payload, isErr, raw := callConfigPush()
+	if !isErr || payload["failed_step"] != "sidestore" {
+		t.Fatalf("expected sidestore partial failure: isErr=%v raw=%s", isErr, raw)
+	}
+	if payload["rolled_back"] != true || payload["rolled_back_cleanly"] != true {
+		t.Fatalf("expected clean rollback: %s", raw)
+	}
+	if runner.hasChain("filter", "ZTEPLUS_PAUSED") {
+		t.Fatalf("MCP rollback left ZTEPLUS_PAUSED active: %v", runner.chainRules("filter", "ZTEPLUS_PAUSED"))
+	}
+	for _, d := range a.Devices() {
+		if d.MAC == mac && d.Paused {
+			t.Fatalf("device %s still marked paused after MCP rollback", mac)
+		}
+	}
+
+	// 2. If SyncAccess fails during MCP auto-rollback, RestoreSnapshot MUST emit a
+	//    warning so MCP reports rolled_back_cleanly=false (never a false clean claim).
+	runner.mu.Lock()
+	runner.failHook = func(name string, args []string) error {
+		cmd := strings.Join(args, " ")
+		if name == "iptables" && strings.Contains(cmd, "ZTEPLUS_PAUSED") &&
+			(strings.Contains(cmd, "-D ") || strings.Contains(cmd, "-X ")) {
+			return errors.New("injected rollback unpause failure")
+		}
+		return nil
+	}
+	runner.mu.Unlock()
+
+	payload, isErr, raw = callConfigPush()
+	if !isErr || payload["failed_step"] != "sidestore" {
+		t.Fatalf("expected sidestore partial failure: isErr=%v raw=%s", isErr, raw)
+	}
+	if payload["rolled_back"] != true || payload["rolled_back_cleanly"] != false {
+		t.Fatalf("expected rolled_back=true and rolled_back_cleanly=false when SyncAccess fails: %s", raw)
+	}
+	warns, _ := payload["rollback_warnings"].([]any)
+	foundAccessWarn := false
+	for _, w := range warns {
+		if s, ok := w.(string); ok && strings.Contains(s, "设备上网暂停规则同步失败") {
+			foundAccessWarn = true
+			break
+		}
+	}
+	if !foundAccessWarn {
+		t.Fatalf("expected SyncAccess warning in rollback_warnings: %s", raw)
+	}
+
+	// Subsequent reconcile tick recovers and clears ZTEPLUS_PAUSED.
+	runner.mu.Lock()
+	runner.failHook = nil
+	runner.mu.Unlock()
+	a.syncAccess(ctx, false)
+	if runner.hasChain("filter", "ZTEPLUS_PAUSED") {
+		t.Fatalf("syncAccess retry did not clear ZTEPLUS_PAUSED after failed MCP rollback")
 	}
 }

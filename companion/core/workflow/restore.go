@@ -3,15 +3,76 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"zteplus-companion/core/ztecfg"
 )
+
+// sshOwnership classifies whether /Plugin/ssh32 was installed by this tool,
+// already existed prior to companion use, or has no verifiable ownership record.
+type sshOwnership string
+
+const (
+	sshOwnershipOwned       sshOwnership = "owned"
+	sshOwnershipPreExisting sshOwnership = "pre_existing"
+	sshOwnershipUnknown     sshOwnership = "unknown"
+)
+
+// resolveSSHOwnership determines SSH ownership from all available metadata
+// sources. Any valid record asserting PreExistingSSH=true wins (conservative on
+// conflict); if no valid record exists at all, ownership is unknown.
+func resolveSSHOwnership(remoteRec, localRec *installRecord, sshMeta *sshCompanionMeta) sshOwnership {
+	valid := 0
+	if remoteRec != nil {
+		valid++
+		if remoteRec.PreExistingSSH {
+			return sshOwnershipPreExisting
+		}
+	}
+	if localRec != nil {
+		valid++
+		if localRec.PreExistingSSH {
+			return sshOwnershipPreExisting
+		}
+	}
+	if sshMeta != nil {
+		valid++
+		if sshMeta.PreExistingSSH {
+			return sshOwnershipPreExisting
+		}
+	}
+	if valid == 0 {
+		return sshOwnershipUnknown
+	}
+	return sshOwnershipOwned
+}
+
+// shouldKeepSSH is the single SSH retention policy shared by both the
+// config.bin restore path and the in-place full restore path.
+func shouldKeepSSH(opts RestoreOptions, ownership sshOwnership) (keep bool, title string, warning string) {
+	if opts.KeepSSH {
+		return true, "按要求保留 SSH", ""
+	}
+	if opts.DeletePreExistingSSH {
+		return false, "", ""
+	}
+	switch ownership {
+	case sshOwnershipPreExisting:
+		return true, "保留原有 SSH 固化", "检测到安装前设备已存在 SSH，未显式要求删除，已自动保留 ssh32"
+	case sshOwnershipUnknown:
+		return true, "保留未知归属 SSH 固化", "未找到安装归属记录，无法确认 ssh32 是否由本工具创建，已自动保留原有 SSH；如需一并移除请勾选删除已有 SSH"
+	default:
+		return false, "", ""
+	}
+}
 
 // RestoreTier selects how much RestoreStock removes.
 type RestoreTier string
@@ -103,17 +164,64 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 	if opts.Tier == RestoreFull && !opts.ConfirmFull {
 		return nil, fmt.Errorf("workflow: 彻底还原会移除救援通道，必须显式确认")
 	}
+	profile, err := resolveProfile(req.ProfileID)
+	if err != nil {
+		return nil, err
+	}
 
 	// Pre-flight validation for optional config.bin restore BEFORE touching any
 	// daemon, plugin directory, ssh32 tree, or Telnet switch.
 	var (
-		configBlob []byte
-		webClient  WebAPI
+		configBlob        []byte
+		webClient         WebAPI
+		preflightWarnings []string
+		configHasSSH32Row bool
 	)
 	if opts.Tier == RestoreFull && opts.RestoreConfigBin {
 		if strings.TrimSpace(opts.ConfigBinPath) == "" {
 			return nil, fmt.Errorf("workflow: 勾选了恢复 config.bin 但没有提供文件")
 		}
+		cfgDir := filepath.Dir(opts.ConfigBinPath)
+		manifestShaPath := filepath.Join(cfgDir, "manifest.sha256")
+		manifestJSONPath := filepath.Join(cfgDir, "manifest.json")
+		hasManifest := false
+		for _, p := range []string{manifestShaPath, manifestJSONPath} {
+			if _, statErr := os.Stat(p); statErr == nil {
+				hasManifest = true
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return nil, fmt.Errorf("workflow: 无法检查备份校验清单 %s: %w", p, statErr)
+			}
+		}
+		if hasManifest {
+			if err := VerifyManifest(cfgDir); err != nil {
+				return nil, fmt.Errorf("workflow: 备份目录校验清单验证失败，拒绝回灌: %w", err)
+			}
+			baseName := filepath.Base(opts.ConfigBinPath)
+			listedInManifest := false
+			if rawManifest, readErr := os.ReadFile(manifestJSONPath); readErr == nil {
+				var m Manifest
+				if unmErr := json.Unmarshal(rawManifest, &m); unmErr == nil {
+					for _, entry := range m.Files {
+						if filepath.Clean(entry.Path) == baseName {
+							listedInManifest = true
+							break
+						}
+					}
+					if listedInManifest {
+						if mh := strings.TrimSpace(m.Host); mh != "" && !strings.EqualFold(mh, req.HostOrDefault()) {
+							return nil, fmt.Errorf("workflow: 备份清单记录的主机为 %s，与当前目标路由器 %s 不一致，拒绝回灌", mh, req.HostOrDefault())
+						}
+					}
+				}
+			}
+			if !listedInManifest {
+				preflightWarnings = append(preflightWarnings,
+					fmt.Sprintf("所选文件 %s 未登记在同目录校验清单（manifest.json）中，已跳过该文件清单哈希校验按外部救砖文件继续", baseName))
+			}
+		} else {
+			preflightWarnings = append(preflightWarnings, "所选 config.bin 不含校验清单（manifest.sha256），已跳过清单校验按外部救砖文件继续")
+		}
+
 		blob, readErr := os.ReadFile(opts.ConfigBinPath)
 		if readErr != nil {
 			return nil, fmt.Errorf("workflow: 无法读取 %s: %w", opts.ConfigBinPath, readErr)
@@ -124,6 +232,20 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 		}
 		if xmlErr := ztecfg.ValidateWellFormed(container.XML); xmlErr != nil {
 			return nil, fmt.Errorf("workflow: %s 解码后的 XML 无效: %w", opts.ConfigBinPath, xmlErr)
+		}
+		if telErr := checkConfigBinTelnetClosed(container.XML, profile); telErr != nil {
+			return nil, fmt.Errorf("workflow: %s 为开启 Telnet 后导出的备份（%v），不符合彻底还原目标，拒绝回灌", opts.ConfigBinPath, telErr)
+		}
+		hasZTEPlus, hasSSH32, plugErr := inspectConfigBinPlugins(container.XML)
+		if plugErr != nil {
+			return nil, fmt.Errorf("workflow: 解析 %s 中的 PluginInfo 失败: %w", opts.ConfigBinPath, plugErr)
+		}
+		if hasZTEPlus {
+			return nil, fmt.Errorf("workflow: %s 的 PluginInfo 中包含 zteplus 插件行（并非安装前的干净原厂备份），拒绝回灌", opts.ConfigBinPath)
+		}
+		configHasSSH32Row = hasSSH32
+		if configHasSSH32Row && !opts.KeepSSH && opts.DeletePreExistingSSH {
+			return nil, fmt.Errorf("workflow: %s 的 PluginInfo 中包含 ssh32 插件行（未保留 SSH 且非干净原厂备份），拒绝回灌", opts.ConfigBinPath)
 		}
 		if req.WebPassword == "" {
 			return nil, fmt.Errorf("workflow: 恢复 config.bin 需要原厂管理员密码")
@@ -146,7 +268,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 	}
 	defer func() { _ = tr.Close() }()
 
-	res := &RestoreResult{Tier: opts.Tier, SSHKept: true}
+	res := &RestoreResult{Tier: opts.Tier, SSHKept: true, Warnings: preflightWarnings}
 	run := func(label, command string) error {
 		if _, errOut, code, err := tr.Run(ctx, command); err != nil {
 			return err
@@ -159,28 +281,60 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 
 	Emit(emit, StepPreflight, TotalSteps, "开始恢复", string(opts.Tier), LevelInfo, 10)
 
-	// Read saved install-record.json (with local <workDir>/backups/*/install-record.json
-	// fallback if /Plugin/zteplus was already removed by an earlier standard uninstall,
-	// plus fallback ssh32 companion metadata) BEFORE deleting /Plugin/zteplus so
-	// RestoreFull can restore original silent-upgrade switch values and respect
-	// pre-existing SSH ownership.
-	var (
-		originalSwitches map[string]string
-		preExistingSSH   bool
-	)
-	if rec, recErr := readRemoteInstallRecord(ctx, tr); recErr == nil && rec != nil {
-		originalSwitches = cloneStringMap(rec.OriginalSwitches)
-		preExistingSSH = rec.PreExistingSSH
-	} else if localRec := readLocalInstallRecordFallback(req.WorkDirOrDefault(), req.HostOrDefault()); localRec != nil {
-		originalSwitches = cloneStringMap(localRec.OriginalSwitches)
-		preExistingSSH = localRec.PreExistingSSH
-	}
-	if sshMeta, metaErr := readSSHCompanionMeta(ctx, tr); metaErr == nil && sshMeta != nil {
-		if len(originalSwitches) == 0 && len(sshMeta.OriginalSwitches) > 0 {
-			originalSwitches = cloneStringMap(sshMeta.OriginalSwitches)
+	// Read all ownership and original switch records BEFORE stopping services or
+	// deleting /Plugin/zteplus (S1 + S5).
+	remoteRec, _ := readRemoteInstallRecord(ctx, tr)
+	localRec := readLocalInstallRecordFallback(req.WorkDirOrDefault(), req.HostOrDefault())
+	sshMeta, _ := readSSHCompanionMeta(ctx, tr)
+	ownership := resolveSSHOwnership(remoteRec, localRec, sshMeta)
+	keepSSH, keepTitle, keepWarn := shouldKeepSSH(opts, ownership)
+
+	var originalSwitches map[string]string
+	for _, cand := range []map[string]string{
+		func() map[string]string {
+			if remoteRec != nil {
+				return remoteRec.OriginalSwitches
+			}
+			return nil
+		}(),
+		func() map[string]string {
+			if localRec != nil {
+				return localRec.OriginalSwitches
+			}
+			return nil
+		}(),
+		func() map[string]string {
+			if sshMeta != nil {
+				return sshMeta.OriginalSwitches
+			}
+			return nil
+		}(),
+		readLocalUpgradeSwitchesFallback(req.WorkDirOrDefault(), req.HostOrDefault()),
+	} {
+		if len(cand) > 0 {
+			originalSwitches = cloneStringMap(cand)
+			break
 		}
-		if sshMeta.PreExistingSSH {
-			preExistingSSH = true
+	}
+
+	// Reject config.bin containing ssh32 when we are not keeping SSH, BEFORE
+	// executing any stop/flush/delete commands.
+	if opts.Tier == RestoreFull && opts.RestoreConfigBin && configHasSSH32Row && !keepSSH {
+		return nil, fmt.Errorf("workflow: %s 的 PluginInfo 中包含 ssh32 插件行（未保留 SSH 且非干净原厂备份），拒绝回灌", opts.ConfigBinPath)
+	}
+
+	// Pre-check PluginInfo StartCMD ownership BEFORE stopping daemons, purging
+	// firewall chains, or deleting directories (S2).
+	rowsBefore, err := readPluginInfoRows(ctx, tr)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 无法读取 PluginInfo，已中止恢复（未改动路由器）: %w", err)
+	}
+	if _, err := resolvePluginRow(rowsBefore, "zteplus"); err != nil {
+		return nil, err
+	}
+	if opts.Tier == RestoreFull && !opts.RestoreConfigBin && !keepSSH {
+		if _, err := resolvePluginRow(rowsBefore, "ssh32"); err != nil {
+			return nil, err
 		}
 	}
 
@@ -268,6 +422,8 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			return res, fmt.Errorf("workflow: %s", msg)
 		}
 		res.Partial = true
+		res.Warnings = append(res.Warnings,
+			fmt.Sprintf("卸载后仍检测到残留项：%s（已保留 SSH 救援通道以便手动排查）", strings.Join(residue, ", ")))
 	}
 
 	if opts.Tier == RestoreFull {
@@ -289,18 +445,25 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			}
 			res.Executed = append(res.Executed, "回灌原厂 config.bin")
 
-			keepSSH := opts.KeepSSH || (preExistingSSH && !opts.DeletePreExistingSSH)
-			if opts.KeepSSH {
-				Emit(emit, StepSSH, TotalSteps, "按要求保留 SSH", "", LevelWarn, 88)
-			} else if preExistingSSH && !opts.DeletePreExistingSSH {
-				warn := "检测到安装前设备已存在 SSH，未显式要求删除，已自动保留 ssh32"
-				res.Warnings = append(res.Warnings, warn)
-				Emit(emit, StepSSH, TotalSteps, "保留原有 SSH 固化", warn, LevelWarn, 88)
+			if keepSSH {
+				if keepWarn != "" {
+					res.Warnings = append(res.Warnings, keepWarn)
+				}
+				if !configHasSSH32Row {
+					res.Warnings = append(res.Warnings, "回灌的原厂 config.bin 不含 ssh32 自启行，重启后仅保留 /Plugin/ssh32 目录文件，SSH 不会自启")
+				}
+				Emit(emit, StepSSH, TotalSteps, keepTitle, keepWarn, LevelWarn, 88)
 			} else {
-				// Best-effort cleanup of ssh32 directories on flash now that
-				// config.bin has been accepted (SSH may drop as reboot begins).
-				_ = run("删除 ssh32 目录", "rm -rf "+SSH32Dir+" "+SSH32AppDir+" && sync")
-				Emit(emit, StepSSH, TotalSteps, "已移除 SSH 固化", "", LevelInfo, 88)
+				// Clean up ssh32 directories on flash now that config.bin has been
+				// accepted; surface any failure as a partial warning (SSH may drop as reboot begins).
+				if rmSSHErr := run("删除 ssh32 目录", "rm -rf "+SSH32Dir+" "+SSH32AppDir+" && sync"); rmSSHErr != nil {
+					res.Partial = true
+					warn := "回灌后清理 ssh32 目录失败（路由器可能已开始重启，若重启后仍有残留请按需复查）：" + safeErr(rmSSHErr)
+					res.Warnings = append(res.Warnings, warn)
+					Emit(emit, StepSSH, TotalSteps, "清理 ssh32 目录未确认完成", safeErr(rmSSHErr), LevelWarn, 88)
+				} else {
+					Emit(emit, StepSSH, TotalSteps, "已移除 SSH 固化", "", LevelInfo, 88)
+				}
 			}
 			res.SSHKept = keepSSH
 			res.ConfigBinPath = opts.ConfigBinPath
@@ -310,8 +473,17 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 				res.Partial = true
 				return res, err
 			}
-			res.TelnetClosed = true
 			res.Rebooted = true
+			if verifyTelnetPort(ctx, req.HostOrDefault(), false, deps) {
+				res.TelnetClosed = true
+				Emit(emit, StepTelnet, TotalSteps, "已确认 Telnet 端口关闭", fmt.Sprintf(":%d", TelnetPort), LevelInfo, 96)
+			} else {
+				res.TelnetClosed = false
+				res.Partial = true
+				warn := fmt.Sprintf("路由器重启后实测 Telnet 端口（:%d）仍处于开放状态，请检查回灌配置并手动关闭 Telnet", TelnetPort)
+				res.Warnings = append(res.Warnings, warn)
+				Emit(emit, StepTelnet, TotalSteps, "重启后 Telnet 端口仍开放", warn, LevelWarn, 96)
+			}
 		} else {
 			// 6a) Restore saved original silent-upgrade switch values before
 			// tearing down SSH.
@@ -334,18 +506,15 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			}
 
 			stopDropbear := false
-			// 6b) ssh32 tree and row (unless the operator kept it or SSH already
-			// existed prior to companion install and removal wasn't explicitly requested).
+			// 6b) ssh32 tree and row (shared policy with config.bin branch).
 			// Keep dropbear alive until all sendcmd / rm steps finish so an SSH-driven
 			// restore never cuts its own branch mid-way.
-			if opts.KeepSSH {
+			if keepSSH {
 				res.SSHKept = true
-				Emit(emit, StepSSH, TotalSteps, "按要求保留 SSH", "", LevelWarn, 72)
-			} else if preExistingSSH && !opts.DeletePreExistingSSH {
-				res.SSHKept = true
-				warn := "检测到安装前设备已存在 SSH，未显式要求删除，已自动保留 ssh32"
-				res.Warnings = append(res.Warnings, warn)
-				Emit(emit, StepSSH, TotalSteps, "保留原有 SSH 固化", warn, LevelWarn, 72)
+				if keepWarn != "" {
+					res.Warnings = append(res.Warnings, keepWarn)
+				}
+				Emit(emit, StepSSH, TotalSteps, keepTitle, keepWarn, LevelWarn, 72)
 			} else {
 				removedSSH, sshRowErr := deletePluginInfo(ctx, tr, "ssh32")
 				if sshRowErr != nil {
@@ -409,9 +578,71 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 		}
 	}
 
+	if res.Partial {
+		detail := fmt.Sprintf("%s 档 · 执行 %d 步", opts.Tier, len(res.Executed))
+		title := "卸载部分完成（存在残留）"
+		if len(res.Residue) > 0 {
+			detail += " · 残留：" + strings.Join(res.Residue, ", ")
+		} else if opts.Tier == RestoreFull {
+			title = "恢复部分完成（存在告警）"
+		}
+		Emit(emit, StepDone, TotalSteps, title, detail, LevelWarn, 100)
+		return res, nil
+	}
+
 	Emit(emit, StepDone, TotalSteps, "恢复完成",
 		fmt.Sprintf("%s 档 · 执行 %d 步", opts.Tier, len(res.Executed)), LevelDone, 100)
 	return res, nil
+}
+
+func extractXMLTable(xmlDoc []byte, tableName string) string {
+	re := regexp.MustCompile(`(?s)<Tbl\s+name="` + regexp.QuoteMeta(tableName) + `"[^>]*>.*?</Tbl>`)
+	return string(re.Find(xmlDoc))
+}
+
+func checkConfigBinTelnetClosed(xmlDoc []byte, profile ztecfg.DeviceProfile) error {
+	st, err := ztecfg.InspectTelnetProfile(xmlDoc, profile)
+	if err != nil {
+		return err
+	}
+	if st.Enabled || st.LanEnabled || st.WanEnabled {
+		return errors.New("TelnetCfg 处于开启状态")
+	}
+	if st.ServIPModeKnown && st.ServIPMode != 0 {
+		return fmt.Errorf("PortControl[%s].ServIPMode=%d 未关闭", profile.TelnetServerName(), st.ServIPMode)
+	}
+	if tbl := extractXMLTable(xmlDoc, profile.TelnetTableName()); tbl != "" {
+		fields := parseDMFields(tbl)
+		for _, k := range []string{"TS_Enable", "Lan_Enable", "Wan_Enable"} {
+			if v, ok := fields[k]; ok {
+				trimmed := strings.TrimSpace(v)
+				if trimmed != "" && trimmed != "0" {
+					return fmt.Errorf("%s.%s=%q 未关闭", profile.TelnetTableName(), k, trimmed)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func inspectConfigBinPlugins(xmlDoc []byte) (hasZTEPlus, hasSSH32 bool, err error) {
+	tbl := extractXMLTable(xmlDoc, "PluginInfo")
+	if tbl == "" {
+		return false, false, nil
+	}
+	rows, err := parsePluginInfo(tbl)
+	if err != nil {
+		return false, false, err
+	}
+	for _, row := range rows {
+		if row.ID == "zteplus" || row.Name == "zteplus" {
+			hasZTEPlus = true
+		}
+		if row.ID == "ssh32" || row.Name == "ssh32" {
+			hasSSH32 = true
+		}
+	}
+	return hasZTEPlus, hasSSH32, nil
 }
 
 // sideStoreCleanupCommand builds the exact-match FORWARD rule cleanup command
@@ -491,31 +722,69 @@ func restoreUpgradeSwitches(ctx context.Context, tr Transport, original map[stri
 	return restored, nil
 }
 
-// checkResidue reports any remaining ZTEPLUS_* / SideStore rules or directories.
-func checkResidue(ctx context.Context, tr Transport) ([]string, error) {
-	cmd := fmt.Sprintf(
-		`echo iptables=$( (iptables -t nat -S 2>/dev/null; iptables -t mangle -S 2>/dev/null; iptables -S 2>/dev/null) | %s grep -Ec "ZTEPLUS_|(sidestore.*10\.7\.0\.1|10\.7\.0\.1.*sidestore)" ); `+
-			`echo ip6tables=$(ip6tables -S 2>/dev/null | %s grep -Ec "ZTEPLUS_|(sidestore.*10\.7\.0\.1|10\.7\.0\.1.*sidestore)"); `+
-			"echo pkg=$([ -e %s ] && echo 1 || echo 0); "+
-			"echo app=$([ -e %s ] && echo 1 || echo 0); "+
-			`echo mount=$(mount 2>/dev/null | %s grep -c " /var/run/zteplus ")`,
+var requiredResidueKeys = []string{"iptables", "ip6tables", "pkg", "app", "mount"}
+
+// residueCheckCommand builds the POSIX sh probe that checks each subsystem's
+// real exit code (never masking iptables/ip6tables/mount failures via echo or
+// pipelines) and emits key=<non-negative-int> (or key=ERR on failure).
+func residueCheckCommand() string {
+	return fmt.Sprintf(
+		`rc=0; `+
+			`if n=$(iptables -t nat -S 2>/dev/null) && m=$(iptables -t mangle -S 2>/dev/null) && f=$(iptables -S 2>/dev/null); then `+
+			`c=$(printf '%%s\n%%s\n%%s\n' "$n" "$m" "$f" | %s grep -Ec 'ZTEPLUS_|(sidestore.*10\.7\.0\.1|10\.7\.0\.1.*sidestore)'); echo "iptables=$c"; `+
+			`else echo "iptables=ERR"; rc=1; fi; `+
+			`if v6=$(ip6tables -S 2>/dev/null); then `+
+			`c=$(printf '%%s\n' "$v6" | %s grep -Ec 'ZTEPLUS_|(sidestore.*10\.7\.0\.1|10\.7\.0\.1.*sidestore)'); echo "ip6tables=$c"; `+
+			`else echo "ip6tables=ERR"; rc=1; fi; `+
+			`if [ -e %s ]; then echo "pkg=1"; else echo "pkg=0"; fi; `+
+			`if [ -e %s ]; then echo "app=1"; else echo "app=0"; fi; `+
+			`if mt=$(mount 2>/dev/null); then `+
+			`c=$(printf '%%s\n' "$mt" | %s grep -c ' /var/run/zteplus '); echo "mount=$c"; `+
+			`else echo "mount=ERR"; rc=1; fi; `+
+			`[ "$rc" -eq 0 ]`,
 		BusyBox, BusyBox, PkgDir, AppDir, BusyBox)
-	out, _, code, err := tr.Run(ctx, cmd)
+}
+
+// checkResidue reports any remaining ZTEPLUS_* / SideStore rules or directories.
+// It fails closed if the probe exits non-zero, omits any of the 5 required
+// fields, or emits a non-integer/empty count.
+func checkResidue(ctx context.Context, tr Transport) ([]string, error) {
+	out, _, code, err := tr.Run(ctx, residueCheckCommand())
 	if err != nil {
 		return nil, err
 	}
 	if code != 0 {
-		return nil, fmt.Errorf("residue check failed (rc=%d)", code)
+		return nil, fmt.Errorf("residue check failed (rc=%d): %s", code, truncate(strings.TrimSpace(out), 160))
 	}
-	var residue []string
-	for _, line := range strings.Split(out, "\n") {
+	counts := map[string]int{}
+	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
 		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
 		if !strings.Contains(line, "=") {
 			continue
 		}
 		parts := strings.SplitN(line, "=", 2)
-		if strings.TrimSpace(parts[1]) != "0" && strings.TrimSpace(parts[1]) != "" {
-			residue = append(residue, parts[0])
+		key := strings.TrimSpace(parts[0])
+		val := strings.TrimSpace(parts[1])
+		if val == "" {
+			return nil, fmt.Errorf("residue check returned empty value for %q", key)
+		}
+		n, convErr := strconv.Atoi(val)
+		if convErr != nil || n < 0 {
+			return nil, fmt.Errorf("residue check returned invalid value %q for %q", val, key)
+		}
+		counts[key] = n
+	}
+	var residue []string
+	for _, key := range requiredResidueKeys {
+		n, ok := counts[key]
+		if !ok {
+			return nil, fmt.Errorf("residue check missing required field %q", key)
+		}
+		if n > 0 {
+			residue = append(residue, key)
 		}
 	}
 	return residue, nil
@@ -556,6 +825,9 @@ func readLocalInstallRecordFallback(workDir, host string) *installRecord {
 		}
 		var rec installRecord
 		if unmarshalErr := json.Unmarshal(raw, &rec); unmarshalErr != nil {
+			continue
+		}
+		if rec.SchemaVersion <= 0 && strings.TrimSpace(rec.Product) == "" {
 			continue
 		}
 		if wantHost != "" && !strings.EqualFold(strings.TrimSpace(rec.Host), wantHost) {

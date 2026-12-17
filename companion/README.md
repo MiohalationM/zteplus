@@ -358,7 +358,7 @@ base64 -i zteplus-release.jks | tr -d '\n' > zteplus-release.jks.b64
 
 工具在代码层面强制执行以下约束（详见 `docs/COMPANION-ARCHITECTURE.md` §4）：
 
-1. **先备份再写入** —— 任何写操作前必须完成并自校验原厂 `config.bin` 冷备（`ErrBackupRequired`）；
+1. **先备份再写入** —— 涉及写 `/Plugin` 或改写 `config.bin` 的操作前必须完成并自校验原厂 `config.bin` 冷备（`ErrBackupRequired`）；已有 SSH 下的轻量 `sendcmd` 切换为例外，且修改升级开关前会持久化原值以供彻底还原恢复；
 2. **往返校验防变砖** —— 重编码后必须解码回与修改后 XML 逐字节一致才允许上传；
 3. **不碰原厂核心插件行** —— 绝不修改/删除 `uu` / `wanchen`；操作 `ssh32` / `zteplus` 前强制核对 `StartCMD`；
 4. **闪存底线** —— 写入 `/Plugin` 前校验扣除后仍 `>= 2.5 MiB`（`2,621,440 B`）；

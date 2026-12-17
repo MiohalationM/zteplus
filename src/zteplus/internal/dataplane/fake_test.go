@@ -23,6 +23,7 @@ type fakeKernel struct {
 	calls          []string
 	deletes        []string
 	failAdd        bool
+	failHook       func(name string, args []string) error
 	iptablesVer    string
 	iptablesVerErr error
 	alertMu        sync.Mutex
@@ -71,6 +72,11 @@ func (f *fakeKernel) Run(_ context.Context, name string, args ...string) ([]byte
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record(name, args)
+	if f.failHook != nil {
+		if err := f.failHook(name, args); err != nil {
+			return nil, []byte(err.Error()), err
+		}
+	}
 	switch name {
 	case "iptables":
 		return f.iptablesTable(f.tables, "iptables", args)

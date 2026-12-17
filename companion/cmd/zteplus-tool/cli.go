@@ -17,29 +17,30 @@ import (
 
 // cliOptions carries the parsed command line.
 type cliOptions struct {
-	Command            string
-	Host               string
-	WebPassword        string
-	WorkDir            string
-	SSHKey             string
-	SSHUser            string
-	BindAddr           string
-	ProfileID          string
-	TelnetEnable       bool
-	Tier               string
-	ConfirmFull        bool
-	RestoreBin         string
-	ZteplusXZ          string
-	CoreXZ             string
-	ManifestURL        string
-	DropbearPath       string
-	KeepTelnet         bool
-	LockUpgrade        bool
-	ForceKey           bool
-	AutoSSH            bool
-	PanelPassword      string
-	ClearPanelPassword bool
-	JSON               bool
+	Command              string
+	Host                 string
+	WebPassword          string
+	WorkDir              string
+	SSHKey               string
+	SSHUser              string
+	BindAddr             string
+	ProfileID            string
+	TelnetEnable         bool
+	Tier                 string
+	ConfirmFull          bool
+	RestoreBin           string
+	DeletePreExistingSSH bool
+	ZteplusXZ            string
+	CoreXZ               string
+	ManifestURL          string
+	DropbearPath         string
+	KeepTelnet           bool
+	LockUpgrade          bool
+	ForceKey             bool
+	AutoSSH              bool
+	PanelPassword        string
+	ClearPanelPassword   bool
+	JSON                 bool
 }
 
 // cliDeps builds the production transports. It is a variable so tests can
@@ -131,10 +132,11 @@ func runCLI(stdout io.Writer, opts cliOptions, stderr io.Writer) error {
 		}, emit)
 	case "restore":
 		result, err = workflow.RestoreStock(ctx, req, deps, workflow.RestoreOptions{
-			Tier:             workflow.RestoreTier(opts.Tier),
-			ConfirmFull:      opts.ConfirmFull,
-			RestoreConfigBin: opts.RestoreBin != "",
-			ConfigBinPath:    opts.RestoreBin,
+			Tier:                 workflow.RestoreTier(opts.Tier),
+			ConfirmFull:          opts.ConfirmFull,
+			RestoreConfigBin:     opts.RestoreBin != "",
+			ConfigBinPath:        opts.RestoreBin,
+			DeletePreExistingSSH: opts.DeletePreExistingSSH,
 		}, emit)
 	case "reset-panel-password":
 		result, err = workflow.ResetPanelPassword(ctx, req, deps, workflow.ResetPanelPasswordOptions{
