@@ -147,15 +147,15 @@ jobs:
             -ldflags "-s -w -X main.buildVersion=0.0.0-ci" \
             -o "/tmp/${{ matrix.artifact }}" ./cmd/zteplus-tool
           test -s "/tmp/${{ matrix.artifact }}"
-      - name: Package & verify macOS .app.zip (${{ matrix.goarch }})
+      - name: Package & verify macOS .zip (${{ matrix.goarch }})
         if: matrix.goos == 'darwin'
         run: |
           bash companion/scripts/package-macos-app.sh \
             "/tmp/${{ matrix.artifact }}" \
-            "/tmp/${{ matrix.artifact }}.app.zip" \
+            "/tmp/${{ matrix.artifact }}.zip" \
             "0.0.0-ci" \
             "${{ matrix.goarch }}"
-          test -s "/tmp/${{ matrix.artifact }}.app.zip"
+          test -s "/tmp/${{ matrix.artifact }}.zip"
 
   companion-android:
     runs-on: ubuntu-latest

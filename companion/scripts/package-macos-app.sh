@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Package a cross-compiled macOS zteplus-tool binary into a clickable
-# "ZTEPlus Tool.app" bundle + Gatekeeper README inside a .app.zip archive.
+# "ZTEPlus Tool.app" bundle inside a clean .zip archive.
+#
+# IMPORTANT:
+#   1) The zip root MUST contain ONLY "ZTEPlus Tool.app/" (single top-level
+#      entry) so macOS Archive Utility extracts the bundle directly instead of
+#      wrapping multiple files inside an outer folder.
+#   2) The output archive should end in ".zip" (not ".app.zip") so third-party
+#      unarchivers that always create a parent folder never create a broken
+#      outer "*.app" directory.
 #
 # Usage:
 #   companion/scripts/package-macos-app.sh <binary-path> <output-zip> <version> <arch>
@@ -8,7 +16,7 @@
 # Example:
 #   companion/scripts/package-macos-app.sh \
 #     /tmp/zteplus-tool-darwin-arm64 \
-#     dist/ZTEPlus-Tool-darwin-arm64.app.zip \
+#     dist/ZTEPlus-Tool-darwin-arm64.zip \
 #     1.0.0 \
 #     arm64
 
@@ -129,7 +137,7 @@ cat >"${CONTENTS_DIR}/Info.plist" <<EOF
 		<string>${PLIST_ARCH}</string>
 	</array>
 	<key>LSMinimumSystemVersion</key>
-	<string>11.0</string>
+	<string>12.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
@@ -139,20 +147,28 @@ cat >"${CONTENTS_DIR}/Info.plist" <<EOF
 EOF
 chmod 0644 "${CONTENTS_DIR}/Info.plist"
 
-# Generate README-macOS.txt explaining unsigned Gatekeeper unblock + usage.
-cat >"${STAGE_DIR}/README-macOS.txt" <<EOF
+# Place Gatekeeper README inside Contents/Resources so the zip root contains
+# strictly one top-level entry ("ZTEPlus Tool.app/") and never triggers macOS
+# Archive Utility wrapper folders.
+cat >"${RESOURCES_DIR}/README-macOS.txt" <<EOF
 ZTEPlus Tool ${CLEAN_VERSION} for macOS — ${ARCH_LABEL}
+系统要求：macOS 12 (Monterey) 及以上（含 macOS 13–15 / 26 / 27）
 ============================================================
 
 一、首次打开（解除 macOS Gatekeeper 隔离标记）
 ------------------------------------------------------------
 本安装包由开源项目 GitHub Actions 自动交叉编译，未使用付费 Apple
-Developer ID 签名与公证。通过浏览器下载解压后，macOS Gatekeeper
-可能会提示「已损坏，无法打开」或「无法验证开发者」。
+Developer ID 签名与公证。通过浏览器、网盘或聊天软件传输解压后，
+macOS Gatekeeper 可能会提示「已损坏，无法打开」或「无法验证开发者」。
 
-只需在当前解压目录打开「终端（Terminal）」，执行以下一行命令：
+只需在「终端（Terminal）」执行以下一行命令：
 
-    xattr -dr com.apple.quarantine "ZTEPlus Tool.app"
+    xattr -cr "/path/to/ZTEPlus Tool.app"
+
+（将 ZTEPlus Tool.app 直接拖进终端窗口即可自动填入路径。）
+若在较新 macOS（如 macOS 15 / 26 / 27）上仍提示签名问题，可补执行一次本机 ad-hoc 签名：
+
+    codesign --force --deep --sign - "/path/to/ZTEPlus Tool.app"
 
 解除隔离后，直接双击 "ZTEPlus Tool.app" 即可启动（也可以先拖入
 /Applications 再对 "/Applications/ZTEPlus Tool.app" 执行上述命令）。
@@ -177,26 +193,33 @@ Developer ID 签名与公证。通过浏览器下载解压后，macOS Gatekeeper
     "./ZTEPlus Tool.app/Contents/MacOS/zteplus-tool" --cli inspect --host 192.168.5.1
     "./ZTEPlus Tool.app/Contents/MacOS/zteplus-tool" --version
 EOF
-chmod 0644 "${STAGE_DIR}/README-macOS.txt"
+chmod 0644 "${RESOURCES_DIR}/README-macOS.txt"
 
 chmod 0755 "$APP_DIR" "$CONTENTS_DIR" "$MACOS_DIR" "$RESOURCES_DIR"
 
 # Create a fresh zip archive preserving Unix file permissions.
+# Only "$APP_NAME" is placed at the archive root so macOS Archive Utility
+# extracts "ZTEPlus Tool.app" directly without creating a wrapper folder.
 rm -f "$OUT_ZIP_ABS"
 (
   cd "$STAGE_DIR" || exit 1
-  zip -q -r -y "$OUT_ZIP_ABS" "$APP_NAME" "README-macOS.txt"
+  zip -q -r -y "$OUT_ZIP_ABS" "$APP_NAME"
 )
 
-# Verify archive integrity, required entries, and executable bit.
+# Verify archive integrity, single top-level .app entry, required entries, and executable bit.
 unzip -t -q "$OUT_ZIP_ABS"
 
 ZIP_ENTRIES="$(unzip -Z1 "$OUT_ZIP_ABS")"
+TOP_LEVEL="$(printf '%s\n' "$ZIP_ENTRIES" | awk -F/ 'NF > 0 {print $1}' | sort -u)"
+if [ "$TOP_LEVEL" != "$APP_NAME" ]; then
+  echo "ERROR: zip root must contain only '$APP_NAME', got: $TOP_LEVEL" >&2
+  exit 1
+fi
 for required in \
   "ZTEPlus Tool.app/Contents/Info.plist" \
   "ZTEPlus Tool.app/Contents/MacOS/zteplus-tool" \
   "ZTEPlus Tool.app/Contents/Resources/" \
-  "README-macOS.txt"; do
+  "ZTEPlus Tool.app/Contents/Resources/README-macOS.txt"; do
   if ! printf '%s\n' "$ZIP_ENTRIES" | grep -Fxq "$required"; then
     echo "ERROR: expected entry missing from zip: $required" >&2
     exit 1

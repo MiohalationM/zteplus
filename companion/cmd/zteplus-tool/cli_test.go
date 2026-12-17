@@ -36,6 +36,16 @@ func TestCLIVersion(t *testing.T) {
 	}
 }
 
+func TestStripMacOSLaunchArgs(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if err := run([]string{"-psn_0_123456", "--version"}, &out, &errOut); err != nil {
+		t.Fatalf("macOS -psn_ flag should be ignored, got err: %v", err)
+	}
+	if !strings.Contains(out.String(), Version) {
+		t.Fatalf("version output = %q", out.String())
+	}
+}
+
 func TestBuildVersionOverride(t *testing.T) {
 	orig := buildVersion
 	t.Cleanup(func() { buildVersion = orig })

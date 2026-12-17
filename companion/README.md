@@ -66,7 +66,7 @@ companion/
 ├── cmd/zteplus-tool/             # Windows / macOS / Linux 薄桌面入口（--app= 独立窗口 + --cli + AI ctl / mcp 桥接）
 ├── android/                      # 薄 Kotlin / Gradle Android 壳（WebView + WifiNetworkBinder + ForegroundService + SAF）
 └── scripts/
-    ├── package-macos-app.sh      # 将 macOS 二进制打包为可双击的 ZTEPlus Tool.app + README-macOS.txt (.app.zip)
+    ├── package-macos-app.sh      # 将 macOS 二进制打包为可双击的 ZTEPlus Tool.app（单顶层 .zip）
     └── build-android.sh          # 本地与 CI 通用：gomobile bind (.aar) + Gradle APK + .sha256
 ```
 
@@ -76,24 +76,28 @@ companion/
 
 ### 3.1 发行产物一览（GitHub Releases）
 
-| 平台 | 架构 | Release 产物（均附 `.sha256`） | 说明 |
-|---|---|---|---|
-| **Windows** | x86_64 | `ZTEPlus-Tool-windows-amd64.exe` | 单文件绿色版，双击即用 |
-| **macOS** | Apple Silicon | `ZTEPlus-Tool-darwin-arm64.app.zip` | 内含 `ZTEPlus Tool.app` + `README-macOS.txt` |
-| **macOS** | Intel | `ZTEPlus-Tool-darwin-amd64.app.zip` | 内含 `ZTEPlus Tool.app` + `README-macOS.txt` |
-| **Linux** | x86_64 | `ZTEPlus-Tool-linux-amd64` | 静态二进制（`CGO_ENABLED=0`） |
-| **Linux** | ARM64 | `ZTEPlus-Tool-linux-arm64` | 静态二进制（`CGO_ENABLED=0`） |
-| **Android** | ARM64 (API 26+) | `ZTEPlus-Tool-android-arm64.apk` | Android 8.0+，内嵌 `zteplus.aar` |
+| 平台 | 支持系统版本 | 架构 | Release 产物（均附 `.sha256`） | 说明 |
+|---|---|---|---|---|
+| **Windows** | **Windows 10 (1607+) / Windows 11**（不支持 Win7/8） | x86_64 | `ZTEPlus-Tool-windows-amd64.exe` | 单文件绿色版，双击即用 |
+| **macOS** | **macOS 12 (Monterey) 及以上**（含 13–15 / 26 / 27） | Apple Silicon (`arm64`) | `ZTEPlus-Tool-darwin-arm64.zip` | 解压直接得 `ZTEPlus Tool.app` |
+| **macOS** | **macOS 12 (Monterey) 及以上**（含 13–15 / 26 / 27） | Intel (`amd64`) | `ZTEPlus-Tool-darwin-amd64.zip` | 解压直接得 `ZTEPlus Tool.app` |
+| **Linux** | **Linux Kernel 3.2+**（任意发行版，不含 WSL 1） | x86_64 | `ZTEPlus-Tool-linux-amd64` | 静态二进制（`CGO_ENABLED=0`） |
+| **Linux** | **Linux Kernel 3.2+**（任意发行版，不含 WSL 1） | ARM64 | `ZTEPlus-Tool-linux-arm64` | 静态二进制（`CGO_ENABLED=0`） |
+| **Android** | **Android 8.0+（API 26–35+）** | ARM64 (`arm64-v8a`) | `ZTEPlus-Tool-android-arm64.apk` | 64 位侧载 APK，内嵌 `zteplus.aar` |
 
 ### 3.2 桌面端图形界面（Windows / macOS / Linux）
 
 桌面端采用**独立应用窗口模式（`--app=`）**：双击运行后，程序在 `127.0.0.1:<随机端口>` 启动一次性令牌保护的本地界面，优先通过系统已安装的 Edge / Chrome / Chromium 以无地址栏独立窗口打开，未检测到支持 `--app=` 的浏览器时自动回退到系统默认浏览器（Safari / Firefox / 系统默认）。
 
 - **Windows**：双击 `ZTEPlus-Tool-windows-amd64.exe` 即可运行，无需 Python、Node 或管理员 UAC 权限。
-- **macOS（未签名 Gatekeeper 一行解锁）**：
-  开源 CI 产物未使用付费 Apple Developer ID 签名与公证，经浏览器下载解压后若提示“无法打开”或“已损坏”，在解压目录执行一行命令解除隔离属性即可双击打开：
+- **macOS（macOS 12+，未签名 Gatekeeper 一行解锁）**：
+  开源 CI 产物未使用付费 Apple Developer ID 签名与公证，经浏览器下载解压得到 `ZTEPlus Tool.app` 后，若提示“无法打开”或“已损坏”，在终端执行一行命令解除隔离属性即可双击打开：
   ```bash
-  xattr -dr com.apple.quarantine "ZTEPlus Tool.app"
+  xattr -cr "ZTEPlus Tool.app"
+  ```
+  如在 macOS 15 / 26 / 27 上仍提示签名校验异常，可补执行一次本机 ad-hoc 签名：
+  ```bash
+  codesign --force --deep --sign - "ZTEPlus Tool.app"
   ```
   - 如 macOS 提示“允许访问本地网络上的设备”，请点击**允许**（用于连接 `192.168.5.1`）；
   - 使用完毕后在 Dock 右键 **ZTEPlus Tool → 退出**（或 `Cmd+Q`）即可停止本地服务；
@@ -221,7 +225,7 @@ ZTEPlus-Tool mcp
 ### 4.1 前置依赖
 
 - **桌面端**：仅需 Go **1.22+**（CI 使用与 `src/zteplus/go.mod` 一致的 Go 工具链）；零外部运行时依赖（无需 Python / Node / WebView2 / CGO）。
-- **macOS `.app.zip` 打包**：Linux / WSL / macOS 环境下的 `bash`、`zip`、`unzip`。
+- **macOS `.zip` 打包**：Linux / WSL / macOS 环境下的 `bash`、`zip`、`unzip`。
 - **Android APK**：Go 1.22+、JDK 17、Gradle **8.11.1**、Android SDK（API 35）与 NDK。
 
 ```bash
@@ -243,16 +247,16 @@ mkdir -p dist
 (cd companion && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
   go build -trimpath -ldflags "${LDFLAGS}" -o ../dist/ZTEPlus-Tool-windows-amd64.exe ./cmd/zteplus-tool)
 
-# 2) macOS arm64 & amd64 (.app.zip)
+# 2) macOS arm64 & amd64 (.zip containing ZTEPlus Tool.app)
 (cd companion && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
   go build -trimpath -ldflags "${LDFLAGS}" -o /tmp/ZTEPlus-Tool-darwin-arm64 ./cmd/zteplus-tool)
 bash companion/scripts/package-macos-app.sh \
-  /tmp/ZTEPlus-Tool-darwin-arm64 dist/ZTEPlus-Tool-darwin-arm64.app.zip "${VERSION}" arm64
+  /tmp/ZTEPlus-Tool-darwin-arm64 dist/ZTEPlus-Tool-darwin-arm64.zip "${VERSION}" arm64
 
 (cd companion && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 \
   go build -trimpath -ldflags "${LDFLAGS}" -o /tmp/ZTEPlus-Tool-darwin-amd64 ./cmd/zteplus-tool)
 bash companion/scripts/package-macos-app.sh \
-  /tmp/ZTEPlus-Tool-darwin-amd64 dist/ZTEPlus-Tool-darwin-amd64.app.zip "${VERSION}" amd64
+  /tmp/ZTEPlus-Tool-darwin-amd64 dist/ZTEPlus-Tool-darwin-amd64.zip "${VERSION}" amd64
 
 # 3) Linux amd64 & arm64
 (cd companion && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
@@ -307,7 +311,7 @@ val url = server.url() // http://127.0.0.1:<port>/?token=<token>
 - `web`：前端单元测试、构建与体积预算门禁；
 - `go`：路由器本体 `src/zteplus` 零第三方依赖检查、`gofmt`、`go vet`、`-race` 测试与静态 ARM64 交叉编译；
 - `companion`：`gofmt`、`go vet`、`CGO_ENABLED=1 go test -race -count=1 ./...`，以及 `bash -n` / `shellcheck` 校验 `companion/scripts/*.sh`；
-- `companion-desktop`：5 目标交叉编译矩阵（`windows/amd64`、`darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64`），并对两个 macOS 目标实际执行 `package-macos-app.sh` 校验 `.app.zip` 结构与可执行权限；
+- `companion-desktop`：5 目标交叉编译矩阵（`windows/amd64`、`darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64`），并对两个 macOS 目标实际执行 `package-macos-app.sh` 校验单顶层 `.app` 压缩包结构与可执行权限；
 - `companion-android`：安装 JDK 17 + Gradle `8.11.1`，运行 `build-android.sh`（`debug` 模式）完整验证 `gomobile bind` + `gradle assembleDebug` 并确认 `companion/go.mod` / `go.sum` 无脏改动；
 - `tools`：Python 工具单元测试。
 

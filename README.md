@@ -236,12 +236,12 @@ ZTEPlus 基于中兴原厂 `/Plugin` 插件机制运行，不改动系统分区�
 
 从 [GitHub Releases](https://github.com/MiohalationM/zteplus/releases) 下载对应系统的工具箱（不含 iOS）：
 
-| 平台 | 下载文件 | 启动方式与说明 |
-| :--- | :--- | :--- |
-| **Windows** | `ZTEPlus-Tool-windows-amd64.exe` | 单文件绿色版，双击直接打开向导窗口，无需管理员权限 |
-| **macOS** | `ZTEPlus-Tool-darwin-arm64.app.zip`（Apple Silicon）<br />`ZTEPlus-Tool-darwin-amd64.app.zip`（Intel） | 解压后若提示未签名无法打开，在解压目录执行一行命令放行即可双击打开：<br />`xattr -dr com.apple.quarantine "ZTEPlus Tool.app"`<br />弹窗询问「允许访问本地网络」请点**允许** |
-| **Linux** | `ZTEPlus-Tool-linux-amd64` / `linux-arm64` | 终端执行 `chmod +x ZTEPlus-Tool-linux-* && ./ZTEPlus-Tool-linux-*` |
-| **Android** | `ZTEPlus-Tool-android-arm64.apk` | Android 8.0+，允许安装未知来源应用后直接安装打开 |
+| 平台 | 支持系统版本 | 下载文件 | 启动方式与说明 |
+| :--- | :--- | :--- | :--- |
+| **Windows** | Windows 10 (1607+) / Windows 11 (`x86_64`) | `ZTEPlus-Tool-windows-amd64.exe` | 单文件绿色版，双击直接打开向导窗口，无需管理员权限（不支持 Win7/8） |
+| **macOS** | macOS 12+（含 13–15 / 26 / 27） | `ZTEPlus-Tool-darwin-arm64.zip`（Apple Silicon）<br />`ZTEPlus-Tool-darwin-amd64.zip`（Intel） | 解压直接得 `ZTEPlus Tool.app`；未签名构建首次需终端放行再双击打开：<br />`xattr -cr "ZTEPlus Tool.app"`（必要时补 `codesign --force --deep --sign - "ZTEPlus Tool.app"`）<br />弹窗询问「允许访问本地网络」请点**允许** |
+| **Linux** | Linux Kernel 3.2+（任意主流发行版） | `ZTEPlus-Tool-linux-amd64` / `linux-arm64` | 完全静态二进制，终端执行 `chmod +x ZTEPlus-Tool-linux-* && ./ZTEPlus-Tool-linux-*` |
+| **Android** | Android 8.0+（API 26+，`arm64-v8a`） | `ZTEPlus-Tool-android-arm64.apk` | 64 位侧载 APK，允许安装未知来源应用后直接安装打开 |
 
 ### 第 2 步：连接路由器并自动冷备原厂配置
 

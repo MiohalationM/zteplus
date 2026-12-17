@@ -1038,13 +1038,13 @@ jobs:
 
           bash companion/scripts/package-macos-app.sh \
             /tmp/companion-darwin/ZTEPlus-Tool-darwin-arm64 \
-            dist/ZTEPlus-Tool-darwin-arm64.app.zip \
+            dist/ZTEPlus-Tool-darwin-arm64.zip \
             "${VERSION}" \
             arm64
 
           bash companion/scripts/package-macos-app.sh \
             /tmp/companion-darwin/ZTEPlus-Tool-darwin-amd64 \
-            dist/ZTEPlus-Tool-darwin-amd64.app.zip \
+            dist/ZTEPlus-Tool-darwin-amd64.zip \
             "${VERSION}" \
             amd64
 
@@ -1054,8 +1054,8 @@ jobs:
             cd dist
             for f in \
               ZTEPlus-Tool-windows-amd64.exe \
-              ZTEPlus-Tool-darwin-arm64.app.zip \
-              ZTEPlus-Tool-darwin-amd64.app.zip \
+              ZTEPlus-Tool-darwin-arm64.zip \
+              ZTEPlus-Tool-darwin-amd64.zip \
               ZTEPlus-Tool-linux-amd64 \
               ZTEPlus-Tool-linux-arm64; do
               sha256sum "$f" > "${f}.sha256"
@@ -1124,10 +1124,10 @@ jobs:
             "ZTEPlus-LICENSES-${TAG}.tar.gz.sha256" \
             ZTEPlus-Tool-windows-amd64.exe \
             ZTEPlus-Tool-windows-amd64.exe.sha256 \
-            ZTEPlus-Tool-darwin-arm64.app.zip \
-            ZTEPlus-Tool-darwin-arm64.app.zip.sha256 \
-            ZTEPlus-Tool-darwin-amd64.app.zip \
-            ZTEPlus-Tool-darwin-amd64.app.zip.sha256 \
+            ZTEPlus-Tool-darwin-arm64.zip \
+            ZTEPlus-Tool-darwin-arm64.zip.sha256 \
+            ZTEPlus-Tool-darwin-amd64.zip \
+            ZTEPlus-Tool-darwin-amd64.zip.sha256 \
             ZTEPlus-Tool-linux-amd64 \
             ZTEPlus-Tool-linux-amd64.sha256 \
             ZTEPlus-Tool-linux-arm64 \

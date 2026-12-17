@@ -51,7 +51,22 @@ func run(args []string, stdout, stderr io.Writer) error {
 	return runWithIO(args, os.Stdin, stdout, stderr)
 }
 
+// stripMacOSLaunchArgs removes legacy/Finder Process Serial Number flags
+// (e.g. -psn_0_123456) that macOS LaunchServices may pass when opening a .app
+// bundle, preventing flag.FlagSet.Parse from failing on startup.
+func stripMacOSLaunchArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		if strings.HasPrefix(a, "-psn_") {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	args = stripMacOSLaunchArgs(args)
 	// Intercept leading subcommands before top-level flag parsing so subcommand
 	// flags work idiomatically without disturbing existing GUI / --cli behavior.
 	if len(args) > 0 {

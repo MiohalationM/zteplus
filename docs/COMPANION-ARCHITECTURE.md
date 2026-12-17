@@ -24,9 +24,9 @@
     - **macOS**：`Google Chrome --app=<url>` → `Microsoft Edge --app=<url>` → 回退 `open <url>`；
     - **Linux**：`google-chrome` / `chromium` / `chromium-browser` / `microsoft-edge`（`--app=<url>`）→ 回退 `xdg-open <url>`；
   - 支持 `--browser` 强制以常规浏览器标签页打开，支持 `--no-open`、`--listen` / `--addr`、`--work-dir` 与 `--version`。
-- **macOS 分发封装（`.app.zip`）**：
-  - 由 `companion/scripts/package-macos-app.sh` 在 Linux CI 上直接将交叉编译的 `darwin/arm64` 与 `darwin/amd64` 二进制包装为可双击的 `ZTEPlus Tool.app`（含规范 `Info.plist`、`NSLocalNetworkUsageDescription`、`0755` 可执行位与 `README-macOS.txt`）；
-  - 开源未签名产物通过一行 `xattr -dr com.apple.quarantine "ZTEPlus Tool.app"` 即可解除 Gatekeeper 隔离。
+- **macOS 分发封装（单顶层 `.app` 的 `.zip`）**：
+  - 由 `companion/scripts/package-macos-app.sh` 在 Linux CI 上直接将交叉编译的 `darwin/arm64` 与 `darwin/amd64` 二进制包装为可双击的 `ZTEPlus Tool.app`（含规范 `Info.plist`、`LSMinimumSystemVersion=12.0`、`NSLocalNetworkUsageDescription`、`0755` 可执行位及内置 `Contents/Resources/README-macOS.txt`）；zip 根目录严格仅含 `ZTEPlus Tool.app/`，避免 macOS 归档实用工具产生外层包裹目录；
+  - 开源未签名产物通过一行 `xattr -cr "ZTEPlus Tool.app"` 即可解除 Gatekeeper 隔离（必要时补 `codesign --force --deep --sign - "ZTEPlus Tool.app"`）。
 - **Linux 极简环境兼容**：
   - 即使无 `zenity` 等原生文件选择对话框，前端会根据 `/api/capabilities` 自动退化为浏览器 `<input type="file">` → `POST /api/upload` 与「下载备份」→ `GET /api/backups/download`。
 - **无头命令行模式（`--cli`）与 AI / MCP 子命令（`ctl` / `mcp`）**：
@@ -117,8 +117,8 @@ companion/
 
 | 流水线 | 覆盖范围 | 关键保障 |
 | --- | --- | --- |
-| **CI (`.github/workflows/ci.yml`)** | `web`、`go`（路由器本体）、`companion`（`gofmt` / `go vet` / `-race` / 脚本 `bash -n` + `shellcheck`）、`companion-desktop`（5 平台交叉编译矩阵 + macOS `.app.zip` 打包验证）、`companion-android`（JDK 17 + Gradle 8.11.1 + `gomobile bind` + `assembleDebug` + `git diff` 确认 `go.mod`/`go.sum` 零污染）、`tools`；支持 `workflow_call` 传入 `ref` 供发版流水线直接复用 | 每次 PR/push 与每次正式发版均先拦截四端编译回归、脚本语法问题与 Android/gomobile 绑定破坏 |
-| **Release (`.github/workflows/release.yml`)** | `prepare`（锁定 tag 对应精确提交 SHA 并前置校验正式签发 Secrets）→ 并行 `ci`（复用 `ci.yml`）+ `build-core` + `build-android` → `build-release`，正式 tag 发布共交付 **20 个文件**：1) 路由器 ARM64 `zteplus.xz`（CRC32 + 强制内嵌 80 字节 `ZTEPSIG1` Ed25519 签名尾标）+ `.sha256`；2) `build-core` 自动交叉编译的静态 ARM64 `meow-rs.xz`（`0.31.1` / MIT，锁定提交 `8795f507…`，CRC32）+ `.sha256`；3) 签名 `manifest.json`（含 `signature` 兼容字段与覆盖 `ZTEPLUS-MANIFEST-V1` 规范载荷的 `manifest_signature`）+ `manifest.json.sig`；4) 完整许可证合规包 `ZTEPlus-LICENSES-<tag>.tar.gz` + `.sha256`；5) 桌面 5 目标（`windows-amd64.exe`、`darwin-arm64.app.zip`、`darwin-amd64.app.zip`、`linux-amd64`、`linux-arm64`）+ `.sha256`；6) 正式签名 Android `android-arm64.apk` + `.sha256` | 全流程运行在 `ubuntu-latest` runner，全部下游任务强制检出并核对同一精确提交 SHA；正式 tag 推送强制要求 `RELEASE_ED25519_PRIVATE_KEY` 与 Android 正式签名 Secrets（传递 `REQUIRE_RELEASE_SIGNING=1` 且禁止静默回退 Debug APK）；仅手动 `workflow_dispatch` 未配置 Android Keystore 时以 `ZTEPlus-Tool-android-debug-preview.apk` 明确标注预览包；临时 Keystore 在 `if: always()` 中强制清理 |
+| **CI (`.github/workflows/ci.yml`)** | `web`、`go`（路由器本体）、`companion`（`gofmt` / `go vet` / `-race` / 脚本 `bash -n` + `shellcheck`）、`companion-desktop`（5 平台交叉编译矩阵 + macOS `.zip` 单顶层 `.app` 打包验证）、`companion-android`（JDK 17 + Gradle 8.11.1 + `gomobile bind` + `assembleDebug` + `git diff` 确认 `go.mod`/`go.sum` 零污染）、`tools`；支持 `workflow_call` 传入 `ref` 供发版流水线直接复用 | 每次 PR/push 与每次正式发版均先拦截四端编译回归、脚本语法问题与 Android/gomobile 绑定破坏 |
+| **Release (`.github/workflows/release.yml`)** | `prepare`（锁定 tag 对应精确提交 SHA 并前置校验正式签发 Secrets）→ 并行 `ci`（复用 `ci.yml`）+ `build-core` + `build-android` → `build-release`，正式 tag 发布共交付 **20 个文件**：1) 路由器 ARM64 `zteplus.xz`（CRC32 + 强制内嵌 80 字节 `ZTEPSIG1` Ed25519 签名尾标）+ `.sha256`；2) `build-core` 自动交叉编译的静态 ARM64 `meow-rs.xz`（`0.31.1` / MIT，锁定提交 `8795f507…`，CRC32）+ `.sha256`；3) 签名 `manifest.json`（含 `signature` 兼容字段与覆盖 `ZTEPLUS-MANIFEST-V1` 规范载荷的 `manifest_signature`）+ `manifest.json.sig`；4) 完整许可证合规包 `ZTEPlus-LICENSES-<tag>.tar.gz` + `.sha256`；5) 桌面 5 目标（`windows-amd64.exe`、`darwin-arm64.zip`、`darwin-amd64.zip`、`linux-amd64`、`linux-arm64`）+ `.sha256`；6) 正式签名 Android `android-arm64.apk` + `.sha256` | 全流程运行在 `ubuntu-latest` runner，全部下游任务强制检出并核对同一精确提交 SHA；正式 tag 推送强制要求 `RELEASE_ED25519_PRIVATE_KEY` 与 Android 正式签名 Secrets（传递 `REQUIRE_RELEASE_SIGNING=1` 且禁止静默回退 Debug APK）；仅手动 `workflow_dispatch` 未配置 Android Keystore 时以 `ZTEPlus-Tool-android-debug-preview.apk` 明确标注预览包；临时 Keystore 在 `if: always()` 中强制清理 |
 
 ---
 

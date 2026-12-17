@@ -24,7 +24,7 @@ ZTEPlus `v1.0.0` 已在 **中兴巡天 BE5100（ZXSLC SR7100，`V1.0.0.4B8.8000`
   - 自升级支持 `zteplus.xz` 内嵌 **80 字节 `ZTEPSIG1` Ed25519 签名尾标**、**1× 零拷贝硬链接（`.prev`）** 与 **35 秒集中式只读试用期**（未确认前写操作返回 `HTTP 423 update_pending_readonly`，30 秒内早退自动回退，满 35 秒自动确认）。
 
 ### 1.2 可独立使用的四端工具箱与开箱安装（`companion/` + `tools/`）
-- **`ZTEPlus-Tool`** 覆盖 **Windows (`amd64`) / macOS (`arm64`/`amd64` `.app.zip`) / Linux (`amd64`/`arm64`) / Android (`arm64` APK)**，不含 iOS；内嵌 MIT **Dropbear 2026.94** 离线 SSH 引导、应用内原厂冷备库管理（Android 支持 SAF 导出）与 `standard`/`full` 两档可逆复原。
+- **`ZTEPlus-Tool`** 覆盖 **Windows (`amd64`) / macOS (`arm64`/`amd64` `.zip`) / Linux (`amd64`/`arm64`) / Android (`arm64` APK)**，不含 iOS；内嵌 MIT **Dropbear 2026.94** 离线 SSH 引导、应用内原厂冷备库管理（Android 支持 SAF 导出）与 `standard`/`full` 两档可逆复原。
 - GitHub Releases 自动并发构建 17 个发布产物（含 `zteplus.xz` 与从锁定提交自动编译的 `meow-rs.xz`，同步写入 `manifest.json`），联网即可一键完成下载、校验与安装；同时保留零 pip 依赖的 PC 侧 Python CLI 工具链（`tools/`）。
 
 ### 1.3 AI 调试与运维生态（29 路由器工具 + 5 工具箱本地工具）

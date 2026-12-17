@@ -34,13 +34,13 @@
 
 > **验证透明度说明**：路由器本体与 Windows 端 `ZTEPlus-Tool` 已实机验证；macOS / Linux / Android 已通过 CI 自动构建与核心单测，欢迎实机测试反馈。
 
-| 平台 | 架构 / 系统要求 | 交付形态 | 验证状态 | 说明 |
-| --- | --- | --- | --- | --- |
-| **Windows** | Windows 10 / 11（x86_64） | `ZTEPlus-Tool-windows-amd64.exe` | ✅ 实机验证 | 单文件绿色版（约 8 MiB），内嵌 MIT Dropbear 2026.94，无需安装 Python/Node/管理员权限，优先以 `--app=` 独立窗口启动 |
-| **macOS** | Apple Silicon (`arm64`) / Intel (`amd64`) | `ZTEPlus-Tool-darwin-{arm64,amd64}.app.zip` | 🧪 CI 构建 & 核心单测（Preview） | 内含 `ZTEPlus Tool.app`（内嵌 Dropbear 2026.94）；开源未公证构建首次打开需执行 `xattr -dr com.apple.quarantine "ZTEPlus Tool.app"` |
-| **Linux** | x86_64 / ARM64 | `ZTEPlus-Tool-linux-{amd64,arm64}` | 🧪 CI 构建 & 核心单测（Preview） | 静态二进制（`CGO_ENABLED=0`，内嵌 Dropbear 2026.94），支持桌面 GUI 与 `--cli` 无头模式 |
-| **Android** | Android 8.0+（API 26+，ARM64） | `ZTEPlus-Tool-android-arm64.apk` | 🧪 CI 构建 & 核心单测（Preview） | 侧载 APK（内嵌 Dropbear 2026.94），支持 Wi-Fi 进程绑定、前台保活、应用内冷备库与 SAF 文件选择/另存导出 |
-| **iOS** | — | ❌ 不支持 | — | 面向局域网原厂 Telnet/SSH 引导与离线文件刷写，不做 iOS 构建或 App Store 适配 |
-| **Python CLI（`tools/`）** | Windows / macOS / Linux + **Python 3.10+** | 源码脚本（零 pip 依赖） | ✅ CI 单测 + 实机验证 | CI 在 **Python 3.12** 持续验证（277+ 项单测全绿），适合自动化脚本或高级排查 |
+| 平台 | 支持系统版本（基线依据） | 架构 | 交付形态 | 验证状态 | 说明 |
+| --- | --- | --- | --- | :---: | --- |
+| **Windows** | **Windows 10（1607+） / Windows 11**（含 Server 2016+；Go 1.26 不支持 Win7/8/8.1） | `x86_64` (`amd64`) | `ZTEPlus-Tool-windows-amd64.exe` | ✅ 实机验证 | 单文件绿色版（约 8 MiB），内嵌 MIT Dropbear 2026.94，无需安装 Python/Node/管理员权限，优先以 Edge/Chrome `--app=` 独立窗口启动 |
+| **macOS** | **macOS 12（Monterey）及以上**（含 macOS 13–15 / 26 / 27；Go 1.26 最低要求 macOS 12） | Apple Silicon (`arm64`) / Intel (`amd64`) | `ZTEPlus-Tool-darwin-{arm64,amd64}.zip` | 🧪 CI 构建 & 核心单测（Preview） | 解压直接得到 `ZTEPlus Tool.app`（内嵌 Dropbear 2026.94）；开源未公证构建首次打开需执行 `xattr -cr "ZTEPlus Tool.app"`（必要时补 `codesign --force --deep --sign - "ZTEPlus Tool.app"`） |
+| **Linux** | **Linux Kernel 3.2 及以上**（任意主流发行版，不依赖 glibc；不支持 WSL 1） | `x86_64` (`amd64`) / `ARM64` (`arm64`) | `ZTEPlus-Tool-linux-{amd64,arm64}` | 🧪 CI 构建 & 核心单测（Preview） | 完全静态二进制（`CGO_ENABLED=0`，内嵌 Dropbear 2026.94），桌面 GUI 可选 `xdg-open`/`zenity`，`--cli` 无头模式零图形依赖 |
+| **Android** | **Android 8.0（API 26）及以上**（`targetSdk 35` / Android 15+） | `arm64-v8a`（64 位 ARM，不含 32 位 `armeabi-v7a`） | `ZTEPlus-Tool-android-arm64.apk` | 🧪 CI 构建 & 核心单测（Preview） | 侧载 APK（内嵌 Dropbear 2026.94），支持 Wi-Fi 进程绑定、前台保活、应用内冷备库与 SAF 文件选择/另存导出 |
+| **iOS** | — | — | ❌ 不支持 | — | 面向局域网原厂 Telnet/SSH 引导与离线文件刷写，不做 iOS 构建或 App Store 适配 |
+| **Python CLI（`tools/`）** | Windows 10+ / macOS 12+ / Linux + **Python 3.10+** | 跨架构 | 源码脚本（零 pip 依赖） | ✅ CI 单测 + 实机验证 | CI 在 **Python 3.12** 持续验证（277+ 项单测全绿），适合自动化脚本或高级排查 |
 
 > 四端工具箱 `ZTEPlus-Tool` 的下载、独立使用场景、CLI 子命令（含 `zteplus-tool ctl` / `mcp` 及 5 个本地工具）与离线打包方式详见 [`companion/README.md`](../companion/README.md)。
