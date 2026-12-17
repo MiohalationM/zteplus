@@ -1116,24 +1116,15 @@ jobs:
 
           for f in \
             zteplus.xz \
-            zteplus.xz.sha256 \
             meow-rs.xz \
-            meow-rs.xz.sha256 \
             manifest.json \
             "ZTEPlus-LICENSES-${TAG}.tar.gz" \
-            "ZTEPlus-LICENSES-${TAG}.tar.gz.sha256" \
             ZTEPlus-Tool-windows-amd64.exe \
-            ZTEPlus-Tool-windows-amd64.exe.sha256 \
             ZTEPlus-Tool-darwin-arm64.zip \
-            ZTEPlus-Tool-darwin-arm64.zip.sha256 \
             ZTEPlus-Tool-darwin-amd64.zip \
-            ZTEPlus-Tool-darwin-amd64.zip.sha256 \
             ZTEPlus-Tool-linux-amd64 \
-            ZTEPlus-Tool-linux-amd64.sha256 \
             ZTEPlus-Tool-linux-arm64 \
-            ZTEPlus-Tool-linux-arm64.sha256 \
-            "${APK_NAME}" \
-            "${APK_NAME}.sha256"; do
+            "${APK_NAME}"; do
             test -s "dist/${f}"
             cp "dist/${f}" "dist/release/${f}"
           done
@@ -1143,9 +1134,22 @@ jobs:
             cp dist/manifest.json.sig dist/release/manifest.json.sig
           fi
 
+          # Consolidate per-artifact checksums into a single SHA256SUMS.txt so the
+          # GitHub Release page stays clean and scannable (instead of duplicating
+          # every file with a separate .sha256 attachment).
           (
             cd dist/release
-            sha256sum -c *.sha256
+            sha256sum \
+              zteplus.xz \
+              meow-rs.xz \
+              "ZTEPlus-LICENSES-${TAG}.tar.gz" \
+              ZTEPlus-Tool-windows-amd64.exe \
+              ZTEPlus-Tool-darwin-arm64.zip \
+              ZTEPlus-Tool-darwin-amd64.zip \
+              ZTEPlus-Tool-linux-amd64 \
+              ZTEPlus-Tool-linux-arm64 \
+              "${APK_NAME}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
           )
           ls -lh dist/release/
 

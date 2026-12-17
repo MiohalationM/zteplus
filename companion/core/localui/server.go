@@ -929,6 +929,18 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if res != nil && !res.SSH.Authenticated {
+		cfgPath := ""
+		if autoBackupRes != nil && autoBackupRes.ConfigPath != "" {
+			cfgPath = autoBackupRes.ConfigPath
+		} else if existingBackupDir != "" {
+			cfgPath = filepath.Join(existingBackupDir, "config.bin")
+		}
+		if cfgPath != "" {
+			workflow.PopulateInspectFromConfigBin(res, cfgPath, req.ProfileID)
+		}
+		s.setLastInspect(res)
+	}
 
 	s.mu.Lock()
 	nextProfile := s.profile
@@ -1283,6 +1295,16 @@ func (s *server) handleInspect(w http.ResponseWriter, r *http.Request) {
 	if res != nil && res.SSH.HostKeyFingerprint != "" {
 		s.rememberSSHHostKey(firstNonEmpty(res.Host, req.Host), res.SSH.HostKeyFingerprint)
 	}
+	if res != nil && !res.SSH.Authenticated {
+		if bks, bErr := ListBackups(req.WorkDir); bErr == nil && len(bks) > 0 {
+			for _, b := range bks {
+				if b.ConfigBinPath != "" && (b.Host == "" || strings.EqualFold(b.Host, req.Host)) {
+					workflow.PopulateInspectFromConfigBin(res, b.ConfigBinPath, req.ProfileID)
+					break
+				}
+			}
+		}
+	}
 	s.setLastInspect(res)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
 }
@@ -1496,10 +1518,15 @@ func (s *server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		RestoreConfig        bool   `json:"restore_config"`
 		ConfigBinPath        string `json:"config_bin_path"`
 		DeletePreExistingSSH bool   `json:"delete_pre_existing_ssh"`
+		AllowTelnetFallback  *bool  `json:"allow_telnet_fallback"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
+	}
+	allowTelnetFallback := true
+	if body.AllowTelnetFallback != nil {
+		allowTelnetFallback = *body.AllowTelnetFallback
 	}
 	opts := workflow.RestoreOptions{
 		Tier:                 workflow.RestoreTier(firstNonEmpty(body.Tier, string(workflow.RestoreStandard))),
@@ -1507,6 +1534,7 @@ func (s *server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		RestoreConfigBin:     body.RestoreConfig,
 		ConfigBinPath:        body.ConfigBinPath,
 		DeletePreExistingSSH: body.DeletePreExistingSSH,
+		AllowTelnetFallback:  allowTelnetFallback,
 	}
 	emit, done, ok := s.startWorkflow(w, "正在恢复原厂配置")
 	if !ok {

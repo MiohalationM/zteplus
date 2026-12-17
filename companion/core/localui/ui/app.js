@@ -94,6 +94,11 @@
     entry.text.textContent = evt.title + (evt.detail ? " — " + evt.detail : "");
     entry.li.className = evt.level === "done" ? "done" : (evt.level === "warn" ? "warn" : (evt.level === "error" ? "error" : ""));
     setPercent(evt.percent);
+    var stage = $("stage-caption");
+    if (stage) {
+      stage.hidden = false;
+      stage.textContent = "当前阶段（" + evt.step + "/" + (evt.total || 10) + "）：" + evt.title + (evt.detail ? " · " + evt.detail : "");
+    }
     var prefix = evt.level === "error" ? "错误: " : (evt.level === "warn" ? "提示: " : "");
     appendLog(prefix + evt.title + (evt.detail ? " — " + evt.detail : ""));
   }
@@ -101,6 +106,10 @@
   function resetRun() {
     state.timeline = Object.create(null);
     $("timeline").textContent = "";
+    if ($("stage-caption")) {
+      $("stage-caption").textContent = "";
+      $("stage-caption").hidden = true;
+    }
     setPercent(0);
   }
 
@@ -481,15 +490,36 @@
         if (data.upgrade_switches[i].open) { openSwitches++; }
       }
     }
-    var upgLabel = !sshAuthed
-      ? "需 SSH 读取"
-      : (totalSwitches === 0 ? "未读取" : (openSwitches === 0 ? "已关闭" : ("开启 (" + openSwitches + " 项)")));
-    var upgCls = !sshAuthed ? "muted-v" : (totalSwitches === 0 ? "muted-v" : (openSwitches === 0 ? "ok" : "warn"));
+    var upgLabel = totalSwitches === 0
+      ? (sshAuthed ? "未读取" : "待检测")
+      : (openSwitches === 0 ? ("已全部关闭 (" + totalSwitches + "/" + totalSwitches + ")") : ("开启 (" + openSwitches + "/" + totalSwitches + " 项)"));
+    var upgCls = totalSwitches === 0 ? "muted-v" : (openSwitches === 0 ? "ok" : "warn");
 
     var upgTag = $("upgrade-status-tag");
     if (upgTag) {
       upgTag.textContent = upgLabel;
       upgTag.className = "tag " + (upgCls === "ok" ? "ok" : (upgCls === "warn" ? "warn" : "neutral"));
+    }
+    var sshUpgPill = $("ssh-upgrade-pill");
+    if (sshUpgPill) {
+      sshUpgPill.textContent = totalSwitches === 0
+        ? "待检测"
+        : (openSwitches === 0 ? "当前已关闭" : ("开启 " + openSwitches + " 项"));
+      sshUpgPill.className = "tag " + (upgCls === "ok" ? "ok" : (upgCls === "warn" ? "warn" : "neutral"));
+    }
+    var upgDesc = $("upgrade-card-desc");
+    var upgBtn = $("btn-lock-upgrade");
+    if (upgDesc && upgBtn) {
+      if (totalSwitches > 0 && openSwitches === 0) {
+        upgDesc.textContent = "已检测到当前路由器 " + totalSwitches + " 项原厂后台静默升级开关均已关闭，无需重复操作。";
+        upgBtn.textContent = "已全部关闭（再次确认）";
+      } else if (totalSwitches > 0) {
+        upgDesc.textContent = "当前仍有 " + openSwitches + " 项原厂自动升级开关处于开启状态，建议立即关闭，避免固件静默更新覆盖 SSH 或插件。";
+        upgBtn.textContent = "立即关闭原厂自动升级";
+      } else {
+        upgDesc.textContent = "关闭原厂 4 项后台静默升级开关，避免固件自动更新覆盖 SSH 或插件。";
+        upgBtn.textContent = "关闭原厂自动升级";
+      }
     }
 
     var freeLabel = sshAuthed ? formatBytes(data.plugin_free_bytes) : "需 SSH 读取";

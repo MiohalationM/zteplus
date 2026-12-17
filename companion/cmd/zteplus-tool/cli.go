@@ -141,6 +141,7 @@ func runCLI(stdout io.Writer, opts cliOptions, stderr io.Writer) error {
 			RestoreConfigBin:     opts.RestoreBin != "",
 			ConfigBinPath:        opts.RestoreBin,
 			DeletePreExistingSSH: opts.DeletePreExistingSSH,
+			AllowTelnetFallback:  opts.WebPassword != "",
 		}, emit)
 	case "reset-panel-password":
 		result, err = workflow.ResetPanelPassword(ctx, req, deps, workflow.ResetPanelPasswordOptions{

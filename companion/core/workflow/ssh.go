@@ -544,26 +544,32 @@ func openWriteTransport(ctx context.Context, req Request, deps Deps, preBackup *
 	}
 	// After a reboot, BE5100's telnetd often binds TCP/23 early before the auth
 	// backend finishes initializing (closing early connections with EOF/RST for
-	// up to ~60-90s after port 80 returns). Retry patiently while reporting live
-	// progress, but stop immediately on explicit credential rejection.
+	// ~60-90s on stock routers and ~100-150s when ZTEPlus/meow-rs/ssh32 also
+	// unpack on boot). Retry patiently up to ~3 minutes while reporting elapsed
+	// time clearly, stopping immediately on explicit credential rejection.
 	var (
 		tr     Transport
 		telErr error
 	)
-	const maxTelnetAttempts = 30
+	const maxTelnetAttempts = 60
+	waitStart := time.Now()
 	for attempt := 0; attempt < maxTelnetAttempts; attempt++ {
 		tr, telErr = deps.openTelnet(ctx, telReq)
 		if telErr == nil && tr != nil {
-			Emit(emit, StepTelnet, TotalSteps, "Telnet 登录成功", "", LevelInfo, 30)
+			Emit(emit, StepTelnet, TotalSteps, "Telnet 登录成功", "临时管理通道已就绪", LevelInfo, 32)
 			return tr, true, nil
 		}
 		if errors.Is(telErr, telnet.ErrAuthFailed) {
 			break
 		}
 		if attempt == 0 || (attempt+1)%3 == 0 {
-			Emit(emit, StepTelnet, TotalSteps, "等待 Telnet 登录就绪",
-				fmt.Sprintf("第 %d/%d 次尝试（重启后初始化约需 1 分钟）", attempt+1, maxTelnetAttempts),
-				LevelInfo, 22+attempt/4)
+			elapsed := int(time.Since(waitStart).Seconds())
+			if elapsed <= 0 {
+				elapsed = attempt * 3
+			}
+			Emit(emit, StepTelnet, TotalSteps, "等待重启后 Telnet 服务初始化",
+				fmt.Sprintf("已等待约 %d 秒（第 %d/%d 次；已装插件重启时约需 1-3 分钟）", elapsed, attempt+1, maxTelnetAttempts),
+				LevelInfo, 22+attempt/7)
 		}
 		if attempt < maxTelnetAttempts-1 {
 			if sleepErr := deps.sleep(ctx, 3*time.Second); sleepErr != nil {
@@ -572,7 +578,7 @@ func openWriteTransport(ctx context.Context, req Request, deps Deps, preBackup *
 			}
 		}
 	}
-	return nil, true, fmt.Errorf("workflow: Telnet 已开启但无法登录: %v", telErr)
+	return nil, true, fmt.Errorf("workflow: Telnet 已开启但超时未就绪（已重试 %d 次）: %v", maxTelnetAttempts, telErr)
 }
 
 // loadOrCreateKey loads an existing key or generates a new one at path.

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"zteplus-companion/core/sshclient"
 	"zteplus-companion/core/ztecfg"
 )
 
@@ -101,6 +102,11 @@ type RestoreOptions struct {
 	// DeletePreExistingSSH explicitly allows RestoreFull to remove an ssh32
 	// installation that already existed on the router prior to companion install.
 	DeletePreExistingSSH bool `json:"delete_pre_existing_ssh,omitempty"`
+	// AllowTelnetFallback lets RestoreStock automatically unlock temporary LAN
+	// Telnet using the stock Web admin password when the local device does not
+	// have a working SSH private key (e.g. a second computer or after losing keys).
+	// Temporary Telnet is always closed again before returning.
+	AllowTelnetFallback bool `json:"allow_telnet_fallback,omitempty"`
 }
 
 // RestoreResult reports what RestoreStock did.
@@ -262,9 +268,26 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 		webClient = web
 	}
 
-	tr, err := deps.openSSH(ctx, req)
+	var (
+		tr                 Transport
+		telnetBootstrapped bool
+	)
+	tr, err = deps.openSSH(ctx, req)
 	if err != nil || tr == nil {
-		return nil, fmt.Errorf("workflow: 恢复需要可用的 SSH: %v", err)
+		if errors.Is(err, sshclient.ErrHostKeyChanged) {
+			return nil, fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝自动回退到明文 Telnet: %w", err)
+		}
+		if opts.AllowTelnetFallback && (req.WebPassword != "" || req.TelnetPassword != "") {
+			Emit(emit, StepTelnet, TotalSteps, "本机暂无可用 SSH 私钥，自动走原厂密码开启临时通道执行恢复",
+				"恢复完成后会自动关闭临时 Telnet", LevelInfo, 8)
+			var openErr error
+			tr, telnetBootstrapped, openErr = openWriteTransport(ctx, req, deps, nil, emit)
+			if openErr != nil || tr == nil {
+				return nil, fmt.Errorf("workflow: 无法建立恢复通道（SSH 不可用且自动开启临时 Telnet 失败）: %v", openErr)
+			}
+		} else {
+			return nil, fmt.Errorf("workflow: 恢复需要可用的 SSH: %v", err)
+		}
 	}
 	defer func() { _ = tr.Close() }()
 
@@ -568,13 +591,54 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 				Emit(emit, StepTelnet, TotalSteps, "关闭 Telnet 失败", safeErr(telnetErr), LevelWarn, 80)
 				return res, fmt.Errorf("workflow: %w", telnetErr)
 			}
-			_ = run("停止 telnetd", BusyBox+" killall telnetd 2>/dev/null || true")
-			res.TelnetClosed = true
+			if telnetBootstrapped {
+				// Running over Telnet itself: stop dropbear first, then detach
+				// killall telnetd so the final command reply returns cleanly.
+				if stopDropbear {
+					_ = run("停止 dropbear", BusyBox+" killall dropbear 2>/dev/null || true")
+				}
+				_ = run("停止 telnetd", "setsid /bin/sh -c 'sleep 1; "+BusyBox+" killall telnetd 2>/dev/null || true' </dev/null >/dev/null 2>&1 &")
+				res.TelnetClosed = true
+			} else {
+				_ = run("停止 telnetd", BusyBox+" killall telnetd 2>/dev/null || true")
+				res.TelnetClosed = true
 
-			// Stop dropbear last in a detached session so the final SSH reply returns cleanly.
-			if stopDropbear {
-				_ = run("停止 dropbear", "setsid /bin/sh -c 'sleep 1; "+BusyBox+" killall dropbear 2>/dev/null || true' </dev/null >/dev/null 2>&1 &")
+				// Stop dropbear last in a detached session so the final SSH reply returns cleanly.
+				if stopDropbear {
+					_ = run("停止 dropbear", "setsid /bin/sh -c 'sleep 1; "+BusyBox+" killall dropbear 2>/dev/null || true' </dev/null >/dev/null 2>&1 &")
+				}
 			}
+		}
+	} else if telnetBootstrapped {
+		// Standard uninstall triggered temporary LAN Telnet because this machine
+		// lacked an SSH key; always close the temporary Telnet before returning.
+		Emit(emit, StepTelnet, TotalSteps, "关闭临时 Telnet 通道", "", LevelInfo, 90)
+		telnetSteps := []struct{ label, cmd string }{
+			{"关闭 Telnet", "sendcmd 1 DB set TelnetCfg 0 TS_Enable 0"},
+			{"关闭 WAN Telnet", "sendcmd 1 DB set TelnetCfg 0 Wan_Enable 0"},
+			{"关闭 LAN Telnet", "sendcmd 1 DB set TelnetCfg 0 Lan_Enable 0"},
+		}
+		if rowIdx, ok := findPortControlTelnetRow(ctx, tr); ok {
+			telnetSteps = append(telnetSteps, struct{ label, cmd string }{
+				"关闭 PortControl Telnet",
+				fmt.Sprintf("sendcmd 1 DB set PortControl %d ServIPMode 0", rowIdx),
+			})
+		}
+		telnetSteps = append(telnetSteps, struct{ label, cmd string }{
+			"保存数据库", "sendcmd 1 DB save && sync",
+		})
+		closedOK := true
+		for _, st := range telnetSteps {
+			if err := run(st.label, st.cmd); err != nil {
+				closedOK = false
+				res.Warnings = append(res.Warnings, "关闭临时 Telnet 失败："+safeErr(err))
+				Emit(emit, StepTelnet, TotalSteps, "关闭临时 Telnet 失败", safeErr(err), LevelWarn, 92)
+				break
+			}
+		}
+		if closedOK {
+			_ = run("停止 telnetd", "setsid /bin/sh -c 'sleep 1; "+BusyBox+" killall telnetd 2>/dev/null || true' </dev/null >/dev/null 2>&1 &")
+			res.TelnetClosed = true
 		}
 	}
 

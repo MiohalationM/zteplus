@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -269,6 +270,84 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 
 	Emit(emit, StepDone, TotalSteps, "检测完成", fmt.Sprintf("%d 条提示", len(res.Warnings)), LevelDone, 100)
 	return res, nil
+}
+
+// PopulateInspectFromConfigBin enriches an InspectResult (when SSH is not yet
+// authenticated) by reading the four silent-upgrade switches, TelnetCfg status,
+// and PluginInfo presence from a local verified config.bin file without making
+// any extra HTTP downloads against the router.
+func PopulateInspectFromConfigBin(res *InspectResult, configBinPath, profileID string) bool {
+	if res == nil || res.SSH.Authenticated || strings.TrimSpace(configBinPath) == "" {
+		return false
+	}
+	blob, err := os.ReadFile(configBinPath)
+	if err != nil || len(blob) <= 72 {
+		return false
+	}
+	container, err := ztecfg.DecodeAuto(blob)
+	if err != nil || len(container.XML) == 0 {
+		return false
+	}
+	profile, err := resolveProfile(profileID)
+	if err != nil {
+		profile = ztecfg.DefaultProfiles()[0]
+	}
+	collectConfigBinFacts(container.XML, profile, res)
+	return true
+}
+
+// collectConfigBinFacts populates silent-upgrade switches, TelnetCfg, and
+// installed plugin presence directly from a decoded stock config.bin XML when
+// SSH is not yet connected (so new devices immediately see the real router
+// environment before taking any action).
+func collectConfigBinFacts(xmlDoc []byte, profile ztecfg.DeviceProfile, res *InspectResult) {
+	if len(res.Switches) == 0 {
+		for _, sw := range UpgradeSwitches {
+			tbl := extractXMLTable(xmlDoc, sw[0])
+			if tbl == "" {
+				continue
+			}
+			fields := parseDMFields(tbl)
+			val, ok := fields[sw[2]]
+			if !ok {
+				continue
+			}
+			res.Switches = append(res.Switches, SwitchFact{
+				Table: sw[0],
+				Field: sw[2],
+				Value: val,
+				Open:  val != sw[3],
+			})
+		}
+	}
+	if !res.Telnet.Known {
+		if ts, err := ztecfg.InspectTelnetProfile(xmlDoc, profile); err == nil && ts.HasTelnetTable {
+			res.Telnet.Known = true
+			res.Telnet.LanEnabled = ts.LanEnabled
+			if ts.LANAccessible() {
+				res.Telnet.Enabled = true
+			}
+		}
+	}
+	if hasZTEPlus, hasSSH32, err := inspectConfigBinPlugins(xmlDoc); err == nil {
+		if hasZTEPlus {
+			res.ZTEPlus.Installed = true
+		}
+		if hasZTEPlus || hasSSH32 {
+			var installed []string
+			if hasZTEPlus {
+				installed = append(installed, "zteplus")
+			}
+			if hasSSH32 {
+				installed = append(installed, "ssh32")
+			}
+			res.Facts = append(res.Facts, SSHFact{
+				Name:  "已检测插件（来自配置）",
+				Value: strings.Join(installed, ", "),
+				OK:    true,
+			})
+		}
+	}
 }
 
 func collectSSHFacts(ctx context.Context, tr Transport, res *InspectResult) {
