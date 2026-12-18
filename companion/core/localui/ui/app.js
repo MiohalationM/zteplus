@@ -1349,7 +1349,7 @@
       var impact = document.createElement("div");
       impact.className = "plan-impact " + (plan.will_reboot ? "warn" : "ok");
       impact.textContent = plan.will_reboot
-        ? "⚠ 会重启路由器并短暂断网（约 1–2 分钟）：确认后期间 Wi-Fi 与宽带会中断，请勿给路由器断电；工具箱会全程显示安抚进度并自动等待上线复检。"
+        ? "⚠ 会重启路由器并短暂断网（约 1–2 分钟）：确认后期间 Wi-Fi 与宽带会中断，请勿给路由器断电；如使用纯 Wi-Fi 操作，重启后请确保设备已连回该路由器 Wi-Fi，工具箱会全程显示安抚进度并自动复检上线。"
         : "✓ 无需重启路由器，不会断网：操作期间 Wi-Fi 与宽带保持在线，通常 5–15 秒内完成。";
       box.appendChild(impact);
     }

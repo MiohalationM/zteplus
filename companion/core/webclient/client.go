@@ -633,7 +633,7 @@ func (c *Client) WaitForReboot(ctx context.Context, checkPort int, progress func
 		}
 	}
 	if wentDown {
-		report("路由器已断网重启中，Wi-Fi 会短暂中断属正常现象，请耐心等待（通常 1–2 分钟，切勿断电）…")
+		report("路由器已断网重启中，Wi-Fi 会短暂中断属正常现象，请耐心等待（通常 1–2 分钟，切勿断电；如用纯 Wi-Fi 操作请确保重启后已连回该路由器 Wi-Fi）…")
 	} else {
 		report("路由器重启中，正在等待原厂后台重新上线（请勿断电）…")
 	}
@@ -661,7 +661,7 @@ func (c *Client) WaitForReboot(ctx context.Context, checkPort int, progress func
 			upStreak = 0
 			if c.cfg.RebootPollInterval >= time.Second && time.Since(lastReport) >= 5*time.Second {
 				elapsed := int(time.Since(startAt).Seconds())
-				report(fmt.Sprintf("路由器正在启动系统与 Wi-Fi，请勿断电（已等待 %d 秒，通常需 1–2 分钟）…", elapsed))
+				report(fmt.Sprintf("路由器正在启动系统与 Wi-Fi，请勿断电（已等待 %d 秒，通常需 1–2 分钟；如用纯 Wi-Fi 操作请确认已连回该路由器 Wi-Fi）…", elapsed))
 				lastReport = time.Now()
 			}
 		}

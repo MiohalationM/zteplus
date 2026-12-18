@@ -6,7 +6,7 @@
 
 **面向中兴原厂固件路由器的零刷机开源增强套件 · 附可独立使用的四端工具箱 `ZTEPlus-Tool`**
 
-不刷机 · 不拆机 · 保留 Wi-Fi 7 与原厂硬件加速 · 四端一键开箱 · 随时一键还原原厂
+不刷机 · 不拆机 · 免网线（纯 Wi-Fi 可用）· 保留 Wi-Fi 7 与原厂硬件加速 · 四端一键开箱 · 随时一键还原原厂
 
 <p>
   <a href="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml">
@@ -51,7 +51,7 @@ ZTEPlus 基于中兴原厂 `/Plugin` 插件机制运行，不改动系统分区�
   <tr>
     <td width="50%" valign="top">
       <h4>🧰 轻量四端工具箱 <code>ZTEPlus-Tool</code>（可独立使用）</h4>
-      <p>提供 <b>Windows / macOS / Linux / Android</b> 单文件绿色版工具箱（约 8 MiB，零外部依赖）。<b>不安装 ZTEPlus 面板也可单独使用</b>：原厂 <code>config.bin</code> 冷备校验、开关 Telnet、一键固化公钥 SSH、关闭静默升级与还原原厂。</p>
+      <p>提供 <b>Windows / macOS / Linux / Android</b> 单文件绿色版工具箱（约 8 MiB，零外部依赖）。<b>免网线纯 Wi-Fi 即可操作，不安装 ZTEPlus 面板也可单独使用</b>：原厂 <code>config.bin</code> 冷备校验、开关 Telnet、一键固化公钥 SSH、关闭静默升级与还原原厂。</p>
     </td>
     <td width="50%" valign="top">
       <h4>🛡️ 加密 DNS 优选与规则过滤</h4>
@@ -103,7 +103,7 @@ ZTEPlus 基于中兴原厂 `/Plugin` 插件机制运行，不改动系统分区�
       <br />
       <b>桌面端 · ZTEPlus 工具箱（Windows / macOS / Linux）</b>
       <br />
-      <sub>机型体检、自动冷备原厂配置、纯开 SSH 或一键安装全套</sub>
+      <sub>免网线纯 Wi-Fi 即可操作（有线/无线均可）· 机型体检、自动冷备原厂配置、纯开 SSH 或一键安装全套</sub>
     </td>
     <td width="25%" align="center" valign="top">
       <a href="docs/assets/toolbox-mobile.png">
