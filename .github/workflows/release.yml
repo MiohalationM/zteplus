@@ -1207,7 +1207,7 @@ jobs:
           cat >/tmp/release-notes.md <<EOF
           ## ZTEPlus ${TAG}
 
-          > **平台实机验证说明**：路由器本体与 Windows 端 \`ZTEPlus-Tool\` 已实机验证；macOS / Linux / Android 已通过 CI 自动构建与核心单测，欢迎实机测试反馈。
+          > **平台实机验证说明**：路由器本体、Windows (\`amd64\`) 与 macOS (Apple Silicon \`arm64\`) 端 \`ZTEPlus-Tool\` 已实机验证；macOS (\`amd64\`) / Linux / Android 已通过 CI 自动构建与核心单测，欢迎实机测试反馈。
           > **发布提交锁定**：本发行版全部产物均由全套 CI 门禁通过后的锁定提交 \`${TARGET_SHA}\` 构建生成。
 
           ### 开箱即用发布亮点

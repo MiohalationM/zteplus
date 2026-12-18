@@ -306,13 +306,21 @@ details[open] summary { margin-bottom: 14px; }
   .update-grid { grid-template-columns: 1fr; gap: 14px; }
 }
 .wizard-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.wizard-step { display: flex; flex-direction: column; gap: 6px; padding: 10px 11px; border: 1px solid var(--border); border-radius: 11px; background: var(--inset); color: var(--muted); font-size: 12px; }
+.wizard-step { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 10px 11px; border: 1px solid var(--border); border-radius: 11px; background: var(--inset); color: var(--muted); font: inherit; font-size: 12px; text-align: left; cursor: pointer; transition: border-color .15s, background .15s, color .15s; }
+.wizard-step:hover:not(:disabled) { border-color: var(--primary); color: var(--text); }
+.wizard-step:disabled { cursor: default; opacity: .75; }
 .wizard-step > span { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--panel); border: 1px solid var(--border); font-size: 11px; }
 .wizard-step > span svg { width: 13px; height: 13px; }
 .wizard-step.active { border-color: var(--primary); color: var(--text); background: var(--primary-soft); }
 .wizard-step.active > span { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
 .wizard-step.done { color: var(--green); }
 .wizard-step.done > span { border-color: var(--green); color: var(--green); }
+.slot-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+.slot-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border: 1px solid var(--border); border-radius: 999px; background: var(--inset); font-size: 12px; color: var(--muted); }
+.slot-pill b { color: var(--text); font-weight: 500; }
+.slot-pill.used { border-color: var(--green); background: var(--panel); }
+.batch-results { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 12.5px; }
+.batch-results li { display: flex; align-items: flex-start; gap: 8px; }
 @media (max-width: 720px) {
   .wizard-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

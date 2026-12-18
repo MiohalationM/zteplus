@@ -8,6 +8,7 @@ import {
   DEFAULT_AD_MAX_LIST_BYTES,
   DEFAULT_AD_MAX_LISTS,
   DEFAULT_AD_MAX_RULES,
+  PROXY_SUBSCRIPTION_SLOTS,
   adSlotIndex,
   adSlotKinds,
   formatAdProgressText,
@@ -16,12 +17,15 @@ import {
   isAdSlotOnline,
   isProxyEnabled,
   maskFeedURL,
+  parseSubscriptionURLs,
+  planProxySubscriptionSlots,
   resolveProxyFeedError,
   resolveProxyFeedStatus,
   type AdBundle,
   type AdFeedMeta,
   type AdPreset,
   type AdPresetCategory,
+  type ProxySubscriptionSlot,
 } from './model'
 import { sourceNames } from './routing'
 import {
@@ -564,7 +568,7 @@ function AdBundleGrid({
 
 export function FeedCard({ kind, changed }: { kind: 'proxy' | 'adblock'; changed?: () => void }) {
   const proxy = kind === 'proxy'
-  const { status } = useConsole()
+  const { status, notify } = useConsole()
   const proxyOn = isProxyEnabled(status)
   const [slot, setSlot] = useState<Slot>('proxy')
   const source = useRemote<FeedStatus>(`/feeds/${kind}`, 60000)
@@ -667,6 +671,19 @@ export function FeedCard({ kind, changed }: { kind: 'proxy' | 'adblock'; changed
   const [selectedPresets, setSelectedPresets] = useState<string[]>([])
   const [category, setCategory] = useState<'all' | AdPresetCategory>('all')
   const [preview, setPreview] = useState<FeedStatus>()
+  const [proxyURLInput, setProxyURLInput] = useState('')
+  const [proxyBatchProgress, setProxyBatchProgress] = useState('')
+  const [proxyBatchResults, setProxyBatchResults] = useState<
+    { slot: ProxySubscriptionSlot; url: string; ok: boolean; count?: number; error?: string }[]
+  >([])
+  const configuredProxySlots = new Set<string>(proxy ? PROXY_SUBSCRIPTION_SLOTS.filter(configured) : [])
+  const emptyProxySlots = proxy ? PROXY_SUBSCRIPTION_SLOTS.filter((id) => !configured(id)) : []
+  const allowProxyBatchURL = proxy && dialog === 'url' && !configured(slot) && slot !== 'fallback'
+  const parsedProxyURLs = allowProxyBatchURL ? parseSubscriptionURLs(proxyURLInput) : { urls: [], duplicates: 0, invalid: [] }
+  const proxyBatchPlan = allowProxyBatchURL
+    ? planProxySubscriptionSlots(parsedProxyURLs.urls, configuredProxySlots, slot as ProxySubscriptionSlot)
+    : { assignments: [], overflow: 0 }
+  const isProxyBatchURL = allowProxyBatchURL && parsedProxyURLs.urls.length > 1
   const presets = source.data?.presets || []
   const preset = presets.find((p) => p.id === presetID) || presets.find((p) => describeAdPreset(p).recommended) || presets[0]
   const missingAdRules = !proxy && mergedRules === 0 && configuredAdSlots.length === 0
@@ -721,6 +738,9 @@ export function FeedCard({ kind, changed }: { kind: 'proxy' | 'adblock'; changed
   function open(next?: typeof dialog, preferredPreset?: string, replaceMode?: boolean) {
     action.clear()
     setPreview(undefined)
+    setProxyURLInput('')
+    setProxyBatchProgress('')
+    setProxyBatchResults([])
     const isReplace = replaceMode !== undefined ? replaceMode : next ? replacing : false
     if (replaceMode !== undefined || !next) setReplacing(isReplace)
     if (next === 'preset') {
@@ -1299,6 +1319,82 @@ export function FeedCard({ kind, changed }: { kind: 'proxy' | 'adblock'; changed
                 }
                 const form = new FormData(e.currentTarget)
                 setPreview(undefined)
+                if (allowProxyBatchURL) {
+                  const hours = Number(form.get('hours')) || 12
+                  if (parsedProxyURLs.invalid.length > 0) {
+                    void action.run(async () => {
+                      throw new Error(`存在 ${parsedProxyURLs.invalid.length} 条非 HTTPS 链接，请仅填写公网 https:// 地址`)
+                    })
+                    return
+                  }
+                  if (proxyBatchPlan.overflow > 0) {
+                    void action.run(async () => {
+                      throw new Error(`当前剩余 ${emptyProxySlots.length} 个空闲订阅槽位，请保留最多 ${emptyProxySlots.length} 条链接`)
+                    })
+                    return
+                  }
+                  if (isProxyBatchURL) {
+                    runOp('proxy_batch', async () => {
+                      setProxyBatchResults([])
+                      const results: { slot: ProxySubscriptionSlot; url: string; ok: boolean; count?: number; error?: string }[] = []
+                      try {
+                        for (let i = 0; i < proxyBatchPlan.assignments.length; i++) {
+                          const item = proxyBatchPlan.assignments[i]
+                          setProxyBatchProgress(`正在导入第 ${i + 1}/${proxyBatchPlan.assignments.length} 条（${sourceNames[item.slot]}）…`)
+                          try {
+                            const prev = await api<FeedStatus>(`/feeds/${item.slot}`, 'POST', {
+                              action: 'preview',
+                              url: item.url,
+                              hours,
+                            })
+                            if (!prev.preview) throw new Error('未返回预览令牌')
+                            await api(`/feeds/${item.slot}`, 'POST', { action: 'apply', preview: prev.preview })
+                            results.push({ slot: item.slot, url: item.url, ok: true, count: prev.count })
+                          } catch (err) {
+                            results.push({
+                              slot: item.slot,
+                              url: item.url,
+                              ok: false,
+                              error: err instanceof Error ? err.message : String(err),
+                            })
+                          }
+                          setProxyBatchResults([...results])
+                        }
+                        setMatch(undefined)
+                        changed?.()
+                        await source.reload()
+                        const okItems = results.filter((r) => r.ok)
+                        const failedItems = results.filter((r) => !r.ok)
+                        const totalNodes = okItems.reduce((sum, r) => sum + (r.count || 0), 0)
+                        if (failedItems.length === 0) {
+                          notify(`已批量导入 ${okItems.length} 条订阅（共 ${count(totalNodes)} 个节点）`)
+                          open()
+                        } else {
+                          setProxyURLInput(failedItems.map((r) => r.url).join('\n'))
+                          if (okItems.length > 0) {
+                            notify(`已导入 ${okItems.length} 条订阅，${failedItems.length} 条失败（已保留失败链接）`)
+                          } else {
+                            throw new Error(`${failedItems.length} 条订阅均导入失败，请检查下方原因后重试`)
+                          }
+                        }
+                      } finally {
+                        setProxyBatchProgress('')
+                      }
+                    })
+                    return
+                  }
+                  const single = proxyBatchPlan.assignments[0]
+                  if (!single) {
+                    void action.run(async () => {
+                      throw new Error('请输入至少一条公网 https:// 订阅链接')
+                    })
+                    return
+                  }
+                  void action.run(async () => {
+                    setPreview(await api<FeedStatus>(`/feeds/${single.slot}`, 'POST', { action: 'preview', url: single.url, hours }))
+                  })
+                  return
+                }
                 void action.run(async () => {
                   const body =
                     dialog === 'url'
@@ -1449,16 +1545,81 @@ export function FeedCard({ kind, changed }: { kind: 'proxy' | 'adblock'; changed
                 </>
               ) : dialog === 'url' ? (
                 <>
-                  <Password
-                    label="订阅直链"
-                    icon={<Rss size={18} />}
-                    name="url"
-                    required
-                    autoComplete="off"
-                    spellcheck={false}
-                    placeholder="https://…"
-                    disabled={action.busy}
-                  />
+                  {allowProxyBatchURL ? (
+                    <>
+                      <label>
+                        订阅直链（可每行一条，最多一次批量导入 {Math.max(1, emptyProxySlots.length)} 条）
+                        <textarea
+                          name="url"
+                          rows={3}
+                          required
+                          autoComplete="off"
+                          spellcheck={false}
+                          placeholder={'https://example.com/sub1\nhttps://example.com/sub2（支持每行粘贴一条，自动写入空闲槽位）'}
+                          value={proxyURLInput}
+                          onInput={(e) => {
+                            setProxyURLInput(e.currentTarget.value)
+                            setPreview(undefined)
+                            setProxyBatchResults([])
+                            action.clear()
+                          }}
+                          disabled={action.busy}
+                        />
+                      </label>
+                      {parsedProxyURLs.invalid.length > 0 && (
+                        <div class="hint amber" role="alert">
+                          发现 {parsedProxyURLs.invalid.length} 条非 HTTPS 链接，请仅填写公网 https:// 地址。
+                        </div>
+                      )}
+                      {parsedProxyURLs.invalid.length === 0 && proxyBatchPlan.overflow > 0 && (
+                        <div class="hint amber" role="alert">
+                          当前剩余 {emptyProxySlots.length} 个空闲订阅槽位，已超出 {proxyBatchPlan.overflow} 条；请保留最多 {emptyProxySlots.length} 条链接。
+                        </div>
+                      )}
+                      {parsedProxyURLs.invalid.length === 0 &&
+                        proxyBatchPlan.overflow === 0 &&
+                        proxyBatchPlan.assignments.length > 1 && (
+                          <small>
+                            将批量导入至：
+                            <b>{proxyBatchPlan.assignments.map((a) => sourceNames[a.slot]).join('、')}</b>
+                            {parsedProxyURLs.duplicates > 0 ? `（已自动去重 ${parsedProxyURLs.duplicates} 条）` : ''}
+                          </small>
+                        )}
+                      {busyOp === 'proxy_batch' && proxyBatchProgress && (
+                        <div class="hint dns-info" role="status">
+                          <LoaderCircle class="spin blue" />
+                          <span>{proxyBatchProgress}</span>
+                        </div>
+                      )}
+                      {proxyBatchResults.length > 0 && (
+                        <div class="stack tight inset" role="status">
+                          <b>批量导入结果</b>
+                          <ul class="batch-results">
+                            {proxyBatchResults.map((r) => (
+                              <li key={`${r.slot}-${r.url}`}>
+                                <Badge tone={r.ok ? 'green' : 'amber'}>{r.ok ? '成功' : '失败'}</Badge>
+                                <span>
+                                  <b>{sourceNames[r.slot]}</b>（{maskFeedURL(r.url)}）：
+                                  {r.ok ? `已保存 ${count(r.count || 0)} 个节点` : r.error}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <Password
+                      label="订阅直链"
+                      icon={<Rss size={18} />}
+                      name="url"
+                      required
+                      autoComplete="off"
+                      spellcheck={false}
+                      placeholder="https://…"
+                      disabled={action.busy}
+                    />
+                  )}
                   {proxy && (
                     <label>
                       刷新间隔（小时）
@@ -1511,7 +1672,7 @@ export function FeedCard({ kind, changed }: { kind: 'proxy' | 'adblock'; changed
                       disabled={action.busy}
                       placeholder={
                         proxy
-                          ? 'proxies:\n  - { name: …, type: …, server: …, port: … }'
+                          ? 'vless://…\ntrojan://…\nss://…\n或粘贴 Clash proxies: YAML（支持多条节点链接一次导入）'
                           : '||ads.example.org^\n@@||safe.ads.example.org^\n0.0.0.0 tracker.example.org'
                       }
                     />
@@ -1567,9 +1728,24 @@ export function FeedCard({ kind, changed }: { kind: 'proxy' | 'adblock'; changed
                       {busyOp === 'install' ? '正在启用…' : '立即启用'}
                     </Button>
                   )
+                ) : isProxyBatchURL ? (
+                  <Button
+                    type="submit"
+                    kind="primary"
+                    busy={busyOp === 'proxy_batch'}
+                    disabled={action.busy || parsedProxyURLs.invalid.length > 0 || proxyBatchPlan.overflow > 0}
+                    icon={<Check />}
+                  >
+                    {busyOp === 'proxy_batch' ? '正在批量导入…' : `批量导入（${proxyBatchPlan.assignments.length} 条订阅）`}
+                  </Button>
                 ) : (
                   <>
-                    <Button type="submit" kind={preview ? '' : 'primary'} disabled={action.busy} icon={<ListFilter />}>
+                    <Button
+                      type="submit"
+                      kind={preview ? '' : 'primary'}
+                      disabled={action.busy || (allowProxyBatchURL && parsedProxyURLs.invalid.length > 0)}
+                      icon={<ListFilter />}
+                    >
                       {action.busy && !preview ? '正在检查…' : '预览'}
                     </Button>
                     {preview && (

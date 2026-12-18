@@ -3,9 +3,16 @@ import { AlertTriangle, Check, Download, LoaderCircle, Rss, ShieldCheck, Upload,
 import { api, useRemote } from './api'
 import { describeAdPreset, type AdPreset } from './feed'
 import { t } from './i18n'
-import { formatRuleHint } from './model'
-import { regionLabel } from './routing'
-import { Badge, Button, Facts, Failure, Password, Selection, count, useAction, useConsole, type Child } from './ui'
+import {
+  PROXY_SUBSCRIPTION_SLOTS,
+  formatRuleHint,
+  maskFeedURL,
+  parseSubscriptionURLs,
+  planProxySubscriptionSlots,
+  type ProxySubscriptionSlot,
+} from './model'
+import { regionLabel, sourceNames } from './routing'
+import { Badge, Button, Facts, Failure, Select, Selection, count, useAction, useConsole, type Child } from './ui'
 
 type FeedStatus = {
   merged?: number
@@ -13,6 +20,7 @@ type FeedStatus = {
   exceptions?: number
   skipped?: number
   hours?: number
+  url?: string
   preview?: string
   preset?: string
   disabled?: boolean
@@ -39,6 +47,14 @@ type RuleLibraryStatus = {
   rules_count?: number
   loaded_rules?: number
   presets?: { id: string; url: string }[]
+}
+
+type BatchImportResult = {
+  slot: ProxySubscriptionSlot
+  url: string
+  ok: boolean
+  count?: number
+  error?: string
 }
 
 const steps = ['导入节点订阅', '智能分流与地区偏好', '启用去广告规则', '完成与核验']
@@ -112,18 +128,23 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
   const { status, reload, notify } = useConsole()
   const action = useAction()
   const chinaIPAction = useAction()
-  const [busyOp, setBusyOp] = useState<'preview' | 'apply' | ''>('')
+  const [busyOp, setBusyOp] = useState<'preview' | 'apply' | 'batch' | ''>('')
   const [step, setStep] = useState(0)
 
-  // Step 1 subscription
+  // Step 1 subscription (supports single or multi-line batch HTTPS URLs across proxy/proxy2/proxy3)
   const [mode, setMode] = useState<'url' | 'file'>('url')
   const [feedURL, setFeedURL] = useState('')
   const [feedText, setFeedText] = useState('')
-  const [feedPreview, setFeedPreview] = useState<FeedStatus>()
+  const [targetSlot, setTargetSlot] = useState<ProxySubscriptionSlot>('proxy')
+  const slotTouched = useRef(false)
+  const [feedPreview, setFeedPreview] = useState<{ slot: ProxySubscriptionSlot; data: FeedStatus }>()
+  const [batchProgress, setBatchProgress] = useState('')
+  const [batchResults, setBatchResults] = useState<BatchImportResult[]>([])
 
-  // Step 2 smart routing
+  // Step 2 smart routing (hydrates existing policy when reopening wizard)
   const [regions, setRegions] = useState<string[]>([])
   const [fallback, setFallback] = useState(true)
+  const regionsTouched = useRef(false)
 
   // Step 3 adblock
   const adFeed = useRemote<FeedStatus>('/feeds/adblock')
@@ -135,8 +156,40 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
   const chinaDomain = useRemote<RuleLibraryStatus>(step === 3 ? '/rules/china-domain' : null)
   const gfwRules = useRemote<RuleLibraryStatus>(step === 3 ? '/rules/gfw' : null)
   const presets = adFeed.data?.presets || []
-  const recommendedPreset = presets.find((p) => describeAdPreset(p).recommended) || presets[0] || fallbackAdPreset
+  const installedAdPresets = new Set(
+    Object.values(adFeed.data?.sources || {})
+      .map((entry) => entry.preset)
+      .filter((id): id is string => !!id),
+  )
+  const recommendedPreset =
+    presets.find((p) => describeAdPreset(p).recommended && !installedAdPresets.has(p.id)) ||
+    presets.find((p) => describeAdPreset(p).recommended) ||
+    presets[0] ||
+    fallbackAdPreset
   const preset = presets.find((p) => p.id === presetId) || recommendedPreset
+
+  const proxySources = proxyFeed.data?.sources
+  const configuredProxySlots = new Set<string>(
+    PROXY_SUBSCRIPTION_SLOTS.filter((id) => {
+      const entry = proxySources?.[id]
+      return !!(entry?.url || entry?.hours || entry?.count || entry?.error || entry?.disabled)
+    }),
+  )
+  const emptyProxySlots = PROXY_SUBSCRIPTION_SLOTS.filter((id) => !configuredProxySlots.has(id))
+
+  useEffect(() => {
+    if (!slotTouched.current && proxySources) {
+      setTargetSlot(emptyProxySlots[0] || 'proxy')
+    }
+  }, [proxySources, emptyProxySlots.join(',')])
+
+  useEffect(() => {
+    if (!regionsTouched.current && outlet.data?.policy) {
+      const saved = (outlet.data.policy.regions || '').trim().split(/\s+/).filter(Boolean)
+      if (saved.length > 0) setRegions(saved)
+      setFallback(!outlet.data.policy.strict)
+    }
+  }, [outlet.data?.policy?.regions, outlet.data?.policy?.strict])
 
   useEffect(() => {
     if (step === 1) {
@@ -154,6 +207,10 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
     ? Object.values(proxyFeed.data.sources).reduce((total, entry) => total + (entry.disabled ? 0 : entry.count || 0), 0)
     : proxyFeed.data?.count || 0
 
+  const parsedURLs = parseSubscriptionURLs(feedURL)
+  const batchPlan = planProxySubscriptionSlots(parsedURLs.urls, configuredProxySlots, targetSlot)
+  const isBatchURL = mode === 'url' && parsedURLs.urls.length > 1
+
   const liveNodes = Object.values(outlet.data?.nodes || {}).filter((n) => !n.disabled)
   const liveRegionCounts = new Map<string, number>()
   for (const node of liveNodes) {
@@ -169,6 +226,7 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
     action.clear()
     chinaIPAction.clear()
     setFeedPreview(undefined)
+    setBatchProgress('')
     setStep(next)
   }
 
@@ -189,36 +247,122 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
     setFeedPreview(undefined)
     setBusyOp('preview')
     try {
-      const result = await api<FeedStatus>('/feeds/proxy', 'POST', { action: 'preview', text })
-      setFeedPreview(result)
+      const result = await api<FeedStatus>(`/feeds/${targetSlot}`, 'POST', { action: 'preview', text })
+      setFeedPreview({ slot: targetSlot, data: result })
     } finally {
       setBusyOp('')
     }
   }
 
   async function previewSubscription() {
+    setBatchResults([])
+    if (mode === 'url') {
+      if (parsedURLs.invalid.length > 0) {
+        throw new Error(`存在 ${parsedURLs.invalid.length} 条无效链接，请仅填写公网 https:// 订阅地址`)
+      }
+      if (!parsedURLs.urls.length) {
+        throw new Error('请输入至少一条 HTTPS 订阅链接')
+      }
+      const assigned = batchPlan.assignments[0]
+      if (!assigned) {
+        throw new Error('没有可用的订阅槽位')
+      }
+      setBusyOp('preview')
+      try {
+        const result = await api<FeedStatus>(`/feeds/${assigned.slot}`, 'POST', {
+          action: 'preview',
+          url: assigned.url,
+          hours: 12,
+        })
+        setFeedPreview({ slot: assigned.slot, data: result })
+      } finally {
+        setBusyOp('')
+      }
+      return
+    }
     setBusyOp('preview')
     try {
-      const body =
-        mode === 'url'
-          ? { action: 'preview', url: feedURL.trim(), hours: 12 }
-          : { action: 'preview', text: feedText }
-      const result = await api<FeedStatus>('/feeds/proxy', 'POST', body)
-      setFeedPreview(result)
+      const result = await api<FeedStatus>(`/feeds/${targetSlot}`, 'POST', { action: 'preview', text: feedText })
+      setFeedPreview({ slot: targetSlot, data: result })
     } finally {
       setBusyOp('')
     }
   }
 
   async function applySubscription() {
-    if (!feedPreview?.preview) throw new Error('请先预览订阅')
+    if (!feedPreview?.data.preview) throw new Error('请先预览订阅')
     setBusyOp('apply')
     try {
-      await api('/feeds/proxy', 'POST', { action: 'apply', preview: feedPreview.preview })
-      notify('节点订阅已保存')
+      await api(`/feeds/${feedPreview.slot}`, 'POST', { action: 'apply', preview: feedPreview.data.preview })
+      notify(`节点订阅已保存至「${sourceNames[feedPreview.slot]}」`)
+      setFeedURL('')
+      setFeedText('')
+      slotTouched.current = false
       await Promise.all([reload(), proxyFeed.reload(), outlet.reload()])
       go(1)
     } finally {
+      setBusyOp('')
+    }
+  }
+
+  async function applyBatchSubscriptions() {
+    if (parsedURLs.invalid.length > 0) {
+      throw new Error(`存在 ${parsedURLs.invalid.length} 条无效链接，请先修正为公网 https:// 地址`)
+    }
+    if (batchPlan.overflow > 0) {
+      if (emptyProxySlots.length === 0) {
+        throw new Error('3 个订阅槽位均已占用，请先在「代理 → 节点订阅」清理槽位，或每次输入 1 条替换指定槽位')
+      }
+      throw new Error(`当前仅剩 ${emptyProxySlots.length} 个空闲槽位，请保留最多 ${emptyProxySlots.length} 条链接`)
+    }
+    if (!batchPlan.assignments.length) {
+      throw new Error('请输入至少一条 HTTPS 订阅链接')
+    }
+    setBusyOp('batch')
+    setBatchResults([])
+    const results: BatchImportResult[] = []
+    try {
+      for (let i = 0; i < batchPlan.assignments.length; i++) {
+        const item = batchPlan.assignments[i]
+        setBatchProgress(`正在导入第 ${i + 1}/${batchPlan.assignments.length} 条（${sourceNames[item.slot]}）…`)
+        try {
+          const prev = await api<FeedStatus>(`/feeds/${item.slot}`, 'POST', {
+            action: 'preview',
+            url: item.url,
+            hours: 12,
+          })
+          if (!prev.preview) throw new Error('未返回预览令牌')
+          await api(`/feeds/${item.slot}`, 'POST', { action: 'apply', preview: prev.preview })
+          results.push({ slot: item.slot, url: item.url, ok: true, count: prev.count })
+        } catch (err) {
+          results.push({
+            slot: item.slot,
+            url: item.url,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
+        setBatchResults([...results])
+      }
+      slotTouched.current = false
+      await Promise.all([reload(), proxyFeed.reload(), outlet.reload()])
+      const okItems = results.filter((r) => r.ok)
+      const failedItems = results.filter((r) => !r.ok)
+      const totalNodes = okItems.reduce((sum, r) => sum + (r.count || 0), 0)
+      if (failedItems.length === 0) {
+        setFeedURL('')
+        notify(`已批量导入 ${okItems.length} 条订阅（共 ${count(totalNodes)} 个节点）`)
+        go(1)
+      } else {
+        setFeedURL(failedItems.map((r) => r.url).join('\n'))
+        if (okItems.length > 0) {
+          notify(`已导入 ${okItems.length} 条订阅，${failedItems.length} 条失败（已保留失败链接方便重试）`)
+        } else {
+          throw new Error(`${failedItems.length} 条订阅均导入失败，请检查下方原因后重试`)
+        }
+      }
+    } finally {
+      setBatchProgress('')
       setBusyOp('')
     }
   }
@@ -320,14 +464,26 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
     void dismiss()
   }
 
+  const showSlotPicker = mode === 'file' || (!isBatchURL && (emptyProxySlots.length === 0 || configuredProxySlots.size > 0))
+
   return (
     <WizardDialog title="快速配置向导" close={handleDialogClose} busy={anyBusy}>
-      <div class="wizard-steps" aria-label="配置步骤">
+      <div class="wizard-steps" role="tablist" aria-label="配置步骤">
         {steps.map((name, index) => (
-          <div class={`wizard-step ${index === step ? 'active' : ''} ${index < step ? 'done' : ''}`} key={name}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={index === step}
+            disabled={anyBusy}
+            class={`wizard-step ${index === step ? 'active' : ''} ${index < step ? 'done' : ''}`}
+            key={name}
+            onClick={() => {
+              if (index !== step) go(index)
+            }}
+          >
             <span>{index < step ? <Check /> : index + 1}</span>
             {name}
-          </div>
+          </button>
         ))}
       </div>
 
@@ -337,7 +493,36 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
             <Rss class="blue" />
             导入节点订阅
           </h3>
-          <p>导入第三方或自建节点订阅后，下一步可开启智能分流并自动选择可用出口；代理订阅为可选项，如暂不需要代理可直接跳过，广告过滤、DNS 优选与内网域名均支持独立运行。</p>
+          <p>
+            支持一次粘贴 1～3 条公网 HTTPS 订阅链接批量导入，也支持上传文件或批量粘贴单节点分享链接；代理订阅为可选项，如暂不需要代理可直接跳过。
+          </p>
+          {proxySources && (
+            <div class="slot-strip" aria-label="当前订阅槽位状态">
+              {PROXY_SUBSCRIPTION_SLOTS.map((id) => {
+                const entry = proxySources[id]
+                const used = configuredProxySlots.has(id)
+                return (
+                  <span key={id} class={`slot-pill ${used ? 'used' : ''}`}>
+                    <b>{sourceNames[id]}</b>
+                    <span>
+                      {used ? (entry?.disabled ? '已停用' : `${count(entry?.count || 0)} 节点`) : '空闲'}
+                    </span>
+                  </span>
+                )
+              })}
+            </div>
+          )}
+          {hasNodes && (
+            <div class="hint dns-info" role="status">
+              <Check class="green" />
+              <span>
+                当前已有 {count(subscriptionCount)} 个订阅节点
+                {emptyProxySlots.length > 0
+                  ? `，继续输入新链接将自动写入空闲槽位（剩余 ${emptyProxySlots.length} 个），不会覆盖已有订阅。`
+                  : '，3 个订阅槽位均已占用（可选择槽位替换，或直接进入下一步）。'}
+              </span>
+            </div>
+          )}
           <div class="tabs">
             <Selection value={mode} />
             <button
@@ -347,10 +532,11 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
               onClick={() => {
                 setMode('url')
                 setFeedPreview(undefined)
+                setBatchResults([])
                 action.clear()
               }}
             >
-              HTTPS 订阅
+              HTTPS 订阅（支持批量）
             </button>
             <button
               type="button"
@@ -359,39 +545,97 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
               onClick={() => {
                 setMode('file')
                 setFeedPreview(undefined)
+                setBatchResults([])
                 action.clear()
               }}
             >
-              本地文件或粘贴
+              本地文件或粘贴节点
             </button>
           </div>
           <form
             onSubmit={(e) => {
               e.preventDefault()
-              if (feedPreview?.preview) {
+              if (isBatchURL) {
+                void action.run(applyBatchSubscriptions)
+              } else if (feedPreview?.data.preview) {
                 void action.run(applySubscription)
               } else {
                 void action.run(previewSubscription)
               }
             }}
           >
+            {showSlotPicker && (
+              <label>
+                保存到槽位
+                <Select
+                  aria-label="保存到槽位"
+                  disabled={action.busy}
+                  value={targetSlot}
+                  options={PROXY_SUBSCRIPTION_SLOTS.map((id) => ({
+                    value: id,
+                    label: `${sourceNames[id]}${configuredProxySlots.has(id) ? '（已有配置 · 将替换）' : '（空闲）'}`,
+                  }))}
+                  onChange={(next) => {
+                    slotTouched.current = true
+                    setTargetSlot(next as ProxySubscriptionSlot)
+                    setFeedPreview(undefined)
+                    action.clear()
+                  }}
+                />
+              </label>
+            )}
             {mode === 'url' ? (
               <>
-                <Password
-                  label="订阅直链"
-                  icon={<Rss size={18} />}
-                  required
-                  autoComplete="off"
-                  spellcheck={false}
-                  placeholder="https://…"
-                  value={feedURL}
-                  onInput={(e) => {
-                    setFeedURL(e.currentTarget.value)
-                    setFeedPreview(undefined)
-                  }}
-                  disabled={action.busy}
-                />
-                <small>仅支持公网 HTTPS 直链，每 12 小时自动更新一次。</small>
+                <label>
+                  订阅直链（可每行一条，最多一次导入 {Math.max(1, emptyProxySlots.length)} 条）
+                  <textarea
+                    rows={3}
+                    required
+                    autoComplete="off"
+                    spellcheck={false}
+                    placeholder={'https://example.com/sub1\nhttps://example.com/sub2（支持每行粘贴一条，最多 3 条同时写入空闲槽位）'}
+                    value={feedURL}
+                    onInput={(e) => {
+                      setFeedURL(e.currentTarget.value)
+                      setFeedPreview(undefined)
+                      setBatchResults([])
+                      action.clear()
+                    }}
+                    disabled={action.busy}
+                  />
+                </label>
+                <small>
+                  仅支持公网 HTTPS 直链，每 12 小时自动更新一次；空行与 `#` 注释行会自动忽略。
+                </small>
+                {parsedURLs.invalid.length > 0 && (
+                  <div class="hint amber" role="alert">
+                    发现 {parsedURLs.invalid.length} 条非 HTTPS 链接（如 {maskFeedURL(parsedURLs.invalid[0]) || parsedURLs.invalid[0]}），请仅保留公网 https:// 地址。
+                  </div>
+                )}
+                {parsedURLs.invalid.length === 0 && batchPlan.overflow > 0 && (
+                  <div class="hint amber" role="alert">
+                    {emptyProxySlots.length === 0
+                      ? '3 个订阅槽位均已占用；请先到「代理 → 节点订阅」清理槽位，或改为输入 1 条链接替换指定槽位。'
+                      : `当前剩余 ${emptyProxySlots.length} 个空闲槽位，已超出 ${batchPlan.overflow} 条；请保留最多 ${emptyProxySlots.length} 条链接。`}
+                  </div>
+                )}
+                {parsedURLs.invalid.length === 0 && batchPlan.overflow === 0 && batchPlan.assignments.length > 0 && (
+                  <small>
+                    将导入至：
+                    <b>
+                      {batchPlan.assignments
+                        .map((a) => `${sourceNames[a.slot]}${a.replaces ? '（替换）' : ''}`)
+                        .join('、')}
+                    </b>
+                    {parsedURLs.duplicates > 0 ? `（已自动去重 ${parsedURLs.duplicates} 条重复链接）` : ''}
+                  </small>
+                )}
+                {busyOp === 'batch' && batchProgress && (
+                  <div class="hint dns-info" role="status">
+                    <LoaderCircle class="spin blue" />
+                    <span>{batchProgress}</span>
+                  </div>
+                )}
               </>
             ) : (
               <>
@@ -414,7 +658,7 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
                   </div>
                 )}
                 <label>
-                  或粘贴 Clash YAML / 分享链接
+                  或粘贴 Clash YAML、Base64 订阅，或批量粘贴多条分享链接（每行一条）
                   <textarea
                     rows={5}
                     required
@@ -425,20 +669,48 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
                       setFeedPreview(undefined)
                     }}
                     disabled={action.busy}
-                    placeholder="proxies:&#10;  - { name: …, type: …, server: …, port: … }"
+                    placeholder={'vless://…\ntrojan://…\nss://…\n或粘贴 Clash proxies: YAML（支持多条节点链接一次导入）'}
                   />
                 </label>
               </>
             )}
-            {feedPreview && (
+            {feedPreview && !isBatchURL && (
               <div class="stack tight inset" role="status">
-                <b>识别到 {count(feedPreview.count)} 个订阅节点</b>
-                <small>确认后将替换或保存到主订阅。</small>
+                <b>识别到 {count(feedPreview.data.count)} 个订阅节点</b>
+                <small>
+                  确认后将{configuredProxySlots.has(feedPreview.slot) ? '替换' : '保存'}至「{sourceNames[feedPreview.slot]}」。
+                </small>
+              </div>
+            )}
+            {batchResults.length > 0 && (
+              <div class="stack tight inset" role="status">
+                <b>批量导入结果</b>
+                <ul class="batch-results">
+                  {batchResults.map((r) => (
+                    <li key={`${r.slot}-${r.url}`}>
+                      <Badge tone={r.ok ? 'green' : 'amber'}>{r.ok ? '成功' : '失败'}</Badge>
+                      <span>
+                        <b>{sourceNames[r.slot]}</b>（{maskFeedURL(r.url)}）：
+                        {r.ok ? `已保存 ${count(r.count || 0)} 个节点` : r.error}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
             <Failure error={action.error} />
             <div class="actions">
-              {feedPreview ? (
+              {isBatchURL ? (
+                <Button
+                  type="submit"
+                  kind="primary"
+                  icon={<Upload />}
+                  busy={busyOp === 'batch'}
+                  disabled={action.busy || parsedURLs.invalid.length > 0 || batchPlan.overflow > 0}
+                >
+                  {busyOp === 'batch' ? '正在批量导入…' : `批量导入（${batchPlan.assignments.length} 条订阅）`}
+                </Button>
+              ) : feedPreview ? (
                 <>
                   <Button
                     type="button"
@@ -464,13 +736,13 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
                   kind="primary"
                   icon={<Upload />}
                   busy={busyOp === 'preview'}
-                  disabled={action.busy}
+                  disabled={action.busy || (mode === 'url' && parsedURLs.invalid.length > 0)}
                 >
                   预览订阅
                 </Button>
               )}
               <Button type="button" kind="ghost" disabled={action.busy} onClick={() => go(1)}>
-                跳过此步
+                {hasNodes ? '保留现有订阅，下一步' : '跳过此步'}
               </Button>
               <Button type="button" kind="ghost" disabled={action.busy} onClick={() => void dismiss()}>
                 稍后配置
@@ -503,7 +775,10 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
                       class="choice"
                       aria-pressed={chosen}
                       disabled={!chosen && regions.length >= 3}
-                      onClick={() => setRegions(chosen ? regions.filter((code) => code !== r.code) : [...regions, r.code])}
+                      onClick={() => {
+                        regionsTouched.current = true
+                        setRegions(chosen ? regions.filter((code) => code !== r.code) : [...regions, r.code])
+                      }}
                     >
                       {chosen && <Check class="blue" />}
                       {r.label}
@@ -515,7 +790,14 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
               <small>最多选择 3 个地区；不选则使用全部地区。</small>
               {regions.length > 0 && (
                 <label class="row">
-                  <input type="checkbox" checked={fallback} onChange={(e) => setFallback(e.currentTarget.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={fallback}
+                    onChange={(e) => {
+                      regionsTouched.current = true
+                      setFallback(e.currentTarget.checked)
+                    }}
+                  />
                   所选地区都不可用时，尝试其他地区
                 </label>
               )}
@@ -564,6 +846,7 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
             {(presets.length ? presets : [fallbackAdPreset]).map((p) => {
               const info = describeAdPreset(p)
               const hint = formatRuleHint(info.rule_hint)
+              const alreadyOn = installedAdPresets.has(p.id)
               return (
                 <button
                   type="button"
@@ -580,6 +863,7 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
                     <span class="preset-choice-head">
                       <b>{info.name}</b>
                       {info.recommended && <Badge tone="blue">推荐</Badge>}
+                      {alreadyOn && <Badge tone="green">已启用</Badge>}
                       {hint && <Badge tone="muted">{hint}</Badge>}
                     </span>
                     {info.description && <small>{info.description}</small>}
@@ -607,10 +891,10 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
               disabled={action.busy}
               onClick={() => void action.run(enableAdblock)}
             >
-              {action.busy ? '正在启用…' : '立即启用并继续'}
+              {action.busy ? '正在启用…' : installedAdPresets.has(preset.id) ? '重新同步并继续' : '立即启用并继续'}
             </Button>
             <Button type="button" kind="ghost" disabled={action.busy} onClick={() => go(3)}>
-              跳过此步
+              {adCount > 0 ? '保留现有规则，下一步' : '跳过此步'}
             </Button>
             <Button type="button" kind="ghost" disabled={action.busy} onClick={() => void dismiss()}>
               稍后配置
@@ -659,7 +943,7 @@ export default function OnboardingWizard({ close }: { close: () => void }) {
           {(needChinaIP || needChinaDomain || needGFW) && (
             <div class="row wrap between inset" role="status">
               <div class="shrink">
-                <b>尚未安装完整核心分流规则库</b>
+                <b>{status.mode === 'bypass' && !hasNodes ? '核心分流规则库尚未安装（当前未开代理，可选）' : '尚未安装完整核心分流规则库'}</b>
                 <small class="muted">一键安装大陆 IP、国内全量域名与海外加速名单后，智能分流和仅名单代理均可免 DNS 精准分流。</small>
               </div>
               <Button

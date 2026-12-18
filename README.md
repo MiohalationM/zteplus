@@ -218,7 +218,7 @@ ZTEPlus 基于中兴原厂 `/Plugin` 插件机制运行，不改动系统分区�
 > 开发者与 AI 助手请先查阅 **[`AGENTS.md`](AGENTS.md)**、**[`docs/DEVICE-ADAPTATION.md`](docs/DEVICE-ADAPTATION.md)** 与 **[`CONTRIBUTING.md`](CONTRIBUTING.md)**（提交前须在真机完成验收并脱敏）；不熟悉代码也可直接通过 **[机型适配申请模板](https://github.com/MiohalationM/zteplus/issues/new?template=device_adaptation.yml)** 提交脱敏硬件信息。
 
 > [!NOTE]
-> **平台验证进度**：路由器本体与 Windows 端 `ZTEPlus-Tool` 已真机验证；macOS / Linux / Android 端已通过自动化构建与核心单元测试，欢迎在实机上体验并反馈。
+> **平台验证进度**：路由器本体、Windows (`amd64`) 与 macOS (Apple Silicon `arm64`) 端 `ZTEPlus-Tool` 已真机验证；macOS (`amd64`) / Linux / Android 端已通过自动化构建与核心单元测试，欢迎在实机上体验并反馈。
 
 ---
 

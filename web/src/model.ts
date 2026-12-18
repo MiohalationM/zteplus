@@ -510,3 +510,85 @@ export function siteRulesByteLength(rules: { domain: string; target: string }[])
   const parts = [join('proxy'), join('direct'), join('route1'), join('route2'), join('route3'), join('route4')]
   return parts.reduce((sum, s) => sum + utf8Encoder.encode(s).length, 0)
 }
+
+export const PROXY_SUBSCRIPTION_SLOTS = ['proxy', 'proxy2', 'proxy3'] as const
+export type ProxySubscriptionSlot = (typeof PROXY_SUBSCRIPTION_SLOTS)[number]
+
+export interface ParsedSubscriptionBatch {
+  urls: string[]
+  duplicates: number
+  invalid: string[]
+}
+
+export function parseSubscriptionURLs(raw: string): ParsedSubscriptionBatch {
+  const urls: string[] = []
+  const invalid: string[] = []
+  const seen = new Set<string>()
+  let duplicates = 0
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.protocol !== 'https:' || !parsed.hostname) {
+        invalid.push(trimmed)
+        continue
+      }
+    } catch {
+      invalid.push(trimmed)
+      continue
+    }
+    if (seen.has(trimmed)) {
+      duplicates++
+      continue
+    }
+    seen.add(trimmed)
+    urls.push(trimmed)
+  }
+  return { urls, duplicates, invalid }
+}
+
+export interface SubscriptionSlotAssignment {
+  slot: ProxySubscriptionSlot
+  url: string
+  replaces: boolean
+}
+
+export interface BatchSubscriptionPlan {
+  assignments: SubscriptionSlotAssignment[]
+  overflow: number
+}
+
+export function planProxySubscriptionSlots(
+  urls: string[],
+  configuredSlots: ReadonlySet<string>,
+  preferredSlot?: ProxySubscriptionSlot,
+): BatchSubscriptionPlan {
+  if (!urls.length) return { assignments: [], overflow: 0 }
+  if (urls.length === 1) {
+    const target: ProxySubscriptionSlot =
+      preferredSlot || PROXY_SUBSCRIPTION_SLOTS.find((s) => !configuredSlots.has(s)) || 'proxy'
+    return {
+      assignments: [{ slot: target, url: urls[0], replaces: configuredSlots.has(target) }],
+      overflow: 0,
+    }
+  }
+  const emptyPool: ProxySubscriptionSlot[] = []
+  if (preferredSlot && !configuredSlots.has(preferredSlot)) {
+    emptyPool.push(preferredSlot)
+  }
+  for (const s of PROXY_SUBSCRIPTION_SLOTS) {
+    if (!configuredSlots.has(s) && !emptyPool.includes(s)) {
+      emptyPool.push(s)
+    }
+  }
+  const assignments: SubscriptionSlotAssignment[] = []
+  const count = Math.min(urls.length, emptyPool.length)
+  for (let i = 0; i < count; i++) {
+    assignments.push({ slot: emptyPool[i], url: urls[i], replaces: false })
+  }
+  return {
+    assignments,
+    overflow: Math.max(0, urls.length - emptyPool.length),
+  }
+}
