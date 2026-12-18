@@ -306,7 +306,7 @@ jobs:
       # Cryptographically pinned meow-rs.xz produced by CI from MEOW_COMMIT + MEOW_FEATURES.
       # Clear MEOW_PINNED_XZ_SHA256 (or pass workflow_dispatch rebuild_core=true) whenever
       # MEOW_COMMIT or MEOW_FEATURES changes so CI rebuilds from Rust source automatically.
-      MEOW_REUSE_TAG: v1.0.0-rc4
+      MEOW_REUSE_TAG: v1.0.0
       MEOW_PINNED_XZ_SHA256: 781a7db2e3bb990cdb407573eb5977a6d0fcf34d40a03e8c001b81e504a57503
     steps:
       - name: Try reuse pinned verified meow-rs.xz from previous release
