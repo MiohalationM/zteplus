@@ -120,6 +120,54 @@ func TestInspectRejectsUnknownProfile(t *testing.T) {
 	}
 }
 
+func TestInspectAutoDetectsSR7410Profile(t *testing.T) {
+	env := newTestEnv(t)
+	env.web.deviceInfo.Model = "ZXSLC SR7410"
+	env.web.deviceInfo.Firmware = "V1.0.0.7B4.8000"
+	env.shell.commands["cat /proc/zte/verinfo/softVersion 2>/dev/null"] = fakeResult{stdout: "V1.0.0.7B4.8000\n"}
+	env.shell.commands["cat /proc/capability/boardtype 2>/dev/null"] = fakeResult{stdout: "type       : SR7410\n"}
+
+	req := env.req()
+	req.ProfileID = ""
+	res, err := Inspect(context.Background(), req, env.deps, nil)
+	if err != nil {
+		t.Fatalf("Inspect(sr7410): %v", err)
+	}
+	if res.ProfileID != "sr7410" {
+		t.Fatalf("ProfileID = %q, want sr7410", res.ProfileID)
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "低于支持基线") {
+			t.Fatalf("unexpected firmware warning on 7B4.8000: %v", res.Warnings)
+		}
+	}
+
+	// Below SR7410's 7B4 baseline must trigger a warning even though it's >= BE5100's 4B8.
+	env.web.deviceInfo.Firmware = "V1.0.0.6B1.8000"
+	env.shell.commands["cat /proc/zte/verinfo/softVersion 2>/dev/null"] = fakeResult{stdout: "V1.0.0.6B1.8000\n"}
+	resOld, err := Inspect(context.Background(), req, env.deps, nil)
+	if err != nil {
+		t.Fatalf("Inspect(sr7410 old): %v", err)
+	}
+	if resOld.ProfileID != "sr7410" {
+		t.Fatalf("ProfileID = %q, want sr7410", resOld.ProfileID)
+	}
+	warned := false
+	for _, w := range resOld.Warnings {
+		if strings.Contains(w, "V1.0.0.7B4.8000") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("expected SR7410 baseline warning for 6B1, got warnings: %v", resOld.Warnings)
+	}
+
+	// Verify embedded Dropbear launcher includes /kmodule/lib:/lib for both BE5100 and SR7410.
+	if !strings.Contains(ssh32StartScript, "--library-path /kmodule/lib:/lib") {
+		t.Fatal("ssh32StartScript missing dual library path /kmodule/lib:/lib")
+	}
+}
+
 func TestBackupStockWritesVerifiedBackup(t *testing.T) {
 	env := newTestEnv(t)
 	res, err := BackupStock(context.Background(), env.req(), env.deps, env.emit())

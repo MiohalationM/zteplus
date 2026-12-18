@@ -106,6 +106,7 @@ type SwitchFact struct {
 // PluginInfo and the running processes are collected too.
 func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*InspectResult, error) {
 	host := req.HostOrDefault()
+	autoProfile := strings.TrimSpace(req.ProfileID) == ""
 	profile, err := resolveProfile(req.ProfileID)
 	if err != nil {
 		return nil, err
@@ -210,6 +211,12 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 			res.Firmware = w.info.Firmware
 			res.Hardware = w.info.Hardware
 			res.Serial = w.info.Serial
+			if autoProfile {
+				if matched, ok := ztecfg.ProfileByBoardOrModel(w.info.Model, ""); ok {
+					profile = matched
+					res.ProfileID = matched.ID
+				}
+			}
 		}
 		res.Warnings = append(res.Warnings, w.warnings...)
 	}
@@ -240,6 +247,22 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 			}
 			Emit(emit, StepVerify, TotalSteps, "SSH 已登录", firstNonEmpty(res.SSH.User, "root"), LevelInfo, 75)
 			collectSSHFacts(ctx, tr, res)
+			if autoProfile {
+				boardType := ""
+				for _, f := range res.Facts {
+					if f.Name == "机型" {
+						boardType = f.Value
+						break
+					}
+				}
+				if matched, ok := ztecfg.ProfileByBoardOrModel(res.Model, boardType); ok {
+					profile = matched
+					res.ProfileID = matched.ID
+					if res.Model == "" || res.Model == ztecfg.DefaultProfiles()[0].DisplayName {
+						res.Model = matched.DisplayName
+					}
+				}
+			}
 		}
 	}
 

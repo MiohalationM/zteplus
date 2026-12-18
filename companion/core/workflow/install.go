@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"zteplus-companion/core/sshclient"
+	"zteplus-companion/core/ztecfg"
 )
 
 // InstallOptions tunes the optional ZTEPlus install.
@@ -186,6 +187,7 @@ func actualFlashPeak(daemonBytes, coreBytes, panelBytes int64) int64 {
 }
 
 type installPreflightState struct {
+	profile           ztecfg.DeviceProfile
 	firmware          string
 	badBlocks         int
 	existingPluginRow *PluginInfoRow
@@ -326,6 +328,14 @@ func runInstallPreflight(
 		return nil, fmt.Errorf("workflow: 无法读取固件版本，拒绝安装")
 	}
 	profile, _ := resolveProfile(req.ProfileID)
+	if strings.TrimSpace(req.ProfileID) == "" {
+		if out, _, code, err := tr.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null"); err == nil && code == 0 {
+			if matched, ok := ztecfg.ProfileByBoardOrModel("", strings.TrimSpace(out)); ok {
+				profile = matched
+			}
+		}
+	}
+	pf.profile = profile
 	minimum := firstNonEmpty(profile.FirmwareMin, FirmwareMin)
 	if !firmwareAtLeast(firmware, minimum) {
 		return nil, fmt.Errorf("workflow: 固件 %s 低于支持的基线 %s，拒绝安装", firmware, minimum)
@@ -727,6 +737,9 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 	res.FreeBefore = pf.freeBefore
 	res.BudgetBytes = pf.budgetBytes
 	res.ConfigPreserved = pf.preserveConfig
+	if strings.TrimSpace(req.ProfileID) == "" && pf.profile.ID != "" {
+		req.ProfileID = pf.profile.ID
+	}
 
 	version := "1.0.0"
 	if pf.manifestVersion != "" {
@@ -901,7 +914,7 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 			return nil, err
 		}
 		res.HAToken = haToken
-		configJSON, err := buildConfigJSON(opts, host, apiSecret, haToken, pf.firmware)
+		configJSON, err := buildConfigJSON(opts, host, apiSecret, haToken, pf.firmware, pf.profile.Model)
 		if err != nil {
 			return nil, err
 		}
@@ -1411,7 +1424,7 @@ func fetchManifest(ctx context.Context, deps Deps, url string, opts InstallOptio
 }
 
 // buildConfigJSON renders the initial /Plugin/zteplus/config/config.json.
-func buildConfigJSON(opts InstallOptions, host, apiSecret, haToken, firmware string) ([]byte, error) {
+func buildConfigJSON(opts InstallOptions, host, apiSecret, haToken, firmware, modelName string) ([]byte, error) {
 	bindAddr, lanCIDR := lanAddressAndCIDR(host)
 	corePath := CoreDir + "/" + opts.CoreName + ".xz"
 	cfg := map[string]any{
@@ -1419,7 +1432,7 @@ func buildConfigJSON(opts InstallOptions, host, apiSecret, haToken, firmware str
 		"listen":         fmt.Sprintf("0.0.0.0:%d", ConsolePort),
 		"runtime_dir":    "/var/run/zteplus",
 		"panel_dir":      PanelDir,
-		"model_name":     "BE5100 / ZXSLC SR7100",
+		"model_name":     firstNonEmpty(modelName, "BE5100 / ZXSLC SR7100"),
 		"core": map[string]any{
 			"driver":                      opts.CoreName,
 			"xz_path":                     corePath,

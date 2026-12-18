@@ -113,8 +113,8 @@ else
   echo "pluginmgr=0"
   echo "pluginmgr_path=missing"
 fi
-test -x /kmodule/bin/dlspeedplugind && echo "dlspeedplugind=1" || echo "dlspeedplugind=0"
-test -x /kmodule/bin/lxcmgr && echo "lxcmgr=1" || echo "lxcmgr=0"
+(test -x /kmodule/bin/dlspeedplugind || test -x /bin/dlspeedplugind) && echo "dlspeedplugind=1" || echo "dlspeedplugind=0"
+(test -x /kmodule/bin/lxcmgr || test -x /bin/lxcmgr) && echo "lxcmgr=1" || echo "lxcmgr=0"
 test -d /lxc && echo "lxc_dir=1" || echo "lxc_dir=0"
 echo "===HC:lxc==="
 lxc-ls 2>/dev/null

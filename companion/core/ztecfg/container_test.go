@@ -309,6 +309,127 @@ func TestProfileRegistry(t *testing.T) {
 	if keys[0] != first.Keys[0] {
 		t.Fatalf("CandidateKeys order drifted: %v", keys[0])
 	}
+	seenKeys := map[KeyPair]bool{}
+	for _, kp := range keys {
+		if seenKeys[kp] {
+			t.Fatalf("CandidateKeys returned duplicate key pair: %+v", kp)
+		}
+		seenKeys[kp] = true
+	}
+}
+
+func TestSR7410ProfileAndRoundTrip(t *testing.T) {
+	p, ok := ProfileByID("sr7410")
+	if !ok {
+		t.Fatal("ProfileByID(sr7410) failed")
+	}
+	if p.BoardType != "SR7410" {
+		t.Fatalf("sr7410 board type = %q, want SR7410", p.BoardType)
+	}
+	if p.FirmwareMin != "V1.0.0.7B4.8000" {
+		t.Fatalf("sr7410 firmware_min = %q, want V1.0.0.7B4.8000", p.FirmwareMin)
+	}
+	if len(p.Keys) == 0 || p.Keys[0].Key != "SR7410Key80748010" || p.Keys[0].IV != "SR7410Iv80748010" {
+		t.Fatalf("sr7410 primary key = %+v", p.Keys)
+	}
+
+	// Board / model matching.
+	for _, tc := range []struct {
+		model, board, wantID string
+		wantOK               bool
+	}{
+		{"ZXSLC SR7410", "", "sr7410", true},
+		{"", "type       : SR7410\nflag       : 1\n", "sr7410", true},
+		{"ZXSLC SR7100", "", "be5100", true},
+		{"", "SR7100", "be5100", true},
+		{"Unknown Router", "", "", false},
+	} {
+		got, gotOK := ProfileByBoardOrModel(tc.model, tc.board)
+		if gotOK != tc.wantOK || (gotOK && got.ID != tc.wantID) {
+			t.Errorf("ProfileByBoardOrModel(%q, %q) = (%q, %v), want (%q, %v)",
+				tc.model, tc.board, got.ID, gotOK, tc.wantID, tc.wantOK)
+		}
+	}
+
+	// Firmware baseline checks for SR7410.
+	if !FirmwareSupported("V1.0.0.7B4.8000", p.FirmwareMin) {
+		t.Error("V1.0.0.7B4.8000 reported unsupported for sr7410")
+	}
+	if !FirmwareSupported("V1.0.0.8B4.8000", p.FirmwareMin) {
+		t.Error("V1.0.0.8B4.8000 reported unsupported for sr7410")
+	}
+	if FirmwareSupported("V1.0.0.6B1.8000", p.FirmwareMin) {
+		t.Error("V1.0.0.6B1.8000 reported supported for sr7410")
+	}
+
+	// Synthetic Type-4 container round-trip + Telnet enable/disable with SR7410 key.
+	syntheticXML := []byte(`<DB>
+<Tbl name="PortControl" RowCount="2">
+<Row No="0">
+<DM name="ServName" val="HTTP"/>
+<DM name="ServIPMode" val="3"/>
+</Row>
+<Row No="1">
+<DM name="ServName" val="TELNET"/>
+<DM name="ServIPMode" val="0"/>
+</Row>
+</Tbl>
+<Tbl name="TelnetCfg" RowCount="1">
+<Row No="0">
+<DM name="TS_Enable" val="0"/>
+<DM name="Wan_Enable" val="0"/>
+<DM name="Lan_Enable" val="0"/>
+<DM name="TS_Port" val="23"/>
+<DM name="TS_UName" val="root"/>
+<DM name="TS_UPwd" val=""/>
+</Row>
+</Tbl>
+</DB>
+`)
+	blob, err := Encode(syntheticXML, p.Keys[0], p.DefaultChunkSize())
+	if err != nil {
+		t.Fatalf("Encode(sr7410): %v", err)
+	}
+	c, err := DecodeAuto(blob)
+	if err != nil {
+		t.Fatalf("DecodeAuto(sr7410): %v", err)
+	}
+	if c.Key != "SR7410Key80748010" || c.IV != "SR7410Iv80748010" {
+		t.Fatalf("DecodeAuto discovered %s/%s, want SR7410Key80748010", c.Key, c.IV)
+	}
+	if err := RoundTripVerify(blob, KeyPair{Key: c.Key, IV: c.IV}); err != nil {
+		t.Fatalf("RoundTripVerify(sr7410): %v", err)
+	}
+	edited, _, err := EnableLANTelnetProfile(c.XML, "SynTest-Pass-01", p)
+	if err != nil {
+		t.Fatalf("EnableLANTelnetProfile(sr7410): %v", err)
+	}
+	rebuilt, err := VerifyRoundTripAfterEdit(c, edited)
+	if err != nil {
+		t.Fatalf("VerifyRoundTripAfterEdit(sr7410): %v", err)
+	}
+	back, err := DecodeAuto(rebuilt)
+	if err != nil {
+		t.Fatalf("DecodeAuto(rebuilt sr7410): %v", err)
+	}
+	st, err := InspectTelnetProfile(back.XML, p)
+	if err != nil {
+		t.Fatalf("InspectTelnetProfile: %v", err)
+	}
+	if !st.Enabled || !st.LanEnabled || st.WanEnabled || !st.ServIPModeKnown || st.ServIPMode != 1 {
+		t.Fatalf("unexpected enabled telnet state: %+v", st)
+	}
+	disabled, _, err := DisableLANTelnetProfile(back.XML, p)
+	if err != nil {
+		t.Fatalf("DisableLANTelnetProfile(sr7410): %v", err)
+	}
+	stOff, err := InspectTelnetProfile(disabled, p)
+	if err != nil {
+		t.Fatalf("InspectTelnetProfile(off): %v", err)
+	}
+	if stOff.Enabled || stOff.LanEnabled || stOff.WanEnabled || !stOff.ServIPModeKnown || stOff.ServIPMode != 0 {
+		t.Fatalf("unexpected disabled telnet state: %+v", stOff)
+	}
 }
 
 func TestFirmwareComparison(t *testing.T) {

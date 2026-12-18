@@ -97,7 +97,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	sshKey := fs.String("ssh-key", "", "SSH 私钥路径")
 	sshUser := fs.String("ssh-user", "", "SSH 用户名（默认自动尝试 Z500_w9bZ / root）")
 	bindAddr := fs.String("bind-addr", "", "本机出口源地址")
-	profileID := fs.String("profile", "be5100", "机型档案 ID")
+	profileID := fs.String("profile", "", "机型档案 ID（留空自动识别，默认回退 be5100）")
 	telnetEnable := fs.Bool("enable", true, "telnet 子命令：开启（默认）或关闭")
 	tier := fs.String("tier", "standard", "restore 子命令：standard | full")
 	confirmFull := fs.Bool("confirm-full", false, "restore 子命令：确认彻底还原")

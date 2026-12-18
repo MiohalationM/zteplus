@@ -743,9 +743,10 @@ func resolveDropbear(ctx context.Context, deps Deps, opts SetupSSHOptions, emit 
 // loadDropbearTree reads the dropbear binary from a file or directory and pairs
 // it with the verified embedded start.sh / stop.sh scripts.
 //
-// BE5100 launches dropbear against the ROM /lib/ld-linux.so.3 + /kmodule/lib
-// libraries, so legacy .so files sitting in deploy/ssh32 are intentionally
-// skipped (saving ~3.6 MiB of unnecessary Telnet/flash transfer).
+// ZTE CSP routers launch dropbear against the ROM /lib/ld-linux.so.3 +
+// /kmodule/lib (BE5100) or /lib (BE7200 Pro+) libraries, so legacy .so files
+// sitting in deploy/ssh32 are intentionally skipped (saving ~3.6 MiB of
+// unnecessary Telnet/flash transfer).
 func loadDropbearTree(path string) ([]dropbearFile, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -891,7 +892,7 @@ func readDropbearHostKeyFingerprint(ctx context.Context, tr Transport) (string, 
 	cmd := fmt.Sprintf(
 		`for k in %s/host_ed25519 %s/dbd/dropbear_ed25519_host_key; do `+
 			`[ -s "$k" ] || continue; `+
-			`LD_LIBRARY_PATH=/kmodule/lib /lib/ld-linux.so.3 --library-path /kmodule/lib %s/dropbearkey -y -f "$k" 2>/dev/null && break; `+
+			`LD_LIBRARY_PATH=/kmodule/lib:/lib /lib/ld-linux.so.3 --library-path /kmodule/lib:/lib %s/dropbearkey -y -f "$k" 2>/dev/null && break; `+
 			`%s/dropbearkey -y -f "$k" 2>/dev/null && break; `+
 			`done`,
 		SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir)

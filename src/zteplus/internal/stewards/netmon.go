@@ -310,7 +310,7 @@ func (m *Monitor) detectWANLocked(nets map[string]netCounters) string {
 		return "eth0"
 	}
 	for _, k := range names {
-		if strings.HasPrefix(k, "nas") || strings.HasPrefix(k, "wwan") || strings.HasPrefix(k, "rmnet") {
+		if strings.HasPrefix(k, "nbif") || strings.HasPrefix(k, "nas") || strings.HasPrefix(k, "wwan") || strings.HasPrefix(k, "rmnet") {
 			nc := nets[k]
 			if m.hasCarrierLocked(k) || nc.Rx+nc.Tx > 0 {
 				return k

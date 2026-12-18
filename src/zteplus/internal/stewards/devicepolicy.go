@@ -422,7 +422,23 @@ func (r *DeviceRegistry) Summary() model.DeviceSummary {
 	return sum
 }
 
-// ParseARP parses /proc/net/arp, returning only complete, valid unicast MACs.
+func isWANARPInterface(iface string) bool {
+	if iface == "" {
+		return false
+	}
+	if iface == "eth0" || iface == "lo" || iface == "sw" || iface == "idm" {
+		return true
+	}
+	for _, prefix := range []string{"nbif", "ppp", "nas", "wwan", "rmnet", "pon", "oam"} {
+		if strings.HasPrefix(iface, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseARP parses /proc/net/arp, returning only complete, valid unicast MACs
+// on LAN interfaces (filtering out WAN/uplink ARP entries such as nbif0/eth0).
 func ParseARP(b []byte) []model.Device {
 	var out []model.Device
 	sc := bufio.NewScanner(strings.NewReader(string(b)))
@@ -441,6 +457,9 @@ func ParseARP(b []byte) []model.Device {
 		flags, err := strconv.ParseUint(f[2], 0, 32)
 		if err != nil || flags&2 == 0 {
 			continue // incomplete
+		}
+		if isWANARPInterface(f[5]) {
+			continue
 		}
 		mac, err := util.NormalizeMAC(f[3])
 		if err != nil {

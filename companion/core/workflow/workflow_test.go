@@ -1082,19 +1082,36 @@ func TestResolveProfile(t *testing.T) {
 	if _, err := resolveProfile("be5100"); err != nil {
 		t.Fatalf("resolveProfile(be5100): %v", err)
 	}
+	if _, err := resolveProfile("sr7410"); err != nil {
+		t.Fatalf("resolveProfile(sr7410): %v", err)
+	}
 	if _, err := resolveProfile("nope"); err == nil {
 		t.Fatal("resolveProfile accepted an unknown profile")
 	}
 }
 
 func TestBuildConfigJSON(t *testing.T) {
-	data, err := buildConfigJSON(InstallOptions{CoreName: "meow-rs", Mode: "hybrid"}, "192.168.1.1", "api-secret-123", "ha-token-456", "V1.0.0.4B8.8000")
+	data, err := buildConfigJSON(InstallOptions{CoreName: "meow-rs", Mode: "hybrid"}, "192.168.1.1", "api-secret-123", "ha-token-456", "V1.0.0.4B8.8000", "")
 	if err != nil {
 		t.Fatalf("buildConfigJSON: %v", err)
 	}
 	var cfg map[string]any
 	if err := jsonUnmarshal(data, &cfg); err != nil {
 		t.Fatalf("config is not valid json: %v", err)
+	}
+	if cfg["model_name"] != "BE5100 / ZXSLC SR7100" {
+		t.Fatalf("default model_name = %v", cfg["model_name"])
+	}
+	srData, err := buildConfigJSON(InstallOptions{CoreName: "meow-rs", Mode: "hybrid"}, "192.168.5.1", "api-secret-123", "ha-token-456", "V1.0.0.7B4.8000", "BE7200 Pro+ / ZXSLC SR7410")
+	if err != nil {
+		t.Fatalf("buildConfigJSON(sr7410): %v", err)
+	}
+	var srCfg map[string]any
+	if err := jsonUnmarshal(srData, &srCfg); err != nil {
+		t.Fatalf("sr7410 config is not valid json: %v", err)
+	}
+	if srCfg["model_name"] != "BE7200 Pro+ / ZXSLC SR7410" {
+		t.Fatalf("sr7410 model_name = %v", srCfg["model_name"])
 	}
 	if cfg["listen"] != "0.0.0.0:9099" {
 		t.Fatalf("listen = %v", cfg["listen"])
@@ -1117,7 +1134,7 @@ func TestBuildConfigJSON(t *testing.T) {
 		t.Fatal("require_signature must default to true")
 	}
 	// Non-IPv4 host falls back to 192.168.5.1 / 192.168.5.0/24.
-	fallbackData, err := buildConfigJSON(InstallOptions{CoreName: "meow-rs", Mode: "bypass"}, "router.local", "s", "t", "f")
+	fallbackData, err := buildConfigJSON(InstallOptions{CoreName: "meow-rs", Mode: "bypass"}, "router.local", "s", "t", "f", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1130,7 +1147,7 @@ func TestBuildConfigJSON(t *testing.T) {
 		t.Fatalf("fallback bind/cidr = %v / %v", fb["proxy"].(map[string]any)["bind_address"], fb["dataplane"].(map[string]any)["lan_cidr"])
 	}
 	// Trusted keys are only added when supplied.
-	withKeys, err := buildConfigJSON(InstallOptions{CoreName: "meow-rs", TrustedCPKKeys: []string{"abc"}}, "", "s", "t", "f")
+	withKeys, err := buildConfigJSON(InstallOptions{CoreName: "meow-rs", TrustedCPKKeys: []string{"abc"}}, "", "s", "t", "f", "")
 	if err != nil {
 		t.Fatal(err)
 	}

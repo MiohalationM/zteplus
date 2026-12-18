@@ -10,7 +10,7 @@
 | 巡天 BE5100 | ZXSLC SR7100 | V1.0.0.3B7.8000 | ✅ 历史基线 | ⚪ 已停止维护 | 早期研究基线（备份/SSH/基准已实测）；Phase 1 聚焦 4B8+，不再维护旧代兼容 |
 | **巡天 BE5100** | **ZXSLC SR7100** | **V1.0.0.4B8.8000+** | ✅ **真机验证** | ✅ **现行主力** | 唯一现行主力实测基线；已完成带载只读验证、独立 `PluginInfo` 永久 SSH 自启与静默升级闭锁，双槽已同步为 4/4 |
 | 巡天/晴天 BE5100 Pro+ | ZXSLC SR7110 / SR7115 | V1.0.0.3B7 / 4B8+ | 🟡 同平台推断 | ⚪ 待实测 | 同一 CSP 固件族、同一 Type-4 密钥前缀；欢迎提交实测 PR |
-| 问天 BE7200 Pro+ | ZXSLC SR7410 | V1.0.0.7B4.8000 等 | 🔵 上游已验 | ⚪ 待评估 | 社区项目已验证配置法 + SSH（OwnDing/zte-sr7410），欢迎按规范提交 Tier 1 PR |
+| **问天 BE7200 Pro+** | **ZXSLC SR7410** | **V1.0.0.7B4.8000** | ✅ **真机验证** | ✅ **真机验证** | 已完成全链路真机验收：冷备往返校验、独立 `PluginInfo` 永久 SSH 与 `:9099` / `meow-rs` 双冷启自启、高通 Wi-Fi 7 `apstats` 测速、原地保留重装及 `standard` 零残留卸载还原（安装后 `/Plugin` 仍余 `30.6 MiB`），详见 [`docs/DEVICE-PROFILE-SR7410.md`](DEVICE-PROFILE-SR7410.md) |
 | 问天 BE7200 MAX | ZXSLC SR7420 | V1.0.0.2B4.8000 | 🔵 上游已验 | ⚪ 待评估 | 社区项目已验证 4 字段改法（mouzhi/zte-sr7420-telnet），欢迎按规范提交 Tier 1 PR |
 | 其他 ZTE CSP 4B8+ 机型 | — | 4B8+ | ⚪ 欢迎提交 PR | ⚪ 欢迎提交 PR | 可通过 `companion/core/ztecfg/profile.go` 的 `DeviceProfile` 扩展，详见 [`docs/DEVICE-ADAPTATION.md`](DEVICE-ADAPTATION.md) |
 

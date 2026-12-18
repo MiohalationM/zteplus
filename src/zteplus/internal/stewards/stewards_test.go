@@ -46,7 +46,9 @@ func TestParseARPAndDHCP(t *testing.T) {
 	arp := "IP address HW type Flags HW address Mask Device\n" +
 		"192.168.5.10 0x1 0x2 AA:BB:CC:DD:EE:01 * br0\n" +
 		"192.168.5.11 0x1 0x0 00:00:00:00:00:00 * br0\n" +
-		"192.168.5.12 0x1 0x2 01:00:5e:00:00:01 * br0\n"
+		"192.168.5.12 0x1 0x2 01:00:5e:00:00:01 * br0\n" +
+		"172.22.144.1 0x1 0x2 AA:BB:CC:DD:EE:99 * nbif0\n" +
+		"10.0.0.1 0x1 0x2 AA:BB:CC:DD:EE:98 * eth0\n"
 	devs := ParseARP([]byte(arp))
 	if len(devs) != 1 || devs[0].MAC != "aa:bb:cc:dd:ee:01" || devs[0].IP != "192.168.5.10" {
 		t.Fatalf("arp=%+v", devs)

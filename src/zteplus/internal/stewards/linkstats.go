@@ -59,6 +59,85 @@ func stations(raw []byte) map[string]*station {
 	return out
 }
 
+func apstatsStations(raw []byte) map[string]*station {
+	out := map[string]*station{}
+	var cur *station
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "Node Level Stats:"); ok {
+			cur = nil
+			f := strings.Fields(rest)
+			if len(f) > 0 {
+				if mac, err := util.NormalizeMAC(f[0]); err == nil {
+					cur = &station{}
+					out[mac] = cur
+				}
+			}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		if k, v, ok := strings.Cut(trimmed, "="); ok {
+			key := strings.TrimSpace(k)
+			val := strings.TrimSpace(v)
+			switch key {
+			case "Tx Data Bytes":
+				if n, err := strconv.ParseUint(val, 10, 64); err == nil {
+					cur.Tx, cur.txOK = n, true
+				}
+			case "Rx Data Bytes":
+				if n, err := strconv.ParseUint(val, 10, 64); err == nil {
+					cur.Rx, cur.rxOK = n, true
+				}
+			case "Last tx rate":
+				if kbps, err := strconv.ParseFloat(val, 64); err == nil && kbps > 0 {
+					cur.link = kbps / 1000.0
+				}
+			}
+			continue
+		}
+		// Ack RSSI chain 1: RSSI -59 	 SNR 37
+		if strings.HasPrefix(trimmed, "Ack RSSI chain ") {
+			f := strings.Fields(trimmed)
+			for i := 0; i+1 < len(f); i++ {
+				if f[i] == "RSSI" {
+					if rssi, err := strconv.Atoi(f[i+1]); err == nil && rssi < 0 && rssi > -120 {
+						if cur.signal == 0 || rssi > cur.signal {
+							cur.signal = rssi
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func isWiFiIface(name string) bool {
+	if !strings.HasPrefix(name, "wlan") || len(name) <= 4 {
+		return false
+	}
+	for _, r := range name[4:] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isLANPort(name string) bool {
+	if !strings.HasPrefix(name, "eth") || len(name) <= 3 {
+		return false
+	}
+	n, err := strconv.Atoi(name[3:])
+	return err == nil && n >= 1 && n <= 8
+}
+
 type linkReading struct {
 	netCounters
 	iface string
@@ -77,25 +156,40 @@ func (m *LinkMeter) Sample(devices []model.Device, cmd CommandRunner) {
 		}
 	}
 	wifi := map[string]map[string]*station{}
+	apstatsUsed := map[string]bool{}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	for name := range ports {
-		switch name {
-		case "wlan0", "wlan3", "wlan4", "wlan7":
-			if raw, _, err := cmd.Run(ctx, "/sbin/iw", "dev", name, "station", "dump"); err == nil {
-				wifi[name] = stations(raw)
+		if !isWiFiIface(name) {
+			continue
+		}
+		if raw, _, err := cmd.Run(ctx, "/sbin/iw", "dev", name, "station", "dump"); err == nil {
+			parsed := stations(raw)
+			if len(parsed) > 0 {
+				wifi[name] = parsed
+				continue
 			}
 		}
+		// Qualcomm Wi-Fi 7 (QCN6224 on SR7410) exposes per-station counters via apstats.
+		if raw, _, err := cmd.Run(ctx, "/sbin/apstats", "-v", "-i", name, "-R"); err == nil {
+			parsed := apstatsStations(raw)
+			if len(parsed) > 0 {
+				wifi[name] = parsed
+				apstatsUsed[name] = true
+				continue
+			}
+		}
+		wifi[name] = map[string]*station{}
 	}
-	// SR7100 4B8 can return only the first station in a dump. Bound the
-	// additional calls across both radios within the same one-second deadline.
+	// SR7100 4B8 can return only the first station in an iw dump. Bound the
+	// additional calls across radios within the same one-second deadline.
 	remaining := 8
 	for _, d := range devices {
 		if remaining == 0 || ctx.Err() != nil {
 			break
 		}
 		list := wifi[d.Interface]
-		if !d.Online || d.Internal || list == nil {
+		if !d.Online || d.Internal || list == nil || apstatsUsed[d.Interface] {
 			continue
 		}
 		if st := list[d.MAC]; st != nil && st.rxOK && st.txOK {
@@ -130,7 +224,7 @@ func (m *LinkMeter) update(devices []model.Device, ports map[string]int, wifi ma
 				continue
 			}
 			nc = st.netCounters
-		} else if (d.Interface == "eth1" || d.Interface == "eth2") && ports[d.Interface] == 1 {
+		} else if isLANPort(d.Interface) && ports[d.Interface] == 1 {
 			n, ok := nets[d.Interface]
 			if !ok {
 				continue

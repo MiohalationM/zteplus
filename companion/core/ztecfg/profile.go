@@ -85,6 +85,17 @@ var defaultProfiles = []DeviceProfile{
 		ChunkSize:   64 * 1024,
 		FirmwareMin: FirmwareMin,
 	},
+	{
+		ID:          "sr7410",
+		DisplayName: "中兴问天 BE7200 Pro+（ZXSLC SR7410）",
+		Model:       "BE7200 Pro+ / ZXSLC SR7410",
+		BoardType:   "SR7410",
+		Keys: []KeyPair{
+			{Key: "SR7410Key80748010", IV: "SR7410Iv80748010"},
+		},
+		ChunkSize:   64 * 1024,
+		FirmwareMin: "V1.0.0.7B4.8000",
+	},
 }
 
 // DefaultProfiles returns the built-in profile registry. The first entry is the
@@ -101,6 +112,32 @@ func ProfileByID(id string) (DeviceProfile, bool) {
 	for _, p := range DefaultProfiles() {
 		if strings.ToLower(p.ID) == want {
 			return p, true
+		}
+	}
+	return DeviceProfile{}, false
+}
+
+// ProfileByBoardOrModel matches a registered profile from /proc/capability/boardtype
+// output or the stock Web UI model string (for example "ZXSLC SR7410").
+// BoardType is checked first so exact board identifiers win over loose text.
+func ProfileByBoardOrModel(model, boardType string) (DeviceProfile, bool) {
+	boardUpper := strings.ToUpper(strings.TrimSpace(boardType))
+	modelUpper := strings.ToUpper(strings.TrimSpace(model))
+	profiles := DefaultProfiles()
+	if boardUpper != "" {
+		for _, p := range profiles {
+			bt := strings.ToUpper(strings.TrimSpace(p.BoardType))
+			if bt != "" && strings.Contains(boardUpper, bt) {
+				return p, true
+			}
+		}
+	}
+	if modelUpper != "" {
+		for _, p := range profiles {
+			bt := strings.ToUpper(strings.TrimSpace(p.BoardType))
+			if bt != "" && strings.Contains(modelUpper, bt) {
+				return p, true
+			}
 		}
 	}
 	return DeviceProfile{}, false

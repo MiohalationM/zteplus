@@ -254,18 +254,19 @@ type server struct {
 }
 
 type serverConfig struct {
-	Host         string
-	WebPassword  string
-	WorkDir      string
-	SSHKeyPath   string
-	SSHHostKey   string
-	SSHBindAddr  string
-	SSHUser      string
-	ProfileID    string
-	Dropbear     string
-	ManifestURL  string
-	MirrorMode   string
-	MirrorPrefix string
+	Host          string
+	WebPassword   string
+	WorkDir       string
+	SSHKeyPath    string
+	SSHHostKey    string
+	SSHBindAddr   string
+	SSHUser       string
+	ProfileID     string
+	ProfilePinned bool
+	Dropbear      string
+	ManifestURL   string
+	MirrorMode    string
+	MirrorPrefix  string
 }
 
 // requireLoopback rejects any non-loopback listen address.
@@ -901,6 +902,10 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	pinnedHostKey := s.hostKeyFor(host)
 
 	effectiveWD := s.effectiveWorkDir(body.WorkDir)
+	inspectProfileID := ""
+	if curCfg.ProfilePinned {
+		inspectProfileID = curCfg.ProfileID
+	}
 	req := workflow.Request{
 		Host:        host,
 		WebPassword: password,
@@ -909,7 +914,7 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		SSHHostKey:  pinnedHostKey,
 		SSHBindAddr: curCfg.SSHBindAddr,
 		SSHUser:     curCfg.SSHUser,
-		ProfileID:   firstNonEmpty(curCfg.ProfileID, "be5100"),
+		ProfileID:   inspectProfileID,
 	}
 	res, err := workflow.Inspect(r.Context(), req, s.deps, emit)
 	if err != nil {
@@ -934,6 +939,9 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		pinnedHostKey = res.SSH.HostKeyFingerprint
 	}
 	req.SSHHostKey = firstNonEmpty(s.hostKeyFor(host), pinnedHostKey)
+	if !curCfg.ProfilePinned {
+		req.ProfileID = firstNonEmpty(res.ProfileID, curCfg.ProfileID, "be5100")
+	}
 
 	// Password verified against the router: save active config & encrypted profile.
 	nextCfg := curCfg
@@ -942,6 +950,7 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	nextCfg.WorkDir = body.WorkDir
 	nextCfg.SSHKeyPath = body.SSHKeyPath
 	nextCfg.SSHHostKey = req.SSHHostKey
+	nextCfg.ProfileID = firstNonEmpty(req.ProfileID, curCfg.ProfileID, "be5100")
 	nextCfg.Dropbear = body.Dropbear
 	s.setConfig(nextCfg)
 
@@ -1112,18 +1121,19 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		hostKey = strings.TrimSpace(body.SSHHostKey)
 	}
 	next := serverConfig{
-		Host:         nextHost,
-		WebPassword:  pw,
-		WorkDir:      body.WorkDir,
-		SSHKeyPath:   body.SSHKeyPath,
-		SSHHostKey:   hostKey,
-		SSHBindAddr:  body.SSHBindAddr,
-		SSHUser:      body.SSHUser,
-		ProfileID:    firstNonEmpty(body.ProfileID, prev.ProfileID, "be5100"),
-		Dropbear:     body.Dropbear,
-		ManifestURL:  body.ManifestURL,
-		MirrorMode:   mirrorMode,
-		MirrorPrefix: mirrorPrefix,
+		Host:          nextHost,
+		WebPassword:   pw,
+		WorkDir:       body.WorkDir,
+		SSHKeyPath:    body.SSHKeyPath,
+		SSHHostKey:    hostKey,
+		SSHBindAddr:   body.SSHBindAddr,
+		SSHUser:       body.SSHUser,
+		ProfileID:     firstNonEmpty(body.ProfileID, prev.ProfileID, "be5100"),
+		ProfilePinned: prev.ProfilePinned || strings.TrimSpace(body.ProfileID) != "",
+		Dropbear:      body.Dropbear,
+		ManifestURL:   body.ManifestURL,
+		MirrorMode:    mirrorMode,
+		MirrorPrefix:  mirrorPrefix,
 	}
 	s.setConfig(next)
 

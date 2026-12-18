@@ -130,7 +130,7 @@ func stopWrapper(pluginID string) []byte {
 // It creates a private devpts (the factory /dev is on the read-only rootfs) and
 // starts key-only dropbear on the LAN address.
 const ssh32StartScript = `#!/bin/sh
-# BE5100 (ZXSLC SR7100) SSH bootstrap: private devpts + key-only dropbear on the LAN address.
+# ZTE CSP (BE5100 / BE7200 Pro+) SSH bootstrap: private devpts + key-only dropbear on the LAN address.
 # Idempotent; safe to run repeatedly. Logs to /var/log/ssh-boot.log.
 
 BASE=/Plugin/ssh32
@@ -168,7 +168,7 @@ running() {
     chmod 600 "$BASE/dbd/authorized_keys" 2>/dev/null
     if [ ! -s "$BASE/host_ed25519" ]; then
         [ -e "$BASE/dropbearkey" ] || ln -sf dropbear "$BASE/dropbearkey"
-        LD_LIBRARY_PATH=/kmodule/lib /lib/ld-linux.so.3 --library-path /kmodule/lib \
+        LD_LIBRARY_PATH=/kmodule/lib:/lib /lib/ld-linux.so.3 --library-path /kmodule/lib:/lib \
             "$BASE/dropbearkey" -t ed25519 -f "$BASE/host_ed25519" >>"$LOG" 2>&1
     fi
     chmod 600 "$BASE/host_ed25519" 2>/dev/null
@@ -187,8 +187,8 @@ running() {
         done
         [ -n "$LANIP" ] || LANIP=192.168.5.1
         rm -f "$PIDFILE"
-        HOME=/root LD_LIBRARY_PATH=/kmodule/lib setsid \
-            /lib/ld-linux.so.3 --library-path /kmodule/lib \
+        HOME=/root LD_LIBRARY_PATH=/kmodule/lib:/lib setsid \
+            /lib/ld-linux.so.3 --library-path /kmodule/lib:/lib \
             "$BASE/dropbear" -r "$BASE/host_ed25519" \
             -D "$BASE/dbd" \
             -p "$LANIP:22" -p 127.0.0.1:22 -s -P "$PIDFILE" \

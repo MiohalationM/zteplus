@@ -64,7 +64,7 @@ func TestCLIProfiles(t *testing.T) {
 	if err := run([]string{"--cli", "--json", "profiles"}, &out, &errOut); err != nil {
 		t.Fatalf("profiles: %v", err)
 	}
-	if !strings.Contains(out.String(), "be5100") {
+	if !strings.Contains(out.String(), "be5100") || !strings.Contains(out.String(), "sr7410") {
 		t.Fatalf("profiles output = %q", out.String())
 	}
 }
