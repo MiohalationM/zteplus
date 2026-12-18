@@ -37,7 +37,7 @@ func TestPluginBudgetUpgrade(t *testing.T) {
 	if Default().Plugins.MemoryCapMB != 32 {
 		t.Fatal("unexpected new install budget")
 	}
-	for old, want := range map[int]int{0: 32, 16: 16, 64: 64, 128: 64} {
+	for old, want := range map[int]int{0: 32, 16: 16, 64: 64, 128: 128, 300: MaxPluginMemoryCapMB} {
 		cfg := Default()
 		cfg.Plugins.MemoryCapMB = old
 		cfg.Proxy.Selected = "Tokyo"
@@ -66,7 +66,7 @@ func TestValidateRejectsRedlineViolations(t *testing.T) {
 		func(c *Config) { c.Core.Driver = "sing-box" },
 		func(c *Config) { c.Proxy.Mode = "transparent" },
 		func(c *Config) { c.Plugins.FlashFloorBytes = 1024 },
-		func(c *Config) { c.Plugins.MemoryCapMB = 65 },
+		func(c *Config) { c.Plugins.MemoryCapMB = MaxPluginMemoryCapMB + 1 },
 		func(c *Config) { c.Adblock.BlockMode = "drop" },
 		func(c *Config) { c.Proxy.FakeIPCIDR = "not-a-cidr" },
 		func(c *Config) { c.Dataplane.LanCIDR = "192.168.5.0/33" },

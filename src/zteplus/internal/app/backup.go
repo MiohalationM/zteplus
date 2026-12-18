@@ -122,13 +122,14 @@ func (a *App) captureSettings(cfg config.Config) (portableSettings, error) {
 				return portableSettings{}, errors.New("无法读取本地过滤列表")
 			}
 			if rc != nil {
-				raw, err := io.ReadAll(io.LimitReader(rc, adFlashBudget+1))
+				budget := a.adblockFlashBudget()
+				raw, err := io.ReadAll(io.LimitReader(rc, budget+1))
 				_ = rc.Close()
-				if err != nil || int64(len(raw)) > adFlashBudget {
+				if err != nil || int64(len(raw)) > budget {
 					return portableSettings{}, errors.New("本地过滤列表超出备份大小限制")
 				}
 				localBytes += int64(len(raw))
-				if localBytes > adFlashBudget {
+				if localBytes > budget {
 					return portableSettings{}, errors.New("本地过滤列表合计超出备份大小限制")
 				}
 				exported.Packed = raw
@@ -456,7 +457,7 @@ func (a *App) checkBackup(ctx context.Context, p *portableSettings, client strin
 			continue
 		}
 		packedTotal += int64(len(s.Packed))
-		if packedTotal > adFlashBudget {
+		if packedTotal > a.adblockFlashBudget() {
 			return info, errors.New("过滤缓存合计超过 8 MiB 上限")
 		}
 		info.Lists++
@@ -607,6 +608,7 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 	}()
 	cfg := a.store.Get()
 	p.apply(&cfg)
+	cfg.DNS.CacheSize = a.clampDNSCacheSize(cfg.DNS.CacheSize)
 	configData, err := util.EncodeJSON(cfg)
 	if err != nil {
 		return err
@@ -627,7 +629,8 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 		if err != nil {
 			return err
 		}
-		if kind == "adblock" && int64(len(data)) > adFlashBudget+(adFlashBudget/2) {
+		adBudget := a.adblockFlashBudget()
+		if kind == "adblock" && int64(len(data)) > adBudget+(adBudget/2) {
 			return errors.New("过滤缓存超过大小上限")
 		}
 		old, err := os.ReadFile(a.feedPath(kind))
@@ -669,6 +672,7 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 	updateFn := func(c *config.Config) error {
 		c.RestoreID = journal.ID
 		p.apply(c)
+		c.DNS.CacheSize = a.clampDNSCacheSize(c.DNS.CacheSize)
 		return nil
 	}
 	if hot {

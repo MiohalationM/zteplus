@@ -95,6 +95,9 @@ type Manager struct {
 	order           []string
 	cgroup          *core.Cgroup
 	strictMemoryCap bool
+	hostRAMMB       int
+	hostCaps        map[string]bool
+	hostCapsKnown   bool
 }
 
 type procHandle struct {
@@ -114,6 +117,8 @@ type Options struct {
 	RequireSignature bool
 	Cgroup           *core.Cgroup // optional override; defaults to /sys/fs/cgroup/memory/zteplus-plugins
 	StrictMemoryCap  bool         // fail Start when cgroup memory limit cannot be applied
+	HostRAMMB        int          // optional physical/detected RAM MiB for min_ram_mb gate
+	HostCapabilities []string     // optional detected hardware capabilities for requires_capabilities gate (nil = skip gate)
 }
 
 // NewManager loads plugins.json and validates every record.
@@ -134,6 +139,16 @@ func NewManager(o Options) (*Manager, error) {
 		registry: map[string]*Installed{}, running: map[string]*procHandle{},
 		cgroup:          cg,
 		strictMemoryCap: o.StrictMemoryCap,
+		hostRAMMB:       o.HostRAMMB,
+	}
+	if o.HostCapabilities != nil {
+		m.hostCapsKnown = true
+		m.hostCaps = make(map[string]bool, len(o.HostCapabilities))
+		for _, c := range o.HostCapabilities {
+			if tok := strings.ToLower(strings.TrimSpace(c)); tok != "" {
+				m.hostCaps[tok] = true
+			}
+		}
 	}
 	if err := m.load(); err != nil {
 		return nil, err
@@ -472,12 +487,24 @@ func (m *Manager) verifySignature(a *Archive, payload []byte) error {
 	return errors.New("signature verification failed")
 }
 
-// gateArch enforces firmware_min and a static aarch64 payload.  The payload is
-// decompressed here only for ELF inspection when the xz is small enough to
-// stream; Install repeats it with the hash check.
+// gateArch enforces firmware_min, optional hardware RAM / capability gates, and
+// a static aarch64 payload.  The payload is decompressed here only for ELF
+// inspection when the xz is small enough to stream; Install repeats it with the
+// hash check.
 func (m *Manager) gateArch(ctx context.Context, a *Archive) error {
 	if cmp := CompareFirmware(m.cfg.CurrentFirmware, a.Manifest.FirmwareMin); cmp < 0 {
 		return &GateError{Gate: GateArch, Detail: fmt.Sprintf("firmware %s is older than required %s", m.cfg.CurrentFirmware, a.Manifest.FirmwareMin)}
+	}
+	if a.Manifest.MinRAMMB > 0 && m.hostRAMMB > 0 && m.hostRAMMB < a.Manifest.MinRAMMB {
+		return &GateError{Gate: GateMemory, Detail: fmt.Sprintf("plugin requires at least %d MiB RAM, device has %d MiB", a.Manifest.MinRAMMB, m.hostRAMMB)}
+	}
+	if len(a.Manifest.RequiresCapabilities) > 0 && m.hostCapsKnown {
+		for _, req := range a.Manifest.RequiresCapabilities {
+			tok := strings.ToLower(strings.TrimSpace(req))
+			if tok != "" && !m.hostCaps[tok] {
+				return &GateError{Gate: GateArch, Detail: fmt.Sprintf("device lacks required capability %q", tok)}
+			}
+		}
 	}
 	return nil
 }

@@ -640,7 +640,7 @@ func (s *Server) handleAuthState(w http.ResponseWriter, r *http.Request) {
 	state := authState{
 		SetupRequired: s.be.PasswordHash() == "",
 		Version:       model.Version,
-		Model:         model.FirmwareBaseline,
+		Model:         firstNonEmptyStr(s.be.Status().Model, model.FirmwareBaseline),
 	}
 	if sess, token, ok := s.sessionFrom(r); ok {
 		sess = s.refreshSession(w, r, sess, token)
@@ -1606,22 +1606,35 @@ func (s *Server) handleSimulateCrash(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	st := s.be.Status()
+	hw := s.be.Hardware()
+	lim := hw.EffectiveLimits()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version": model.Version, "api_version": model.APIVersion,
 		"firmware_baseline": model.FirmwareBaseline, "model": st.Model,
 		"kernel": st.Kernel, "dev_mock": s.cfg.DevMock,
 		"uptime_seconds": int64(time.Since(s.started).Seconds()),
+		"hardware":       hw,
 		"features": map[string]bool{
 			"hybrid_redirect": true, "tun_only": true, "real_ip_adblock_dns": true,
 			"cpk_plugins": true, "ipv6_guard": true, "wol": true,
 			"ha_bridge": true, "telemetry_sse": true, "ai_mcp": true,
 		},
 		"limits": map[string]any{
-			"plugin_flash_floor_bytes": config.DefaultFlashFloorBytes,
-			"core_memory_limit_mb":     128,
-			"telemetry_history_points": 1440,
-			"telemetry_live_points":    120,
-			"adblock_log_ring":         500,
+			"resource_tier":              hw.Tier,
+			"plugin_flash_floor_bytes":   config.DefaultFlashFloorBytes,
+			"core_memory_limit_mb":       lim.CoreMemoryLimitMB,
+			"go_memory_limit_mb":         lim.GoMemoryLimitMB,
+			"plugin_memory_cap_mb":       lim.PluginMemoryCapMB,
+			"dns_cache_ceiling":          lim.DNSCacheCeiling,
+			"max_snapshots":              lim.MaxSnapshots,
+			"max_snapshots_bytes":        lim.MaxSnapshotsBytes,
+			"adblock_max_rules":          lim.AdblockMaxRules,
+			"adblock_flash_budget_bytes": lim.AdblockFlashBudget,
+			"conntrack_max":              hw.ConntrackMax,
+			"ffe_max_flows":              hw.FFEMaxFlows,
+			"telemetry_history_points":   1440,
+			"telemetry_live_points":      120,
+			"adblock_log_ring":           500,
 		},
 	})
 }

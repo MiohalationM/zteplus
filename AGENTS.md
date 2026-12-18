@@ -39,6 +39,7 @@ docs/             # 安装恢复、机型适配规范、架构设计、API 契�
 ### 第 1 步：先读关键源码与规范
 修改任何文件前，先阅读：
 - `docs/DEVICE-ADAPTATION.md`（完整 Tier 1 / Tier 2 适配规范与采集命令）
+- `docs/CASE-STUDY-SR7410.md`（BE7200 Pro+ 真机双阶段适配与三层多机型架构实战案例）
 - `docs/COMPATIBILITY.md`（现有兼容性矩阵）
 - `companion/core/ztecfg/profile.go`、`keys.go`、`telnet.go`、`container.go`
 - `companion/core/workflow/device.go`、`backup.go`、`ssh.go`、`restore.go`

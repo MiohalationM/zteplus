@@ -23,6 +23,7 @@ import (
 	"zteplus/internal/auth"
 	"zteplus/internal/config"
 	"zteplus/internal/devmock"
+	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
 	"zteplus/internal/server"
 )
@@ -51,12 +52,11 @@ func main() {
 }
 
 func run() error {
-	// The BE5100 has 512 MiB RAM (~422 MiB usable) shared with the stock
-	// firmware and the proxy core, so cap the Go heap softly at 64 MiB.  An
-	// explicit GOMEMLIMIT from the environment always wins (debug.SetMemoryLimit
-	// only runs when unset).
+	// Probe router hardware tier (standard 512M / pro 1G / ultra 2G+) and set a
+	// matching soft Go heap limit unless the caller explicitly pinned GOMEMLIMIT.
+	hw := hwprofile.Probe(context.Background(), nil, nil)
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(64 << 20)
+		debug.SetMemoryLimit(int64(hw.EffectiveLimits().GoMemoryLimitMB) << 20)
 	}
 
 	var (
@@ -102,6 +102,7 @@ func run() error {
 	a, err := app.New(app.Options{
 		ConfigPath: *cfgPath, RuntimeDir: *runtimeDir, PanelDir: *panelDir,
 		Listen: *listen, CoreXZ: *coreXZ, Logger: logger, NoClockWrite: *noClock,
+		Hardware: &hw,
 	})
 	if err != nil {
 		return err
@@ -141,7 +142,7 @@ func run() error {
 		default:
 		}
 	})
-	logger.Printf("zteplus %s listening on %s (mode=%s driver=%s)", buildVersion, cfg.Listen, cfg.Proxy.Mode, cfg.Core.Driver)
+	logger.Printf("zteplus %s listening on %s (mode=%s driver=%s tier=%s)", buildVersion, cfg.Listen, cfg.Proxy.Mode, cfg.Core.Driver, hw.Tier)
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Start(ctx) }()
 

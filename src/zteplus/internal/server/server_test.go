@@ -738,6 +738,11 @@ func TestSecurityVendorsStorageSystem(t *testing.T) {
 	if resp.StatusCode != 200 || out["api_version"] != "v1" {
 		t.Fatalf("system info=%d %v", resp.StatusCode, out)
 	}
+	hw, _ := out["hardware"].(map[string]any)
+	limits, _ := out["limits"].(map[string]any)
+	if hw["tier"] != "standard" || limits["resource_tier"] != "standard" || limits["core_memory_limit_mb"] != float64(128) || limits["plugin_memory_cap_mb"] != float64(32) || limits["max_snapshots"] != float64(5) {
+		t.Fatalf("system info hardware/limits mismatch: hw=%v limits=%v", hw, limits)
+	}
 	resp, out, _ = c.do(http.MethodGet, "/api/v1/system/health", nil, false)
 	if resp.StatusCode != 200 || out["status"] == nil {
 		t.Fatalf("health=%d %v", resp.StatusCode, out)

@@ -20,7 +20,7 @@ import {
 } from 'lucide-preact'
 import { lazy, Suspense } from 'preact/compat'
 import { api, useRemote, waitAndReload } from './api'
-import type { Recovery, Storage } from './model'
+import type { HardwareProfile, Recovery, ResourceTier, Storage } from './model'
 import { formatRecoveryAction, t } from './i18n'
 import {
   Badge,
@@ -66,7 +66,35 @@ type Info = {
   api_version: string
   firmware_baseline: string
   dev_mock: boolean
-  limits: { core_memory_limit_mb: number }
+  hardware?: HardwareProfile
+  limits: {
+    resource_tier?: ResourceTier
+    core_memory_limit_mb: number
+    go_memory_limit_mb?: number
+    plugin_memory_cap_mb?: number
+    dns_cache_ceiling?: number
+    max_snapshots?: number
+    max_snapshots_bytes?: number
+    adblock_max_rules?: number
+    adblock_flash_budget_bytes?: number
+    conntrack_max?: number
+    ffe_max_flows?: number
+  }
+}
+
+const tierMeta: Record<ResourceTier, { label: string; tone: string }> = {
+  standard: { label: '标准档 · 512M', tone: 'blue' },
+  pro: { label: 'Pro 档 · 1G', tone: 'teal' },
+  ultra: { label: '旗舰档 · 2G+', tone: 'violet' },
+}
+
+const wifiVendorLabel: Record<string, string> = {
+  qualcomm: '高通',
+  mediatek: '联发科',
+}
+
+function formatPortSpeed(mbps: number): string {
+  return mbps >= 2500 ? `${mbps / 1000}G` : mbps >= 1000 ? '1G' : `${mbps}M`
 }
 export type RestorePlan = {
   created: string
@@ -736,7 +764,7 @@ function AboutCard() {
       }
       side={<Badge tone="teal">GPL-3.0 开源</Badge>}
     >
-      <p>面向中兴原厂 4B8+ 固件路由器（首发巡天 BE5100 / SR7100）的零刷机开源增强控制台，完整保留原厂 Wi-Fi 7 与硬件加速。</p>
+      <p>面向中兴原厂固件路由器（巡天 BE5100 / 问天 BE7200 Pro+ 等机型）的零刷机开源增强控制台，完整保留原厂 Wi-Fi 7 与硬件加速。</p>
       <div class="about-links">
         <a class="btn" href={repoURL} target="_blank" rel="noreferrer">
           GitHub 仓库
@@ -811,6 +839,8 @@ export default function System() {
   const secSteward = status.stewards?.find((s) => s.id === 'sec-guard')
   const secOn = sec ? sec.sec_guard : secSteward?.enabled
   const u = sec?.silent_upgrade
+  const hw = info.data?.hardware
+  const hwTier = hw?.tier ? tierMeta[hw.tier] : undefined
   const clockSuspect = !!status.clock?.suspect
   function select(next: Tab) {
     setLocal(next)
@@ -881,6 +911,7 @@ export default function System() {
             <Facts
               rows={[
                 [t.model, status.model],
+                ...(hwTier ? [['资源档位', <Badge tone={hwTier.tone}>{hwTier.label}</Badge>] as [Child, Child]] : []),
                 [t.build, status.build || status.version],
                 [t.baseline, info.data?.firmware_baseline || '—'],
                 [t.kernel, status.kernel],
@@ -959,6 +990,85 @@ export default function System() {
             )}
             <Failure error={u?.error} />
           </Card>
+          {hw && (
+            <Card
+              title={
+                <>
+                  <Network class="teal" />
+                  硬件能力
+                </>
+              }
+              side={hwTier && <Badge tone={hwTier.tone}>{hwTier.label}</Badge>}
+            >
+              <Facts
+                rows={([
+                  [
+                    '处理器与内存',
+                    [
+                      hw.cpu_name ? `${hw.cpu_name}${hw.cpu_cores ? ` (${hw.cpu_cores} 核)` : ''}` : hw.cpu_cores ? `${hw.cpu_cores} 核` : '',
+                      hw.ram_mb ? `${hw.ram_mb} MiB RAM` : '',
+                      hw.flash_mb ? `${hw.flash_mb} MiB Flash` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') || '—',
+                  ],
+                  [
+                    '硬件转发容量',
+                    `Conntrack ${hw.conntrack_max.toLocaleString('zh-CN')} · FFE ${hw.ffe_max_flows.toLocaleString('zh-CN')}`,
+                  ],
+                  [
+                    '档位自适配配额',
+                    `核心 ${info.data?.limits.core_memory_limit_mb ?? hw.limits.core_memory_limit_mb} MiB · 插件 ${info.data?.limits.plugin_memory_cap_mb ?? hw.limits.plugin_memory_cap_mb} MiB · 去广告 ${Math.round((info.data?.limits.adblock_max_rules ?? hw.limits.adblock_max_rules ?? 800000) / 10000)} 万条 · 快照 ${info.data?.limits.max_snapshots ?? hw.limits.max_snapshots} 份`,
+                  ],
+                  ...(hw.ports?.length
+                    ? [
+                        [
+                          '物理网口',
+                          <div class="row wrap">
+                            {hw.ports.map((p) => (
+                              <Badge key={p.name} tone={p.link_up ? 'green' : 'muted'}>
+                                {p.name} {p.role === 'wan' ? 'WAN ' : ''}
+                                {formatPortSpeed(p.max_speed_mbps)}
+                              </Badge>
+                            ))}
+                          </div>,
+                        ] as [Child, Child],
+                      ]
+                    : []),
+                  ...(hw.radios?.length
+                    ? [
+                        [
+                          `无线射频${wifiVendorLabel[hw.wifi_vendor] ? `（${wifiVendorLabel[hw.wifi_vendor]}）` : ''}`,
+                          <div class="row wrap">
+                            {hw.radios.map((r) => (
+                              <Badge key={`${r.band}-${r.iface}`} tone={r.mlo ? 'violet' : 'blue'}>
+                                {r.mlo
+                                  ? 'MLO'
+                                  : `${r.band}${r.channel ? ` CH${r.channel}` : ''}${r.width_mhz ? ` ${r.width_mhz}MHz` : ''}${r.client_count ? ` (${r.client_count})` : ''}`}
+                              </Badge>
+                            ))}
+                          </div>,
+                        ] as [Child, Child],
+                      ]
+                    : []),
+                  ...(hw.usb?.present
+                    ? [
+                        [
+                          'USB 扩展口',
+                          `${hw.usb.ports || 1} 口 · 已接入 ${hw.usb.connected_devices} 台设备 · Samba ${
+                            hw.usb.samba_enabled
+                              ? hw.usb.netbios_name
+                                ? `已开启 (${hw.usb.netbios_name})`
+                                : '已开启'
+                              : '未开启'
+                          }`,
+                        ] as [Child, Child],
+                      ]
+                    : []),
+                ] as [Child, Child][])}
+              />
+            </Card>
+          )}
           <UpdateCard />
           <BackupCard />
           <Card

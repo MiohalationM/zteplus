@@ -86,6 +86,7 @@ interface DNSView {
   presets: Preset[]
   upstreams_health: Health[]
   cache: CacheView
+  cache_ceiling?: number
   effective_stock: string
   running: boolean
   smart_running: boolean
@@ -1519,7 +1520,7 @@ export function DNSOptimizer() {
                           <input
                             type="number"
                             min={256}
-                            max={8192}
+                            max={data?.cache_ceiling || 8192}
                             step={256}
                             value={cfg.cache_size}
                             onInput={(e) => {

@@ -11,6 +11,7 @@ import (
 	"zteplus/internal/config"
 	"zteplus/internal/core"
 	"zteplus/internal/dnsguard"
+	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
 	"zteplus/internal/netcap"
 	"zteplus/internal/plugins"
@@ -113,6 +114,7 @@ type Backend interface {
 
 	// Status / telemetry
 	Status() model.Status
+	Hardware() hwprofile.Profile
 	History() []model.TrafficBucket
 	Live(n int) []model.TrafficSample
 	SubscribeTelemetry() (<-chan model.TrafficSample, func())

@@ -316,9 +316,12 @@ const (
 	MaxDNSHosts = 256
 	// DefaultDNSCacheSize is the shipped in-memory LRU capacity.
 	DefaultDNSCacheSize = 2048
-	// DNSCacheFloor / DNSCacheCeiling bound the persisted capacity.
+	// DNSCacheFloor / DNSCacheCeiling bound the persisted capacity across all
+	// hardware tiers. Runtime tier enforcement caps standard (512 MiB) routers
+	// at 8192 while allowing Pro (1 GiB) up to 24576 and Ultra (2 GiB+) up to
+	// 32768.
 	DNSCacheFloor   = 256
-	DNSCacheCeiling = 8192
+	DNSCacheCeiling = 32768
 )
 
 // DefaultDNS returns the shipped, zero-risk defaults.
@@ -770,6 +773,11 @@ type PCDNConfig struct {
 	WindowMinutes  int     `json:"window_minutes"`
 }
 
+// MaxPluginMemoryCapMB is the global upper bound for persisted plugin memory
+// caps across hardware tiers (runtime auto-tier sets 32 MiB standard / 96 MiB
+// pro / 192 MiB ultra).
+const MaxPluginMemoryCapMB = 256
+
 // PluginConfig controls the .cpk engine.
 type PluginConfig struct {
 	Dir              string `json:"dir"`
@@ -991,8 +999,8 @@ func (c *Config) Validate() error {
 	if c.Plugins.FlashFloorBytes < DefaultFlashFloorBytes {
 		return fmt.Errorf("config: flash floor %d below mandatory JFFS2 GC floor %d", c.Plugins.FlashFloorBytes, DefaultFlashFloorBytes)
 	}
-	if c.Plugins.MemoryCapMB < 1 || c.Plugins.MemoryCapMB > 64 {
-		return errors.New("插件内存预算应为 1 至 64 MiB")
+	if c.Plugins.MemoryCapMB < 1 || c.Plugins.MemoryCapMB > MaxPluginMemoryCapMB {
+		return fmt.Errorf("插件内存预算应为 1 至 %d MiB", MaxPluginMemoryCapMB)
 	}
 	if c.Adblock.BlockMode != "nxdomain" && c.Adblock.BlockMode != "refused" {
 		return fmt.Errorf("config: block_mode must be nxdomain or refused")
@@ -1338,8 +1346,8 @@ func Open(path string) (*Store, error) {
 	if s.cfg.Plugins.MemoryCapMB <= 0 {
 		s.cfg.Plugins.MemoryCapMB = def.Plugins.MemoryCapMB
 	}
-	if s.cfg.Plugins.MemoryCapMB > 64 {
-		s.cfg.Plugins.MemoryCapMB = 64
+	if s.cfg.Plugins.MemoryCapMB > MaxPluginMemoryCapMB {
+		s.cfg.Plugins.MemoryCapMB = MaxPluginMemoryCapMB
 	}
 	if s.cfg.Auth.SessionTTLHours == 0 {
 		s.cfg.Auth.SessionTTLHours = def.Auth.SessionTTLHours

@@ -28,6 +28,7 @@ import (
 	"zteplus/internal/config"
 	"zteplus/internal/core"
 	"zteplus/internal/dnsguard"
+	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
 	"zteplus/internal/plugins"
 	"zteplus/internal/server"
@@ -994,6 +995,36 @@ func (b *Backend) Status() model.Status {
 	return st
 }
 
+// Hardware implements server.Backend for dev-mock mode.
+func (b *Backend) Hardware() hwprofile.Profile {
+	return hwprofile.Profile{
+		BoardType:     "SR7100",
+		CPUName:       "ZX279133",
+		CPUCores:      2,
+		RAMMB:         512,
+		MemTotalBytes: 422 << 20,
+		FlashMB:       128,
+		Tier:          hwprofile.TierStandard,
+		ConntrackMax:  20000,
+		FFEMaxFlows:   40000,
+		WiFiVendor:    "mediatek",
+		HasMLO:        false,
+		Ports: []hwprofile.EthPort{
+			{Name: "eth0", MaxSpeedMbps: 1000, Role: "wan", LinkUp: true},
+			{Name: "eth1", MaxSpeedMbps: 1000, Role: "lan", LinkUp: true},
+			{Name: "eth2", MaxSpeedMbps: 1000, Role: "lan", LinkUp: false},
+			{Name: "eth3", MaxSpeedMbps: 1000, Role: "lan", LinkUp: false},
+		},
+		Radios: []hwprofile.RadioSummary{
+			{Iface: "wlan0", Band: "2.4G", Channel: 6, WidthMHz: 20, TxPowerDBm: 20, ClientCount: 2},
+			{Iface: "wlan1", Band: "5G", Channel: 149, WidthMHz: 160, TxPowerDBm: 23, ClientCount: 3},
+		},
+		USB:          hwprofile.USBInfo{Present: false},
+		Capabilities: []string{hwprofile.CapWiFiMediaTek},
+		Limits:       hwprofile.LimitsForTier(hwprofile.TierStandard),
+	}
+}
+
 func (b *Backend) mockHasActiveLANHostsLocked() bool {
 	for _, h := range b.cfg.DNS.Hosts {
 		if h.Enabled {
@@ -1068,7 +1099,7 @@ func (b *Backend) summaryLocked() model.DeviceSummary {
 }
 
 func (b *Backend) pluginSummaryLocked() model.PluginSummary {
-	sum := model.PluginSummary{Installed: len(b.porder), MemoryCapMB: 128, FlashFreeBytes: 22_564_480, FlashFloorBytes: config.DefaultFlashFloorBytes}
+	sum := model.PluginSummary{Installed: len(b.porder), MemoryCapMB: 32, FlashFreeBytes: 22_564_480, FlashFloorBytes: config.DefaultFlashFloorBytes}
 	for _, id := range b.porder {
 		p := b.plugins[id]
 		if p.Enabled {

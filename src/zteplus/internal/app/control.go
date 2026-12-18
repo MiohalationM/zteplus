@@ -87,6 +87,7 @@ func (a *App) control(w http.ResponseWriter, r *http.Request) {
 		data["core_running"], data["core_rss_bytes"] = s.Core.Running, s.Core.RSSBytes
 		data["daemon_rss_bytes"] = core.ProcessRSS(os.Getpid())
 		data["devices"], data["plugins"], data["storage"] = s.Devices, s.Plugins, s.Storage
+		data["hardware"] = a.Hardware()
 		data["dns_real"], data["dns_smart"] = s.Adblock.RealRunning, s.Adblock.SmartRunning
 		data["dns_errors_today"], data["dns_recovered_today"] = s.Adblock.ErrorsToday, s.Adblock.RecoveredToday
 		data["checked"], data["alerts"] = a.health.snapshot()

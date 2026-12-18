@@ -2,6 +2,7 @@ package stewards
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 	"zteplus/internal/model"
@@ -107,15 +108,30 @@ func TestApstatsFallbackAndMultiLANPorts(t *testing.T) {
 		t.Fatalf("WAN eth0 should not be attributed as LAN port: %+v", devs[2])
 	}
 
-	// Verify Sample falls back to apstats when iw returns empty output.
+	// Verify Sample falls back to Qualcomm apstats + wlanconfig when iw returns empty output.
 	cmd := fakeLinkCmd{out: map[string]string{
 		"/sbin/iw dev wlan4 station dump": "",
 		"/sbin/apstats -v -i wlan4 -R":    rawApstats,
+		"/sbin/wlanconfig wlan4 list sta": "ADDR AID CHAN TXRATE RXRATE RSSI MINRSSI MAXRSSI IDLE TXSEQ RXSEQ CAPS XCAPS ACAPS ERP STATE MAXRATE HTCAPS VHTCAPS ASSOCTIME IEs MODE RXNSS TXNSS PSMODE\n" +
+			macWifi + " 1 44 2161M 1441M -49 -54 -37 0 0 65535 EPsR EBOI NULL 0 b 2882400 AWPSM gGs 00:00:00 RSN WME IEEE80211_MODE_11BEA_EHT160 2 2 0\n",
 	}}
 	sampleDevs := []model.Device{{MAC: macWifi, Online: true, Interface: "wlan4"}}
 	var m2 LinkMeter
 	m2.Sample(sampleDevs, cmd)
-	if sampleDevs[0].Signal != -59 || sampleDevs[0].LinkMbps != 2161.8 {
-		t.Fatalf("Sample apstats fallback did not populate signal/link: %+v", sampleDevs[0])
+	if sampleDevs[0].Signal != -49 || sampleDevs[0].LinkMbps != 2161.8 || sampleDevs[0].WiFiMode != "Wi-Fi 7 · 160MHz" {
+		t.Fatalf("Sample Qualcomm fallback did not populate combined RSSI/link/mode: %+v", sampleDevs[0])
+	}
+
+	// Ensure DeviceRegistry.SetTraffic preserves Signal, LinkMbps, and WiFiMode.
+	arpPath := t.TempDir() + "/arp"
+	if err := os.WriteFile(arpPath, []byte("IP address HW type Flags HW address Mask Device\n192.168.5.10 0x1 0x2 "+macWifi+" * br0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := NewDeviceRegistry(arpPath, "", nil, func() time.Time { return t0 })
+	reg.Refresh()
+	reg.SetTraffic(sampleDevs)
+	got := reg.List()
+	if len(got) != 1 || got[0].Signal != -49 || got[0].LinkMbps != 2161.8 || got[0].WiFiMode != "Wi-Fi 7 · 160MHz" {
+		t.Fatalf("DeviceRegistry.SetTraffic dropped wifi telemetry: %+v", got)
 	}
 }

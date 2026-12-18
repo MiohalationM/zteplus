@@ -66,6 +66,7 @@ export interface Device {
   internal?: boolean
   signal_dbm?: number
   link_mbps?: number
+  wifi_mode?: string
   tx_bps_est: number
   rx_bytes_est: number
   tx_bytes_est: number
@@ -98,6 +99,58 @@ export interface Storage {
   plugin_total_bytes: number
   plugin_installed_bytes?: number
   runtime_free_bytes: number
+}
+export type ResourceTier = 'standard' | 'pro' | 'ultra'
+export interface EthPort {
+  name: string
+  max_speed_mbps: number
+  role: 'wan' | 'lan' | string
+  link_up: boolean
+}
+export interface RadioSummary {
+  iface: string
+  band: string
+  channel?: number
+  width_mhz?: number
+  tx_power_dbm?: number
+  client_count: number
+  mlo?: boolean
+}
+export interface USBInfo {
+  present: boolean
+  ports?: number
+  connected_devices: number
+  samba_enabled?: boolean
+  netbios_name?: string
+}
+export interface TierLimits {
+  core_memory_limit_mb: number
+  go_memory_limit_mb: number
+  plugin_memory_cap_mb: number
+  dns_cache_ceiling: number
+  dns_cache_max_bytes: number
+  max_snapshots: number
+  max_snapshots_bytes: number
+  adblock_max_rules?: number
+  adblock_flash_budget_bytes?: number
+}
+export interface HardwareProfile {
+  board_type?: string
+  cpu_name?: string
+  cpu_cores: number
+  ram_mb: number
+  mem_total_bytes?: number
+  flash_mb?: number
+  tier: ResourceTier
+  conntrack_max: number
+  ffe_max_flows: number
+  wifi_vendor: string
+  has_mlo: boolean
+  ports?: EthPort[]
+  radios?: RadioSummary[]
+  usb: USBInfo
+  capabilities: string[]
+  limits: TierLimits
 }
 export interface Core {
   driver: string

@@ -5,6 +5,8 @@
 **ZTEPlus 工具箱（`ZTEPlus-Tool`）**在核心层已通过 [`companion/core/ztecfg/profile.go`](../companion/core/ztecfg/profile.go) 的 `DeviceProfile` 抽象机型差异；为新机型提交适配 PR 时，不必一口气做完全部功能，可按 **Tier 1 / Tier 2 分级适配** 逐步合并。
 
 > **欢迎使用 AI 辅助适配**：如果你不熟悉 Go 语言但手头有其他中兴路由器真机，可以直接克隆仓库后用 Claude Code、Codex、Cursor 等 AI 助手读取仓库根目录的 **[`AGENTS.md`](../AGENTS.md)** 与本指南，按第 2 节采集脱敏信息交由 AI 生成 `DeviceProfile` 与脱敏单测，再由你在真机按第 4 节跑通验收并提交 PR。
+>
+> **实战范本**：可以参考 **[`docs/CASE-STUDY-SR7410.md`](CASE-STUDY-SR7410.md)**（问天 BE7200 Pro+ 从零适配到三层多机型统一架构的完整排坑记录）。
 
 ---
 
@@ -38,10 +40,12 @@ sendcmd 1 DB p DevInfo 2>/dev/null | head -n 20
 sendcmd 1 DB p PluginInfo 2>/dev/null || true
 sendcmd 1 DB p TelnetCfg 2>/dev/null | grep -viE 'pass|pwd|key' || true
 
-# 4. 防火墙与 BusyBox 版本（Tier 2 必查）
+# 4. 防火墙、BusyBox 与多机型能力探测节点（Tier 2 必查）
 iptables -V
 ip6tables -V 2>/dev/null || true
 busybox | head -n 2
+cat /proc/capability/ethernetmac /proc/capability/portinfo 2>/dev/null || true
+ls /sbin/iw /sbin/apstats /sbin/wlanconfig /kmodule/lib 2>/dev/null || true
 ```
 
 重点确认以下 5 项：

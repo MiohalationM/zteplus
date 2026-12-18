@@ -167,7 +167,16 @@ func ParseImport(text string) (*Import, error) {
 // ParseImportReader streams a raw text filter list into an immutable compact
 // *Import without allocating a map[string] or buffering the full raw input.
 func ParseImportReader(r io.Reader) (*Import, error) {
-	b := NewImportBuilder(MaxImportDomains)
+	return ParseImportReaderLimit(r, MaxImportDomains)
+}
+
+// ParseImportReaderLimit is ParseImportReader with an explicit rule ceiling
+// (e.g. hardware-tier adaptive budgets on 1 GiB+ Pro routers).
+func ParseImportReaderLimit(r io.Reader, maxDomains int) (*Import, error) {
+	if maxDomains <= 0 {
+		maxDomains = MaxImportDomains
+	}
+	b := NewImportBuilder(maxDomains)
 	b.singleErr = true
 	if _, _, _, err := b.AddRaw(r); err != nil {
 		return nil, err

@@ -91,7 +91,10 @@ func (a *App) effectiveStock(cfg config.Config) string {
 // resolverConfig converts the persisted DNS block into the :1054 real-IP
 // engine contract via the shared builder, using the effective stock resolver.
 func (a *App) resolverConfig(cfg config.Config) dnsguard.ResolverConfig {
-	return buildResolverConfig(cfg, a.effectiveStock(cfg))
+	rc := buildResolverConfig(cfg, a.effectiveStock(cfg))
+	rc.CacheSize = a.clampDNSCacheSize(rc.CacheSize)
+	rc.CacheMaxBytes = a.hwLimits.DNSCacheMaxBytes
+	return rc
 }
 
 // applyDNS pushes the persisted DNS block into the running :1054 resolver.
@@ -153,6 +156,7 @@ func (a *App) DNS() server.DNSStatus {
 		Presets:              dnsPresetViews(),
 		UpstreamsHealth:      dnsHealthViews(a.dns.UpstreamHealth()),
 		Cache:                dnsCacheView(a.dns.CacheStats()),
+		CacheCeiling:         a.hwLimits.DNSCacheCeiling,
 		EffectiveStock:       a.effectiveStock(cfg),
 		Running:              a.dns.Running(),
 		SmartRunning:         a.smartDNS != nil && a.smartDNS.Running(),
@@ -708,6 +712,12 @@ func (a *App) UpdateDNS(ctx context.Context, patch server.DNSPatch) error {
 	}
 	if err := next.DNS.Validate(); err != nil {
 		return err
+	}
+	if ceiling := a.hwLimits.DNSCacheCeiling; ceiling > 0 && next.DNS.CacheSize > ceiling {
+		if patch.CacheSize != nil {
+			return fmt.Errorf("当前设备 DNS 缓存条数上限为 %d", ceiling)
+		}
+		next.DNS.CacheSize = ceiling
 	}
 	if err := next.Validate(); err != nil {
 		return err

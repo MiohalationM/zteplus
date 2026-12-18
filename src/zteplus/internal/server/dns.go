@@ -44,6 +44,7 @@ type DNSStatus struct {
 	Presets              []DNSViewPreset     `json:"presets"`
 	UpstreamsHealth      []DNSUpstreamHealth `json:"upstreams_health"`
 	Cache                DNSCacheStatus      `json:"cache"`
+	CacheCeiling         int                 `json:"cache_ceiling,omitempty"`
 	EffectiveStock       string              `json:"effective_stock"`
 	Running              bool                `json:"running"`
 	SmartRunning         bool                `json:"smart_running"`

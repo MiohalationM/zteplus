@@ -1441,7 +1441,7 @@ func buildConfigJSON(opts InstallOptions, host, apiSecret, haToken, firmware, mo
 			"subscription_interval_hours": 12,
 			"subscription_max_bytes":      2 * MiB,
 			"log_level":                   "warning",
-			"memory_limit_mb":             128,
+			"memory_limit_mb":             0,
 			"pin_cpu":                     1,
 		},
 		"proxy": map[string]any{

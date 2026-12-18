@@ -44,28 +44,31 @@ type PortSpec struct {
 
 // Manifest is manifest.json.
 type Manifest struct {
-	ID             string         `json:"id"`
-	Name           string         `json:"name"`
-	Version        string         `json:"version"`
-	Description    string         `json:"description,omitempty"`
-	Author         string         `json:"author,omitempty"`
-	License        string         `json:"license,omitempty"`
-	FirmwareMin    string         `json:"firmware_min"`
-	Arch           string         `json:"arch"`
-	MemoryMB       int            `json:"memory_mb"`
-	Entry          string         `json:"entry"`
-	Args           []string       `json:"args,omitempty"`
-	Ports          []PortSpec     `json:"ports,omitempty"`
-	Conflicts      []string       `json:"conflicts,omitempty"`
-	Requires       []string       `json:"requires,omitempty"`
-	Provides       []string       `json:"provides,omitempty"`
-	Autostart      bool           `json:"autostart"`
-	BinarySHA256   string         `json:"binary_sha256"`
-	ConfigDefaults map[string]any `json:"config_defaults,omitempty"`
+	ID                   string         `json:"id"`
+	Name                 string         `json:"name"`
+	Version              string         `json:"version"`
+	Description          string         `json:"description,omitempty"`
+	Author               string         `json:"author,omitempty"`
+	License              string         `json:"license,omitempty"`
+	FirmwareMin          string         `json:"firmware_min"`
+	Arch                 string         `json:"arch"`
+	MemoryMB             int            `json:"memory_mb"`
+	MinRAMMB             int            `json:"min_ram_mb,omitempty"`
+	RequiresCapabilities []string       `json:"requires_capabilities,omitempty"`
+	Entry                string         `json:"entry"`
+	Args                 []string       `json:"args,omitempty"`
+	Ports                []PortSpec     `json:"ports,omitempty"`
+	Conflicts            []string       `json:"conflicts,omitempty"`
+	Requires             []string       `json:"requires,omitempty"`
+	Provides             []string       `json:"provides,omitempty"`
+	Autostart            bool           `json:"autostart"`
+	BinarySHA256         string         `json:"binary_sha256"`
+	ConfigDefaults       map[string]any `json:"config_defaults,omitempty"`
 }
 
 var idRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,31}$`)
 var versionRE = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._+-]{0,31}$`)
+var capRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // Validate performs static manifest checks (no gates yet).
 func (m Manifest) Validate() error {
@@ -86,6 +89,17 @@ func (m Manifest) Validate() error {
 	}
 	if m.MemoryMB < 0 || m.MemoryMB > 4096 {
 		return errors.New("plugins: memory_mb out of range")
+	}
+	if m.MinRAMMB < 0 || m.MinRAMMB > 16384 {
+		return errors.New("plugins: min_ram_mb out of range")
+	}
+	if len(m.RequiresCapabilities) > 16 {
+		return errors.New("plugins: too many requires_capabilities entries")
+	}
+	for _, c := range m.RequiresCapabilities {
+		if !capRE.MatchString(c) {
+			return fmt.Errorf("plugins: invalid capability token %q", c)
+		}
 	}
 	if err := validateEntry(m.Entry); err != nil {
 		return err

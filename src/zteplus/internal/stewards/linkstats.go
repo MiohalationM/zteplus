@@ -3,12 +3,13 @@ package stewards
 import (
 	"context"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"zteplus/internal/model"
-	"zteplus/internal/util"
+	"zteplus/internal/wifi"
 )
 
 type station struct {
@@ -16,118 +17,30 @@ type station struct {
 	rxOK, txOK bool
 	signal     int
 	link       float64
+	mode       string
 }
 
 func stations(raw []byte) map[string]*station {
-	out := map[string]*station{}
-	var cur *station
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			continue
-		}
-		if f[0] == "Station" {
-			cur = nil
-			if mac, err := util.NormalizeMAC(f[1]); err == nil {
-				cur = &station{}
-				out[mac] = cur
-			}
-			continue
-		}
-		if cur == nil {
-			continue
-		}
-		if f[0] == "signal:" {
-			cur.signal, _ = strconv.Atoi(f[1])
-			continue
-		}
-		if len(f) < 3 {
-			continue
-		}
-		switch f[0] + " " + f[1] {
-		case "tx bitrate:":
-			cur.link, _ = strconv.ParseFloat(f[2], 64)
-		case "rx bytes:", "tx bytes:":
-			n, err := strconv.ParseUint(f[2], 10, 64)
-			if f[0] == "rx" {
-				cur.Rx, cur.rxOK = n, err == nil
-			} else {
-				cur.Tx, cur.txOK = n, err == nil
-			}
-		}
-	}
-	return out
+	return fromWiFiStations(wifi.ParseIwStations(raw, ""))
 }
 
 func apstatsStations(raw []byte) map[string]*station {
-	out := map[string]*station{}
-	var cur *station
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if rest, ok := strings.CutPrefix(trimmed, "Node Level Stats:"); ok {
-			cur = nil
-			f := strings.Fields(rest)
-			if len(f) > 0 {
-				if mac, err := util.NormalizeMAC(f[0]); err == nil {
-					cur = &station{}
-					out[mac] = cur
-				}
-			}
-			continue
-		}
-		if cur == nil {
-			continue
-		}
-		if k, v, ok := strings.Cut(trimmed, "="); ok {
-			key := strings.TrimSpace(k)
-			val := strings.TrimSpace(v)
-			switch key {
-			case "Tx Data Bytes":
-				if n, err := strconv.ParseUint(val, 10, 64); err == nil {
-					cur.Tx, cur.txOK = n, true
-				}
-			case "Rx Data Bytes":
-				if n, err := strconv.ParseUint(val, 10, 64); err == nil {
-					cur.Rx, cur.rxOK = n, true
-				}
-			case "Last tx rate":
-				if kbps, err := strconv.ParseFloat(val, 64); err == nil && kbps > 0 {
-					cur.link = kbps / 1000.0
-				}
-			}
-			continue
-		}
-		// Ack RSSI chain 1: RSSI -59 	 SNR 37
-		if strings.HasPrefix(trimmed, "Ack RSSI chain ") {
-			f := strings.Fields(trimmed)
-			for i := 0; i+1 < len(f); i++ {
-				if f[i] == "RSSI" {
-					if rssi, err := strconv.Atoi(f[i+1]); err == nil && rssi < 0 && rssi > -120 {
-						if cur.signal == 0 || rssi > cur.signal {
-							cur.signal = rssi
-						}
-						break
-					}
-				}
-			}
+	return fromWiFiStations(wifi.ParseApstats(raw, ""))
+}
+
+func fromWiFiStations(in map[string]*wifi.Station) map[string]*station {
+	out := make(map[string]*station, len(in))
+	for mac, ws := range in {
+		out[mac] = &station{
+			netCounters: netCounters{Rx: ws.RxBytes, Tx: ws.TxBytes},
+			rxOK:        ws.RxOK,
+			txOK:        ws.TxOK,
+			signal:      ws.SignalDBm,
+			link:        ws.LinkMbps,
+			mode:        ws.Mode,
 		}
 	}
 	return out
-}
-
-func isWiFiIface(name string) bool {
-	if !strings.HasPrefix(name, "wlan") || len(name) <= 4 {
-		return false
-	}
-	for _, r := range name[4:] {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 func isLANPort(name string) bool {
@@ -146,80 +59,59 @@ type linkReading struct {
 
 // LinkMeter is owned by the monitoring goroutine. Invalidate the baseline on
 // every missed reading, roaming event, counter reset or shared Ethernet port.
-type LinkMeter struct{ previous map[string]linkReading }
+type LinkMeter struct {
+	previous   map[string]linkReading
+	wifiVendor string
+}
+
+// SetWiFiVendor pins the Wi-Fi driver ("qualcomm" or "mediatek"); empty uses auto-fallback.
+func (m *LinkMeter) SetWiFiVendor(vendor string) {
+	m.wifiVendor = vendor
+}
 
 func (m *LinkMeter) Sample(devices []model.Device, cmd CommandRunner) {
 	ports := map[string]int{}
+	targetMACs := map[string][]string{}
 	for _, d := range devices {
 		if d.Online && !d.Internal {
 			ports[d.Interface]++
+			if wifi.IsWiFiIface(d.Interface) {
+				targetMACs[d.Interface] = append(targetMACs[d.Interface], d.MAC)
+			}
 		}
 	}
-	wifi := map[string]map[string]*station{}
-	apstatsUsed := map[string]bool{}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
+	var ifaces []string
 	for name := range ports {
-		if !isWiFiIface(name) {
-			continue
+		if wifi.IsWiFiIface(name) {
+			ifaces = append(ifaces, name)
 		}
-		if raw, _, err := cmd.Run(ctx, "/sbin/iw", "dev", name, "station", "dump"); err == nil {
-			parsed := stations(raw)
-			if len(parsed) > 0 {
-				wifi[name] = parsed
-				continue
-			}
-		}
-		// Qualcomm Wi-Fi 7 (QCN6224 on SR7410) exposes per-station counters via apstats.
-		if raw, _, err := cmd.Run(ctx, "/sbin/apstats", "-v", "-i", name, "-R"); err == nil {
-			parsed := apstatsStations(raw)
-			if len(parsed) > 0 {
-				wifi[name] = parsed
-				apstatsUsed[name] = true
-				continue
-			}
-		}
-		wifi[name] = map[string]*station{}
 	}
-	// SR7100 4B8 can return only the first station in an iw dump. Bound the
-	// additional calls across radios within the same one-second deadline.
-	remaining := 8
-	for _, d := range devices {
-		if remaining == 0 || ctx.Err() != nil {
-			break
-		}
-		list := wifi[d.Interface]
-		if !d.Online || d.Internal || list == nil || apstatsUsed[d.Interface] {
-			continue
-		}
-		if st := list[d.MAC]; st != nil && st.rxOK && st.txOK {
-			continue
-		}
-		remaining--
-		raw, _, err := cmd.Run(ctx, "/sbin/iw", "dev", d.Interface, "station", "get", d.MAC)
-		if err == nil {
-			if st := stations(raw)[d.MAC]; st != nil {
-				list[d.MAC] = st
-			}
-		}
+	sort.Strings(ifaces)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	drv := wifi.NewDriver(m.wifiVendor, cmd)
+	rawWiFi := drv.Stations(ctx, ifaces, targetMACs)
+	parsedWiFi := make(map[string]map[string]*station, len(rawWiFi))
+	for iface, stMap := range rawWiFi {
+		parsedWiFi[iface] = fromWiFiStations(stMap)
 	}
 	raw, _ := os.ReadFile("/proc/net/dev")
-	m.update(devices, ports, wifi, ParseNetDev(raw), time.Now())
+	m.update(devices, ports, parsedWiFi, ParseNetDev(raw), time.Now())
 }
 
-func (m *LinkMeter) update(devices []model.Device, ports map[string]int, wifi map[string]map[string]*station, nets map[string]netCounters, now time.Time) {
+func (m *LinkMeter) update(devices []model.Device, ports map[string]int, wifiStats map[string]map[string]*station, nets map[string]netCounters, now time.Time) {
 	next := map[string]linkReading{}
 	for i := range devices {
 		d := &devices[i]
 		d.RateSource, d.RxBps, d.TxBps = "", 0, 0
-		d.Signal, d.LinkMbps = 0, 0
+		d.Signal, d.LinkMbps, d.WiFiMode = 0, 0, ""
 		if !d.Online || d.Internal {
 			continue
 		}
 		var nc netCounters
 		source := "wifi"
-		if st := wifi[d.Interface][d.MAC]; st != nil {
-			d.Signal, d.LinkMbps = st.signal, st.link
+		if st := wifiStats[d.Interface][d.MAC]; st != nil {
+			d.Signal, d.LinkMbps, d.WiFiMode = st.signal, st.link, st.mode
 			if !st.rxOK || !st.txOK {
 				continue
 			}

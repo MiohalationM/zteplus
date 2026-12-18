@@ -783,7 +783,7 @@ func (a *App) downloadAdImportWithTimeout(ctx context.Context, raw string, limit
 			return false, fmt.Errorf("订阅返回 HTTP %d，请使用直链", resp.StatusCode)
 		}
 		lr := &limitedFeedReader{r: io.LimitReader(resp.Body, limit+1), limit: limit}
-		imp, parseErr := dnsguard.ParseImportReader(lr)
+		imp, parseErr := dnsguard.ParseImportReaderLimit(lr, a.adblockMaxRules())
 		if lr.exceeded || errors.Is(parseErr, errFeedTooLarge) {
 			return false, errFeedTooLarge
 		}
@@ -918,7 +918,7 @@ func (a *App) prepareFeed(ctx context.Context, kind string, req server.FeedReque
 	} else {
 		candidate.Status.Preset = server.AdPresetID(candidate.URL)
 		candidate.Status.Online = candidate.URL != ""
-		rules, err := dnsguard.ParseImportReader(strings.NewReader(candidate.Text))
+		rules, err := dnsguard.ParseImportReaderLimit(strings.NewReader(candidate.Text), a.adblockMaxRules())
 		if err != nil {
 			return nil, err
 		}

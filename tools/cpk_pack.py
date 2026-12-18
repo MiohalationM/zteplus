@@ -87,6 +87,7 @@ ARCHIVE_GID = 0
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$")
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,31}$")
+CAP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 FIELD_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 FIRMWARE_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)\.(\d+)([A-Za-z]*)(\d*)\.(\d+)$")
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -256,6 +257,20 @@ def validate_manifest(doc, *, strict: bool = True) -> dict:
     memory = doc.get("memory_mb")
     _expect(_is_int(memory), "manifest: memory_mb must be an integer")
     _expect(0 <= memory <= 4096, "manifest: memory_mb out of range (0..4096)")
+
+    min_ram = doc.get("min_ram_mb")
+    if min_ram is not None:
+        _expect(_is_int(min_ram), "manifest: min_ram_mb must be an integer")
+        _expect(0 <= min_ram <= 16384, "manifest: min_ram_mb out of range (0..16384)")
+
+    req_caps = doc.get("requires_capabilities")
+    if req_caps is not None:
+        _expect(isinstance(req_caps, list) and all(isinstance(c, str) for c in req_caps),
+                "manifest: requires_capabilities must be an array of strings")
+        _expect(len(req_caps) <= 16, "manifest: too many requires_capabilities entries (max 16)")
+        for cap in req_caps:
+            _expect(CAP_RE.fullmatch(cap) is not None,
+                    "manifest: invalid capability token %r" % (cap,))
 
     _validate_entry(doc.get("entry"))
 

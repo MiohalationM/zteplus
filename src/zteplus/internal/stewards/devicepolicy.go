@@ -396,7 +396,7 @@ func (r *DeviceRegistry) SetTraffic(devices []model.Device) {
 		if d, ok := r.devices[e.MAC]; ok {
 			d.ConnCount = e.ConnCount
 			d.RateSource, d.RxBps, d.TxBps = e.RateSource, e.RxBps, e.TxBps
-			d.Signal, d.LinkMbps = e.Signal, e.LinkMbps
+			d.Signal, d.LinkMbps, d.WiFiMode = e.Signal, e.LinkMbps, e.WiFiMode
 			d.RxBpsEst = e.RxBpsEst
 			d.TxBpsEst = e.TxBpsEst
 			d.RxBytesEst = e.RxBytesEst

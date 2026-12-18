@@ -30,12 +30,14 @@ import (
 	"zteplus/internal/core"
 	"zteplus/internal/dataplane"
 	"zteplus/internal/dnsguard"
+	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
 	"zteplus/internal/plugins"
 	"zteplus/internal/server"
 	"zteplus/internal/stewards"
 	"zteplus/internal/supervisor"
 	"zteplus/internal/util"
+	"zteplus/internal/wifi"
 )
 
 // Options are the daemon launch parameters.
@@ -46,6 +48,7 @@ type Options struct {
 	Listen     string
 	CoreXZ     string
 	Logger     *log.Logger
+	Hardware   *hwprofile.Profile
 
 	// Plane overrides the iptables engine.  Production leaves it nil; tests
 	// inject a fake so no real kernel is touched.
@@ -140,6 +143,13 @@ type App struct {
 	ip6       *stewards.IPv6Guard
 	sidestore *stewards.SideStoreReflector
 	plugs     *plugins.Manager
+
+	hwMu        sync.Mutex
+	hwRefreshMu sync.Mutex // prevents concurrent 2s subprocess probes without blocking hwMu readers
+	hw          hwprofile.Profile
+	hwLimits    hwprofile.TierLimits // immutable after New(); lock-free reads from dns/snapshots
+	hwRefreshed time.Time
+	wifiDrv     wifi.Driver
 
 	started     time.Time
 	clockMu     sync.Mutex
@@ -329,6 +339,38 @@ func New(opts Options) (*App, error) {
 	if opts.FreeSpace != nil {
 		a.freeFunc = opts.FreeSpace
 	}
+	if opts.Hardware != nil {
+		a.hw = *opts.Hardware
+		a.hw.Ports = slices.Clone(a.hw.Ports)
+		a.hw.Radios = slices.Clone(a.hw.Radios)
+		a.hw.Capabilities = slices.Clone(a.hw.Capabilities)
+		if a.hw.Limits.CoreMemoryLimitMB == 0 {
+			a.hw.Limits = hwprofile.LimitsForTier(a.hw.Tier)
+		}
+	} else if opts.Plane != nil {
+		// Offline unit tests inject a fake Plane: never probe the developer/CI
+		// host's /proc/meminfo so Linux CI runners match the BE5100 baseline.
+		a.hw = hwprofile.Profile{
+			Tier:         hwprofile.TierStandard,
+			ConntrackMax: 20000,
+			FFEMaxFlows:  40000,
+			WiFiVendor:   "generic",
+			Capabilities: []string{},
+			Limits:       hwprofile.LimitsForTier(hwprofile.TierStandard),
+		}
+	} else {
+		a.hw = hwprofile.Probe(context.Background(), nil, nil)
+	}
+	if a.hw.Capabilities == nil {
+		a.hw.Capabilities = []string{}
+	}
+	a.wifiDrv = wifi.NewDriver(a.hw.WiFiVendor, commandRunner{})
+	a.links.SetWiFiVendor(a.hw.WiFiVendor)
+	coreMemMB := a.hw.EffectiveCoreMemoryMB(cfg.Core.MemoryLimitMB)
+	plugCapMB := a.hw.EffectivePluginMemoryCapMB(cfg.Plugins.MemoryCapMB)
+	a.hw.Limits.CoreMemoryLimitMB = coreMemMB
+	a.hw.Limits.PluginMemoryCapMB = plugCapMB
+	a.hwLimits = a.hw.EffectiveLimits()
 	a.sweepStaleUpdateStagingFiles(cfg.RuntimeDir)
 	if st, exists, err := a.readUpdateState(); err == nil && exists {
 		a.updatePendingFlag.Store(st.Pending)
@@ -372,7 +414,7 @@ func New(opts Options) (*App, error) {
 		RuntimeDir:    cfg.RuntimeDir,
 		APIPort:       cfg.Proxy.APIPort,
 		CgroupRoot:    "/sys/fs/cgroup/memory/zteplus-core",
-		MemoryLimitMB: cfg.Core.MemoryLimitMB,
+		MemoryLimitMB: coreMemMB,
 		PinCPU:        cfg.Core.PinCPU,
 	})
 	a.drv.SetReadiness(core.Readiness{
@@ -390,6 +432,11 @@ func New(opts Options) (*App, error) {
 		CoreVersion: cfg.Core.Driver,
 	})
 	filtering := cfg.Adblock.Enabled
+	bootResolver := resolverConfigFor(cfg)
+	if bootResolver != nil {
+		bootResolver.CacheSize = a.clampDNSCacheSize(bootResolver.CacheSize)
+		bootResolver.CacheMaxBytes = a.hwLimits.DNSCacheMaxBytes
+	}
 	a.dns = dnsguard.New(dnsguard.Config{
 		Listen:    "0.0.0.0:" + strconv.Itoa(cfg.Proxy.RealDNSPort),
 		Upstream:  core.StockDNS(firstNonEmpty(cfg.Adblock.Upstream, cfg.Proxy.DNSUpserver), cfg.Proxy.BindAddress),
@@ -400,7 +447,7 @@ func New(opts Options) (*App, error) {
 		Blacklist: cfg.Adblock.Blacklist,
 		RingSize:  cfg.Adblock.RingSize,
 		CAFile:    filepath.Join(filepath.Dir(store.Path()), "ca-certificates.crt"),
-		Resolver:  resolverConfigFor(cfg),
+		Resolver:  bootResolver,
 	})
 	a.applyDNSHosts(cfg)
 	if _, canFilter := a.dp.(interface{ SetFilteredPort(int) }); canFilter && cfg.Proxy.FakeDNSPort != smartFilteredPort && cfg.Proxy.RealDNSPort != smartFilteredPort {
@@ -433,10 +480,13 @@ func New(opts Options) (*App, error) {
 	_ = a.wol.SetDefaultBroadcast(cfg.Dataplane.LanCIDR)
 	a.ip6 = stewards.NewIPv6Guard(dataplane.ExecRunner{})
 	a.sidestore = stewards.NewSideStoreReflector(dataplane.ExecRunner{}, cfg.Dataplane.BrIface)
+	plugCfg := cfg.Plugins
+	plugCfg.MemoryCapMB = plugCapMB
 	pm, err := plugins.NewManager(plugins.Options{
-		Config: cfg.Plugins, Now: time.Now, Decompressor: opts.PluginDecompressor,
+		Config: plugCfg, Now: time.Now, Decompressor: opts.PluginDecompressor,
 		RuntimeDir:  cfg.RuntimeDir,
 		TrustedKeys: cfg.Auth.TrustedKeys, RequireSignature: cfg.Auth.RequireSignature,
+		HostRAMMB: a.hw.RAMMB, HostCapabilities: a.hw.Capabilities,
 	})
 	if err != nil {
 		return nil, err
@@ -1913,6 +1963,66 @@ func dirSizeBytes(root string) int64 {
 		return nil
 	})
 	return total
+}
+
+// Hardware implements server.Backend and returns the probed hardware profile
+// with live Ethernet carrier, USB, and Wi-Fi radio summaries cached for 5 s.
+// Subprocess probes run outside hwMu behind hwRefreshMu.TryLock so concurrent
+// readers never stall behind slow sendcmd/iw invocations.
+func (a *App) Hardware() hwprofile.Profile {
+	a.hwMu.Lock()
+	needRefresh := a.opts.Plane == nil && (a.hwRefreshed.IsZero() || a.now().Sub(a.hwRefreshed) >= 5*time.Second)
+	var probeCopy hwprofile.Profile
+	if needRefresh {
+		probeCopy = a.hw
+		probeCopy.Ports = slices.Clone(a.hw.Ports)
+		probeCopy.Radios = slices.Clone(a.hw.Radios)
+		probeCopy.Capabilities = slices.Clone(a.hw.Capabilities)
+	}
+	a.hwMu.Unlock()
+
+	if needRefresh && a.hwRefreshMu.TryLock() {
+		defer a.hwRefreshMu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		hwprofile.RefreshDynamic(ctx, &probeCopy, nil, commandRunner{})
+		if a.wifiDrv != nil {
+			onlineByIface := map[string]int{}
+			if a.devs != nil {
+				for _, d := range a.devs.List() {
+					if d.Online && !d.Internal && d.Interface != "" {
+						onlineByIface[d.Interface]++
+					}
+				}
+			}
+			if radios := a.wifiDrv.Radios(ctx, onlineByIface); len(radios) > 0 {
+				probeCopy.Radios = radios
+			}
+		}
+		a.hwMu.Lock()
+		a.hw.Ports = probeCopy.Ports
+		a.hw.USB = probeCopy.USB
+		if len(probeCopy.Radios) > 0 {
+			a.hw.Radios = probeCopy.Radios
+		}
+		a.hwRefreshed = a.now()
+		a.hwMu.Unlock()
+	}
+
+	a.hwMu.Lock()
+	out := a.hw
+	out.Ports = slices.Clone(a.hw.Ports)
+	out.Radios = slices.Clone(a.hw.Radios)
+	out.Capabilities = slices.Clone(a.hw.Capabilities)
+	a.hwMu.Unlock()
+	return out
+}
+
+func (a *App) clampDNSCacheSize(size int) int {
+	if c := a.hwLimits.DNSCacheCeiling; c > 0 && size > c {
+		return c
+	}
+	return size
 }
 
 // History implements server.Backend.

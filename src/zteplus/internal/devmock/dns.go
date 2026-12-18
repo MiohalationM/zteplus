@@ -75,6 +75,7 @@ func (b *Backend) dnsStatusLocked(proxyReady bool) server.DNSStatus {
 		Presets:              mockDNSPresets(),
 		UpstreamsHealth:      b.dnsHealthLocked(),
 		Cache:                b.dnsCacheLocked(),
+		CacheCeiling:         b.Hardware().EffectiveLimits().DNSCacheCeiling,
 		EffectiveStock:       "192.168.5.1:53",
 		Running:              !b.safeMode && b.mockLocalDNSNeededLocked(),
 		SmartRunning:         !b.safeMode && b.mockSmartDNSNeededLocked(),
@@ -268,6 +269,9 @@ func (b *Backend) UpdateDNS(_ context.Context, patch server.DNSPatch) error {
 	}
 	if err := next.Validate(); err != nil {
 		return err
+	}
+	if ceiling := b.Hardware().EffectiveLimits().DNSCacheCeiling; ceiling > 0 && next.CacheSize > ceiling {
+		return fmt.Errorf("当前设备 DNS 缓存条数上限为 %d", ceiling)
 	}
 	prevHours := b.cfg.DNS.AutoProbeHours
 	b.cfg.DNS = next

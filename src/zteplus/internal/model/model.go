@@ -113,6 +113,7 @@ type Device struct {
 	TxBps         int64     `json:"tx_bps"`
 	Signal        int       `json:"signal_dbm,omitempty"`
 	LinkMbps      float64   `json:"link_mbps,omitempty"`
+	WiFiMode      string    `json:"wifi_mode,omitempty"`
 	Internal      bool      `json:"internal,omitempty"`
 	RxBpsEst      int64     `json:"rx_bps_est"`
 	TxBpsEst      int64     `json:"tx_bps_est"`

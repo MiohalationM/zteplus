@@ -406,6 +406,7 @@ function DeviceEditor({ device, close, reload }: Close & { device: Device; reloa
           [t.iface, device.interface],
           ['速率来源', device.rate_source === 'wifi' ? '无线终端实时计数' : device.rate_source === 'port' ? '有线端口实时计数' : device.online ? t.estimate : '—'],
           ['无线下行链路', device.link_mbps ? `${device.link_mbps} Mbps` : undefined],
+          ['无线规格', device.wifi_mode],
           ['信号', device.signal_dbm ? `${device.signal_dbm} dBm` : undefined],
           [t.lastSeen, time(device.last_seen)],
           [t.connection, device.conn_count],

@@ -328,11 +328,11 @@ func (b *fcBuilder) finish() frontCodedList {
 	}
 	b.blockOffsets = append(b.blockOffsets, uint32(len(b.data)))
 	data := b.data
-	if cap(data)-len(data) > fcShrinkThreshold {
+	if cap(data)-len(data) > max(fcShrinkThreshold, len(data)/16) {
 		data = bytes.Clone(data)
 	}
 	offs := b.blockOffsets
-	if (cap(offs)-len(offs))*4 > fcShrinkThreshold {
+	if (cap(offs)-len(offs))*4 > max(fcShrinkThreshold, len(offs)/4) {
 		offs = slices.Clone(offs)
 	}
 	return frontCodedList{

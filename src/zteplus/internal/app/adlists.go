@@ -47,6 +47,20 @@ type adStore struct {
 	Undo    *snapshot
 }
 
+func (a *App) adblockMaxRules() int {
+	if n := a.hwLimits.AdblockMaxRules; n > 0 {
+		return n
+	}
+	return dnsguard.MaxImportDomains
+}
+
+func (a *App) adblockFlashBudget() int64 {
+	if n := a.hwLimits.AdblockFlashBudget; n > 0 {
+		return n
+	}
+	return adFlashBudget
+}
+
 func normalizeAdLists(lists []snapshot) []snapshot {
 	out := make([]snapshot, server.MaxAdLists)
 	copy(out, lists)
@@ -272,7 +286,7 @@ func (a *App) stageAdSnapshot(s *snapshot, dstPath string) (int64, error) {
 		if int64(len(s.Text)) > adFeedLimit {
 			return 0, errors.New("列表过大")
 		}
-		rules, err := dnsguard.ParseImportReader(strings.NewReader(s.Text))
+		rules, err := dnsguard.ParseImportReaderLimit(strings.NewReader(s.Text), a.adblockMaxRules())
 		if err != nil {
 			return 0, err
 		}
@@ -280,7 +294,7 @@ func (a *App) stageAdSnapshot(s *snapshot, dstPath string) (int64, error) {
 		return a.stageAdSnapshot(s, dstPath)
 	}
 	if s.runtimeFile != "" {
-		size, err := atomicCopyFile(s.runtimeFile, dstPath, adFlashBudget)
+		size, err := atomicCopyFile(s.runtimeFile, dstPath, a.adblockFlashBudget())
 		if err != nil {
 			return 0, err
 		}
@@ -293,7 +307,7 @@ func (a *App) stageAdSnapshot(s *snapshot, dstPath string) (int64, error) {
 		if srcPath == "" {
 			return 0, errors.New("过滤缓存路径无效")
 		}
-		size, err := atomicCopyFile(srcPath, dstPath, adFlashBudget)
+		size, err := atomicCopyFile(srcPath, dstPath, a.adblockFlashBudget())
 		if err != nil {
 			return 0, err
 		}
@@ -318,7 +332,7 @@ func (a *App) stageAdSnapshot(s *snapshot, dstPath string) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		b := dnsguard.NewImportBuilder(dnsguard.MaxImportDomains)
+		b := dnsguard.NewImportBuilder(a.adblockMaxRules())
 		if s.Normalized {
 			err = b.AddNormalized(io.LimitReader(gz, adDecompressedLimit))
 		} else {
@@ -488,13 +502,14 @@ func (a *App) mergeAdsMulti(overrides map[int]*snapshot) (*dnsguard.Import, erro
 	prevData := a.lastAdDataBytes
 	a.adsMetaMu.RUnlock()
 	if prevData > 0 {
-		capHint = prevData + 64<<10
+		capHint = prevData
 	} else if estBytes > 0 {
 		capHint = int(min(estBytes*2, 16<<20))
 	}
 
+	maxRules := a.adblockMaxRules()
 	if len(slots) == 0 {
-		return dnsguard.NewImportBuilder(dnsguard.MaxImportDomains).Build()
+		return dnsguard.NewImportBuilder(maxRules).Build()
 	}
 
 	// Fast zero-intermediate-copy single-pass K-way merge when all enabled slots
@@ -523,10 +538,10 @@ func (a *App) mergeAdsMulti(overrides map[int]*snapshot) (*dnsguard.Import, erro
 			closers = append(closers, gz)
 			readers = append(readers, io.LimitReader(gz, adDecompressedLimit))
 		}
-		return dnsguard.MergeNormalizedReaders(readers, dnsguard.MaxImportDomains, capHint)
+		return dnsguard.MergeNormalizedReaders(readers, maxRules, capHint)
 	}
 
-	b := dnsguard.NewImportBuilder(dnsguard.MaxImportDomains)
+	b := dnsguard.NewImportBuilder(maxRules)
 	if capHint > 0 {
 		b.WithCapHint(capHint)
 	}
@@ -1067,8 +1082,9 @@ func (a *App) commitAd(i int, candidate *snapshot, save, undo bool) error {
 				}
 			}
 		}
-		if !isRemove && nextFlashTotal > adFlashBudget {
-			return errors.New("过滤缓存与撤销版本合计超过 8 MiB 上限，请精简列表")
+		flashBudget := a.adblockFlashBudget()
+		if !isRemove && nextFlashTotal > flashBudget {
+			return fmt.Errorf("过滤缓存与撤销版本合计超过 %d MiB 上限，请精简列表", flashBudget>>20)
 		}
 
 		adDir := a.adDir()
@@ -1145,14 +1161,14 @@ func (a *App) commitAd(i int, candidate *snapshot, save, undo bool) error {
 							restoreUndo()
 							return errors.New("闪存空间不足")
 						}
-						if _, cerr := atomicCopyFile(undoSrcPath, undoPath, adFlashBudget); cerr != nil {
+						if _, cerr := atomicCopyFile(undoSrcPath, undoPath, flashBudget); cerr != nil {
 							restoreUndo()
 							return errors.New("过滤列表保存失败")
 						}
 					}
 					undoModified = true
 				} else {
-					if _, cerr := atomicCopyFile(undoSrcPath, undoPath, adFlashBudget); cerr != nil {
+					if _, cerr := atomicCopyFile(undoSrcPath, undoPath, flashBudget); cerr != nil {
 						restoreUndo()
 						return errors.New("过滤列表保存失败")
 					}
@@ -1184,7 +1200,7 @@ func (a *App) commitAd(i int, candidate *snapshot, save, undo bool) error {
 				fsyncDir(adDir)
 				cleanupStage = false
 			} else {
-				if _, err := atomicCopyFile(stagedPath, newSlotPath, adFlashBudget); err != nil {
+				if _, err := atomicCopyFile(stagedPath, newSlotPath, flashBudget); err != nil {
 					restoreUndo()
 					return errors.New("过滤列表保存失败")
 				}
@@ -1351,8 +1367,9 @@ func (a *App) commitAdBatch(staged map[int]*snapshot) error {
 		return err
 	}
 	nextFlashTotal += int64(len(data))
-	if nextFlashTotal > adFlashBudget {
-		return errors.New("过滤缓存合计超过 8 MiB 上限，请减少所选列表")
+	flashBudget := a.adblockFlashBudget()
+	if nextFlashTotal > flashBudget {
+		return fmt.Errorf("过滤缓存合计超过 %d MiB 上限，请减少所选列表", flashBudget>>20)
 	}
 	path := a.feedPath("adblock")
 	free, err := a.flashFree(filepath.Dir(path))
@@ -1370,7 +1387,7 @@ func (a *App) commitAdBatch(staged map[int]*snapshot) error {
 	written := make([]string, 0, len(stagedFiles))
 	for i, sp := range stagedFiles {
 		dst := filepath.Join(adDir, newSlotFiles[i])
-		if _, err := atomicCopyFile(sp, dst, adFlashBudget); err != nil {
+		if _, err := atomicCopyFile(sp, dst, flashBudget); err != nil {
 			for _, w := range written {
 				_ = os.Remove(w)
 			}
@@ -1447,13 +1464,13 @@ func (a *App) AdFeedMeta() server.AdFeedMeta {
 		RefreshHours:     refreshHours,
 		NextRefresh:      nextStr,
 		MaxLists:         server.MaxAdLists,
-		MaxRules:         dnsguard.MaxImportDomains,
+		MaxRules:         a.adblockMaxRules(),
 		MaxListBytes:     adFeedLimit,
 		MergedRules:      mergedBlock + mergedAllow,
 		MergedBlock:      mergedBlock,
 		MergedAllow:      mergedAllow,
 		FlashUsedBytes:   flashUsed,
-		FlashBudgetBytes: adFlashBudget,
+		FlashBudgetBytes: a.adblockFlashBudget(),
 		PluginFreeBytes:  pluginFree,
 		PluginFloorBytes: cfg.Plugins.FlashFloorBytes,
 		Busy:             progress != "",

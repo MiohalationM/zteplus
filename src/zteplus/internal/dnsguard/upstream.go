@@ -39,6 +39,7 @@ type ResolverConfig struct {
 	StockFallback bool
 	CacheEnabled  bool
 	CacheSize     int
+	CacheMaxBytes int // optional byte budget; 0 uses default 4 MiB
 	MinTTL        int
 	MaxTTL        int
 	// StockAddress is the original factory resolver used as the last resort.
@@ -245,7 +246,7 @@ func newResolver(cfg ResolverConfig, now func() time.Time) (*resolver, error) {
 		if size <= 0 {
 			size = 2048
 		}
-		r.cache = NewCache(size, cfg.MinTTL, cfg.MaxTTL)
+		r.cache = newCache(size, cfg.MinTTL, cfg.MaxTTL, cfg.CacheMaxBytes)
 	}
 	// The stock resolver is a real candidate only when it is configured; it is
 	// never added to the user-visible list so the panel keeps showing just the

@@ -1049,6 +1049,21 @@ class CLITests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("signature verification failed", err)
 
+    def test_manifest_hardware_gate_fields(self):
+        m = dict(SAMPLE_MANIFEST, min_ram_mb=768, requires_capabilities=["usb", "pro_ram"])
+        cpk_pack.validate_manifest(m)
+        for bad in (
+            dict(SAMPLE_MANIFEST, min_ram_mb=-1),
+            dict(SAMPLE_MANIFEST, min_ram_mb=20000),
+            dict(SAMPLE_MANIFEST, min_ram_mb=True),
+            dict(SAMPLE_MANIFEST, requires_capabilities="usb"),
+            dict(SAMPLE_MANIFEST, requires_capabilities=["USB"]),
+            dict(SAMPLE_MANIFEST, requires_capabilities=["usb\n"]),
+            dict(SAMPLE_MANIFEST, requires_capabilities=["cap"] * 17),
+        ):
+            with self.assertRaises(cpk_pack.CPKError):
+                cpk_pack.validate_manifest(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

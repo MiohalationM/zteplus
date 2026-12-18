@@ -1006,7 +1006,7 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 				"remove_hosts":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"stock_fallback":   map[string]any{"type": "boolean"},
 				"cache_enabled":    map[string]any{"type": "boolean"},
-				"cache_size":       map[string]any{"type": "integer", "minimum": 256, "maximum": 8192},
+				"cache_size":       map[string]any{"type": "integer", "minimum": config.DNSCacheFloor, "maximum": config.DNSCacheCeiling},
 				"min_ttl":          map[string]any{"type": "integer", "minimum": 0, "maximum": 300},
 				"max_ttl":          map[string]any{"type": "integer", "minimum": 30, "maximum": 86400},
 				"anti_pollution":   map[string]any{"type": "boolean"},
@@ -2638,7 +2638,8 @@ func (s *Server) handleConfigPushTool(ctx context.Context, raw json.RawMessage) 
 	var plannedDNSPatch *DNSPatch
 	if args.DNS != nil {
 		sections = append(sections, "dns")
-		curDNS := s.be.DNS().Config
+		curDNSStatus := s.be.DNS()
+		curDNS := curDNSStatus.Config
 		candidate := dnsViewToConfig(curDNS)
 		p := *args.DNS
 		if p.Strategy != nil {
@@ -2710,6 +2711,8 @@ func (s *Server) handleConfigPushTool(ctx context.Context, raw json.RawMessage) 
 		}
 		if vErr := candidate.Validate(); vErr != nil {
 			validationErrors = append(validationErrors, "dns: "+vErr.Error())
+		} else if ceiling := curDNSStatus.CacheCeiling; ceiling > 0 && candidate.CacheSize > ceiling && p.CacheSize != nil {
+			validationErrors = append(validationErrors, fmt.Sprintf("dns: 当前设备 DNS 缓存条数上限为 %d", ceiling))
 		} else {
 			plannedDNSPatch = &p
 			changes = append(changes, describeDNSDiff(curDNS, p))

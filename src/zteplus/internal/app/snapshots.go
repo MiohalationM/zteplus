@@ -41,6 +41,20 @@ type snapshotIndex struct {
 	Snapshots []server.ConfigSnapshot `json:"snapshots"`
 }
 
+func (a *App) maxSnapshots() int {
+	if n := a.hwLimits.MaxSnapshots; n > 0 {
+		return n
+	}
+	return MaxSnapshots
+}
+
+func (a *App) maxSnapshotsBytes() int64 {
+	if n := a.hwLimits.MaxSnapshotsBytes; n > 0 {
+		return n
+	}
+	return MaxSnapshotsBytes
+}
+
 func (a *App) snapshotsDir() string {
 	return filepath.Join(filepath.Dir(a.store.Path()), "snapshots")
 }
@@ -312,9 +326,9 @@ func (a *App) ListSnapshots() (server.SnapshotListResult, error) {
 	return server.SnapshotListResult{
 		Snapshots:   idx.Snapshots,
 		Count:       len(idx.Snapshots),
-		MaxCount:    MaxSnapshots,
+		MaxCount:    a.maxSnapshots(),
 		TotalBytes:  totalBytes,
-		MaxBytes:    MaxSnapshotsBytes,
+		MaxBytes:    a.maxSnapshotsBytes(),
 		HasBaseline: hasBaseline,
 	}, nil
 }
@@ -361,9 +375,11 @@ func (a *App) createSnapshotFromPortableLocked(cfg config.Config, portable porta
 	if err != nil {
 		return server.ConfigSnapshot{}, err
 	}
+	maxSnaps := a.maxSnapshots()
+	maxSnapBytes := a.maxSnapshotsBytes()
 	gzSize := int64(len(gz))
-	if gzSize > MaxSnapshotsBytes {
-		return server.ConfigSnapshot{}, errors.New("单个配置快照超过 512 KiB 上限，请精简本地过滤列表后重试")
+	if gzSize > maxSnapBytes {
+		return server.ConfigSnapshot{}, fmt.Errorf("单个配置快照超过 %d KiB 上限，请精简本地过滤列表后重试", maxSnapBytes>>10)
 	}
 
 	idx, err := a.loadSnapshotIndexLocked()
@@ -386,9 +402,9 @@ func (a *App) createSnapshotFromPortableLocked(cfg config.Config, portable porta
 		keptBytes += s.SizeBytes
 	}
 
-	// Enforce MaxSnapshots (5) and MaxSnapshotsBytes (512 KiB) by evicting
-	// oldest NON-pinned, non-protected snapshots first. Never evict pinned snapshots.
-	for len(kept)+1 > MaxSnapshots || keptBytes+gzSize > MaxSnapshotsBytes {
+	// Enforce tier MaxSnapshots (5 standard / 10 pro) and MaxSnapshotsBytes by
+	// evicting oldest NON-pinned, non-protected snapshots first. Never evict pinned snapshots.
+	for len(kept)+1 > maxSnaps || keptBytes+gzSize > maxSnapBytes {
 		evictIdx := -1
 		for i, s := range kept {
 			if s.Pinned || (protectID != "" && s.ID == protectID) {
