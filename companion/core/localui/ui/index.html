@@ -113,6 +113,19 @@
 
 <div id="workbench" class="workbench" hidden>
   <div class="pane-left">
+    <section id="stock-tuning-rescue-banner" class="card rescue-banner" role="alert" hidden>
+      <div class="rescue-banner-head">
+        <span class="tag warn">应急恢复</span>
+        <h2>ZTEPlus 控制台暂时打不开 · 可一键撤销 AI 的原厂修改</h2>
+      </div>
+      <p id="stock-tuning-rescue-desc" class="muted">检测到 ZTEPlus 控制台（:9099）当前无法访问，但 SSH 应急恢复通道仍在线。记录显示 AI 曾修改过以下原厂设置，可一键撤销恢复：</p>
+      <div id="stock-tuning-rescue-items" class="rescue-items"></div>
+      <div class="row tight-btns rescue-actions">
+        <button id="btn-rescue-rollback-stock" type="button" data-action="stock-tuning-rollback" class="primary small">查看并撤销 AI 修改</button>
+        <button id="btn-rescue-restore-full" type="button" data-action="restore-full" class="danger small">彻底还原原厂</button>
+      </div>
+    </section>
+
     <section class="card status-card" aria-labelledby="conn-title">
       <div class="card-head">
         <div class="head-left">
@@ -424,7 +437,7 @@
               <div class="action-head">
                 <h3>卸载与恢复原厂</h3>
               </div>
-              <p class="muted">「仅卸载面板」保留 SSH、免重启不断网；「彻底恢复原厂」会彻底移除插件与 SSH、关闭 Telnet 并自动重启路由器（断网约 1–2 分钟），默认保留当前宽带拨号与 Wi-Fi 设置。如需连同网络设置一并覆盖为历史备份，再展开下方选择纯净原厂备份文件。</p>
+              <p class="muted">「仅卸载面板」保留 SSH、免重启不断网；「彻底恢复原厂」会彻底移除插件与 SSH、关闭 Telnet 并自动重启路由器（断网约 1–2 分钟），默认保留当前宽带拨号与 Wi-Fi 设置。如需连同网络设置一并覆盖为历史备份，再展开下方选择纯净原厂备份文件。注意：若打算升级中兴官方固件，请勿点「彻底恢复原厂」（会移除 SSH），建议保留 SSH 或先「仅卸载面板」再去原厂后台升级。</p>
               <label class="check">
                 <input id="deletePreExistingSSH" type="checkbox">
                 <span>同时移除已有/未知归属 SSH（谨慎）</span>
@@ -465,30 +478,30 @@
         </div>
 
         <div class="adv-group">
-          <div class="group-title">高阶运维与救援（v1.1）</div>
+          <div class="group-title">AI 原厂设置与应急恢复</div>
           <details id="stock-tuning-details" class="adv stock-tuning-details">
-            <summary>原厂底层联合调优解锁与救援（需先安装 ZTEPlus 与 SSH）</summary>
+            <summary>为『AI 调整原厂设置』核验备份与应急恢复</summary>
             <article class="action stock-tuning-card" id="card-stock-tuning">
               <div class="action-head">
-                <h3>原厂底层联合调优解锁与救援</h3>
-                <span id="stock-tuning-tag" class="tag neutral">高阶</span>
+                <h3>为『AI 调整原厂设置』核验备份与应急恢复</h3>
+                <span id="stock-tuning-tag" class="tag neutral">未核验</span>
               </div>
-              <p class="muted">配合路由器端 ZTEPlus v1.1 的高权限 MCP 原厂底层调优（Wi-Fi 射频、静态 DHCP、端口转发、LED/QoS 与内核参数）。签发解锁凭证前会强制核验 SSH 救援通道、原厂 Web 可达性、/Plugin ≥ 2.5 MiB 安全底线与匹配当前固件的 config.bin 冷备；若调优后异常或面板失联，可随时通过 SSH 一键救援回滚全部已记录的原厂基线。</p>
+              <p class="muted">开启路由器端「AI 调整原厂设置」前，先由工具箱核验本机匹配的原厂配置备份与紧急 SSH 恢复通道。授权并开启后平时无需打理；若调整后遇到异常，可随时一键撤销 AI 做过的全部原厂修改。</p>
+              <div id="stock-tuning-status-note" class="stock-tuning-status-note" hidden></div>
               <div id="stock-tuning-android-wrap" class="stock-tuning-android" hidden>
-                <p class="muted">Android 端冷备保存在应用内部存储中，卸载应用会一并清除。签发解锁凭证前，请先将原厂 config.bin 冷备导出到手机下载目录或云盘，再勾选下方确认。</p>
+                <p class="muted">手机端配置备份保存在应用内部存储中，卸载应用会一并清除。授权前请先将原厂配置备份（config.bin）导出到手机下载目录或云盘，再勾选下方确认。</p>
                 <div class="row tight">
                   <label class="check">
                     <input id="stockTuningExternalExported" type="checkbox">
-                    <span>我已将原厂 config.bin 冷备导出到外部存储或云盘</span>
+                    <span>我已将原厂配置备份（config.bin）导出到外部存储或云盘</span>
                   </label>
                   <button id="btn-stock-tuning-goto-vault" type="button" class="ghost tiny">前往备份列表导出</button>
                 </div>
               </div>
               <div id="stock-tuning-result" class="stock-tuning-result" hidden></div>
               <div class="row tight-btns">
-                <button id="btn-stock-tuning-authorize" type="button" data-action="stock-tuning-authorize" class="primary small">核验冷备并签发解锁凭证</button>
-                <button id="btn-stock-tuning-rollback-dry" type="button" data-action="stock-tuning-rollback-dry" class="ghost small">预演救援回滚</button>
-                <button id="btn-stock-tuning-rollback" type="button" data-action="stock-tuning-rollback" class="danger small">SSH 一键救援回滚</button>
+                <button id="btn-stock-tuning-authorize" type="button" data-action="stock-tuning-authorize" class="primary small">检查原厂备份并授权</button>
+                <button id="btn-stock-tuning-rollback" type="button" data-action="stock-tuning-rollback" class="ghost small">撤销 AI 做过的原厂修改</button>
               </div>
             </article>
           </details>

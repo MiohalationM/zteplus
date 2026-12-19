@@ -1643,7 +1643,43 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.48); }
   color: var(--text);
 }
 
-/* v1.1 Stock Tuning unlock & SSH rescue (collapsed advanced section) */
+/* v1.1 Stock Tuning calm advanced card & trouble-only Home Emergency Rescue Banner */
+.rescue-banner {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rescue-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rescue-banner-head h2 {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.rescue-banner p {
+  margin: 0;
+  color: var(--text);
+}
+
+.rescue-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rescue-actions {
+  margin-top: 2px;
+}
+
 .stock-tuning-details {
   margin-top: 0;
   border-top: none;
@@ -1663,6 +1699,29 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.48); }
 .stock-tuning-card {
   margin-top: 10px;
   gap: 8px;
+}
+
+.stock-tuning-status-note {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.stock-tuning-status-note.ok {
+  border-color: var(--ok);
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.stock-tuning-status-note.warn {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+  color: var(--warn);
 }
 
 .stock-tuning-android {
@@ -1688,6 +1747,9 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.48); }
   font-size: 12px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .stock-tuning-result.ok {
@@ -1698,4 +1760,62 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.48); }
 .stock-tuning-result.warn {
   border-color: var(--warn);
   background: var(--warn-bg);
+}
+
+.stock-tuning-checks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stock-tuning-checks li {
+  position: relative;
+  padding-left: 16px;
+}
+
+.stock-tuning-checks li::before {
+  content: "✓";
+  position: absolute;
+  left: 0;
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.stock-tuning-cta {
+  margin-top: 2px;
+}
+
+.dialog-list-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.dialog-list-box.warn {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+}
+
+.dialog-list-head {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.dialog-plain-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text);
 }

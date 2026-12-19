@@ -1668,7 +1668,7 @@ func (s *server) handleStockTuningAuthorize(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
-	emit, done, ok := s.startWorkflow(w, "正在核验冷备并签发原厂底层调优解锁凭证")
+	emit, done, ok := s.startWorkflow(w, "正在检查原厂备份并授权 AI 原厂设置")
 	if !ok {
 		return
 	}
@@ -1710,7 +1710,11 @@ func (s *server) handleStockTuningRollback(w http.ResponseWriter, r *http.Reques
 	if body.DryRun != nil {
 		dryRun = *body.DryRun
 	}
-	emit, done, ok := s.startWorkflow(w, "正在通过 SSH 救援回滚原厂底层调优")
+	summary := "正在检查 AI 修改过的原厂设置"
+	if !dryRun {
+		summary = "正在通过 SSH 撤销 AI 做过的原厂修改"
+	}
+	emit, done, ok := s.startWorkflow(w, summary)
 	if !ok {
 		return
 	}

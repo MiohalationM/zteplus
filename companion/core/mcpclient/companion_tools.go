@@ -237,7 +237,17 @@ func (r *companionRunner) resolveBaseRequest(host, webPassword, sshKeyPath, sshU
 	effWorkDir := localui.DefaultWorkDir(firstNonEmptyStr(workDir, r.cfg.WorkDir, saved.WorkDir))
 	effHost := firstNonEmptyStr(host, r.cfg.DefaultHost, saved.Host, "192.168.5.1")
 	effPassword := firstNonEmptyStr(webPassword, os.Getenv("ROUTER_PW"), saved.WebPassword)
-	effSSHKey := firstNonEmptyStr(sshKeyPath, saved.SSHKeyPath)
+	effSSHKey := strings.TrimSpace(sshKeyPath)
+	if effSSHKey == "" && strings.TrimSpace(workDir) != "" {
+		if cand := webadapter.DefaultKeyPath(workflow.Request{WorkDir: effWorkDir}); cand != "" {
+			if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+				effSSHKey = cand
+			}
+		}
+	}
+	if effSSHKey == "" {
+		effSSHKey = saved.SSHKeyPath
+	}
 	savedProfile := ""
 	if strings.TrimSpace(host) == "" || strings.EqualFold(effHost, saved.Host) {
 		savedProfile = saved.ProfileID

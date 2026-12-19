@@ -32,25 +32,39 @@ type SSHFact struct {
 
 // InspectResult is the read-only report rendered by the UI.
 type InspectResult struct {
-	Host              string       `json:"host"`
-	ProfileID         string       `json:"profile_id"`
-	Model             string       `json:"model"`
-	Firmware          string       `json:"firmware"`
-	Hardware          string       `json:"hardware"`
-	Serial            string       `json:"serial,omitempty"`
-	WebOK             bool         `json:"web_ok"`
-	WebDetail         string       `json:"web_detail,omitempty"`
-	Ports             []PortState  `json:"ports"`
-	Telnet            TelnetFact   `json:"telnet"`
-	SSH               SSHSection   `json:"ssh"`
-	ZTEPlus           PluginFact   `json:"zteplus"`
-	PluginFree        int64        `json:"plugin_free_bytes"`
-	BadBlocks         int          `json:"bad_blocks"`
-	Switches          []SwitchFact `json:"upgrade_switches"`
-	Warnings          []string     `json:"warnings"`
-	ThirdPartyPlugins []string     `json:"third_party_plugins,omitempty"`
-	NetworkHints      []string     `json:"network_hints,omitempty"`
-	Facts             []SSHFact    `json:"facts"`
+	Host              string              `json:"host"`
+	ProfileID         string              `json:"profile_id"`
+	Model             string              `json:"model"`
+	Firmware          string              `json:"firmware"`
+	Hardware          string              `json:"hardware"`
+	Serial            string              `json:"serial,omitempty"`
+	WebOK             bool                `json:"web_ok"`
+	WebDetail         string              `json:"web_detail,omitempty"`
+	Ports             []PortState         `json:"ports"`
+	Telnet            TelnetFact          `json:"telnet"`
+	SSH               SSHSection          `json:"ssh"`
+	ZTEPlus           PluginFact          `json:"zteplus"`
+	PluginFree        int64               `json:"plugin_free_bytes"`
+	BadBlocks         int                 `json:"bad_blocks"`
+	Switches          []SwitchFact        `json:"upgrade_switches"`
+	Warnings          []string            `json:"warnings"`
+	ThirdPartyPlugins []string            `json:"third_party_plugins,omitempty"`
+	NetworkHints      []string            `json:"network_hints,omitempty"`
+	StockTuning       *InspectStockTuning `json:"stock_tuning,omitempty"`
+	Facts             []SSHFact           `json:"facts"`
+}
+
+// InspectStockTuning reports read-only Level-3 stock tuning attestation and
+// recorded modification status collected during Inspect.
+type InspectStockTuning struct {
+	AttestationPresent bool     `json:"attestation_present"`
+	AttestationValid   bool     `json:"attestation_valid"`
+	AttestedFirmware   string   `json:"attested_firmware,omitempty"`
+	BackupSHA256Short  string   `json:"backup_sha256_short,omitempty"`
+	BackupCleanStock   *bool    `json:"backup_clean_stock,omitempty"`
+	BaselineCount      int      `json:"baseline_count"`
+	ChangedItems       []string `json:"changed_items,omitempty"`
+	JournalSource      string   `json:"journal_source,omitempty"`
 }
 
 // TelnetFact reports Telnet state.
@@ -247,6 +261,7 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 			}
 			Emit(emit, StepVerify, TotalSteps, "SSH 已登录", firstNonEmpty(res.SSH.User, "root"), LevelInfo, 75)
 			collectSSHFacts(ctx, tr, res)
+			collectStockTuningInspect(ctx, tr, req, host, res)
 			if autoProfile {
 				boardType := ""
 				for _, f := range res.Facts {

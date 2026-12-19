@@ -96,6 +96,7 @@ Translate client configs to ZTEPlus native primitives rather than importing raw 
 | Console NAT strict / UU broken | `devices_list` | Call `device_update` with `role: "direct_clean"` (and `uu_coexist: true` if needed). |
 | Site works on HTTP/2, stalls on QUIC | `net_capture` (`port:443, proto:"udp"`) + `dns_status` | Ensure `quic_reject: true` in `dns_update` so browsers fall back to proxied TCP/TLS. |
 | Write tool returns `423` or `isError` | `router_status` (`update_pending`) / `tools/list` | Wait for 35s upgrade confirmation (or confirm in Web UI); if read-only mode, ask user to enable write access in Web UI. |
+| User asks about upgrading stock ZTE firmware (or already clicked Update in `192.168.5.1`) | `router_status` + `companion_inspect` (if available) | **NEVER recommend `restore full` before stock OTA** (deleting SSH risks lockout if the new firmware closes Telnet). Recommend: export `.zteplus` config -> standard uninstall keeping SSH -> manual upgrade in `192.168.5.1` -> re-inspect & take a fresh `config.bin` backup for the new firmware in `ZTEPlus-Tool` -> reinstall. If the user already clicked Update directly in stock UI, reassure them: `/Plugin` & SSH live on a separate partition (and `init.sh` fails safe to stock internet on crash), Level-3 stock tuning auto-locks on firmware mismatch; ask them to run `ZTEPlus-Tool` inspect + backup for the new firmware and re-check silent-upgrade switches. |
 
 ## 7. MCP Tool Quick Reference (38 Router Tools + 6 Companion Tools)
 

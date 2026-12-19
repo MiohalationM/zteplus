@@ -475,4 +475,283 @@ func TestRollbackStockTuningNatPtMapping(t *testing.T) {
 	if !strings.Contains(joined, "sendcmd 1 DB delr 'NatPtMapping' 1") || strings.Contains(joined, "delr 'NatPtMapping' 0") {
 		t.Fatalf("unexpected NatPtMapping delete commands:\n%s", joined)
 	}
+	if len(res.ChangedItems) != 1 || res.ChangedItems[0] != "端口转发" {
+		t.Fatalf("ChangedItems = %v, want [端口转发]", res.ChangedItems)
+	}
+	if len(res.HumanItems) != 1 || !strings.Contains(res.HumanItems[0], "端口转发") || !strings.Contains(res.HumanItems[0], "18443") {
+		t.Fatalf("HumanItems = %v, want readable port-forward description", res.HumanItems)
+	}
+}
+
+func TestAuthorizeStockTuningBackupCleanStockAndSnapshotFallback(t *testing.T) {
+	tr := newPWFakeTransport()
+	tr.onRun = func(cmd string) (string, string, int, error) {
+		switch {
+		case strings.Contains(cmd, "test -d "+ConfigDir):
+			return "yes\n", "", 0, nil
+		case strings.Contains(cmd, "cat /proc/zte/verinfo/softVersion"):
+			return "V1.0.0.7B4.8000\n", "", 0, nil
+		case strings.HasPrefix(cmd, "df -k"):
+			return "Filesystem 1024-blocks Used Available Use% Mounted on\n/dev/ubi 40960 10240 30720 25% /Plugin\n", "", 0, nil
+		case strings.Contains(cmd, "mv -f"):
+			tr.files[StockTuningAttestationPath] = tr.files[StockTuningAttestationPath+".tmp"]
+			return "", "", 0, nil
+		}
+		return "", "", 1, nil
+	}
+	deps := Deps{
+		OpenSSH: func(context.Context, Request) (Transport, error) { return tr, nil },
+		Probe:   func(context.Context, string, int, time.Duration) bool { return true },
+	}
+
+	// 1) Snapshot-only workdir falls back cleanly to verified snapshot and records BackupCleanStock=false.
+	snapWorkDir := t.TempDir()
+	createSyntheticVerifiedBackup(t, snapWorkDir, "192.168.5.1", "V1.0.0.7B4.8000", false)
+	resSnap, err := AuthorizeStockTuning(context.Background(), Request{Host: "192.168.5.1", WorkDir: snapWorkDir}, deps, AuthorizeStockTuningOptions{
+		Platform: "darwin",
+	}, nil)
+	if err != nil {
+		t.Fatalf("AuthorizeStockTuning(snapshot fallback): %v", err)
+	}
+	if resSnap.BackupCleanStock || resSnap.Attestation.CleanStock {
+		t.Fatalf("expected BackupCleanStock=false for snapshot fallback, got res=%+v att=%+v", resSnap.BackupCleanStock, resSnap.Attestation)
+	}
+	if resSnap.Attestation.BackupCleanStock == nil || *resSnap.Attestation.BackupCleanStock != false {
+		t.Fatalf("expected Attestation.BackupCleanStock=&false, got %v", resSnap.Attestation.BackupCleanStock)
+	}
+
+	// 2) Adding a clean stock backup to the same workdir prefers clean stock over snapshot and records BackupCleanStock=true.
+	createSyntheticVerifiedBackup(t, snapWorkDir, "192.168.5.1", "V1.0.0.7B4.8000", true)
+	resClean, err := AuthorizeStockTuning(context.Background(), Request{Host: "192.168.5.1", WorkDir: snapWorkDir}, deps, AuthorizeStockTuningOptions{
+		Platform: "darwin",
+	}, nil)
+	if err != nil {
+		t.Fatalf("AuthorizeStockTuning(prefer clean stock): %v", err)
+	}
+	if !resClean.BackupCleanStock || !resClean.Attestation.CleanStock {
+		t.Fatalf("expected BackupCleanStock=true when clean stock exists, got res=%+v", resClean)
+	}
+	if resClean.Attestation.BackupCleanStock == nil || !*resClean.Attestation.BackupCleanStock {
+		t.Fatalf("expected Attestation.BackupCleanStock=&true, got %v", resClean.Attestation.BackupCleanStock)
+	}
+	if !strings.HasSuffix(resClean.BackupDir, "-stock") {
+		t.Fatalf("expected -stock backup to be preferred, got %q", resClean.BackupDir)
+	}
+}
+
+func TestInspectStockTuningBidirectionalAwarenessAndMirroring(t *testing.T) {
+	validSHA := strings.Repeat("a1", 32)
+	cleanFalse := false
+	cleanTrue := true
+
+	t.Run("valid_attestation_all_domains_and_silent_mirroring", func(t *testing.T) {
+		workDir := t.TempDir()
+		attJSON, _ := json.Marshal(StockTuningAttestation{
+			SchemaVersion:    1,
+			AttestedBy:       "ZTEPlus-Tool v1.1.0",
+			AttestedAt:       "2026-12-19T00:00:00Z",
+			Host:             "192.168.5.1",
+			ProfileID:        "sr7410",
+			Firmware:         "V1.0.0.7B4.8000",
+			BackupSHA256:     validSHA,
+			CleanStock:       false,
+			BackupCleanStock: &cleanFalse,
+			ExternalExported: true,
+			SSHVerified:      true,
+		})
+		journalJSON, _ := json.Marshal(StockTuningJournal{
+			SchemaVersion: 1,
+			Firmware:      "V1.0.0.7B4.8000",
+			Baseline: map[string]StockTuningBaselineEntry{
+				"csp:WLANBase:0:Channel":                        {Kind: "csp_set", Table: "WLANBase", Row: 0, Field: "Channel", OrigValue: "6"},
+				"csp:WLANBase:1:BandWidth":                      {Kind: "csp_set", Table: "WLANBase", Row: 1, Field: "BandWidth", OrigValue: "80MHz"},
+				"csp:WLANBase:1:Channel":                        {Kind: "csp_set", Table: "WLANBase", Row: 1, Field: "Channel", OrigValue: "44"},
+				"csp:FWPM:nas":                                  {Kind: "csp_row_added", Table: "FWPM", OrigRow: map[string]string{"Name": "nas", "MinExtPort": "18443"}},
+				"csp:NatPtMapping:web":                          {Kind: "csp_row_added", Table: "NatPtMapping", OrigRow: map[string]string{"Alias": "web", "ExternPort": "18080"}},
+				"csp:UPnPCfg:0:EnableUPnPIGD":                   {Kind: "csp_set", Table: "UPnPCfg", Row: 0, Field: "EnableUPnPIGD", OrigValue: "1"},
+				"csp:DHCP4sStaticAddr:mac":                      {Kind: "csp_row_added", Table: "DHCP4sStaticAddr", OrigRow: map[string]string{"Yiaddr": "192.168.5.50"}},
+				"csp:LEDCfg:0:EnableLEDCfg":                     {Kind: "csp_set", Table: "LEDCfg", Row: 0, Field: "EnableLEDCfg", OrigValue: "1"},
+				"csp:dynQoS:0:Enable":                           {Kind: "csp_set", Table: "dynQoS", Row: 0, Field: "Enable", OrigValue: "0"},
+				"sysctl:nf_conntrack_max":                       {Kind: "sysctl", Path: "/proc/sys/net/netfilter/nf_conntrack_max", OrigValue: "60000"},
+				"sysfs:/sys/class/net/br0/queues/rx-0/rps_cpus": {Kind: "sysfs", Path: "/sys/class/net/br0/queues/rx-0/rps_cpus", OrigValue: "0"},
+			},
+		})
+
+		tr := newPWFakeTransport()
+		tr.onRun = func(cmd string) (string, string, int, error) {
+			switch {
+			case strings.Contains(cmd, "softVersion"):
+				return "V1.0.0.7B4.8000\n", "", 0, nil
+			case strings.Contains(cmd, "boardtype"):
+				return "SR7410\n", "", 0, nil
+			case strings.HasPrefix(cmd, "df -k"):
+				return "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/ubi 40960 10240 30720 25% /Plugin\n", "", 0, nil
+			case strings.Contains(cmd, "bad_blocks"):
+				return "0 4\n", "", 0, nil
+			case strings.Contains(cmd, "test -e "+PkgDir):
+				return "yes\n", "", 0, nil
+			case strings.Contains(cmd, "cat "+shellSingleQuote(StockTuningAttestationPath)):
+				return string(attJSON), "", 0, nil
+			case strings.Contains(cmd, "cat "+shellSingleQuote(StockTuningJournalPath)):
+				return string(journalJSON), "", 0, nil
+			}
+			return "", "", 1, nil
+		}
+		deps := Deps{
+			OpenSSH: func(context.Context, Request) (Transport, error) { return tr, nil },
+			Probe: func(_ context.Context, _ string, port int, _ time.Duration) bool {
+				return port == SSHPort || port == WebPort || port == ConsolePort
+			},
+		}
+
+		res, err := Inspect(context.Background(), Request{Host: "192.168.5.1", WorkDir: workDir}, deps, nil)
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if res.StockTuning == nil {
+			t.Fatal("expected res.StockTuning to be populated")
+		}
+		st := res.StockTuning
+		if !st.AttestationPresent || !st.AttestationValid {
+			t.Fatalf("expected valid attestation, got %+v", st)
+		}
+		if st.AttestedFirmware != "V1.0.0.7B4.8000" || st.BackupSHA256Short != validSHA[:12] {
+			t.Fatalf("unexpected firmware/sha: %+v", st)
+		}
+		if st.BackupCleanStock == nil || *st.BackupCleanStock != false {
+			t.Fatalf("expected BackupCleanStock=&false, got %v", st.BackupCleanStock)
+		}
+		if st.BaselineCount != 11 || st.JournalSource != "router" {
+			t.Fatalf("unexpected baseline/source: count=%d source=%q", st.BaselineCount, st.JournalSource)
+		}
+		wantAreas := []string{
+			"Wi-Fi 2.4G 射频",
+			"Wi-Fi 5G 射频",
+			"端口转发",
+			"UPnP",
+			"静态 IP 分配",
+			"路由器指示灯",
+			"原厂 QoS",
+			"内核网络参数",
+		}
+		if strings.Join(st.ChangedItems, "|") != strings.Join(wantAreas, "|") {
+			t.Fatalf("ChangedItems = %v, want %v", st.ChangedItems, wantAreas)
+		}
+		// Verify silent local mirror was written with 0600 mode.
+		mirrorPath := localJournalMirrorPath(workDir, "192.168.5.1")
+		rawMirror, err := os.ReadFile(mirrorPath)
+		if err != nil || !strings.Contains(string(rawMirror), "rps_cpus") {
+			t.Fatalf("expected silent local mirror at %s, err=%v", mirrorPath, err)
+		}
+		if fi, err := os.Stat(mirrorPath); err == nil && fi.Mode().Perm() != 0o600 {
+			t.Fatalf("mirror file mode = %o, want 0600", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("firmware_mismatch_invalidates_attestation_and_local_mirror_fallback", func(t *testing.T) {
+		workDir := t.TempDir()
+		mirrorPath := localJournalMirrorPath(workDir, "192.168.5.1")
+		if err := os.MkdirAll(filepath.Dir(mirrorPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		localJournal, _ := json.Marshal(StockTuningJournal{
+			SchemaVersion: 1,
+			Firmware:      "V1.0.0.7B4.8000",
+			Baseline: map[string]StockTuningBaselineEntry{
+				"sysfs:/sys/class/net/br0/queues/rx-0/rps_cpus": {
+					Kind: "sysfs", Path: "/sys/class/net/br0/queues/rx-0/rps_cpus", OrigValue: "0",
+				},
+			},
+		})
+		if err := os.WriteFile(mirrorPath, localJournal, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		staleAtt, _ := json.Marshal(StockTuningAttestation{
+			SchemaVersion:    1,
+			AttestedBy:       "ZTEPlus-Tool v1.1.0",
+			Firmware:         "V1.0.0.7B3.8000", // older firmware -> mismatch
+			BackupSHA256:     validSHA,
+			CleanStock:       true,
+			BackupCleanStock: &cleanTrue,
+			ExternalExported: true,
+			SSHVerified:      true,
+		})
+
+		tr := newPWFakeTransport()
+		tr.onRun = func(cmd string) (string, string, int, error) {
+			switch {
+			case strings.Contains(cmd, "softVersion"):
+				return "V1.0.0.7B4.8000\n", "", 0, nil
+			case strings.Contains(cmd, "bad_blocks"):
+				return "0 4\n", "", 0, nil
+			case strings.HasPrefix(cmd, "df -k"):
+				return "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/ubi 40960 10240 30720 25% /Plugin\n", "", 0, nil
+			case strings.Contains(cmd, "cat "+shellSingleQuote(StockTuningAttestationPath)):
+				return string(staleAtt), "", 0, nil
+			case strings.Contains(cmd, "cat "+shellSingleQuote(StockTuningJournalPath)):
+				// Simulate damaged/missing router journal!
+				return "", "no such file", 1, errors.New("missing")
+			}
+			return "", "", 1, nil
+		}
+		deps := Deps{
+			OpenSSH: func(context.Context, Request) (Transport, error) { return tr, nil },
+			Probe: func(_ context.Context, _ string, port int, _ time.Duration) bool {
+				return port == SSHPort // console :9099 is DOWN!
+			},
+		}
+
+		res, err := Inspect(context.Background(), Request{Host: "192.168.5.1", WorkDir: workDir}, deps, nil)
+		if err != nil {
+			t.Fatalf("Inspect should never fail when stock tuning files are missing/damaged: %v", err)
+		}
+		if res.StockTuning == nil {
+			t.Fatal("expected res.StockTuning from attestation + local mirror")
+		}
+		st := res.StockTuning
+		if !st.AttestationPresent || st.AttestationValid {
+			t.Fatalf("expected AttestationPresent=true AttestationValid=false on firmware mismatch, got %+v", st)
+		}
+		if st.BackupCleanStock == nil || !*st.BackupCleanStock {
+			t.Fatalf("expected BackupCleanStock=&true, got %v", st.BackupCleanStock)
+		}
+		if st.JournalSource != "local_mirror" || st.BaselineCount != 1 {
+			t.Fatalf("expected local_mirror fallback with baseline_count=1, got %+v", st)
+		}
+		if len(st.ChangedItems) != 1 || st.ChangedItems[0] != "内核网络参数" {
+			t.Fatalf("ChangedItems = %v, want [内核网络参数]", st.ChangedItems)
+		}
+	})
+
+	t.Run("corrupt_router_files_never_fail_inspect", func(t *testing.T) {
+		tr := newPWFakeTransport()
+		tr.onRun = func(cmd string) (string, string, int, error) {
+			switch {
+			case strings.Contains(cmd, "softVersion"):
+				return "V1.0.0.7B4.8000\n", "", 0, nil
+			case strings.Contains(cmd, "bad_blocks"):
+				return "0 4\n", "", 0, nil
+			case strings.HasPrefix(cmd, "df -k"):
+				return "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/ubi 40960 10240 30720 25% /Plugin\n", "", 0, nil
+			case strings.Contains(cmd, "cat "+shellSingleQuote(StockTuningAttestationPath)):
+				return "{corrupt-json", "", 0, nil
+			case strings.Contains(cmd, "cat "+shellSingleQuote(StockTuningJournalPath)):
+				return "{corrupt-journal", "", 0, nil
+			}
+			return "", "", 1, nil
+		}
+		deps := Deps{
+			OpenSSH: func(context.Context, Request) (Transport, error) { return tr, nil },
+			Probe:   func(context.Context, string, int, time.Duration) bool { return false },
+		}
+
+		res, err := Inspect(context.Background(), Request{Host: "192.168.5.1"}, deps, nil)
+		if err != nil {
+			t.Fatalf("Inspect failed on corrupt stock tuning files: %v", err)
+		}
+		if res.StockTuning == nil || !res.StockTuning.AttestationPresent || res.StockTuning.AttestationValid || res.StockTuning.BaselineCount != 0 {
+			t.Fatalf("unexpected StockTuning on corrupt files: %+v", res.StockTuning)
+		}
+	})
 }

@@ -1478,6 +1478,11 @@ func (s *stockTuningLocalUIFakeShell) Run(_ context.Context, cmd string) (string
 	case strings.Contains(cmd, "mv -f"):
 		s.files[workflow.StockTuningAttestationPath] = s.files[workflow.StockTuningAttestationPath+".tmp"]
 		return "", "", 0, nil
+	case strings.Contains(cmd, "cat '"+workflow.StockTuningAttestationPath+"'"):
+		if raw, ok := s.files[workflow.StockTuningAttestationPath]; ok {
+			return string(raw), "", 0, nil
+		}
+		return "", "", 1, nil
 	case strings.Contains(cmd, "cat '"+workflow.StockTuningJournalPath+"'"):
 		return `{"schema_version":1,"firmware":"V1.0.0.7B4.8000","baseline":{"sysfs:/sys/class/net/br0/queues/rx-0/rps_cpus":{"kind":"sysfs","path":"/sys/class/net/br0/queues/rx-0/rps_cpus","orig_value":"0"}}}`, "", 0, nil
 	case strings.Contains(cmd, "rps_cpus"):
@@ -1536,14 +1541,15 @@ func TestStockTuningEndpointsChunkedDecodeAndroidGateAndUIWiring(t *testing.T) {
 	reqDry.Header.Set("X-ZTEPlus-Token", srv.token)
 	recDry := httptest.NewRecorder()
 	h.ServeHTTP(recDry, reqDry)
-	if recDry.Code != http.StatusOK || !strings.Contains(recDry.Body.String(), `"dry_run":true`) {
+	if recDry.Code != http.StatusOK || !strings.Contains(recDry.Body.String(), `"dry_run":true`) || !strings.Contains(recDry.Body.String(), `"内核网络参数"`) {
 		t.Fatalf("chunked dry_run rollback = %d: %s", recDry.Code, recDry.Body.String())
 	}
 	if sh.mutated {
 		t.Fatal("chunked dry_run=true rollback mutated router!")
 	}
 
-	// 2) Android authorize without external_exported=true fails closed; with external_exported=true succeeds.
+	// 2) Android authorize without external_exported=true fails closed; with external_exported=true succeeds
+	//    and returns backup_clean_stock cleanly.
 	reqDeny := httptest.NewRequest(http.MethodPost, "/api/stock-tuning/authorize", strings.NewReader(`{}`))
 	reqDeny.Host = "127.0.0.1:12345"
 	reqDeny.ContentLength = -1
@@ -1560,11 +1566,48 @@ func TestStockTuningEndpointsChunkedDecodeAndroidGateAndUIWiring(t *testing.T) {
 	reqOK.Header.Set("X-ZTEPlus-Token", srv.token)
 	recOK := httptest.NewRecorder()
 	h.ServeHTTP(recOK, reqOK)
-	if recOK.Code != http.StatusOK || !strings.Contains(recOK.Body.String(), `"profile_id":"sr7410"`) {
+	if recOK.Code != http.StatusOK ||
+		!strings.Contains(recOK.Body.String(), `"profile_id":"sr7410"`) ||
+		!strings.Contains(recOK.Body.String(), `"backup_clean_stock":true`) {
 		t.Fatalf("Android authorize with external_exported=true = %d: %s", recOK.Code, recOK.Body.String())
 	}
 
-	// 3) Embedded UI wiring and terminology audit (multi-model + v1.1 Stock Tuning, zero forbidden terms).
+	// 2b) POST /api/inspect populates stock_tuning (attestation_valid, backup_clean_stock,
+	//     baseline_count, changed_items) and silently mirrors the router journal locally.
+	recInsp := do(t, h, http.MethodPost, "/api/inspect", strings.NewReader(`{}`), map[string]string{
+		"X-ZTEPlus-Token": srv.token,
+		"Content-Type":    "application/json",
+	})
+	if recInsp.Code != http.StatusOK {
+		t.Fatalf("POST /api/inspect = %d: %s", recInsp.Code, recInsp.Body.String())
+	}
+	var inspPayload struct {
+		OK   bool                   `json:"ok"`
+		Data workflow.InspectResult `json:"data"`
+	}
+	if err := json.Unmarshal(recInsp.Body.Bytes(), &inspPayload); err != nil {
+		t.Fatalf("decode inspect: %v", err)
+	}
+	if !inspPayload.OK || inspPayload.Data.StockTuning == nil {
+		t.Fatalf("expected stock_tuning in inspect response: %s", recInsp.Body.String())
+	}
+	st := inspPayload.Data.StockTuning
+	if !st.AttestationPresent || !st.AttestationValid || st.BaselineCount != 1 || st.JournalSource != "router" {
+		t.Fatalf("unexpected stock_tuning in inspect: %+v", st)
+	}
+	if st.BackupCleanStock == nil || !*st.BackupCleanStock {
+		t.Fatalf("expected BackupCleanStock=true in inspect, got %v", st.BackupCleanStock)
+	}
+	if len(st.ChangedItems) != 1 || st.ChangedItems[0] != "内核网络参数" {
+		t.Fatalf("expected plain-Chinese changed_items, got %v", st.ChangedItems)
+	}
+	mirrorFile := filepath.Join(workDir, "stock-tuning-journals", "192.168.5.1-journal.json")
+	if _, err := os.Stat(mirrorFile); err != nil {
+		t.Fatalf("expected silent local journal mirror at %s: %v", mirrorFile, err)
+	}
+
+	// 3) Embedded UI wiring and terminology audit (plain Chinese, single merged rollback flow,
+	//    trouble-only home rescue banner, disclaimer, zero jargon & zero forbidden terms).
 	htmlBytes, err := uiFiles.ReadFile("ui/index.html")
 	if err != nil {
 		t.Fatal(err)
@@ -1582,16 +1625,24 @@ func TestStockTuningEndpointsChunkedDecodeAndroidGateAndUIWiring(t *testing.T) {
 		`id="gateProfile"`,
 		`id="profileId"`,
 		`id="profile-pill"`,
+		`id="stock-tuning-rescue-banner"`,
+		"ZTEPlus 控制台暂时打不开 · 可一键撤销 AI 的原厂修改",
+		"查看并撤销 AI 修改",
+		"彻底还原原厂",
 		`id="stock-tuning-details"`,
 		`id="stockTuningExternalExported"`,
 		`data-action="stock-tuning-authorize"`,
-		`data-action="stock-tuning-rollback-dry"`,
 		`data-action="stock-tuning-rollback"`,
-		"原厂底层联合调优解锁与救援",
+		"为『AI 调整原厂设置』核验备份与应急恢复",
+		"检查原厂备份并授权",
+		"撤销 AI 做过的原厂修改",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("ui/index.html missing %q", want)
 		}
+	}
+	if strings.Contains(html, `stock-tuning-rollback-dry`) || strings.Contains(js, `stock-tuning-rollback-dry`) {
+		t.Error("old separate stock-tuning-rollback-dry button/action should be merged into single stock-tuning-rollback flow")
 	}
 	for _, want := range []string{
 		`/api/stock-tuning/authorize`,
@@ -1600,12 +1651,28 @@ func TestStockTuningEndpointsChunkedDecodeAndroidGateAndUIWiring(t *testing.T) {
 		`storage_mode === "app_internal"`,
 		`storage_mode === "sandbox"`,
 		`profile_id`,
+		`!zteRunning && sshAuthed && !!st && baselineCount > 0`,
+		`风险提示与免责确认`,
+		`打开 ZTEPlus 控制台（:9099）去开启开关`,
+		`当前没有需要撤销的 AI 原厂修改`,
+		`纯净原厂备份`,
+		`当前态备份`,
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("ui/app.js missing %q", want)
 		}
 	}
-	for _, forbidden := range []string{"伴侣", "仅支持 BE5100", "仅限 BE5100"} {
+	for _, forbidden := range []string{
+		"伴侣",
+		"仅支持 BE5100",
+		"仅限 BE5100",
+		"签发冷备与救援凭证",
+		"签发解锁凭证",
+		"预演救援回滚",
+		"SSH 一键救援回滚",
+		"高阶运维与救援（v1.1）",
+		"调优基线",
+	} {
 		if strings.Contains(html, forbidden) || strings.Contains(js, forbidden) || strings.Contains(css, forbidden) {
 			t.Errorf("embedded UI contains forbidden wording %q", forbidden)
 		}

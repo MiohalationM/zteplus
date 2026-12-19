@@ -105,6 +105,17 @@ BE7200 Pro+ 的适配让我们提前回答了一个关键架构问题：**未来
 
 ---
 
+## 3.5 附记：`V1.0.0.7B4.8000 → V1.0.0.8B4.8000` 跨固件升级实测与固件差分
+
+在完成 `7B4` 全链路与 `v1.1` 验收后，我们对同一台 BE7200 Pro+ 执行了官方页面直接升级至 **`V1.0.0.8B4.8000`（2026-12-08）** 的真机实测与离线双版本固件差分，验证结论如下：
+
+- **无痛跨槽自启**：官方 OTA 写入对面 Slot 2（`mtd7`/`mtdblock9`）重启后，独立 `/Plugin` 分区与 `PluginInfo` 自启原样保留，SSH、ZTEPlus、`:9099`、`96 MiB` tmpfs 与 4 项静默升级开关全部无缝续存；旧 `7B4` 签发的 `v1.1` 高权限授权因固件号变化自动失效锁回。
+- **分区精简与 `/Plugin` 空间反而增加**：`8B4` 设备树移除了 6 个历史上未挂载的旧内置插件 MTD 节点，`/Plugin` 物理偏移（`0xd600000`）与大小（42 MiB）不变，仅编号由 `mtd18` 变为 `mtd12`（印证代码必须按挂载点/分区名访问而非硬编码 MTD 号）；同时 `dlspeed_rt` 改在内存 `/tmp/dlspeed_rt` 解压，`/Plugin` 余量反增至 `31.4 MiB`。
+- **零收紧、全链路再验收**：`8B4` 沿用 `SR7410Key80748010` Type-4 密钥与 `TelnetCfg`/`PortControl`/`NatPtMapping`/`DHCP4sStaticAddr` 结构；真机实测了**纯原厂 Web `config.bin` 上传开 Telnet 并登录 root Shell**、SSH 关 Telnet、重新签发 `8B4` 授权以及 **`restore -tier full` 38 步彻底还原原厂**（端口 `22`/`23`/`9099` 全关、仅 `80` 在线、原厂网络配置完整保留）。
+- **面向 `v1.2+` 的新固件红利**：`8B4` 新增完整 `bin/xtables-multi`（首次提供 `iptables-save/restore` 与 `ip6tables-save/restore`）、原生 IPv6 端口放行链（`ip6tables -A fwsvc`）、双 WAN 端口转发字段（`NatPtMapping.Interface`/`AllInterface`）、内核 IPSec/L2TP、USB RNDIS WWAN 与 `ZlinkUpgradeCfg`（默认 `AutoUpgrade=0`），均已记入 [`docs/ROADMAP.md`](ROADMAP.md) 供后续按能力探测逐步吸收。
+
+---
+
 ## 4. 给后续新机型适配贡献者的实操建议
 
 1. **先双网隔离再动手**：把目标路由器当二级路由（WAN 接上级路由或先离线测试），开发机通过 USB 热点或另一张网卡保持外网连通，这样路由器重启、切换模式或回滚时不会打断查阅文档与排查。

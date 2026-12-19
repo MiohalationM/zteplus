@@ -499,6 +499,21 @@ export function UpdateCard() {
             </div>
           </div>
 
+          <details class="disclosure">
+            <summary>想升级中兴官方固件？</summary>
+            <div class="stack tight" style="margin-top:8px">
+              <small class="muted">
+                这里升级的是 ZTEPlus 控制台；已关闭的后台静默更新不会影响你去原厂管理页手动升级中兴官方固件。
+              </small>
+              <small class="muted">
+                <b>推荐做法：</b>① 先在下方导出一次 <code>.zteplus</code> 配置 → ② 在 <b>ZTEPlus 工具箱</b>点「仅卸载面板（保留 SSH）」（<b>切勿点「彻底恢复原厂」</b>，会删掉 SSH）→ ③ 去原厂管理页手动升级 → ④ 升完用工具箱补存新版冷备并装回 ZTEPlus。
+              </small>
+              <small class="muted">
+                <b>如果已经在原厂后台直接点了升级：</b>通常不会伤网（<code>/Plugin</code> 与 SSH 独立分区保留，若新固件暂不兼容，ZTEPlus 会自动安全退出恢复原厂直连）。升级完成后打开 <b>ZTEPlus 工具箱</b>体检并补存一份新版备份即可；若曾开启 AI 调整原厂设置，固件号变化后会自动锁定，重新核验新版备份即可继续使用。
+              </small>
+            </div>
+          </details>
+
           <Failure error={action.error} />
 
           {(dialog === 'offline' || dialog === 'confirm') && (

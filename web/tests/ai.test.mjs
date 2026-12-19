@@ -414,7 +414,7 @@ test('ai.tsx defaults to 38 MCP tools (21 read + 17 write, 6 stock_tuning) and s
       enabled_read_tools: 21,
       enabled_write_tools: 17,
     }),
-    { tone: 'amber', label: '已启用 · 含底层调优' },
+    { tone: 'amber', label: '已启用 · 含原厂设置' },
   )
   assert.deepEqual(
     resolveAIStatusBadge({
@@ -429,7 +429,7 @@ test('ai.tsx defaults to 38 MCP tools (21 read + 17 write, 6 stock_tuning) and s
   )
 
   // Stock tuning badge states.
-  assert.deepEqual(resolveStockTuningBadge(undefined), { tone: 'muted', label: '需工具箱解锁' })
+  assert.deepEqual(resolveStockTuningBadge(undefined), { tone: 'muted', label: '需工具箱核验' })
   assert.deepEqual(
     resolveStockTuningBadge({
       allow_stock_tuning: false,
@@ -438,7 +438,27 @@ test('ai.tsx defaults to 38 MCP tools (21 read + 17 write, 6 stock_tuning) and s
         baseline_count: 0,
       },
     }),
-    { tone: 'red', label: '固件变更 · 已锁定' },
+    { tone: 'red', label: '固件变更 · 需重验' },
+  )
+  assert.deepEqual(
+    resolveStockTuningBadge({
+      allow_stock_tuning: false,
+      stock_tuning: {
+        attestation: { present: true, valid: false, firmware_match: true, attested_firmware: 'V1.0.0.7B4.8000', clean_stock: true, external_exported: true, ssh_verified: false },
+        baseline_count: 0,
+      },
+    }),
+    { tone: 'amber', label: '需重新核验' },
+  )
+  assert.deepEqual(
+    resolveStockTuningBadge({
+      allow_stock_tuning: false,
+      stock_tuning: {
+        attestation: { present: true, valid: true, firmware_match: true, attested_firmware: 'V1.0.0.7B4.8000', clean_stock: true, external_exported: true, ssh_verified: true },
+        baseline_count: 0,
+      },
+    }),
+    { tone: 'blue', label: '已核验 · 未开启' },
   )
   assert.deepEqual(
     resolveStockTuningBadge({
@@ -448,7 +468,7 @@ test('ai.tsx defaults to 38 MCP tools (21 read + 17 write, 6 stock_tuning) and s
         baseline_count: 2,
       },
     }),
-    { tone: 'amber', label: '已开启' },
+    { tone: 'green', label: '已开启' },
   )
 
   // Toggling standard tools when allow_stock_tuning=false MUST NOT pollute disabled_tools with locked Level-3 tools.
@@ -675,4 +695,128 @@ test('dynamic useRemote polling replaces raw setInterval and runStockAction avoi
   const apiSrc = readFileSync(new URL('../src/api.ts', import.meta.url), 'utf8')
   assert.equal(apiSrc.includes('!document.hidden && !loading.current'), true)
   assert.equal(apiSrc.includes('[path, pollMs, reload, reuseWithinPoll]'), true)
+})
+
+test('v1.1 stock tuning UX: enable disclaimer gate, GUI-first locked guidance, quiet saved state, recovery guide, and zero jargon', async () => {
+  const {
+    resolveStockTuningToggleIntent,
+    formatStockBackupSummary,
+    formatStockAttestationReason,
+  } = await aiModPromise
+
+  // Toggle gate: OFF -> ON requires disclaimer confirmation; ON -> OFF is immediate.
+  assert.equal(resolveStockTuningToggleIntent(false, true), 'confirm_enable')
+  assert.equal(resolveStockTuningToggleIntent(true, false), 'disable_now')
+  assert.equal(resolveStockTuningToggleIntent(false, false), 'noop')
+  assert.equal(resolveStockTuningToggleIntent(true, true), 'noop')
+
+  // Quiet 1-line verified backup summary (supports clean stock and current-state fallback via backup_clean_stock or clean_stock).
+  assert.equal(formatStockBackupSummary(undefined), '')
+  assert.equal(
+    formatStockBackupSummary({ valid: false, clean_stock: true, attested_firmware: 'V1.0.0.7B4.8000', backup_sha256_short: 'abcd1234' }),
+    '',
+  )
+  assert.equal(
+    formatStockBackupSummary({
+      valid: true,
+      clean_stock: true,
+      attested_firmware: 'V1.0.0.7B4.8000',
+      backup_sha256_short: 'abcd1234ef56',
+    }),
+    '已通过 ZTEPlus 工具箱核验原厂备份 · 固件 V1.0.0.7B4.8000 · 摘要 abcd1234ef56',
+  )
+  assert.equal(
+    formatStockBackupSummary({
+      valid: true,
+      clean_stock: true,
+      backup_clean_stock: false,
+      attested_firmware: 'V1.0.0.7B4.8000',
+      backup_sha256_short: 'abcd1234ef56',
+    }),
+    '已通过 ZTEPlus 工具箱核验当前态配置备份 · 固件 V1.0.0.7B4.8000 · 摘要 abcd1234ef56',
+  )
+  assert.equal(
+    formatStockBackupSummary({
+      valid: true,
+      clean_stock: false,
+      attested_firmware: 'V1.0.0.7B4.8000',
+      backup_sha256_short: 'abcd1234ef56',
+    }),
+    '已通过 ZTEPlus 工具箱核验当前态配置备份 · 固件 V1.0.0.7B4.8000 · 摘要 abcd1234ef56',
+  )
+
+  // Attestation failure reasons are always translated into plain Chinese without leaking backend jargon.
+  assert.equal(formatStockAttestationReason({ present: true, valid: true, firmware_match: true }), '')
+  const missingReason = formatStockAttestationReason(undefined)
+  assert.ok(missingReason.includes('ZTEPlus 工具箱'))
+  const fwReason = formatStockAttestationReason({
+    present: true,
+    valid: false,
+    firmware_match: false,
+    attested_firmware: 'V1.0.0.7B4.8000',
+    current_firmware: 'V1.0.0.8B1.8000',
+    reason: '检测到固件版本已变更（凭证绑定 V1.0.0.7B4.8000）',
+  })
+  assert.ok(fwReason.includes('V1.0.0.7B4.8000'))
+  assert.ok(fwReason.includes('V1.0.0.8B1.8000'))
+  const androidReason = formatStockAttestationReason({
+    present: true,
+    valid: false,
+    firmware_match: true,
+    reason: 'Android 端解锁前必须先将原厂冷备导出至外部存储',
+  })
+  assert.ok(androidReason.includes('手机端'))
+  const genericReason = formatStockAttestationReason({
+    present: true,
+    valid: false,
+    firmware_match: true,
+    reason: '解锁凭证缺少有效的 64 位冷备 SHA-256 校验值',
+  })
+  assert.ok(genericReason.includes('检查原厂备份并授权'))
+  for (const text of [missingReason, fwReason, androidReason, genericReason]) {
+    for (const jargon of ['凭证', '冷备', '基线', '预演', '伴侣']) {
+      assert.equal(text.includes(jargon), false, `reason must not contain jargon "${jargon}": ${text}`)
+    }
+  }
+
+  const aiSrc = readFileSync(new URL('../src/ai.tsx', import.meta.url), 'utf8')
+
+  // 1. Plain-Chinese copy & zero engineer jargon.
+  for (const forbidden of ['签发冷备', '调优基线', '未还原', 'SSH 救援回滚', 'CSP 数据库', '出厂基线', '凭证', '冷备', '预演', '伴侣']) {
+    assert.equal(aiSrc.includes(forbidden), false, `ai.tsx must not contain jargon "${forbidden}"`)
+  }
+  assert.equal(aiSrc.includes('允许 AI 调整路由器原厂设置（进阶）'), true)
+  assert.equal(aiSrc.includes('允许 AI 调整路由器原厂设置（6 项进阶工具）'), true)
+  assert.equal(aiSrc.includes('原厂备份核验'), true)
+  assert.equal(aiSrc.includes('撤销 AI 做过的原厂修改'), true)
+  assert.equal(aiSrc.includes('保留改动'), true)
+  assert.equal(aiSrc.includes('立即撤销'), true)
+
+  // 2. Locked state is GUI-first (3-step guide) with CLI tucked into a collapsible fold.
+  assert.equal(aiSrc.includes('打开电脑或手机上的 ZTEPlus 工具箱并连接路由器'), true)
+  assert.equal(aiSrc.includes('展开「高级工具 → AI 调整原厂设置」'), true)
+  assert.equal(aiSrc.includes('点击「检查原厂备份并授权」'), true)
+  assert.equal(aiSrc.includes('<details class="ai-stock-cli-fold">'), true)
+  assert.equal(aiSrc.includes('<summary>命令行方式</summary>'), true)
+  assert.equal(aiSrc.includes('zteplus-tool --cli unlock-stock-tuning'), true)
+
+  // 3. Risk warning & disclaimer gate before enabling allow_stock_tuning.
+  assert.equal(aiSrc.includes("pendingConfirm === 'enable_stock_tuning'"), true)
+  assert.equal(aiSrc.includes("setPendingConfirm('enable_stock_tuning')"), true)
+  assert.equal(aiSrc.includes('我已确认备好备份，了解风险并开启'), true)
+  assert.equal(aiSrc.includes("pendingConfirm === 'rotate' || pendingConfirm === 'revoke'"), true)
+
+  // 4. Quiet saved state + compact 3-step recovery guide.
+  assert.equal(aiSrc.includes('ai-stock-verified-line'), true)
+  assert.equal(aiSrc.includes('已记录 ${'), false, 'must not show nagging recorded-baseline banner')
+  assert.equal(aiSrc.includes('<details class="ai-stock-recovery">'), true)
+  assert.equal(aiSrc.includes('<summary>遇到异常怎么恢复？</summary>'), true)
+  assert.equal(aiSrc.includes('刚改完断网先等 1～2 分钟自动恢复'), true)
+  assert.equal(aiSrc.includes('连本页都打不开时，打开 ZTEPlus 工具箱，首页会自动弹出恢复入口，也可随时彻底还原原厂'), true)
+
+  const cssSrc = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8')
+  assert.equal(cssSrc.includes('.ai-stock-steps'), true)
+  assert.equal(cssSrc.includes('.ai-stock-cli-fold'), true)
+  assert.equal(cssSrc.includes('.ai-stock-disclaimer'), true)
+  assert.equal(cssSrc.includes('.ai-stock-recovery'), true)
 })

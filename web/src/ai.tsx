@@ -1,3 +1,4 @@
+import type { JSX } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { AlertTriangle, Bot, Check, ChevronDown, ChevronRight, Copy, Eye, EyeOff, RefreshCw, Trash2 } from 'lucide-preact'
 import { api, useRemote } from './api'
@@ -52,6 +53,7 @@ export type StockTuningAttestation = {
   firmware_match: boolean
   backup_sha256_short?: string
   clean_stock: boolean
+  backup_clean_stock?: boolean
   external_exported: boolean
   ssh_verified: boolean
 }
@@ -196,6 +198,58 @@ export function formatStockActionToast(
   return `${base}（警告：${warnings.join('；')}）`
 }
 
+export function resolveStockTuningToggleIntent(
+  currentEnabled: boolean,
+  nextEnabled: boolean,
+): 'confirm_enable' | 'disable_now' | 'noop' {
+  if (!currentEnabled && nextEnabled) return 'confirm_enable'
+  if (currentEnabled && !nextEnabled) return 'disable_now'
+  return 'noop'
+}
+
+export function formatStockBackupSummary(
+  att?: Pick<
+    StockTuningAttestation,
+    'valid' | 'attested_firmware' | 'backup_sha256_short' | 'clean_stock' | 'backup_clean_stock'
+  >,
+): string {
+  if (!att?.valid) return ''
+  const isCleanStock = (att.backup_clean_stock ?? att.clean_stock) !== false
+  const parts = [
+    isCleanStock ? '已通过 ZTEPlus 工具箱核验原厂备份' : '已通过 ZTEPlus 工具箱核验当前态配置备份',
+  ]
+  if (att.attested_firmware) parts.push(`固件 ${att.attested_firmware}`)
+  if (att.backup_sha256_short) parts.push(`摘要 ${att.backup_sha256_short}`)
+  return parts.join(' · ')
+}
+
+export function formatStockAttestationReason(
+  att?: Pick<
+    StockTuningAttestation,
+    'present' | 'valid' | 'reason' | 'firmware_match' | 'attested_firmware' | 'current_firmware'
+  >,
+): string {
+  if (att?.valid) return ''
+  if (!att?.present) {
+    return '开启前需要先通过 ZTEPlus 工具箱确认原厂配置备份，并核验紧急恢复通道。'
+  }
+  if (!att.firmware_match && att.attested_firmware) {
+    const cur = att.current_firmware ? `，当前 ${att.current_firmware}` : ''
+    return `检测到路由器固件已更新（已核验版本 ${att.attested_firmware}${cur}），已自动暂停授权，请打开 ZTEPlus 工具箱重新核验新版本备份。`
+  }
+  const raw = att.reason || ''
+  if (raw.includes('Android') || raw.includes('外部存储')) {
+    return '手机端需要先将原厂配置备份导出到手机文件保存，再重新点击「检查原厂备份并授权」。'
+  }
+  if (raw.includes('SSH')) {
+    return '未检测到可用的紧急恢复通道，请先在 ZTEPlus 工具箱连接路由器后再重新核验。'
+  }
+  if (raw.includes('无法读取当前') || raw.includes('版本号')) {
+    return '暂未读取到当前固件版本，请刷新页面或通过 ZTEPlus 工具箱重新核验。'
+  }
+  return '原厂备份核验已失效，请打开 ZTEPlus 工具箱重新点击「检查原厂备份并授权」。'
+}
+
 export const AI_TOOL_CATEGORIES: readonly {
   id: AIToolCategory
   label: string
@@ -206,7 +260,11 @@ export const AI_TOOL_CATEGORIES: readonly {
   { id: 'dns_adblock', label: 'DNS 与去广告', hint: '解析日志、测速、上游优选、内网 Hosts 与去广告规则' },
   { id: 'proxy', label: '代理分流与订阅', hint: '活动连接、规则命中、出口节点、规则集与订阅源' },
   { id: 'devices_config', label: '设备、快照与批量配置', hint: '单设备分流策略、实用工具、配置快照备份与 dry_run 批量下发' },
-  { id: 'stock_tuning', label: '原厂底层遥测与调优', hint: '3 项零风险只读遥测 + 6 项需解锁的原厂底层联合调优（带自动回滚）' },
+  {
+    id: 'stock_tuning',
+    label: '原厂状态查看与设置调整',
+    hint: '3 项只读状态查看（零风险）+ 6 项原厂设置调整（开启进阶开关后可用，异常自动恢复）',
+  },
 ]
 
 export const AI_TOOL_META: Record<
@@ -303,14 +361,14 @@ export function resolveAIStatusBadge(
       }
     }
     if (status.allow_stock_tuning && enabledTotal === total) {
-      return { tone: 'amber', label: '已启用 · 含底层调优' }
+      return { tone: 'amber', label: '已启用 · 含原厂设置' }
     }
     if (enabledTotal === total || (!status.allow_stock_tuning && stockTotal > 0 && enabledTotal === total - stockTotal)) {
       return { tone: 'green', label: t.aiStatusFull }
     }
     return { tone: 'green', label: `已启用 · 自定义 (${enabledTotal}/${total})` }
   }
-  if (status.allow_stock_tuning) return { tone: 'amber', label: '已启用 · 含底层调优' }
+  if (status.allow_stock_tuning) return { tone: 'amber', label: '已启用 · 含原厂设置' }
   if (status.allow_write) return { tone: 'green', label: t.aiStatusFull }
   return { tone: 'blue', label: t.aiStatusReadOnly }
 }
@@ -321,18 +379,18 @@ export function resolveStockTuningBadge(status?: Pick<AIStatus, 'allow_stock_tun
 } {
   const att = status?.stock_tuning?.attestation
   if (status?.allow_stock_tuning && att?.valid) {
-    return { tone: 'amber', label: '已开启' }
+    return { tone: 'green', label: '已开启' }
   }
   if (!att?.present) {
-    return { tone: 'muted', label: '需工具箱解锁' }
+    return { tone: 'muted', label: '需工具箱核验' }
   }
   if (!att.firmware_match && att.attested_firmware) {
-    return { tone: 'red', label: '固件变更 · 已锁定' }
+    return { tone: 'red', label: '固件变更 · 需重验' }
   }
   if (!att.valid) {
-    return { tone: 'amber', label: '凭证未通过' }
+    return { tone: 'amber', label: '需重新核验' }
   }
-  return { tone: 'blue', label: '已就绪 · 未开启' }
+  return { tone: 'blue', label: '已核验 · 未开启' }
 }
 
 export function groupAITools(tools: readonly AIToolItem[], allowStockTuning = true) {
@@ -714,7 +772,7 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
   const [busyOp, setBusyOp] = useState('')
   const [revealed, setRevealed] = useState(false)
   const [clientTab, setClientTab] = useState<AIClientTab>('generic')
-  const [pendingConfirm, setPendingConfirm] = useState<'rotate' | 'revoke' | 'rollback_all'>()
+  const [pendingConfirm, setPendingConfirm] = useState<'rotate' | 'revoke' | 'enable_stock_tuning' | 'rollback_all'>()
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
   const [stockWarnings, setStockWarnings] = useState<string[]>([])
 
@@ -750,7 +808,6 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
   const tools = data?.tools ?? []
   const toolGroups = groupAITools(tools, allowStockTuning)
   const unlockableToolCount = resolveUnlockableToolCount(data)
-  const recentStockEntries = selectRecentStockEntries(stockStatus?.recent_entries, 5)
   const enabledReadTools = data?.enabled_read_tools ?? readTools
   const enabledWriteTools =
     data?.enabled_write_tools ?? (data?.allow_write ? (allowStockTuning ? writeTools : Math.max(0, writeTools - stockTools)) : 0)
@@ -759,7 +816,7 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
   const hasRealToken = !!data?.configured && !!(data.token || '').trim()
   const allGroupsExpanded = toolGroups.length > 0 && toolGroups.every((g) => !!expandedGroups[g.id])
   const unlockCmd = 'zteplus-tool --cli unlock-stock-tuning'
-  const rescueCmd = 'zteplus-tool --cli rollback-stock-tuning'
+  const stockBackupSummary = formatStockBackupSummary(stockAtt)
 
   const guide = buildAIClientGuide(clientTab, {
     origin,
@@ -825,8 +882,23 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
     runOp(
       'stock_tuning',
       () => api<AIStatus>('/ai', 'PATCH', { allow_stock_tuning: nextEnabled } satisfies AIPatch),
-      nextEnabled ? '已开启原厂底层联合调优（高风险）' : '已紧急关闭原厂底层联合调优',
+      nextEnabled ? '已开启「允许 AI 调整路由器原厂设置」' : '已关闭「允许 AI 调整路由器原厂设置」',
+      () => setPendingConfirm(undefined),
     )
+  }
+
+  function handleStockTuningToggle(e: JSX.TargetedEvent<HTMLInputElement, Event>) {
+    const intent = resolveStockTuningToggleIntent(allowStockTuning, e.currentTarget.checked)
+    if (intent === 'confirm_enable') {
+      // Keep the switch visually OFF until the user explicitly confirms the disclaimer.
+      e.currentTarget.checked = false
+      setPendingConfirm('enable_stock_tuning')
+      return
+    }
+    if (intent === 'disable_now') {
+      setPendingConfirm(undefined)
+      toggleStockTuning(false)
+    }
   }
 
   function runStockAction(op: string, path: string, body: unknown, fallbackMsg: string) {
@@ -988,7 +1060,7 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
               </div>
             )}
 
-            {pendingConfirm && pendingConfirm !== 'rollback_all' && (
+            {(pendingConfirm === 'rotate' || pendingConfirm === 'revoke') && (
               <div class={`ai-confirm ${pendingConfirm === 'revoke' ? 'danger' : ''}`} role="alert">
                 <div class="ai-confirm-copy">
                   <AlertTriangle />
@@ -1023,14 +1095,14 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
                 <div class="stack tight">
                   <b>
                     {stockPending.stage === 'waiting_ready'
-                      ? '原厂底层调优待确认 · 正在等待射频/硬件就绪'
-                      : `原厂底层调优待确认 · 剩余 ${stockPending.remaining_seconds} 秒自动回滚`}
+                      ? 'AI 修改了原厂设置 · 正在等待 Wi-Fi 恢复'
+                      : `AI 修改了原厂设置 · ${stockPending.remaining_seconds} 秒内未确认将自动恢复`}
                   </b>
                   <small>
                     {stockPending.summary}
                     {stockPending.stage === 'waiting_ready'
-                      ? '（Wi-Fi 重载与信道扫描期间暂不消耗确认时间，就绪后开始倒计时；未确认绝不写入闪存）'
-                      : '（请确认当前网络与 Wi-Fi 正常后点击「确认保留」，否则超时自动还原原厂参数）'}
+                      ? '（Wi-Fi 重新启动期间不会倒计时，恢复连接后再开始计时；未确认不会永久保存）'
+                      : '（请确认上网和 Wi-Fi 正常后点击「保留改动」，超时未操作会自动恢复原样）'}
                   </small>
                 </div>
               </div>
@@ -1044,11 +1116,11 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
                       'stock_cancel',
                       '/ai/stock-tuning/cancel',
                       { transaction_id: stockPending.transaction_id },
-                      '已立即撤回待确认的原厂底层改动',
+                      '已立即撤销这次原厂设置改动',
                     )
                   }
                 >
-                  立即撤回
+                  立即撤销
                 </Button>
                 <Button
                   kind="primary"
@@ -1059,11 +1131,11 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
                       'stock_confirm',
                       '/ai/stock-tuning/confirm',
                       { transaction_id: stockPending.transaction_id },
-                      '已确认保留原厂底层调优改动',
+                      '已保留这次原厂设置改动',
                     )
                   }
                 >
-                  确认保留
+                  保留改动
                 </Button>
               </div>
             </div>
@@ -1178,8 +1250,8 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
                                 <div class="row wrap ai-tool-item-top">
                                   <span class="ai-tool-label">{tool.label}</span>
                                   <code class="ai-tool-id">{tool.name}</code>
-                                  <Badge tone={tool.stock_tuning ? 'red' : tool.write ? 'amber' : 'blue'}>
-                                    {tool.stock_tuning ? (allowStockTuning ? '底层调优' : '需解锁') : tool.write ? '修改' : '只读'}
+                                  <Badge tone={tool.stock_tuning ? (allowStockTuning ? 'amber' : 'muted') : tool.write ? 'amber' : 'blue'}>
+                                    {tool.stock_tuning ? (allowStockTuning ? '原厂设置' : '需开启进阶') : tool.write ? '修改' : '只读'}
                                   </Badge>
                                 </div>
                                 <small class="muted">{tool.description}</small>
@@ -1278,132 +1350,145 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
           <details class="disclosure ai-stock-advanced">
             <summary>
               <span class="row wrap ai-stock-summary">
-                <span>高级：原厂底层联合调优（高风险）</span>
+                <span>允许 AI 调整路由器原厂设置（进阶）</span>
                 <Badge tone={stockBadge.tone}>{stockBadge.label}</Badge>
               </span>
             </summary>
             <div class="stack tight ai-stock-body">
-              <small class="muted">
-                允许 AI 在安全护栏内联合调优原厂 Wi-Fi 信道/频宽/功率、静态 DHCP、端口转发与内核网络参数（永远禁止修改 Wi-Fi 密码、宽带拨号、管理口映射与只读固件分区）。所有写操作自带两阶段就绪感知自动回滚，断连时自动还原原厂状态。
-              </small>
-
-              <div class="inset stack tight ai-stock-att">
-                <div class="row wrap between">
-                  <b>ZTEPlus 工具箱冷备与救援凭证</b>
-                  <Badge tone={stockAtt?.valid ? 'green' : stockAtt?.present ? 'red' : 'muted'}>
-                    {stockAtt?.valid ? '校验通过' : stockAtt?.present ? '已失效/锁定' : '未签发'}
-                  </Badge>
-                </div>
-                {stockAtt?.valid ? (
-                  <small class="muted">
-                    签发工具：{stockAtt.attested_by || 'ZTEPlus-Tool'} · 绑定固件：
-                    <code>{stockAtt.attested_firmware}</code> · 冷备摘要：<code>{stockAtt.backup_sha256_short || '—'}</code> · SSH 救援已验证
-                  </small>
-                ) : (
-                  <div class="stack tight">
-                    <small class="amber">
-                      {stockAtt?.reason || '开启前请先使用 ZTEPlus 工具箱核验原厂 config.bin 冷备与 SSH 救援通道。'}
-                    </small>
-                    <div class="ai-cred-value">
-                      <code class="ai-mono-val selectable">{unlockCmd}</code>
-                      <CopyButton value={unlockCmd} label="复制解锁命令" />
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div class="row wrap between ai-stock-toggle-row">
-                <div class="stack tight">
-                  <Toggle
-                    label="允许 AI 执行原厂底层联合调优（6 项高权限工具）"
-                    checked={allowStockTuning}
-                    disabled={busy || readonly || (!allowStockTuning && (!stockAtt?.valid || !data.allow_write))}
-                    onChange={(e) => toggleStockTuning(e.currentTarget.checked)}
-                  />
-                  <small class="muted">
-                    {allowStockTuning
-                      ? '可随时一键关闭；固件升级后系统将自动锁定，需通过工具箱重新冷备校验。'
+              <div class="stack tight ai-stock-toggle-row">
+                <Toggle
+                  label="允许 AI 调整路由器原厂设置（6 项进阶工具）"
+                  checked={allowStockTuning}
+                  disabled={busy || readonly || (!allowStockTuning && (!stockAtt?.valid || !data.allow_write))}
+                  onChange={handleStockTuningToggle}
+                />
+                <small class="muted">
+                  {allowStockTuning
+                    ? '可随时关闭；路由器升级固件后会自动暂停，重新核验备份后即可继续使用。'
+                    : !data.allow_write && !stockAtt?.valid
+                      ? '请先在上方开启「允许 AI 修改配置」，并按下方步骤完成原厂备份核验。'
                       : !data.allow_write
                         ? '请先在上方开启「允许 AI 修改配置」。'
                         : !stockAtt?.valid
-                          ? '请先通过 ZTEPlus 工具箱签发当前固件的冷备解锁凭证。'
-                          : '默认关闭；仅建议在明确需要联合排查/调优原厂射频与网络参数时临时开启。'}
-                  </small>
-                </div>
+                          ? '请先按下方步骤在 ZTEPlus 工具箱完成原厂备份核验，再回到本页刷新开启。'
+                          : '默认关闭；开启后 AI 可调整 Wi-Fi、端口转发、静态 IP、指示灯等原厂设置，每次修改自带自动恢复保护。'}
+                </small>
               </div>
 
-              <div class="inset stack tight ai-stock-journal">
-                <div class="row wrap between">
-                  <div class="stack tight">
-                    <b>出厂基线账本与一键还原</b>
-                    <small class="muted">
-                      {stockStatus && stockStatus.baseline_count > 0
-                        ? `已记录 ${stockStatus.baseline_count} 项调优前的原厂基线值，可随时一键还原；若面板失联，可在电脑/手机使用「${rescueCmd}」通过 SSH 救援回滚。`
-                        : `尚未写入任何原厂底层修改。SSH 救援兜底命令：${rescueCmd}`}
+              {pendingConfirm === 'enable_stock_tuning' && !allowStockTuning && stockAtt?.valid && (
+                <div class="ai-confirm ai-stock-disclaimer" role="alert">
+                  <div class="ai-confirm-copy">
+                    <AlertTriangle />
+                    <div class="stack tight">
+                      <b>开启前风险提示与免责确认</b>
+                      <small>
+                        开启后，AI 可调整路由器原厂的 Wi-Fi 信道/频宽/功率、端口转发、静态 IP、指示灯和网络性能参数；系统已永久禁止修改 Wi-Fi 密码、宽带拨号账号、管理端口转发和只读系统固件。
+                      </small>
+                      <small>
+                        调整原厂设置期间可能出现短暂断网（未确认会自动恢复）。确认开启即表示你已核实本机存有可用的原厂配置备份，并愿意自行承担调整原厂参数的风险。
+                      </small>
+                    </div>
+                  </div>
+                  <div class="actions">
+                    <Button disabled={busy} onClick={() => setPendingConfirm(undefined)}>
+                      {t.cancel}
+                    </Button>
+                    <Button
+                      kind="primary"
+                      busy={busyOp === 'stock_tuning'}
+                      disabled={busy || readonly}
+                      onClick={() => toggleStockTuning(true)}
+                    >
+                      我已确认备好备份，了解风险并开启
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {stockAtt?.valid ? (
+                <small class="muted ai-stock-verified-line">原厂备份核验：{stockBackupSummary}</small>
+              ) : (
+                <div class="inset stack tight ai-stock-att">
+                  <div class="row wrap between">
+                    <b>原厂备份核验</b>
+                    <Badge tone={stockAtt?.present ? 'red' : 'muted'}>
+                      {stockAtt?.present ? '需重新核验' : '尚未核验'}
+                    </Badge>
+                  </div>
+                  <small class={stockAtt?.present ? 'amber' : 'muted'}>
+                    {formatStockAttestationReason(stockAtt)}
+                  </small>
+                  <ol class="ai-stock-steps">
+                    <li>打开电脑或手机上的 ZTEPlus 工具箱并连接路由器</li>
+                    <li>展开「高级工具 → AI 调整原厂设置」</li>
+                    <li>点击「检查原厂备份并授权」（工具箱会确认本机存有可用的原厂配置备份，并核验紧急恢复通道），完成后回到本页刷新即可开启。</li>
+                  </ol>
+                  <details class="ai-stock-cli-fold">
+                    <summary>命令行方式</summary>
+                    <div class="ai-cred-value ai-stock-cli-cmd">
+                      <code class="ai-mono-val selectable">{unlockCmd}</code>
+                      <CopyButton value={unlockCmd} label="复制授权命令" />
+                    </div>
+                  </details>
+                </div>
+              )}
+
+              <div class="ai-stock-actions">
+                <Button
+                  kind="ghost"
+                  class="inline-btn red"
+                  disabled={busy || readonly || !stockStatus || stockStatus.baseline_count === 0}
+                  onClick={() => setPendingConfirm(pendingConfirm === 'rollback_all' ? undefined : 'rollback_all')}
+                >
+                  撤销 AI 做过的原厂修改
+                </Button>
+              </div>
+
+              {pendingConfirm === 'rollback_all' && (
+                <div class="ai-confirm danger" role="alert">
+                  <div class="ai-confirm-copy">
+                    <AlertTriangle />
+                    <small>
+                      确认撤销 AI 做过的全部原厂设置修改，恢复为修改前的原样？涉及 Wi-Fi 时无线会短暂重连数秒。
                     </small>
                   </div>
-                  <Button
-                    kind="ghost"
-                    class="inline-btn red"
-                    disabled={busy || readonly || !stockStatus || stockStatus.baseline_count === 0}
-                    onClick={() => setPendingConfirm(pendingConfirm === 'rollback_all' ? undefined : 'rollback_all')}
-                  >
-                    一键还原全部底层调优
-                  </Button>
+                  <div class="actions">
+                    <Button disabled={busy} onClick={() => setPendingConfirm(undefined)}>
+                      {t.cancel}
+                    </Button>
+                    <Button
+                      kind="danger"
+                      busy={busyOp === 'stock_rollback_all'}
+                      disabled={busy || readonly}
+                      onClick={() =>
+                        runStockAction(
+                          'stock_rollback_all',
+                          '/ai/stock-tuning/rollback-all',
+                          {},
+                          '已撤销 AI 做过的全部原厂修改',
+                        )
+                      }
+                    >
+                      确认撤销
+                    </Button>
+                  </div>
                 </div>
+              )}
 
-                {pendingConfirm === 'rollback_all' && (
-                  <div class="ai-confirm danger" role="alert">
-                    <div class="ai-confirm-copy">
-                      <AlertTriangle />
-                      <small>确认将全部 {stockStatus?.baseline_count ?? 0} 项原厂底层调优参数还原至首次修改前的出厂基线？涉及 Wi-Fi 时射频会短暂重载。</small>
-                    </div>
-                    <div class="actions">
-                      <Button disabled={busy} onClick={() => setPendingConfirm(undefined)}>
-                        {t.cancel}
-                      </Button>
-                      <Button
-                        kind="danger"
-                        busy={busyOp === 'stock_rollback_all'}
-                        disabled={busy || readonly}
-                        onClick={() =>
-                          runStockAction(
-                            'stock_rollback_all',
-                            '/ai/stock-tuning/rollback-all',
-                            {},
-                            '已一键还原全部原厂底层调优至出厂基线',
-                          )
-                        }
-                      >
-                        确认全部还原
-                      </Button>
-                    </div>
-                  </div>
-                )}
+              {stockWarnings.length > 0 && (
+                <div class="hint amber" role="status">
+                  操作已完成，但有提醒：{stockWarnings.join('；')}
+                </div>
+              )}
 
-                {stockWarnings.length > 0 && (
-                  <div class="hint amber" role="status">
-                    操作已完成，但存在警告：{stockWarnings.join('；')}
-                  </div>
-                )}
-
-                {recentStockEntries.length > 0 && (
-                  <div class="ai-audit-list">
-                    {recentStockEntries.map((ev, idx) => (
-                      <div class="ai-audit-row" key={`${ev.time}-${ev.tx_id}-${idx}`}>
-                        <div class="ai-audit-top">
-                          <div class="row wrap ai-audit-tags">
-                            <code class="ai-audit-tool">{ev.tool}</code>
-                            <Badge tone={ev.status === 'committed' ? 'green' : 'amber'}>{ev.status}</Badge>
-                          </div>
-                          <small class="muted">{time(ev.time, false)}</small>
-                        </div>
-                        <small class="muted ai-audit-summary">{ev.summary}</small>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <details class="ai-stock-recovery">
+                <summary>遇到异常怎么恢复？</summary>
+                <ol class="ai-stock-steps">
+                  <li>刚改完断网先等 1～2 分钟自动恢复</li>
+                  <li>能打开本页直接点上方「撤销 AI 做过的原厂修改」</li>
+                  <li>连本页都打不开时，打开 ZTEPlus 工具箱，首页会自动弹出恢复入口，也可随时彻底还原原厂</li>
+                </ol>
+              </details>
             </div>
           </details>
 

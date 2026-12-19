@@ -561,17 +561,76 @@
       }
     }
 
+    var st = data.stock_tuning || null;
+    var baselineCount = (st && typeof st.baseline_count === "number") ? st.baseline_count : 0;
+
+    // Home-screen Trouble-Only Rescue Banner:
+    // NEVER show when :9099 is online; ONLY show when :9099 is down, SSH is authenticated,
+    // and recorded AI stock modifications exist.
+    var rescueBanner = $("stock-tuning-rescue-banner");
+    var rescueItems = $("stock-tuning-rescue-items");
+    var rescueDesc = $("stock-tuning-rescue-desc");
+    if (rescueBanner) {
+      var showRescueBanner = !zteRunning && sshAuthed && !!st && baselineCount > 0;
+      rescueBanner.hidden = !showRescueBanner;
+      if (showRescueBanner) {
+        if (rescueDesc) {
+          rescueDesc.textContent = st.journal_source === "local_mirror"
+            ? "检测到 ZTEPlus 控制台（:9099）当前无法访问，但 SSH 应急恢复通道仍在线。已从本机备份记录读取到 AI 曾修改过以下原厂设置，可一键撤销恢复："
+            : "检测到 ZTEPlus 控制台（:9099）当前无法访问，但 SSH 应急恢复通道仍在线。记录显示 AI 曾修改过以下原厂设置，可一键撤销恢复：";
+        }
+        if (rescueItems) {
+          rescueItems.textContent = "";
+          var areaList = (Array.isArray(st.changed_items) && st.changed_items.length)
+            ? st.changed_items
+            : ["已记录 " + baselineCount + " 项原厂修改"];
+          areaList.forEach(function (label) {
+            var tag = document.createElement("span");
+            tag.className = "tag warn";
+            tag.textContent = label;
+            rescueItems.appendChild(tag);
+          });
+        }
+      }
+    }
+
     var stockTuningTag = $("stock-tuning-tag");
     if (stockTuningTag) {
-      if (sshAuthed && (zteRunning || zteInstalled)) {
-        stockTuningTag.textContent = "SSH 与面板就绪";
+      if (st && st.attestation_valid) {
+        stockTuningTag.textContent = "已核验授权";
         stockTuningTag.className = "tag ok";
+      } else if (st && st.attestation_present && !st.attestation_valid) {
+        stockTuningTag.textContent = "需重新核验";
+        stockTuningTag.className = "tag warn";
+      } else if (sshAuthed && (zteRunning || zteInstalled)) {
+        stockTuningTag.textContent = "待核验备份";
+        stockTuningTag.className = "tag neutral";
       } else if (sshAuthed) {
-        stockTuningTag.textContent = "SSH 就绪（可救援回滚）";
+        stockTuningTag.textContent = "SSH 就绪";
         stockTuningTag.className = "tag info";
       } else {
         stockTuningTag.textContent = "需先开启 SSH";
         stockTuningTag.className = "tag neutral";
+      }
+    }
+
+    var stockStatusNote = $("stock-tuning-status-note");
+    if (stockStatusNote) {
+      if (st && st.attestation_valid) {
+        var bkKind = st.backup_clean_stock === false ? "当前态备份" : "纯净原厂备份";
+        var noteParts = ["✓ 已核验原厂备份（" + bkKind + "）"];
+        if (st.attested_firmware) { noteParts.push("固件 " + st.attested_firmware); }
+        if (st.backup_sha256_short) { noteParts.push("摘要 " + st.backup_sha256_short); }
+        stockStatusNote.textContent = noteParts.join(" · ");
+        stockStatusNote.className = "stock-tuning-status-note ok";
+        stockStatusNote.hidden = false;
+      } else if (st && st.attestation_present && !st.attestation_valid) {
+        stockStatusNote.textContent = "当前路由器固件版本与上次核验记录不一致，请重新点击「检查原厂备份并授权」。";
+        stockStatusNote.className = "stock-tuning-status-note warn";
+        stockStatusNote.hidden = false;
+      } else {
+        stockStatusNote.hidden = true;
+        stockStatusNote.textContent = "";
       }
     }
 
@@ -1073,17 +1132,44 @@
     }).catch(function () { /* ignore post-action refresh error */ });
   }
 
-  function renderStockTuningResult(tone, text) {
+  function renderStockTuningResult(tone, text, opts) {
     var box = $("stock-tuning-result");
     if (!box) { return; }
-    if (!text) {
+    box.textContent = "";
+    var hasChecks = !!(opts && Array.isArray(opts.checks) && opts.checks.length);
+    if (!text && !hasChecks) {
       box.hidden = true;
-      box.textContent = "";
       box.className = "stock-tuning-result";
       return;
     }
     box.className = "stock-tuning-result " + (tone || "");
-    box.textContent = text;
+    if (hasChecks) {
+      var ul = document.createElement("ul");
+      ul.className = "stock-tuning-checks";
+      opts.checks.forEach(function (line) {
+        var li = document.createElement("li");
+        li.textContent = line;
+        ul.appendChild(li);
+      });
+      box.appendChild(ul);
+    }
+    if (text) {
+      var msg = document.createElement("div");
+      msg.textContent = text;
+      box.appendChild(msg);
+    }
+    if (opts && opts.consoleUrl) {
+      var actRow = document.createElement("div");
+      actRow.className = "row tight stock-tuning-cta";
+      var link = document.createElement("a");
+      link.className = "btn-link primary small";
+      link.href = opts.consoleUrl;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      link.textContent = "打开 ZTEPlus 控制台（:9099）去开启开关 ↗";
+      actRow.appendChild(link);
+      box.appendChild(actRow);
+    }
     box.hidden = false;
   }
 
@@ -1091,7 +1177,7 @@
     resetRun();
     setBusy(true);
     var start = saveConfig(true);
-    var shouldRefreshInspect = kind !== "backup" && kind !== "stock-tuning-rollback-dry";
+    var shouldRefreshInspect = kind !== "backup";
     var refreshDelay = (kind === "restore-full" || kind === "telnet-off") ? 2200 : 500;
 
     function isZTEPresent() {
@@ -1250,56 +1336,96 @@
           var extChecked = !!($("stockTuningExternalExported") && $("stockTuningExternalExported").checked);
           if (sandboxMode && !extChecked) {
             return confirmDialog(
-              "请先将原厂冷备导出到外部存储",
-              "Android 端冷备保存在应用内部存储中，卸载应用会一并清除。请先前往「本机已保存的配置备份」点击「导出」将原厂 config.bin 另存至手机下载目录或云盘，再勾选确认后重新签发解锁凭证。",
+              "请先将原厂配置备份导出到外部存储",
+              "手机端配置备份保存在应用内部存储中，卸载应用会一并清除。请先前往「本机已保存的配置备份」点击「导出」将原厂 config.bin 另存至手机下载目录或云盘，再勾选确认后继续。",
               false,
               null,
               true
             ).then(function () {
-              appendLog("签发解锁凭证：已提示先导出 Android 外部冷备");
+              appendLog("原厂备份核验与授权：已提示先导出手机外部备份");
               return null;
             });
           }
-          var authDesc = "ZTEPlus 工具箱将依次核验 SSH 救援通道、原厂 Web 管理页可达性、/Plugin ≥ 2.5 MiB 安全底线与匹配当前固件的 config.bin 冷备（如本机暂无匹配冷备则自动执行一次冷备），随后向路由器写入固件绑定的解锁凭证（/Plugin/zteplus/config/stock-tuning-attestation.json）。签发完成后，仍需你前往 ZTEPlus 控制台（:9099）的 AI 页面手动开启高权限原厂底层调优开关。";
+          var disclaimerItems = [
+            "将核验本机真实原厂配置备份（config.bin）与紧急 SSH 恢复通道，确保出问题时随时可恢复。",
+            "后续你在控制台（:9099）手动开启开关后，AI 仅可在安全红线内调整 Wi-Fi 信道/频宽/功率、端口转发、UPnP、静态 IP 分配、路由器指示灯、原厂 QoS 及内核网络参数。",
+            "Wi-Fi 密码、宽带拨号账号/密码、管理端口对外开放与原厂只读固件始终严禁触碰。",
+            "调整无线或网络参数可能引起短暂断网（未确认会自动恢复）；请确认已妥善保存原厂备份，了解并自愿承担调整原厂设置的风险。",
+          ];
           if (sandboxMode) {
-            authDesc += "（已确认原厂 config.bin 冷备已导出至手机外部存储或云盘。）";
+            disclaimerItems.push("已确认将原厂配置备份（config.bin）导出到手机外部存储或云盘。");
           }
           return confirmDialog(
-            "确认签发原厂底层联合调优解锁凭证",
-            authDesc,
+            "风险提示与免责确认",
+            "即将核验本机原厂配置备份与紧急恢复通道，并为路由器写入「AI 调整原厂设置」授权记录。",
             false,
-            null,
+            {
+              kind: "list",
+              tone: "warn",
+              heading: "授权前请仔细阅读",
+              items: disclaimerItems,
+            },
             false,
-            "确认并签发解锁凭证"
+            "我已了解风险，核验并授权"
           ).then(function (confirmed) {
             if (!confirmed) {
-              appendLog("签发原厂底层调优解锁凭证：已取消");
+              appendLog("检查原厂备份并授权：已取消");
               return null;
             }
-            appendLog("开始核验冷备并签发原厂底层调优解锁凭证…");
+            appendLog("正在检查原厂配置备份与紧急恢复通道并授权…");
             return post("/api/stock-tuning/authorize", {
               external_exported: sandboxMode ? extChecked : true,
               allow_fresh_backup: true,
             });
           });
-        case "stock-tuning-rollback-dry":
-          appendLog("开始通过 SSH 预演原厂底层调优救援回滚（只读，不修改路由器）…");
-          return post("/api/stock-tuning/rollback", { dry_run: true });
         case "stock-tuning-rollback":
-          return confirmDialog(
-            "确认执行 SSH 原厂底层救援回滚",
-            "将通过 SSH 直接连接路由器（即使 ZTEPlus 控制台 :9099 失联也可用），读取路由器或本机镜像的调优基线账本，将全部已修改的 Wi-Fi 射频、静态 DHCP、端口转发、LED/QoS 与内核参数逆向还原为原厂基线并固化保存。如涉及 Wi-Fi 射频重载，无线可能短暂断开数秒。",
-            true,
-            null,
-            false,
-            "确认执行 SSH 救援回滚"
-          ).then(function (confirmed) {
-            if (!confirmed) {
-              appendLog("SSH 救援回滚：已取消");
-              return null;
+          appendLog("正在检查需要撤销的 AI 原厂修改…");
+          return post("/api/stock-tuning/rollback", { dry_run: true }).then(function (dryRes) {
+            if (!dryRes || !dryRes.ok) {
+              return dryRes;
             }
-            appendLog("开始通过 SSH 救援回滚原厂底层调优基线…");
-            return post("/api/stock-tuning/rollback", { dry_run: false });
+            var dry = dryRes.data || {};
+            var count = typeof dry.restored_count === "number" ? dry.restored_count : 0;
+            if (count <= 0) {
+              renderStockTuningResult("ok", "当前没有需要撤销的 AI 原厂修改");
+              appendLog("当前没有需要撤销的 AI 原厂修改");
+              return confirmDialog(
+                "无需撤销",
+                "当前没有需要撤销的 AI 原厂修改。",
+                false,
+                null,
+                true,
+                "知道了"
+              ).then(function () {
+                return { ok: true, _noop: true, data: dry };
+              });
+            }
+            var readableItems = (Array.isArray(dry.human_items) && dry.human_items.length)
+              ? dry.human_items
+              : ((Array.isArray(dry.changed_items) && dry.changed_items.length)
+                ? dry.changed_items
+                : ["共 " + count + " 项由 AI 修改过的原厂设置"]);
+            var srcText = dry.journal_source === "local_mirror" ? "本机备份记录" : "路由器记录";
+            return confirmDialog(
+              "确认撤销 AI 做过的原厂修改",
+              "检测到 " + count + " 项由 AI 修改过的原厂设置（来源：" + srcText + "）。确认后将通过 SSH 依次恢复为修改前的原厂值并保存；若涉及 Wi-Fi 射频，无线可能短暂断开几秒。",
+              true,
+              {
+                kind: "list",
+                tone: "info",
+                heading: "以下原厂设置将被恢复",
+                items: readableItems,
+              },
+              false,
+              "确认撤销并恢复"
+            ).then(function (confirmed) {
+              if (!confirmed) {
+                appendLog("撤销 AI 做过的原厂修改：已取消");
+                return null;
+              }
+              appendLog("正在通过 SSH 撤销 AI 做过的原厂修改…");
+              return post("/api/stock-tuning/rollback", { dry_run: false });
+            });
           });
         case "restore-standard":
           return planAndConfirmRestore(
@@ -1315,7 +1441,8 @@
             (delPreSSH ? "强制移除全部 SSH 固化（含已有/未知归属）" : "移除本工具创建的 SSH 固化") +
             "并关闭 Telnet。" +
             (cfgBin ? ("随后会导入所选原厂备份文件（" + cfgBin + "）覆盖网络设置并重启路由器。") : "当前宽带拨号与 Wi-Fi 配置保留不变。") +
-            "本机已保存的冷备与私钥会继续保留，不会自动删除。";
+            "本机已保存的冷备与私钥会继续保留，不会自动删除。" +
+            "注意：如果你只是打算升级中兴官方固件，请不要点「彻底恢复原厂」（会删掉 SSH 通道），请改用「仅卸载面板（保留 SSH）」后再去原厂后台升级。";
           return planAndConfirmRestore(
             "彻底恢复原厂",
             desc,
@@ -1369,24 +1496,34 @@
         }
         if (kind === "stock-tuning-authorize" && res.data && res.data.attestation) {
           var att = res.data.attestation;
-          var authSummary = "已签发原厂底层联合调优解锁凭证（档案 " + (att.profile_id || "未知") +
-            " · 固件 " + (att.firmware || "未知") +
-            "），已写入 " + (res.data.remote_path || "/Plugin/zteplus/config/stock-tuning-attestation.json") +
-            "。请打开 ZTEPlus 控制台（:9099）→ AI 页面手动开启高权限原厂底层调优。";
-          renderStockTuningResult("ok", authSummary);
-          appendLog(authSummary);
-        } else if ((kind === "stock-tuning-rollback-dry" || kind === "stock-tuning-rollback") && res.data) {
+          var isCleanBackup = (typeof res.data.backup_clean_stock === "boolean")
+            ? res.data.backup_clean_stock
+            : (att.backup_clean_stock !== false && att.clean_stock !== false);
+          var bkTypeText = isCleanBackup ? "纯净原厂备份" : "当前态备份";
+          var shaShort = (att.backup_sha256 || "").slice(0, 12);
+          var activeHost = (state.lastInspect && state.lastInspect.host) || $("gateHost").value.trim() || "192.168.5.1";
+          var checks = [
+            "已核验匹配当前固件（" + (att.firmware || "未知") + "）的真实配置备份：" + bkTypeText + (shaShort ? (" · 摘要 " + shaShort) : ""),
+            "已确认紧急 SSH 恢复通道与原厂后台（:80）正常可用",
+            "授权已写入路由器，现在可前往控制台开启「AI 调整原厂设置」开关",
+          ];
+          renderStockTuningResult("ok", "", {
+            checks: checks,
+            consoleUrl: consoleURL(activeHost),
+          });
+          appendLog("原厂备份核验与授权完成（" + bkTypeText + " · 固件 " + (att.firmware || "未知") + "），请前往 ZTEPlus 控制台（:9099）开启开关");
+        } else if (kind === "stock-tuning-rollback" && res.data && !res._noop) {
           var rb = res.data;
-          var rbParts = [rb.summary || (kind === "stock-tuning-rollback-dry" ? "预演完成" : "SSH 救援回滚完成")];
-          if (rb.journal_source && rb.journal_source !== "none") {
-            rbParts.push("账本来源：" + (rb.journal_source === "router" ? "路由器" : "本机镜像"));
+          var rbParts = [rb.summary || ("已撤销 " + (rb.restored_count || 0) + " 项 AI 做过的原厂修改")];
+          if (Array.isArray(rb.changed_items) && rb.changed_items.length) {
+            rbParts.push("已恢复范围：" + rb.changed_items.join("、"));
           }
-          if (Array.isArray(rb.restored_keys) && rb.restored_keys.length) {
-            rbParts.push("涉及项：" + rb.restored_keys.join(", "));
+          if (rb.journal_source && rb.journal_source !== "none") {
+            rbParts.push("记录来源：" + (rb.journal_source === "router" ? "路由器" : "本机备份记录"));
           }
           var hasRbWarn = Array.isArray(rb.warnings) && rb.warnings.length > 0;
           if (hasRbWarn) {
-            rbParts.push("告警：" + rb.warnings.join("；"));
+            rbParts.push("提示：" + rb.warnings.join("；"));
           }
           renderStockTuningResult(hasRbWarn ? "warn" : "ok", rbParts.join(" · "));
           appendLog(rbParts.join(" · "));
@@ -1410,7 +1547,7 @@
           appendLog("操作完成");
         }
         var after = [refreshFiles(), refreshBackups(), discoverLocal(false)];
-        if (shouldRefreshInspect) {
+        if (shouldRefreshInspect && !res._noop) {
           after.push(quietInspect(refreshDelay));
         }
         return Promise.all(after);
@@ -1495,6 +1632,27 @@
     box.textContent = "";
     if (!plan) {
       box.hidden = true;
+      return;
+    }
+    if (plan.kind === "list") {
+      var listWrap = document.createElement("div");
+      listWrap.className = "dialog-list-box " + (plan.tone || "info");
+      if (plan.heading) {
+        var hd = document.createElement("strong");
+        hd.className = "dialog-list-head";
+        hd.textContent = plan.heading;
+        listWrap.appendChild(hd);
+      }
+      var listUl = document.createElement("ul");
+      listUl.className = "dialog-plain-list";
+      (Array.isArray(plan.items) ? plan.items : []).forEach(function (itemText) {
+        var li = document.createElement("li");
+        li.textContent = itemText;
+        listUl.appendChild(li);
+      });
+      listWrap.appendChild(listUl);
+      box.appendChild(listWrap);
+      box.hidden = false;
       return;
     }
     var meta = document.createElement("div");

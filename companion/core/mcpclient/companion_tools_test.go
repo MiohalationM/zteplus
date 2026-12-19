@@ -741,3 +741,89 @@ func TestCompanionToolsSR7410AutoDetectProfile(t *testing.T) {
 		t.Fatalf("expected sr7410 verified backup, got %+v", bkRes)
 	}
 }
+
+type rollbackStockMCPShell struct {
+	journal string
+	cmds    []string
+}
+
+func (s *rollbackStockMCPShell) Run(_ context.Context, cmd string) (string, string, int, error) {
+	s.cmds = append(s.cmds, cmd)
+	switch {
+	case strings.Contains(cmd, "cat '"+workflow.StockTuningJournalPath+"'"):
+		return s.journal, "", 0, nil
+	case strings.HasPrefix(cmd, "df -k"):
+		return "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/ubi 40960 10240 30720 25% /Plugin\n", "", 0, nil
+	default:
+		return "", "", 0, nil
+	}
+}
+func (*rollbackStockMCPShell) UploadBytes(context.Context, string, []byte, uint32) error { return nil }
+func (*rollbackStockMCPShell) DownloadBytes(context.Context, string) ([]byte, error) {
+	return nil, errors.New("not found")
+}
+func (*rollbackStockMCPShell) Close() error { return nil }
+
+func TestCompanionRollbackStockTuningCompatibilityAndWorkDirKeyResolution(t *testing.T) {
+	workDir := t.TempDir()
+	keyDir := filepath.Join(workDir, "keys")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	expectedKey := filepath.Join(keyDir, "zteplus_ed25519")
+	if err := os.WriteFile(expectedKey, []byte("-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sh := &rollbackStockMCPShell{
+		journal: `{"schema_version":1,"firmware":"V1.0.0.7B4.8000","baseline":{"sysfs:/sys/class/net/br0/queues/rx-0/rps_cpus":{"kind":"sysfs","path":"/sys/class/net/br0/queues/rx-0/rps_cpus","orig_value":"0"}}}`,
+	}
+	var seenKey string
+	tools := CompanionTools(CompanionToolConfig{
+		ProfileDir: t.TempDir(),
+		Deps: func(req workflow.Request) workflow.Deps {
+			seenKey = req.SSHKeyPath
+			return workflow.Deps{
+				OpenSSH: func(context.Context, workflow.Request) (workflow.Transport, error) { return sh, nil },
+				Probe:   func(context.Context, string, int, time.Duration) bool { return false },
+			}
+		},
+	})
+	var rbTool LocalTool
+	for _, lt := range tools {
+		if lt.Definition.Name == "companion_rollback_stock_tuning" {
+			rbTool = lt
+		}
+	}
+	if rbTool.Handler == nil {
+		t.Fatal("companion_rollback_stock_tuning tool not registered")
+	}
+
+	// Default dry_run=true previews without mutating and resolves key inside work_dir.
+	dryArgs, _ := json.Marshal(map[string]any{"host": "192.168.5.1", "work_dir": workDir})
+	dryVal, err := rbTool.Handler(context.Background(), dryArgs)
+	if err != nil {
+		t.Fatalf("companion_rollback_stock_tuning(default dry_run): %v", err)
+	}
+	dryRes := dryVal.(*workflow.RollbackStockTuningResult)
+	if !dryRes.DryRun || dryRes.RestoredCount != 1 || len(dryRes.ChangedItems) != 1 || dryRes.ChangedItems[0] != "内核网络参数" {
+		t.Fatalf("unexpected dry_run result: %+v", dryRes)
+	}
+	if seenKey != expectedKey {
+		t.Fatalf("resolved SSHKeyPath = %q, want %q", seenKey, expectedKey)
+	}
+
+	// Live dry_run=false restores rps_cpus over SSH even while :9099 is down.
+	liveArgs, _ := json.Marshal(map[string]any{"host": "192.168.5.1", "work_dir": workDir, "dry_run": false})
+	liveVal, err := rbTool.Handler(context.Background(), liveArgs)
+	if err != nil {
+		t.Fatalf("companion_rollback_stock_tuning(live): %v", err)
+	}
+	liveRes := liveVal.(*workflow.RollbackStockTuningResult)
+	if liveRes.DryRun || liveRes.RestoredCount != 1 || len(liveRes.Warnings) != 0 {
+		t.Fatalf("unexpected live rollback result: %+v", liveRes)
+	}
+	if !strings.Contains(strings.Join(sh.cmds, "\n"), "rps_cpus") {
+		t.Fatalf("expected rps_cpus restore command, got %v", sh.cmds)
+	}
+}

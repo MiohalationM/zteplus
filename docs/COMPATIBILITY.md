@@ -10,7 +10,7 @@
 | 巡天 BE5100 | ZXSLC SR7100 | V1.0.0.3B7.8000 | ✅ 历史基线 | ⚪ 已停止维护 | 早期研究基线（备份/SSH/基准已实测）；Phase 1 聚焦 4B8+，不再维护旧代兼容 |
 | **巡天 BE5100** | **ZXSLC SR7100** | **V1.0.0.4B8.8000+** | ✅ **真机验证** | ✅ **现行主力** | 首批主力实测基线（512 MiB 标准档位参考机）；已完成带载只读验证、独立 `PluginInfo` 永久 SSH 自启与静默升级闭锁，双槽已同步为 4/4 |
 | 巡天/晴天 BE5100 Pro+ | ZXSLC SR7110 / SR7115 | V1.0.0.3B7 / 4B8+ | 🟡 同平台推断 | ⚪ 待实测 | 同一 CSP 固件族、同一 Type-4 密钥前缀；欢迎提交实测 PR |
-| **问天 BE7200 Pro+** | **ZXSLC SR7410** | **V1.0.0.7B4.8000** | ✅ **真机验证** | ✅ **真机验证** | 已完成全链路真机验收：冷备往返校验、独立 `PluginInfo` 永久 SSH 与 `:9099` / `meow-rs` 双冷启自启、高通 Wi-Fi 7 `apstats` 测速、原地保留重装及 `standard` 零残留卸载还原（安装后 `/Plugin` 仍余 `30.6 MiB`），详见 [`docs/DEVICE-PROFILE-SR7410.md`](DEVICE-PROFILE-SR7410.md) |
+| **问天 BE7200 Pro+** | **ZXSLC SR7410** | **V1.0.0.7B4.8000+**（实测 `7B4` / `8B4`） | ✅ **真机验证** | ✅ **真机验证** | 已完成 `7B4` 与 `8B4` 全链路真机验收：Type-4 冷备往返校验、纯原厂 Web 开 Telnet、独立 `PluginInfo` 永久 SSH 与 `:9099` / `meow-rs` 双冷启自启、`7B4 → 8B4` 官方直连跨槽升级自启、高通 Wi-Fi 7 `wlanconfig`/`apstats` 识别、`96 MiB` tmpfs 及 `standard` / `full` 零残留还原原厂（安装后 `/Plugin` 仍余 `30.6–31.4 MiB`），详见 [`docs/DEVICE-PROFILE-SR7410.md`](DEVICE-PROFILE-SR7410.md) 与 [`docs/CASE-STUDY-SR7410.md`](CASE-STUDY-SR7410.md) |
 | 问天 BE7200 MAX | ZXSLC SR7420 | V1.0.0.2B4.8000 | 🔵 上游已验 | ⚪ 待评估 | 社区项目已验证 4 字段改法（mouzhi/zte-sr7420-telnet），欢迎按规范提交 Tier 1 PR |
 | 其他 ZTE CSP 4B8+ 机型 | — | 4B8+ | ⚪ 欢迎提交 PR | ⚪ 欢迎提交 PR | 可通过 `companion/core/ztecfg/profile.go` 的 `DeviceProfile` 扩展，详见 [`docs/DEVICE-ADAPTATION.md`](DEVICE-ADAPTATION.md) |
 
@@ -28,6 +28,7 @@
 * 升级后务必重新跑 `tools/verify_backup.py --live` 与 `tools/health_check.py --live`；后者在 4B8 完成永久 SSH 自启与静默升级闭锁后实测 `PASS=6 WARN=2 FAIL=0 INFO=1, exit=0`，零写入 `/Plugin`（`8156 → 8156 KiB`）。
 * 4B8 `/Plugin` 部署独立 SSH 后实测约 **22.0 MiB** 可用；Phase 1 配合 ROM `BusyBox 1.35.0` 的 `xz (dict=4 MiB)` 压缩后空间充裕，但仍强守 `≥2.5 MiB` JFFS2 GC 红线。
 * 配置容器 Type-4 在 4B8 仍 100% 兼容（`tools/zte_cfg.py` 无需调整）；密钥派生随平台/型号变化。
+* BE7200 Pro+ 实测 `V1.0.0.7B4.8000 → V1.0.0.8B4.8000` 官方 OTA 切槽（Slot 1 `mtdblock8` → Slot 2 `mtdblock9`）完整保留独立 `/Plugin`（42 MiB，分区编号因精简 6 个未挂载旧插件 MTD 从 `mtd18` 变为 `mtd12`）与 `PluginInfo` 自启，SSH、ZTEPlus 与 4 项静默升级闭锁无缝续存，且 `8B4` 沿用 `SR7410Key80748010` 密钥、纯原厂 Web 开 Telnet 与 `full` 彻底还原均已真机验证通过。
 * 如未部署独立 `/Plugin/apps/ssh32/` 自启，重启后不会自动恢复 22；Telnet 23 仍保持开启作为兜底入口。
 
 ## 跨平台工具箱（`ZTEPlus-Tool`）与 CLI 宿主机兼容性

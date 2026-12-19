@@ -47,21 +47,30 @@ ZTEPlus `v1.0.0` 已在 **中兴巡天 BE5100（ZXSLC SR7100，`V1.0.0.4B8.8000`
 
 ---
 
-## 3. 后续规划（`v1.1+` 与社区路线图）
+## 3. 后续规划（`v1.1` 已验收与 `v1.2+` 社区路线图）
 
-### 3.1 `v1.1+` 体验与诊断增强
+> **产品克制原则**：坚持零刷机、轻量、零日常闪存磨损与家庭主路由绝对稳定。主控制面只吸收能解决真实高频痛点、且不增加心智与资源负担的能力；离线下载、容器、复杂多拨等重型需求不塞入主程序，留给可选 `.cpk` 插件生态按需扩展。
+
+### 3.1 `v1.1` 已完成验收项（待切正式 Tag）
+
+| 模块 | 核心交付与真机验收状态 |
+|---|---|
+| **高级 MCP 原厂底层联合调优与双端联动** | ✅ **BE7200 Pro+ 真机全闭环通过**：扩展至 **38 路由器工具 + 6 工具箱本地工具**（三层权限隔离）：3 项零风险原厂只读遥测 + 6 项受控底层调优（支持 TR-181 `NatPtMapping` 与旧 `FWPM` 自动识别、永久禁止裸 Shell/密码/宽带凭据/管理口映射/只读分区）；`ZTEPlus-Tool` 强制核验同机型同固件真实 `config.bin` 备份并经风险免责确认后签发授权，面板首次开启同样二次免责确认、确认保存后静默不打扰；Wi-Fi 调优具备 5 秒宽限 + `g_bConfigPidIdle` 空闲与射频就绪探测的两阶段零参数自动回滚；`:9099` 失联时工具箱首页自动浮出急救卡，且实测 `:9099` 关闭状态下仍可通过 `ZTEPlus-Tool` GUI/CLI/`zteplus-tool mcp`（`companion_rollback_stock_tuning`）经 SSH 一键拉回原厂基线。详见 [`docs/MCP-STOCK-TUNING-DESIGN.md`](MCP-STOCK-TUNING-DESIGN.md) |
+| **中兴问天 BE7200 Pro+ 完整适配与多机型能力架构** | ✅ **BE7200 Pro+（ZXSLC SR7410 / `V1.0.0.7B4.8000` 与 `V1.0.0.8B4.8000`）Tier 1 + Tier 2 真机全闭环通过**：完成三层多机型能力架构（`internal/hwprofile` `standard`/`pro`/`ultra` 自适应配额、1 GiB 机型经满载压测标定释放 `256 MiB` 核心 / `128 MiB` Go 软上限 / `96 MiB` tmpfs / `150 万条` 去广告 / `24,576` DNS 缓存 / `10` 份快照、`internal/wifi` 高通/联发科统一驱动与 Wi-Fi 7 规格识别、能力驱动 Web UI、`.cpk` 硬件门禁）；完成新版 `ZTEPlus-Tool` 在 `7B4` 与 `8B4` 上的纯原厂开 Telnet、零基础开箱、跨版本官方直连升级自启、标准卸载、彻底还原原厂与重启自启全链路真机验收。详见 [`docs/CASE-STUDY-SR7410.md`](CASE-STUDY-SR7410.md) |
+
+### 3.2 `v1.2+` 规划事项（按优先级推进）
 
 | 优先级 | 计划事项 | 目标与验收口径 |
 |---:|---|---|
-| 1 | **高级 MCP 原厂底层联合调优与工具箱兜底恢复（`v1.1` 已实现）** | ✅ 已完成 M1 / M2 / M3 全链路实现：在原 29 工具基础上扩展至 **38 路由器工具 + 6 工具箱本地工具**（三层权限隔离）：M1 上线 3 项零风险原厂只读遥测（`stock_wifi_status` / `stock_hardware_perf` / `stock_csp_inspect` 严格白名单与字段级脱敏）；M2 落地安全气囊——`ZTEPlus-Tool` 强制核验同固件 `config.bin` 冷备与 SSH/Web 通道后签发固件绑定 `stock-tuning-attestation.json`（Android 须导出外部备份、固件变更自动锁定、Web 端随时一键熔断关闭），内置 `stock-tuning-journal.json` 首次基线账本、零用户参数配置的**两阶段就绪感知自动回滚**，以及 `ZTEPlus-Tool` 断网 SSH 救援回滚（`rollback-stock-tuning` / `companion_rollback_stock_tuning`）；M3 上线 6 项受控 Level-3 调优工具（`stock_runtime_tune` / `stock_wifi_tune` / `stock_dhcp_leases` / `stock_port_forward` / `stock_system_prefs` / `stock_tuning_control`），永久禁止裸 Shell、密码、WAN 凭据、管理口映射与闪存分区操作。完整设计见 [`docs/MCP-STOCK-TUNING-DESIGN.md`](MCP-STOCK-TUNING-DESIGN.md) |
-| 2 | **单设备分流诊断视图** | 在设备详情中按需查看近期连接、设备策略、DNS 拦截、命中规则与实际出口，仅查看时读取、按设备限量驻留内存，零闪存写入 |
-| 3 | **节点稳定性评分与选路** | 复用现有探活记录成功率、延迟中位数与连续失败次数，优先选择稳定节点，限制并发探测，避免后台大流量测速与闪存磨损 |
-| 4 | **规则更新差异预览与版本回退** | 规则集与去广告列表更新前后展示域名增删差异，下载异常/空列表/超限时自动保持旧规则并支持一键恢复上一版 |
-| 5 | **多端工具箱实机验证完善** | 收集社区在 **macOS / Linux / Android** 端 `ZTEPlus-Tool` 的实机反馈，持续完善跨端网络绑定、SAF 导出与故障指引 |
-| 6 | **多款中兴 `4B8+` 机型适配（问天 BE7200 Pro+ 一/二阶段与三层多机型架构已落地）** | 已完成 **问天 BE7200 Pro+（ZXSLC SR7410 / `V1.0.0.7B4.8000`）** 第一阶段全链路真机验收与第二阶段三层多机型能力架构（`internal/hwprofile` 三档自适应配额 `standard`/`pro`/`ultra`、1 GiB 机型经真机满载实测标定释放 `256 MiB` 核心 / `128 MiB` Go 软上限 / `96 MiB` 插件 / `150 万条` 去广告（`14 MiB` 闪存预算）/ `24,576` DNS 缓存 / `10` 份快照、`internal/wifi` 高通/联发科统一驱动与 `wlanconfig` Wi-Fi 7 规格解析、能力驱动 Web UI、`.cpk` `min_ram_mb` / `requires_capabilities` 硬件门禁，完整案例见 [`docs/CASE-STUDY-SR7410.md`](CASE-STUDY-SR7410.md)）；后续跟进 `8B4` 固件差分并持续接收更多中兴机型 PR |
+| 1 | **单设备可视化分流与排障诊断** | 点开某台设备即可直观查看近期域名走直连、代理还是命中去广告拦截及实际出口，配合 AI MCP 快速定位「为什么打不开」；仅查看时按需读取、按设备限量驻留内存，零闪存写入 |
+| 2 | **原厂固件升级后一键续接向导** | 用户升级中兴官方新固件（如 BE7200 Pro+ `7B4 → 8B4`）后，打开 `ZTEPlus-Tool` 一步完成新版固件冷备、检查/恢复 `PluginInfo` 自启与授权续接，保留既有分流与去广告配置 |
+| 3 | **`.cpk` 标准化事件钩子与小闪存精简档（按需）** | 为 `.cpk` 插件提供标准轻量生命周期/事件钩子（如 `on_wan_up` / `on_device_online` / `on_firewall_reload`），降低社区开发门槛；待社区接入 `/Plugin` 极小（8–12 MiB）机型 PR 时按需提供纯 DNS/去广告无代理精简安装档 |
+| 4 | **节点稳定性评分与选路** | 复用现有探活记录成功率、延迟中位数与连续失败次数，优先选择稳定节点，限制并发探测，避免后台大流量测速与闪存磨损 |
+| 5 | **规则更新差异预览与版本回退** | 规则集与去广告列表更新前后展示域名增删差异，下载异常/空列表/超限时自动保持旧规则并支持一键恢复上一版 |
+| 6 | **扩大 `ZTEPlus-Tool` Tier 1 机型矩阵与固件新特性吸收** | 发挥独立工具箱的通用冷备/SSH 入口优势持续接收更多中兴机型适配 PR；按能力探测吸收 `8B4+` 新增的 `xtables-multi`（`iptables-save/restore`）、IPv6 `fwsvc` 共存、双 WAN `NatPtMapping` 与 `ZlinkUpgradeCfg` 巡检，并持续收集 macOS/Linux/Android 实机反馈 |
 | 7 | **IPv6 双栈分流探索** | 先在独立测试设备验证 IPv6 DNS、TCP/UDP、故障回退与原厂 FFE 共存表现，再决定是否开放按设备启用（当前混合模式 IPv6 保持原厂直连） |
 
-### 3.2 远期 Phase 2 探索（独立安全门禁）
+### 3.3 远期 Phase 2 探索（独立安全门禁）
 - **Phase 2A（零刷机过渡）**：探索 4B8 独立 LXC 容器工作区，在不触碰只读 rootfs 的前提下运行现代 Linux 工具链。
 - **Phase 2B（深度定制固件）**：在具备串口救砖、二级 U-Boot TFTP 与全片冷备门禁的前提下，跟进社区 ZX279133 主线内核与 OpenWrt/ImmortalWrt 演进。
 

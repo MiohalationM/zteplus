@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ type StockTuningAttestation struct {
 	Firmware         string `json:"firmware"`
 	BackupSHA256     string `json:"backup_sha256"`
 	CleanStock       bool   `json:"clean_stock"`
+	BackupCleanStock *bool  `json:"backup_clean_stock,omitempty"`
 	ExternalExported bool   `json:"external_exported"`
 	SSHVerified      bool   `json:"ssh_verified"`
 }
@@ -75,6 +77,7 @@ type AuthorizeStockTuningResult struct {
 	Attestation       StockTuningAttestation `json:"attestation"`
 	BackupDir         string                 `json:"backup_dir"`
 	BackupCreated     bool                   `json:"backup_created,omitempty"`
+	BackupCleanStock  bool                   `json:"backup_clean_stock"`
 	StockWebOK        bool                   `json:"stock_web_ok"`
 	JournalMirroredTo string                 `json:"journal_mirrored_to,omitempty"`
 	RemotePath        string                 `json:"remote_path"`
@@ -92,6 +95,8 @@ type RollbackStockTuningResult struct {
 	JournalSource   string   `json:"journal_source"` // router | local_mirror | none
 	RestoredCount   int      `json:"restored_count"`
 	RestoredKeys    []string `json:"restored_keys,omitempty"`
+	ChangedItems    []string `json:"changed_items,omitempty"`
+	HumanItems      []string `json:"human_items,omitempty"`
 	ReloadedRadios  []int    `json:"reloaded_radios,omitempty"`
 	DBSaved         bool     `json:"db_saved"`
 	LocalMirrorPath string   `json:"local_mirror_path,omitempty"`
@@ -445,6 +450,7 @@ func AuthorizeStockTuning(ctx context.Context, req Request, deps Deps, opts Auth
 		toolVer += " Android"
 	}
 
+	cleanCopy := cand.CleanStock
 	att := StockTuningAttestation{
 		SchemaVersion:    1,
 		AttestedBy:       toolVer,
@@ -453,7 +459,8 @@ func AuthorizeStockTuning(ctx context.Context, req Request, deps Deps, opts Auth
 		ProfileID:        profile.ID,
 		Firmware:         liveFW,
 		BackupSHA256:     cand.SHA256,
-		CleanStock:       cand.CleanStock,
+		CleanStock:       cleanCopy,
+		BackupCleanStock: &cleanCopy,
 		ExternalExported: externalExported,
 		SSHVerified:      true,
 	}
@@ -463,15 +470,19 @@ func AuthorizeStockTuning(ctx context.Context, req Request, deps Deps, opts Auth
 	}
 	payload = append(payload, '\n')
 
-	Emit(emit, StepUpload, TotalSteps, "签发固件绑定解锁凭证", StockTuningAttestationPath, LevelInfo, 75)
+	backupTypeLabel := "纯净原厂备份"
+	if !cleanCopy {
+		backupTypeLabel = "当前态备份"
+	}
+	Emit(emit, StepUpload, TotalSteps, "写入原厂设置授权记录", fmt.Sprintf("%s · %s", backupTypeLabel, StockTuningAttestationPath), LevelInfo, 75)
 	tmpPath := StockTuningAttestationPath + ".tmp"
 	if err := tr.UploadBytes(ctx, tmpPath, payload, 0o600); err != nil {
-		return nil, fmt.Errorf("workflow: 上传解锁凭证失败: %w", err)
+		return nil, fmt.Errorf("workflow: 上传授权记录失败: %w", err)
 	}
 	moveCmd := fmt.Sprintf("chmod 600 %s && mv -f %s %s && sync",
 		shellSingleQuote(tmpPath), shellSingleQuote(tmpPath), shellSingleQuote(StockTuningAttestationPath))
 	if _, errOut, rc, err := tr.Run(ctx, moveCmd); err != nil || rc != 0 {
-		return nil, fmt.Errorf("workflow: 写入解锁凭证失败 (rc=%d): %s %v", rc, strings.TrimSpace(errOut), err)
+		return nil, fmt.Errorf("workflow: 写入授权记录失败 (rc=%d): %s %v", rc, strings.TrimSpace(errOut), err)
 	}
 
 	// Opportunistically mirror existing stock-tuning-journal.json locally for offline rescue.
@@ -485,11 +496,12 @@ func AuthorizeStockTuning(ctx context.Context, req Request, deps Deps, opts Auth
 		}
 	}
 
-	Emit(emit, StepDone, TotalSteps, "原厂底层联合调优解锁凭证已签发", fmt.Sprintf("固件 %s · 请前往 ZTEPlus 面板手动开启", liveFW), LevelDone, 100)
+	Emit(emit, StepDone, TotalSteps, "原厂备份核验与授权已完成", fmt.Sprintf("固件 %s · %s · 请前往 ZTEPlus 控制台（:9099）开启开关", liveFW, backupTypeLabel), LevelDone, 100)
 	return &AuthorizeStockTuningResult{
 		Attestation:       att,
 		BackupDir:         cand.Dir,
 		BackupCreated:     backupCreated,
+		BackupCleanStock:  cleanCopy,
 		StockWebOK:        stockWebOK,
 		JournalMirroredTo: mirrored,
 		RemotePath:        StockTuningAttestationPath,
@@ -515,7 +527,7 @@ func RollbackStockTuning(ctx context.Context, req Request, deps Deps, opts Rollb
 	defer func() { _ = tr.Close() }()
 
 	// 1. Load journal from router first, falling back to local mirror.
-	Emit(emit, StepPreflight, TotalSteps, "读取底层调优基线账本", StockTuningJournalPath, LevelInfo, 30)
+	Emit(emit, StepPreflight, TotalSteps, "读取 AI 原厂修改记录", StockTuningJournalPath, LevelInfo, 30)
 	var (
 		journal       StockTuningJournal
 		journalSource = "none"
@@ -528,21 +540,23 @@ func RollbackStockTuning(ctx context.Context, req Request, deps Deps, opts Rollb
 			rawJournal = []byte(jOut)
 		}
 	}
-	if journalSource == "none" {
+	if journalSource == "none" || (len(journal.Baseline) == 0 && len(journal.Entries) == 0) {
 		if localRaw, readErr := os.ReadFile(mirrorPath); readErr == nil && len(localRaw) > 0 {
-			if err := json.Unmarshal(localRaw, &journal); err == nil {
+			var localJ StockTuningJournal
+			if err := json.Unmarshal(localRaw, &localJ); err == nil && len(localJ.Baseline) > 0 {
+				journal = localJ
 				journalSource = "local_mirror"
 				rawJournal = localRaw
 			}
 		}
 	}
 	if journalSource == "none" || len(journal.Baseline) == 0 {
-		Emit(emit, StepDone, TotalSteps, "无需回滚", "未发现待还原的原厂底层调优基线记录", LevelDone, 100)
+		Emit(emit, StepDone, TotalSteps, "无需撤销", "当前没有需要撤销的 AI 原厂修改", LevelDone, 100)
 		return &RollbackStockTuningResult{
 			DryRun:        opts.DryRun,
 			JournalSource: journalSource,
 			RestoredCount: 0,
-			Summary:       "未发现需要回滚的原厂底层调优基线记录",
+			Summary:       "当前没有需要撤销的 AI 原厂修改",
 		}, nil
 	}
 
@@ -561,21 +575,26 @@ func RollbackStockTuning(ctx context.Context, req Request, deps Deps, opts Rollb
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	changedItems, humanItems := describeStockTuningBaseline(journal.Baseline)
 
 	if opts.DryRun {
-		Emit(emit, StepDone, TotalSteps, "救援回滚预演完成", fmt.Sprintf("将还原 %d 项基线参数", len(keys)), LevelDone, 100)
+		Emit(emit, StepDone, TotalSteps, "已检查待撤销的原厂修改", fmt.Sprintf("共 %d 项待恢复", len(keys)), LevelDone, 100)
 		return &RollbackStockTuningResult{
 			DryRun:        true,
 			JournalSource: journalSource,
 			RestoredCount: len(keys),
 			RestoredKeys:  keys,
-			Summary:       fmt.Sprintf("预演：将通过 SSH 还原 %d 项原厂基线参数", len(keys)),
+			ChangedItems:  changedItems,
+			HumanItems:    humanItems,
+			Summary:       fmt.Sprintf("检测到 %d 项 AI 修改过的原厂设置，可一键撤销并恢复", len(keys)),
 		}, nil
 	}
 
-	Emit(emit, StepPatch, TotalSteps, "正在按基线逆向还原原厂参数", fmt.Sprintf("%d 项", len(keys)), LevelInfo, 55)
+	Emit(emit, StepPatch, TotalSteps, "正在撤销 AI 做过的原厂修改", fmt.Sprintf("%d 项", len(keys)), LevelInfo, 55)
 	res := &RollbackStockTuningResult{
 		JournalSource:   journalSource,
+		ChangedItems:    changedItems,
+		HumanItems:      humanItems,
 		LocalMirrorPath: savedMirror,
 	}
 	reloadedSet := map[int]bool{}
@@ -876,9 +895,312 @@ func RollbackStockTuning(ctx context.Context, req Request, deps Deps, opts Rollb
 		}
 	}
 
-	res.Summary = fmt.Sprintf("已通过 SSH 救援还原 %d 项原厂底层调优参数", res.RestoredCount)
-	Emit(emit, StepDone, TotalSteps, "SSH 救援回滚完成", res.Summary, LevelDone, 100)
+	res.Summary = fmt.Sprintf("已通过 SSH 撤销 %d 项 AI 做过的原厂修改并恢复生效", res.RestoredCount)
+	Emit(emit, StepDone, TotalSteps, "已撤销 AI 做过的原厂修改", res.Summary, LevelDone, 100)
 	return res, nil
+}
+
+// collectStockTuningInspect silently reads the router's Level-3 stock tuning
+// attestation and modification journal over an already-authenticated SSH
+// session without ever failing Inspect. Whenever the router journal holds
+// active baseline entries and req.WorkDir is set, it also silently mirrors the
+// journal locally (0600, best-effort); if the router journal is absent or
+// unreadable, it falls back to the local mirror so emergency rescue remains
+// available even if router config files were damaged.
+func collectStockTuningInspect(ctx context.Context, tr Transport, req Request, host string, res *InspectResult) {
+	if tr == nil || res == nil {
+		return
+	}
+	st := &InspectStockTuning{}
+
+	// 1) Read attestation (best-effort, silent).
+	if rawAtt, _, rc, err := tr.Run(ctx, "test -f "+shellSingleQuote(StockTuningAttestationPath)+" && cat "+shellSingleQuote(StockTuningAttestationPath)); err == nil && rc == 0 && strings.TrimSpace(rawAtt) != "" {
+		st.AttestationPresent = true
+		var att StockTuningAttestation
+		if json.Unmarshal([]byte(rawAtt), &att) == nil {
+			st.AttestedFirmware = strings.TrimSpace(att.Firmware)
+			sha := strings.ToLower(strings.TrimSpace(att.BackupSHA256))
+			if len(sha) >= 12 {
+				st.BackupSHA256Short = sha[:12]
+			}
+			if att.BackupCleanStock != nil {
+				v := *att.BackupCleanStock
+				st.BackupCleanStock = &v
+			} else {
+				var cleanProbe struct {
+					CleanStock *bool `json:"clean_stock"`
+				}
+				if json.Unmarshal([]byte(rawAtt), &cleanProbe) == nil && cleanProbe.CleanStock != nil {
+					v := *cleanProbe.CleanStock
+					st.BackupCleanStock = &v
+				}
+			}
+			shaValid := len(sha) == 64
+			if shaValid {
+				if _, decErr := hex.DecodeString(sha); decErr != nil {
+					shaValid = false
+				}
+			}
+			androidOK := true
+			if strings.Contains(strings.ToLower(strings.TrimSpace(att.AttestedBy)), "android") && !att.ExternalExported {
+				androidOK = false
+			}
+			liveFW := strings.TrimSpace(res.Firmware)
+			if att.SchemaVersion == 1 &&
+				shaValid &&
+				att.SSHVerified &&
+				androidOK &&
+				st.AttestedFirmware != "" &&
+				liveFW != "" &&
+				strings.EqualFold(liveFW, st.AttestedFirmware) {
+				st.AttestationValid = true
+			}
+		}
+	}
+
+	// 2) Read journal from router, silently mirroring active entries locally;
+	//    fall back to local mirror when the router journal is absent/empty/damaged.
+	var (
+		journal       StockTuningJournal
+		routerPresent bool
+	)
+	workDir := strings.TrimSpace(req.WorkDir)
+	mirrorPath := ""
+	if workDir != "" {
+		mirrorPath = localJournalMirrorPath(workDir, host)
+	}
+
+	if rawJournal, _, rc, err := tr.Run(ctx, "test -f "+shellSingleQuote(StockTuningJournalPath)+" && cat "+shellSingleQuote(StockTuningJournalPath)); err == nil && rc == 0 && strings.TrimSpace(rawJournal) != "" {
+		var parsed StockTuningJournal
+		if json.Unmarshal([]byte(rawJournal), &parsed) == nil && (parsed.SchemaVersion > 0 || len(parsed.Baseline) > 0 || len(parsed.Entries) > 0) {
+			routerPresent = true
+			journal = parsed
+			if len(journal.Baseline) > 0 {
+				st.JournalSource = "router"
+				if mirrorPath != "" {
+					if os.MkdirAll(filepath.Dir(mirrorPath), 0o700) == nil {
+						_ = os.WriteFile(mirrorPath, []byte(rawJournal), 0o600)
+					}
+				}
+			}
+		}
+	}
+
+	if (!routerPresent || len(journal.Baseline) == 0) && mirrorPath != "" {
+		// Fall back to local mirror when router journal is missing/empty/damaged.
+		// Note: if the router has a valid journal with schema_version>0 and an
+		// explicit rollback record clearing baseline, avoid resurrecting a stale
+		// local mirror.
+		routerCleanlyCleared := routerPresent && len(journal.Baseline) == 0 && len(journal.Entries) > 0
+		if !routerCleanlyCleared {
+			if localRaw, err := os.ReadFile(mirrorPath); err == nil && len(localRaw) > 0 {
+				var localJ StockTuningJournal
+				if json.Unmarshal(localRaw, &localJ) == nil && len(localJ.Baseline) > 0 {
+					journal = localJ
+					st.JournalSource = "local_mirror"
+				}
+			}
+		}
+	}
+
+	if len(journal.Baseline) > 0 {
+		st.BaselineCount = len(journal.Baseline)
+		st.ChangedItems, _ = describeStockTuningBaseline(journal.Baseline)
+	}
+
+	if st.AttestationPresent || st.BaselineCount > 0 || res.ZTEPlus.Installed || res.ZTEPlus.ConsoleOpen {
+		res.StockTuning = st
+	}
+}
+
+// describeStockTuningBaseline maps raw CSP/sysctl/sysfs baseline entries into:
+// 1) deduplicated short plain-Chinese area labels (ChangedItems) in a stable order;
+// 2) per-entry human-readable restoration lines (HumanItems) for confirmation UI.
+func describeStockTuningBaseline(baseline map[string]StockTuningBaselineEntry) ([]string, []string) {
+	if len(baseline) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(baseline))
+	for k := range baseline {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	categoryOrder := []string{
+		"Wi-Fi 2.4G 射频",
+		"Wi-Fi 5G 射频",
+		"Wi-Fi 射频",
+		"端口转发",
+		"UPnP",
+		"静态 IP 分配",
+		"路由器指示灯",
+		"原厂 QoS",
+		"内核网络参数",
+		"其他原厂设置",
+	}
+	seenCat := map[string]bool{}
+	humanItems := make([]string, 0, len(keys))
+
+	for _, k := range keys {
+		b := baseline[k]
+		cat := stockTuningCategoryLabel(k, b)
+		seenCat[cat] = true
+		humanItems = append(humanItems, stockTuningHumanItemLabel(cat, k, b))
+	}
+
+	changed := make([]string, 0, len(seenCat))
+	for _, c := range categoryOrder {
+		if seenCat[c] {
+			changed = append(changed, c)
+		}
+	}
+	return changed, humanItems
+}
+
+func stockTuningCategoryLabel(key string, b StockTuningBaselineEntry) string {
+	switch b.Table {
+	case "WLANBase":
+		switch b.Row {
+		case 0:
+			return "Wi-Fi 2.4G 射频"
+		case 1:
+			return "Wi-Fi 5G 射频"
+		default:
+			return "Wi-Fi 射频"
+		}
+	case "FWPM", "NatPtMapping":
+		return "端口转发"
+	case "UPnPCfg":
+		return "UPnP"
+	case "DHCP4sStaticAddr":
+		return "静态 IP 分配"
+	case "LEDCfg":
+		return "路由器指示灯"
+	case "dynQoS":
+		return "原厂 QoS"
+	}
+	if b.Kind == "sysctl" || b.Kind == "sysfs" || strings.HasPrefix(key, "sysctl:") || strings.HasPrefix(key, "sysfs:") {
+		return "内核网络参数"
+	}
+	return "其他原厂设置"
+}
+
+func onOffLabel(v string) string {
+	switch strings.TrimSpace(v) {
+	case "1":
+		return "开启"
+	case "0":
+		return "关闭"
+	default:
+		return strings.TrimSpace(v)
+	}
+}
+
+func stockTuningHumanItemLabel(cat, key string, b StockTuningBaselineEntry) string {
+	switch b.Table {
+	case "WLANBase":
+		switch b.Field {
+		case "Channel":
+			return fmt.Sprintf("%s：信道恢复为 %s", cat, firstNonEmpty(b.OrigValue, "自动"))
+		case "AutoChannelEnabled":
+			return fmt.Sprintf("%s：自动选信道恢复为%s", cat, onOffLabel(b.OrigValue))
+		case "BandWidth":
+			return fmt.Sprintf("%s：频宽恢复为 %s", cat, firstNonEmpty(b.OrigValue, "原厂默认"))
+		case "PowerEnhance", "TxPower":
+			return fmt.Sprintf("%s：发射功率恢复为 %s", cat, firstNonEmpty(b.OrigValue, "原厂默认"))
+		default:
+			return fmt.Sprintf("%s：恢复原有射频参数", cat)
+		}
+	case "FWPM", "NatPtMapping":
+		name := firstNonEmpty(b.OrigRow["Name"], b.OrigRow["Alias"])
+		port := firstNonEmpty(b.OrigRow["MinExtPort"], b.OrigRow["ExternPort"])
+		detail := name
+		if port != "" {
+			if detail != "" {
+				detail += " / 端口 " + port
+			} else {
+				detail = "端口 " + port
+			}
+		}
+		switch b.Kind {
+		case "csp_row_added":
+			if detail != "" {
+				return fmt.Sprintf("%s：移除 AI 新增规则（%s）", cat, detail)
+			}
+			return cat + "：移除 AI 新增规则"
+		case "csp_row_deleted":
+			if detail != "" {
+				return fmt.Sprintf("%s：恢复原有规则（%s）", cat, detail)
+			}
+			return cat + "：恢复原有规则"
+		default:
+			if detail != "" {
+				return fmt.Sprintf("%s：恢复规则（%s）", cat, detail)
+			}
+			return cat + "：恢复原有规则"
+		}
+	case "UPnPCfg":
+		return fmt.Sprintf("%s：恢复为%s", cat, onOffLabel(b.OrigValue))
+	case "DHCP4sStaticAddr":
+		ip := strings.TrimSpace(b.OrigRow["Yiaddr"])
+		alias := strings.TrimSpace(b.OrigRow["Alias"])
+		detail := firstNonEmpty(ip, alias)
+		switch b.Kind {
+		case "csp_row_added":
+			if detail != "" {
+				return fmt.Sprintf("%s：移除 AI 新增静态地址（%s）", cat, detail)
+			}
+			return cat + "：移除 AI 新增静态地址"
+		case "csp_row_deleted":
+			if detail != "" {
+				return fmt.Sprintf("%s：恢复原有静态地址（%s）", cat, detail)
+			}
+			return cat + "：恢复原有静态地址"
+		default:
+			if detail != "" {
+				return fmt.Sprintf("%s：恢复静态地址（%s）", cat, detail)
+			}
+			return cat + "：恢复原有静态地址"
+		}
+	case "LEDCfg":
+		return fmt.Sprintf("%s：恢复为%s", cat, onOffLabel(b.OrigValue))
+	case "dynQoS":
+		switch b.Field {
+		case "Enable":
+			return fmt.Sprintf("%s：开关恢复为%s", cat, onOffLabel(b.OrigValue))
+		case "UpRate":
+			return fmt.Sprintf("%s：上行带宽恢复为 %s", cat, firstNonEmpty(b.OrigValue, "原值"))
+		case "DownRate":
+			return fmt.Sprintf("%s：下行带宽恢复为 %s", cat, firstNonEmpty(b.OrigValue, "原值"))
+		default:
+			return cat + "：恢复原有设置"
+		}
+	}
+	if b.Kind == "sysctl" || strings.HasPrefix(key, "sysctl:") {
+		switch {
+		case strings.HasSuffix(b.Path, "nf_conntrack_max") || strings.Contains(key, "nf_conntrack_max"):
+			return fmt.Sprintf("%s：连接跟踪上限恢复为 %s", cat, firstNonEmpty(b.OrigValue, "原值"))
+		case strings.Contains(b.Path, "tcp_timeout_established") || strings.Contains(key, "tcp_timeout_established"):
+			return fmt.Sprintf("%s：TCP 连接超时恢复为 %s 秒", cat, firstNonEmpty(b.OrigValue, "原值"))
+		case strings.Contains(b.Path, "udp_timeout") || strings.Contains(key, "udp_timeout"):
+			return fmt.Sprintf("%s：UDP 连接超时恢复为 %s 秒", cat, firstNonEmpty(b.OrigValue, "原值"))
+		default:
+			return fmt.Sprintf("%s：恢复为 %s", cat, firstNonEmpty(b.OrigValue, "原值"))
+		}
+	}
+	if b.Kind == "sysfs" || strings.HasPrefix(key, "sysfs:") {
+		iface := ""
+		const prefix = "/sys/class/net/"
+		const suffix = "/queues/rx-0/rps_cpus"
+		if strings.HasPrefix(b.Path, prefix) && strings.HasSuffix(b.Path, suffix) {
+			iface = b.Path[len(prefix) : len(b.Path)-len(suffix)]
+		}
+		if iface != "" {
+			return fmt.Sprintf("%s：网卡 %s 多核收包（RPS）恢复为 %s", cat, iface, firstNonEmpty(b.OrigValue, "0"))
+		}
+		return fmt.Sprintf("%s：网卡多核收包（RPS）恢复为 %s", cat, firstNonEmpty(b.OrigValue, "0"))
+	}
+	return cat + "：恢复为修改前原值"
 }
 
 type genericCSPRow struct {
