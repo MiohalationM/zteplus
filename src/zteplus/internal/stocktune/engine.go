@@ -98,6 +98,12 @@ func NewEngine(opts Options) *Engine {
 	if opts.Timing != nil {
 		if opts.Timing.PollInterval > 0 {
 			timing.PollInterval = opts.Timing.PollInterval
+			if opts.Timing.PollInterval < time.Second && opts.Timing.WiFiSettleGrace == 0 {
+				timing.WiFiSettleGrace = 0
+			}
+		}
+		if opts.Timing.WiFiSettleGrace > 0 {
+			timing.WiFiSettleGrace = opts.Timing.WiFiSettleGrace
 		}
 		if opts.Timing.WiFiReadyGuard > 0 {
 			timing.WiFiReadyGuard = opts.Timing.WiFiReadyGuard
@@ -342,6 +348,22 @@ func (e *Engine) watchPending(tx *activeTx) {
 	// Stage 1: Hardware/Radio readiness wait (does NOT burn confirm window!).
 	if tx.radioCardIdx >= 0 {
 		guardTimer := time.NewTimer(e.timing.WiFiReadyGuard)
+		// Initial grace lets async wlan_mgr pick up wlansetall (g_bConfigPidIdle 1 -> 0)
+		// before readiness polling begins, preventing premature Stage-1 completion.
+		if e.timing.WiFiSettleGrace > 0 {
+			graceTimer := time.NewTimer(e.timing.WiFiSettleGrace)
+			select {
+			case <-tx.stopCh:
+				graceTimer.Stop()
+				guardTimer.Stop()
+				return
+			case <-guardTimer.C:
+				graceTimer.Stop()
+				e.autoRollback(tx, "射频就绪护栏超时，自动回滚原厂参数")
+				return
+			case <-graceTimer.C:
+			}
+		}
 		pollTicker := time.NewTicker(e.timing.PollInterval)
 		ready := false
 		for !ready {
@@ -398,6 +420,15 @@ func (e *Engine) watchPending(tx *activeTx) {
 func (e *Engine) isRadioReady(ctx context.Context, cardIdx int, band string) bool {
 	if e.readyProbe != nil {
 		return e.readyProbe(ctx, cardIdx)
+	}
+	// If stock wlan_mgr reports g_bConfigPidIdle = 0, it is actively reloading
+	// the radio or executing DFS CAC — never declare ready early.
+	if e.caps.HasWlanMgr && e.cmd != nil {
+		if raw, _, err := e.cmd.Run(ctx, "sendcmd", "1", "wlan_mgr", "status"); err == nil {
+			if isWlanMgrBusy(raw) {
+				return false
+			}
+		}
 	}
 	wantBand := band
 	if wantBand == "" {
@@ -467,7 +498,7 @@ func (e *Engine) autoRollback(tx *activeTx, reason string) {
 	tx.stop()
 	e.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	e.replayRollback(ctx, tx)
 	cancel()
 	_ = e.appendJournalLocked(JournalEntry{
@@ -486,6 +517,48 @@ func (e *Engine) autoRollback(tx *activeTx, reason string) {
 	}
 }
 
+// isWlanMgrBusy reports whether `sendcmd 1 wlan_mgr status` indicates an
+// active asynchronous radio configuration / DFS reload (g_bConfigPidIdle = 0).
+func isWlanMgrBusy(raw []byte) bool {
+	for _, line := range strings.Split(string(raw), "\n") {
+		low := strings.ToLower(strings.TrimSpace(line))
+		if !strings.Contains(low, "g_bconfigpididle") {
+			continue
+		}
+		if _, rhs, ok := strings.Cut(low, "="); ok {
+			return strings.TrimSpace(rhs) == "0"
+		}
+	}
+	return false
+}
+
+// waitWlanMgrIdle waits briefly for stock wlan_mgr to finish an in-flight
+// asynchronous reload before issuing a rollback wlansetall so it isn't dropped.
+func (e *Engine) waitWlanMgrIdle(ctx context.Context, maxWait time.Duration) {
+	if !e.caps.HasWlanMgr || e.cmd == nil || e.readyProbe != nil || maxWait <= 0 {
+		return
+	}
+	deadline := time.Now().Add(maxWait)
+	for {
+		raw, _, err := e.cmd.Run(ctx, "sendcmd", "1", "wlan_mgr", "status")
+		if err != nil || !isWlanMgrBusy(raw) {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		sleep := e.timing.PollInterval
+		if sleep <= 0 || sleep > 2*time.Second {
+			sleep = 2 * time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(sleep):
+		}
+	}
+}
+
 func (e *Engine) replayRollback(ctx context.Context, tx *activeTx) []string {
 	var warnings []string
 	for i := len(tx.rollbackOps) - 1; i >= 0; i-- {
@@ -494,6 +567,7 @@ func (e *Engine) replayRollback(ctx context.Context, tx *activeTx) []string {
 		}
 	}
 	if tx.radioCardIdx >= 0 && e.caps.HasWlanMgr && e.cmd != nil {
+		e.waitWlanMgrIdle(ctx, 15*time.Second)
 		if _, _, err := e.cmd.Run(ctx, "sendcmd", "1", "wlan_mgr", "wlansetall", strconv.Itoa(tx.radioCardIdx)); err != nil {
 			warnings = append(warnings, fmt.Sprintf("回滚后射频重载失败: %v", err))
 		}
@@ -675,7 +749,7 @@ func (e *Engine) RollbackAll(ctx context.Context) (ActionResult, error) {
 			continue
 		}
 		targetRow := b.Row
-		if (b.Table == "DHCP4sStaticAddr" || b.Table == "FWPM") && len(b.OrigRow) > 0 {
+		if isMultiRowCSPTable(b.Table) && len(b.OrigRow) > 0 {
 			if raw, _, err := e.cmd.Run(ctx, "sendcmd", "1", "DB", "p", b.Table); err == nil {
 				rows, _ := ParseCSPRows(raw, false)
 				if idx := findMatchingCSPRow(rows, b.Table, b.OrigRow); idx >= 0 {
@@ -749,6 +823,7 @@ func (e *Engine) RollbackAll(ctx context.Context) (ActionResult, error) {
 	sort.Ints(reloadCards)
 	for _, cardIdx := range reloadCards {
 		if e.caps.HasWlanMgr && e.cmd != nil {
+			e.waitWlanMgrIdle(ctx, 15*time.Second)
 			if _, _, err := e.cmd.Run(ctx, "sendcmd", "1", "wlan_mgr", "wlansetall", strconv.Itoa(cardIdx)); err != nil {
 				warnings = append(warnings, fmt.Sprintf("重载射频 %d 失败: %v", cardIdx, err))
 			}
@@ -828,7 +903,7 @@ func (e *Engine) execChange(ctx context.Context, ch ChangeItem) error {
 			return errors.New("sendcmd runner unavailable")
 		}
 		targetRow := ch.Row
-		if (ch.Table == "DHCP4sStaticAddr" || ch.Table == "FWPM") && len(ch.RowFields) > 0 {
+		if isMultiRowCSPTable(ch.Table) && len(ch.RowFields) > 0 {
 			if raw, _, err := e.cmd.Run(ctx, "sendcmd", "1", "DB", "p", ch.Table); err == nil {
 				rows, _ := ParseCSPRows(raw, false)
 				if idx := findMatchingCSPRow(rows, ch.Table, ch.RowFields); idx >= 0 {
@@ -852,7 +927,7 @@ func (e *Engine) undoChange(ctx context.Context, ch ChangeItem) error {
 			return errors.New("sendcmd runner unavailable")
 		}
 		targetRow := ch.Row
-		if (ch.Table == "DHCP4sStaticAddr" || ch.Table == "FWPM") && len(ch.RowFields) > 0 {
+		if isMultiRowCSPTable(ch.Table) && len(ch.RowFields) > 0 {
 			if raw, _, err := e.cmd.Run(ctx, "sendcmd", "1", "DB", "p", ch.Table); err == nil {
 				rows, _ := ParseCSPRows(raw, false)
 				if idx := findMatchingCSPRow(rows, ch.Table, ch.RowFields); idx >= 0 {
@@ -949,7 +1024,7 @@ func (e *Engine) addCSPRow(ctx context.Context, table string, fields map[string]
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if k == "ViewName" || fields[k] == "" {
+		if fields[k] == "" || (k == "ViewName" && table != "NatPtMapping") {
 			continue
 		}
 		if _, _, err := e.cmd.Run(ctx, "sendcmd", "1", "DB", "set", table, strconv.Itoa(newRow), k, fields[k]); err != nil {
@@ -962,8 +1037,8 @@ func (e *Engine) addCSPRow(ctx context.Context, table string, fields map[string]
 }
 
 // findMatchingCSPRow resolves the live row number using primary keys for
-// DHCP4sStaticAddr (Chaddr) and FWPM (Name, preferring MinExtPort tiebreak),
-// or full field equality for other tables. Returns -1 when no row matches.
+// DHCP4sStaticAddr (Chaddr), FWPM (Name, MinExtPort tiebreak), and
+// NatPtMapping (Alias, ExternPort tiebreak), or full field equality otherwise.
 func findMatchingCSPRow(rows []CSPRow, table string, match map[string]string) int {
 	if len(match) == 0 {
 		return -1
@@ -1001,6 +1076,33 @@ func findMatchingCSPRow(rows []CSPRow, table string, match map[string]string) in
 			for i := len(rows) - 1; i >= 0; i-- {
 				if strings.TrimSpace(rows[i].Fields["MinExtPort"]) == wantExt &&
 					(wantHost == "" || strings.TrimSpace(rows[i].Fields["InternalHost"]) == wantHost) {
+					return rows[i].No
+				}
+			}
+			return -1
+		}
+	case "NatPtMapping":
+		wantAlias := strings.TrimSpace(match["Alias"])
+		wantExt := strings.TrimSpace(match["ExternPort"])
+		if wantAlias != "" {
+			fallback := -1
+			for i := len(rows) - 1; i >= 0; i-- {
+				if strings.EqualFold(strings.TrimSpace(rows[i].Fields["Alias"]), wantAlias) {
+					if wantExt == "" || strings.TrimSpace(rows[i].Fields["ExternPort"]) == wantExt {
+						return rows[i].No
+					}
+					if fallback < 0 {
+						fallback = rows[i].No
+					}
+				}
+			}
+			return fallback
+		}
+		if wantExt != "" {
+			wantHost := strings.TrimSpace(match["InternalClient"])
+			for i := len(rows) - 1; i >= 0; i-- {
+				if strings.TrimSpace(rows[i].Fields["ExternPort"]) == wantExt &&
+					(wantHost == "" || strings.TrimSpace(rows[i].Fields["InternalClient"]) == wantHost) {
 					return rows[i].No
 				}
 			}
@@ -1584,7 +1686,28 @@ var forbiddenForwardPorts = map[int]bool{
 	7890: true, 7892: true, 8085: true, 8086: true, 9090: true, 9099: true,
 }
 
-// PortForward manages whitelisted LAN port forwarding rules (FWPM) and UPnP
+func (e *Engine) portForwardTable() string {
+	if e.caps.CSPTables["NatPtMapping"] {
+		return "NatPtMapping"
+	}
+	return "FWPM"
+}
+
+func nextNatPtMappingViewName(rows []CSPRow) string {
+	maxID := 0
+	for _, r := range rows {
+		vn := strings.TrimSpace(r.Fields["ViewName"])
+		if idx := strings.LastIndex(vn, "NatPM"); idx >= 0 {
+			if n, err := strconv.Atoi(vn[idx+len("NatPM"):]); err == nil && n > maxID {
+				maxID = n
+			}
+		}
+	}
+	return fmt.Sprintf("DEV.NAT.NatPM%d", maxID+1)
+}
+
+// PortForward manages whitelisted LAN port forwarding rules (preferring active
+// TR-181 NatPtMapping when available, falling back to legacy FWPM) and UPnP
 // toggle (UPnPCfg) while permanently blocking router management ports.
 func (e *Engine) PortForward(ctx context.Context, req PortForwardRequest) (ActionResult, error) {
 	if !e.caps.HasSendcmd || e.cmd == nil {
@@ -1595,9 +1718,16 @@ func (e *Engine) PortForward(ctx context.Context, req PortForwardRequest) (Actio
 		action = "list"
 	}
 
-	fwRaw, _, err := e.cmd.Run(ctx, "sendcmd", "1", "DB", "p", "FWPM")
+	table := e.portForwardTable()
+	useNatPt := table == "NatPtMapping"
+	nameField, hostField, portField := "Name", "InternalHost", "MinExtPort"
+	if useNatPt {
+		nameField, hostField, portField = "Alias", "InternalClient", "ExternPort"
+	}
+
+	fwRaw, _, err := e.cmd.Run(ctx, "sendcmd", "1", "DB", "p", table)
 	if err != nil {
-		return ActionResult{}, fmt.Errorf("读取 FWPM 失败: %w", err)
+		return ActionResult{}, fmt.Errorf("读取 %s 失败: %w", table, err)
 	}
 	fwRows, _ := ParseCSPRows(fwRaw, false)
 	upnpEnabled := false
@@ -1610,8 +1740,8 @@ func (e *Engine) PortForward(ctx context.Context, req PortForwardRequest) (Actio
 	if action == "list" {
 		return ActionResult{
 			OK:      true,
-			Summary: fmt.Sprintf("当前共 %d 条端口转发规则，UPnP=%v", len(fwRows), upnpEnabled),
-			Data:    map[string]any{"rules": fwRows, "upnp_enabled": upnpEnabled},
+			Summary: fmt.Sprintf("当前共 %d 条端口转发规则（%s），UPnP=%v", len(fwRows), table, upnpEnabled),
+			Data:    map[string]any{"table": table, "rules": fwRows, "upnp_enabled": upnpEnabled},
 		}, nil
 	}
 	if !req.DryRun {
@@ -1648,7 +1778,7 @@ func (e *Engine) PortForward(ctx context.Context, req PortForwardRequest) (Actio
 		}
 		var target *CSPRow
 		for i := range fwRows {
-			if strings.EqualFold(strings.TrimSpace(fwRows[i].Fields["Name"]), name) {
+			if strings.EqualFold(strings.TrimSpace(fwRows[i].Fields[nameField]), name) {
 				target = &fwRows[i]
 				break
 			}
@@ -1658,10 +1788,10 @@ func (e *Engine) PortForward(ctx context.Context, req PortForwardRequest) (Actio
 		}
 		changes = append(changes, ChangeItem{
 			Kind:      "csp_del_row",
-			Key:       "csp:FWPM:" + strings.ToLower(name),
-			Table:     "FWPM",
+			Key:       fmt.Sprintf("csp:%s:%s", table, strings.ToLower(name)),
+			Table:     table,
 			Row:       target.No,
-			Before:    target.Fields["InternalHost"] + ":" + target.Fields["MinExtPort"],
+			Before:    target.Fields[hostField] + ":" + target.Fields[portField],
 			RowFields: cloneStringMap(target.Fields),
 		})
 	case "upsert":
@@ -1673,12 +1803,11 @@ func (e *Engine) PortForward(ctx context.Context, req PortForwardRequest) (Actio
 		if proto == "" {
 			proto = "TCP"
 		}
-		// FWPM.Protocol is CSP DB domain type 14 (uint32 enum, parsed via strtoul in libdb.so):
-		// 0=TCP, 1=UDP, 2=BOTH (matching ZTE tPortMapProtocolTable / FWPM enum).
 		protoCSP, ok := fwpmProtocolToCSP(proto)
 		if !ok {
 			return ActionResult{}, errors.New("protocol 仅支持 TCP / UDP / BOTH")
 		}
+		protoNorm := map[string]string{"0": "TCP", "1": "UDP", "2": "BOTH"}[protoCSP]
 		ip, err := e.validateLANClientIP(req.InternalIP)
 		if err != nil {
 			return ActionResult{}, err
@@ -1708,19 +1837,36 @@ func (e *Engine) PortForward(ctx context.Context, req PortForwardRequest) (Actio
 		if req.Enabled != nil && !*req.Enabled {
 			en = "0"
 		}
-		fields := map[string]string{
-			"Enable":       en,
-			"Name":         name,
-			"Protocol":     protoCSP,
-			"MinExtPort":   strconv.Itoa(extStart),
-			"MaxExtPort":   strconv.Itoa(extEnd),
-			"InternalHost": ip,
-			"MinIntPort":   strconv.Itoa(intStart),
-			"MaxIntPort":   strconv.Itoa(intEnd),
+		var fields map[string]string
+		if useNatPt {
+			// Active TR-181 NatPtMapping schema read by cspd fw_core_mgr (fwPmStart/fwPmRuleSetup).
+			fields = map[string]string{
+				"Enable":               en,
+				"Alias":                name,
+				"AllInterface":         "1",
+				"Protocol":             protoNorm,
+				"ExternPort":           strconv.Itoa(extStart),
+				"ExternPortEndRange":   strconv.Itoa(extEnd),
+				"InternalClient":       ip,
+				"InternalPort":         strconv.Itoa(intStart),
+				"InternalPortEndRange": strconv.Itoa(intEnd),
+			}
+		} else {
+			// Legacy FWPM.Protocol is CSP DB domain type 14 (uint32 enum): 0=TCP, 1=UDP, 2=BOTH.
+			fields = map[string]string{
+				"Enable":       en,
+				"Name":         name,
+				"Protocol":     protoCSP,
+				"MinExtPort":   strconv.Itoa(extStart),
+				"MaxExtPort":   strconv.Itoa(extEnd),
+				"InternalHost": ip,
+				"MinIntPort":   strconv.Itoa(intStart),
+				"MaxIntPort":   strconv.Itoa(intEnd),
+			}
 		}
 		var existing *CSPRow
 		for i := range fwRows {
-			if strings.EqualFold(strings.TrimSpace(fwRows[i].Fields["Name"]), name) {
+			if strings.EqualFold(strings.TrimSpace(fwRows[i].Fields[nameField]), name) {
 				existing = &fwRows[i]
 				break
 			}
@@ -1735,19 +1881,22 @@ func (e *Engine) PortForward(ctx context.Context, req PortForwardRequest) (Actio
 			for _, k := range fKeys {
 				if existing.Fields[k] != fields[k] {
 					changes = append(changes, ChangeItem{
-						Kind: "csp_set", Key: fmt.Sprintf("csp:FWPM:%s:%s", strings.ToLower(name), k),
-						Table: "FWPM", Row: existing.No, Field: k,
+						Kind: "csp_set", Key: fmt.Sprintf("csp:%s:%s:%s", table, strings.ToLower(name), k),
+						Table: table, Row: existing.No, Field: k,
 						Before: existing.Fields[k], After: fields[k],
 						RowFields: origRow,
 					})
 				}
 			}
 		} else {
+			if useNatPt {
+				fields["ViewName"] = nextNatPtMappingViewName(fwRows)
+			}
 			changes = append(changes, ChangeItem{
 				Kind:      "csp_add_row",
-				Key:       "csp:FWPM:" + strings.ToLower(name),
-				Table:     "FWPM",
-				After:     fmt.Sprintf("%s %d-%d -> %s:%d-%d", proto, extStart, extEnd, ip, intStart, intEnd),
+				Key:       fmt.Sprintf("csp:%s:%s", table, strings.ToLower(name)),
+				Table:     table,
+				After:     fmt.Sprintf("%s %d-%d -> %s:%d-%d", protoNorm, extStart, extEnd, ip, intStart, intEnd),
 				RowFields: fields,
 			})
 		}
@@ -1756,10 +1905,16 @@ func (e *Engine) PortForward(ctx context.Context, req PortForwardRequest) (Actio
 	}
 
 	summary := fmt.Sprintf("端口转发 / UPnP 调优 (%s)", action)
+	cspReloadNote := "该改动通过原厂 CSP 数据库下发；如原厂防火墙/UPnP 守护进程未即时热重载，请确认保留落盘后重启路由器使其生效"
 	if req.DryRun {
-		return ActionResult{OK: true, DryRun: true, Summary: "预览：" + summary, Changes: changes}, nil
+		return ActionResult{OK: true, DryRun: true, Summary: "预览：" + summary, Changes: changes, Warnings: []string{cspReloadNote}}, nil
 	}
-	return e.startTransaction(ctx, "stock_port_forward", "port_forward", summary, changes, true, -1, "")
+	res, err := e.startTransaction(ctx, "stock_port_forward", "port_forward", summary, changes, true, -1, "")
+	if err != nil {
+		return ActionResult{}, err
+	}
+	res.Warnings = append(res.Warnings, cspReloadNote)
+	return res, nil
 }
 
 func fwpmProtocolToCSP(proto string) (string, bool) {

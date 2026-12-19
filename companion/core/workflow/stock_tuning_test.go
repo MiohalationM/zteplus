@@ -434,3 +434,45 @@ func TestRollbackStockTuningFWPMNamePortMatchAndDeletedRowSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestRollbackStockTuningNatPtMapping(t *testing.T) {
+	journal := StockTuningJournal{
+		SchemaVersion: 1,
+		Firmware:      "V1.0.0.7B4.8000",
+		Baseline: map[string]StockTuningBaselineEntry{
+			"csp:NatPtMapping:nas-https": {
+				Kind:    "csp_row_added",
+				Table:   "NatPtMapping",
+				OrigRow: map[string]string{"Alias": "nas-https", "ExternPort": "18443"},
+			},
+		},
+	}
+	raw, _ := json.Marshal(journal)
+	var cmds []string
+	tr := newPWFakeTransport()
+	tr.onRun = func(cmd string) (string, string, int, error) {
+		cmds = append(cmds, cmd)
+		switch {
+		case strings.Contains(cmd, "cat "+shellSingleQuote(StockTuningJournalPath)):
+			return string(raw), "", 0, nil
+		case strings.Contains(cmd, "sendcmd 1 DB p 'NatPtMapping'"):
+			return `<Tbl name="NatPtMapping">` +
+				`<Row No="0"><DM name="Alias" val="keep-me"/><DM name="ExternPort" val="20000"/></Row>` +
+				`<Row No="1"><DM name="Alias" val="nas-https"/><DM name="ExternPort" val="18443"/></Row>` +
+				`</Tbl>`, "", 0, nil
+		}
+		return "ok\n", "", 0, nil
+	}
+	deps := Deps{
+		OpenSSH: func(context.Context, Request) (Transport, error) { return tr, nil },
+		Probe:   func(context.Context, string, int, time.Duration) bool { return false },
+	}
+	res, err := RollbackStockTuning(context.Background(), Request{Host: "192.168.5.1", WorkDir: t.TempDir()}, deps, RollbackStockTuningOptions{}, nil)
+	if err != nil || len(res.Warnings) != 0 || res.RestoredCount != 1 {
+		t.Fatalf("NatPtMapping rollback unexpected result: err=%v res=%+v", err, res)
+	}
+	joined := strings.Join(cmds, "\n")
+	if !strings.Contains(joined, "sendcmd 1 DB delr 'NatPtMapping' 1") || strings.Contains(joined, "delr 'NatPtMapping' 0") {
+		t.Fatalf("unexpected NatPtMapping delete commands:\n%s", joined)
+	}
+}

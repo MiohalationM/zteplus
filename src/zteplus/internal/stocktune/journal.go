@@ -130,8 +130,13 @@ func saveJournal(fs FS, configDir string, j Journal, flashFloor int64, freeFn fu
 	return util.AtomicWriteFile(JournalPath(configDir), data, 0o600)
 }
 
+func isMultiRowCSPTable(table string) bool {
+	return table == "DHCP4sStaticAddr" || table == "FWPM" || table == "NatPtMapping"
+}
+
 // canonicalRowBaselineKey returns a primary-keyed baseline key for multi-row
-// CSP tables (DHCP4sStaticAddr keyed by Chaddr, FWPM keyed by lowercased Name).
+// CSP tables (DHCP4sStaticAddr keyed by Chaddr, FWPM keyed by lowercased Name,
+// NatPtMapping keyed by lowercased Alias).
 func canonicalRowBaselineKey(table string, row map[string]string, fallback string) string {
 	switch table {
 	case "DHCP4sStaticAddr":
@@ -142,19 +147,24 @@ func canonicalRowBaselineKey(table string, row map[string]string, fallback strin
 		if name := strings.ToLower(strings.TrimSpace(row["Name"])); name != "" {
 			return "csp:FWPM:" + name
 		}
+	case "NatPtMapping":
+		if alias := strings.ToLower(strings.TrimSpace(row["Alias"])); alias != "" {
+			return "csp:NatPtMapping:" + alias
+		}
 	}
 	return fallback
 }
 
 // recordBaselineFirstOnly records the original factory value for each change
 // ONLY when no baseline has been recorded for that key yet.
-// Multi-row tables (DHCP4sStaticAddr, FWPM) are keyed by primary key (Chaddr / Name)
-// so row-index shifts, edits after adds, or re-adds after deletes never corrupt rollback.
+// Multi-row tables (DHCP4sStaticAddr, FWPM, NatPtMapping) are keyed by primary
+// key (Chaddr / Name / Alias) so row-index shifts, edits after adds, or re-adds
+// after deletes never corrupt rollback.
 func recordBaselineFirstOnly(j *Journal, changes []ChangeItem, now time.Time) {
 	ts := now.UTC().Format(time.RFC3339)
 	for _, ch := range changes {
 		key := ch.Key
-		if (ch.Table == "DHCP4sStaticAddr" || ch.Table == "FWPM") && len(ch.RowFields) > 0 {
+		if isMultiRowCSPTable(ch.Table) && len(ch.RowFields) > 0 {
 			key = canonicalRowBaselineKey(ch.Table, ch.RowFields, key)
 		}
 		if key == "" {
@@ -179,7 +189,7 @@ func recordBaselineFirstOnly(j *Journal, changes []ChangeItem, now time.Time) {
 			entry.Kind = "csp_row_deleted"
 			entry.OrigRow = cloneStringMap(ch.RowFields)
 		case "csp_set":
-			if (ch.Table == "DHCP4sStaticAddr" || ch.Table == "FWPM") && len(ch.RowFields) > 0 {
+			if isMultiRowCSPTable(ch.Table) && len(ch.RowFields) > 0 {
 				entry.Kind = "csp_row_updated"
 				entry.Field = ""
 				entry.OrigValue = ""

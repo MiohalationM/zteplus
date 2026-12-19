@@ -1132,4 +1132,102 @@ func TestV11FixesP0AndP1Regressions(t *testing.T) {
 			t.Fatal("saveJournal compaction lost Baseline")
 		}
 	})
+
+	t.Run("NatPtMapping_ActiveTableAndRollback", func(t *testing.T) {
+		dir := t.TempDir()
+		fs := newMemFS()
+		fs.files["/proc/zte/verinfo/softVersion"] = "V1.0.0.7B4.8000\n"
+		writeValidAttestation(t, dir, "V1.0.0.7B4.8000")
+		csp := newFakeCSP()
+		csp.tables["NatPtMapping"] = nil
+		eng := NewEngine(Options{
+			ConfigDir: dir, FallbackFirmware: "V1.0.0.7B4.8000", RouterIP: "192.168.5.1", LanCIDR: "192.168.5.0/24",
+			FreeSpace: func(string) (int64, error) { return 30 << 20, nil },
+			FS:        fs, Cmd: csp, SkipProbe: true,
+			Capabilities: &Capabilities{HasSendcmd: true, CSPTables: map[string]bool{"NatPtMapping": true, "FWPM": true, "UPnPCfg": true}},
+		})
+		defer eng.Close()
+
+		addRes, err := eng.PortForward(context.Background(), PortForwardRequest{
+			Action: "upsert", Name: "nas-https", Protocol: "tcp", ExternalPort: 18443, InternalIP: "192.168.5.30", InternalPort: 8443,
+		})
+		if err != nil {
+			t.Fatalf("NatPtMapping upsert: %v", err)
+		}
+		if len(csp.tables["NatPtMapping"]) != 1 || len(csp.tables["FWPM"]) != 0 {
+			t.Fatalf("expected NatPtMapping=1 FWPM=0, got NatPt=%d FWPM=%d", len(csp.tables["NatPtMapping"]), len(csp.tables["FWPM"]))
+		}
+		row := csp.tables["NatPtMapping"][0]
+		if row["Protocol"] != "TCP" || row["Alias"] != "nas-https" || row["AllInterface"] != "1" || row["ViewName"] != "DEV.NAT.NatPM1" || row["ExternPort"] != "18443" || row["InternalClient"] != "192.168.5.30" {
+			t.Fatalf("unexpected NatPtMapping row: %+v", row)
+		}
+		if _, err := eng.Confirm(context.Background(), addRes.TransactionID); err != nil {
+			t.Fatalf("confirm NatPtMapping: %v", err)
+		}
+		rbRes, err := eng.RollbackAll(context.Background())
+		if err != nil || len(rbRes.Warnings) > 0 || len(csp.tables["NatPtMapping"]) != 0 || eng.Status().BaselineCount != 0 {
+			t.Fatalf("NatPtMapping RollbackAll failed: err=%v warnings=%v rows=%+v baseline=%d", err, rbRes.Warnings, csp.tables["NatPtMapping"], eng.Status().BaselineCount)
+		}
+	})
+
+	t.Run("WiFiReadyWaitsForWlanMgrIdleAndGrace", func(t *testing.T) {
+		if !isWlanMgrBusy([]byte("g_bConfigPidIdle = 0  \nbCardIn = 1\n")) {
+			t.Fatal("expected g_bConfigPidIdle = 0 to be busy")
+		}
+		if isWlanMgrBusy([]byte("g_bConfigPidIdle = 1  \nbCardIn = 1\n")) {
+			t.Fatal("expected g_bConfigPidIdle = 1 to be idle")
+		}
+		dir := t.TempDir()
+		fs := newMemFS()
+		fs.files["/proc/zte/verinfo/softVersion"] = "V1.0.0.7B4.8000\n"
+		writeValidAttestation(t, dir, "V1.0.0.7B4.8000")
+		csp := newFakeCSP()
+		csp.static["/sbin/iw dev"] = "phy#0\n\tInterface wlan0\n\t\tchannel 7 (2442 MHz), width: 20 MHz\n"
+		csp.static["sendcmd 1 wlan_mgr status"] = "g_bConfigPidIdle = 0  \nbCardIn = 1\n"
+		eng := NewEngine(Options{
+			ConfigDir: dir, FallbackFirmware: "V1.0.0.7B4.8000",
+			FreeSpace: func(string) (int64, error) { return 30 << 20, nil },
+			FS:        fs, Cmd: csp, SkipProbe: true,
+			Capabilities: &Capabilities{HasSendcmd: true, HasWlanMgr: true, HasIW: true, WiFiApplyMode: "wlan_mgr", CSPTables: map[string]bool{"WLANBase": true}},
+			Timing: &TimingPolicy{
+				PollInterval:      15 * time.Millisecond,
+				WiFiSettleGrace:   25 * time.Millisecond,
+				WiFiReadyGuard:    2 * time.Second,
+				WiFiConfirmWindow: 2 * time.Second,
+				FastConfirmWindow: 2 * time.Second,
+			},
+		})
+		defer eng.Close()
+
+		ch := 6
+		res, err := eng.WiFiTune(context.Background(), WiFiTuneRequest{Band: "2.4g", Channel: &ch})
+		if err != nil {
+			t.Fatalf("WiFiTune: %v", err)
+		}
+		if res.Stage != "waiting_ready" {
+			t.Fatalf("initial stage = %q, want waiting_ready", res.Stage)
+		}
+		// Even after settle grace + several polls, g_bConfigPidIdle=0 must keep Stage 1 waiting!
+		time.Sleep(80 * time.Millisecond)
+		if st := eng.Status(); st.Pending == nil || st.Pending.Stage != "waiting_ready" {
+			t.Fatalf("stage transitioned early while g_bConfigPidIdle=0: %+v", st.Pending)
+		}
+		// Once wlan_mgr becomes idle, Stage 1 transitions cleanly to waiting_confirm!
+		csp.mu.Lock()
+		csp.static["sendcmd 1 wlan_mgr status"] = "g_bConfigPidIdle = 1  \nbCardIn = 1\n"
+		csp.mu.Unlock()
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if st := eng.Status(); st.Pending != nil && st.Pending.Stage == "waiting_confirm" {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if st := eng.Status(); st.Pending == nil || st.Pending.Stage != "waiting_confirm" {
+			t.Fatalf("stage did not transition after g_bConfigPidIdle=1: %+v", st.Pending)
+		}
+		if _, err := eng.Cancel(context.Background(), res.TransactionID); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+	})
 }

@@ -40,6 +40,7 @@ var AllowedCSPTables = []string{
 	"DHCP4sPool",
 	"DHCP4sStaticAddr",
 	"DHCPSHostInfo",
+	"NatPtMapping",
 	"FWPM",
 	"UPnPCfg",
 	"UPnPPortMap",

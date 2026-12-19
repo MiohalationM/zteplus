@@ -303,6 +303,7 @@ type SystemPrefsRequest struct {
 // exposed only as internal Engine options for fast offline unit tests).
 type TimingPolicy struct {
 	PollInterval      time.Duration
+	WiFiSettleGrace   time.Duration // Initial grace after wlansetall so async wlan_mgr transitions to busy
 	WiFiReadyGuard    time.Duration // Stage 1 guardrail for radio/DFS reload
 	WiFiConfirmWindow time.Duration // Stage 2 reconnect window after radio UP
 	FastConfirmWindow time.Duration // Stage 2 confirm window for non-radio changes
@@ -311,6 +312,7 @@ type TimingPolicy struct {
 func defaultTimingPolicy() TimingPolicy {
 	return TimingPolicy{
 		PollInterval:      2 * time.Second,
+		WiFiSettleGrace:   5 * time.Second,
 		WiFiReadyGuard:    180 * time.Second,
 		WiFiConfirmWindow: 90 * time.Second,
 		FastConfirmWindow: 60 * time.Second,

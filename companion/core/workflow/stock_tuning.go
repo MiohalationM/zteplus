@@ -102,6 +102,7 @@ type RollbackStockTuningResult struct {
 var allowedRescueCSPTables = map[string]bool{
 	"WLANBase":         true,
 	"DHCP4sStaticAddr": true,
+	"NatPtMapping":     true,
 	"FWPM":             true,
 	"UPnPCfg":          true,
 	"LEDCfg":           true,
@@ -625,7 +626,7 @@ func RollbackStockTuning(ctx context.Context, req Request, deps Deps, opts Rollb
 				continue
 			}
 			targetRow := findMatchingCSPRow(parseGenericCSPRows(out), b.Table, b.OrigRow)
-			if targetRow < 0 && b.Table != "DHCP4sStaticAddr" && b.Table != "FWPM" {
+			if targetRow < 0 && b.Table != "DHCP4sStaticAddr" && b.Table != "FWPM" && b.Table != "NatPtMapping" {
 				targetRow = b.Row
 			}
 			if targetRow < 0 {
@@ -663,7 +664,7 @@ func RollbackStockTuning(ctx context.Context, req Request, deps Deps, opts Rollb
 			continue
 		}
 		targetRow := b.Row
-		if (b.Table == "DHCP4sStaticAddr" || b.Table == "FWPM") && len(b.OrigRow) > 0 {
+		if (b.Table == "DHCP4sStaticAddr" || b.Table == "FWPM" || b.Table == "NatPtMapping") && len(b.OrigRow) > 0 {
 			if out, _, rc, err := tr.Run(ctx, "sendcmd 1 DB p "+shellSingleQuote(b.Table)+" 2>/dev/null"); err == nil && rc == 0 {
 				if matched := findMatchingCSPRow(parseGenericCSPRows(out), b.Table, b.OrigRow); matched >= 0 {
 					targetRow = matched
@@ -920,6 +921,14 @@ func cspRowMatches(r genericCSPRow, table string, want map[string]string) bool {
 		}
 		if wantPort := strings.TrimSpace(want["MinExtPort"]); wantPort != "" {
 			return strings.TrimSpace(r.Fields["MinExtPort"]) == wantPort
+		}
+		return true
+	case "NatPtMapping":
+		if want["Alias"] == "" || !strings.EqualFold(r.Fields["Alias"], want["Alias"]) {
+			return false
+		}
+		if wantPort := strings.TrimSpace(want["ExternPort"]); wantPort != "" {
+			return strings.TrimSpace(r.Fields["ExternPort"]) == wantPort
 		}
 		return true
 	default:
