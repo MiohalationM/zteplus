@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"zteplus-companion/core/localui"
@@ -42,6 +43,7 @@ type cliOptions struct {
 	AutoSSH              bool
 	PanelPassword        string
 	ClearPanelPassword   bool
+	DryRun               bool
 	JSON                 bool
 }
 
@@ -148,6 +150,17 @@ func runCLI(stdout io.Writer, opts cliOptions, stderr io.Writer) error {
 			NewPassword: opts.PanelPassword,
 			Clear:       opts.ClearPanelPassword,
 		}, emit)
+	case "unlock-stock-tuning":
+		result, err = workflow.AuthorizeStockTuning(ctx, req, deps, workflow.AuthorizeStockTuningOptions{
+			ToolVersion:      "ZTEPlus-Tool " + effectiveVersion(),
+			Platform:         runtime.GOOS,
+			ExternalExported: true,
+			AllowFreshBackup: true,
+		}, emit)
+	case "rollback-stock-tuning":
+		result, err = workflow.RollbackStockTuning(ctx, req, deps, workflow.RollbackStockTuningOptions{
+			DryRun: opts.DryRun,
+		}, emit)
 	case "keygen":
 		kp, keyErr := sshclient.GenerateEd25519Keypair("zteplus-companion")
 		if keyErr != nil {
@@ -212,6 +225,8 @@ func usageError() error {
   zteplus-tool --cli check-update    检查 GitHub Releases 签名更新（支持镜像加速回退）
   zteplus-tool --cli restore               恢复原厂（--tier full 需 --confirm-full）
   zteplus-tool --cli reset-panel-password  重置 ZTEPlus 面板密码（--panel-password 或 --clear-panel-password）
+  zteplus-tool --cli unlock-stock-tuning   核验冷备与 SSH 通道，签发原厂底层联合调优解锁凭证
+  zteplus-tool --cli rollback-stock-tuning 通过 SSH 救援回滚全部原厂底层调优至出厂基线（支持 --dry-run）
   zteplus-tool --cli keygen                只生成一对新的 Ed25519 密钥
   zteplus-tool --cli profiles              列出支持的机型档案
   zteplus-tool mcp [--url URL] [--token T] 启动 Stdio MCP 桥接（供 AI 客户端调用）

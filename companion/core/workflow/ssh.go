@@ -136,7 +136,8 @@ func SetupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 }
 
 func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions, preBackup *BackupResult, preflight sshPreflightFunc, emit ProgressFunc) (*SSHResult, error) {
-	if _, err := resolveProfile(req.ProfileID); err != nil {
+	profile, err := resolveProfile(req.ProfileID)
+	if err != nil {
 		return nil, err
 	}
 	res := &SSHResult{PluginInfoRow: -1}
@@ -368,10 +369,11 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		Emit(emit, StepUpload, TotalSteps, "已部署 dropbear 运行时", SSH32Dir, LevelInfo, 55)
 
 		// 6) Start and verify. Nothing destructive happens before this succeeds.
-		// When bootstrapping over Telnet, stop any stale dropbear process first so
-		// start.sh does not skip launching the newly deployed binary.
+		// When bootstrapping over Telnet, stop any stale dropbear process first
+		// (including ld-linux.so.3-launched dropbear whose /proc/<pid>/comm is
+		// "ld-linux.so.3") so start.sh launches the newly deployed binary.
 		if telnetBootstrapped {
-			_, _, _, _ = write.Run(ctx, BusyBox+" killall dropbear 2>/dev/null || true; rm -f /var/run/dropbear.pid")
+			_, _, _, _ = write.Run(ctx, stopDropbearBody())
 		}
 		if _, _, code, err := write.Run(ctx, "/bin/sh "+SSH32Dir+"/start.sh 2>&1 | "+BusyBox+" tail -n 5"); err != nil {
 			return nil, err
@@ -487,7 +489,7 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		res.TelnetKept = true
 		Emit(emit, StepSSH, TotalSteps, "按要求保留明文 Telnet", "仅建议调试时使用", LevelWarn, 90)
 	} else {
-		if _, err := setTelnetOverSSH(ctx, verify, false, emit); err != nil {
+		if _, err := setTelnetOverSSHProfile(ctx, verify, false, profile, emit); err != nil {
 			Emit(emit, StepSSH, TotalSteps, "关闭 Telnet 失败", "SSH 仍然可用", LevelWarn, 92)
 		} else {
 			res.TelnetClosed = true

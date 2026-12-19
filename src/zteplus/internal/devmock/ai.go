@@ -49,11 +49,28 @@ func (b *Backend) buildMockConns(now time.Time) {
 func (b *Backend) AIAuthConfig() server.AIAuthConfig {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	allowWrite := b.cfg.AI.AllowWriteEnabled()
+	allowStock := false
+	lockedReason := ""
+	if allowWrite {
+		if b.stock == nil {
+			lockedReason = "原厂底层调优引擎未初始化"
+		} else {
+			att := b.stock.Attestation()
+			if !att.Valid {
+				lockedReason = att.Reason
+			} else if b.cfg.AI.AllowStockTuning {
+				allowStock = true
+			}
+		}
+	}
 	return server.AIAuthConfig{
-		Enabled:       b.cfg.AI.Enabled,
-		AllowWrite:    b.cfg.AI.AllowWriteEnabled(),
-		Token:         b.cfg.AI.Token,
-		DisabledTools: slices.Clone(b.cfg.AI.DisabledTools),
+		Enabled:                 b.cfg.AI.Enabled,
+		AllowWrite:              allowWrite,
+		AllowStockTuning:        allowStock,
+		StockTuningLockedReason: lockedReason,
+		Token:                   b.cfg.AI.Token,
+		DisabledTools:           slices.Clone(b.cfg.AI.DisabledTools),
 	}
 }
 
@@ -74,10 +91,13 @@ func (b *Backend) aiStatusLocked() server.AIStatus {
 		recent = []server.AIAuditEvent{}
 	}
 	allowWrite := b.cfg.AI.AllowWriteEnabled()
-	tools, cleanDisabled, enabledRead, enabledWrite := server.BuildAIToolStates(allowWrite, b.cfg.AI.DisabledTools)
+	stStatus := b.StockTuningStatus()
+	allowStock := allowWrite && b.cfg.AI.AllowStockTuning && stStatus.Attestation.Valid
+	tools, cleanDisabled, enabledRead, enabledWrite := server.BuildAIToolStates(allowWrite, allowStock, b.cfg.AI.DisabledTools)
 	return server.AIStatus{
 		Enabled:           b.cfg.AI.Enabled,
 		AllowWrite:        allowWrite,
+		AllowStockTuning:  allowStock,
 		Configured:        b.cfg.AI.Token != "",
 		Token:             b.cfg.AI.Token,
 		MaskedToken:       server.MaskToken(b.cfg.AI.Token),
@@ -85,11 +105,13 @@ func (b *Backend) aiStatusLocked() server.AIStatus {
 		ToolCount:         server.AIToolCount,
 		ReadTools:         server.AIReadToolCount,
 		WriteTools:        server.AIWriteToolCount,
+		StockTools:        server.AIStockToolCount,
 		EnabledToolCount:  enabledRead + enabledWrite,
 		EnabledReadTools:  enabledRead,
 		EnabledWriteTools: enabledWrite,
 		DisabledTools:     cleanDisabled,
 		Tools:             tools,
+		StockTuning:       stStatus,
 		LastUsedAt:        b.aiLastUsedAt,
 		LastClientIP:      b.aiLastClientIP,
 		TotalCalls:        b.aiTotalCalls,
@@ -113,6 +135,30 @@ func (b *Backend) UpdateAI(patch server.AIPatch) (server.AIStatus, error) {
 	if patch.AllowWrite != nil {
 		v := *patch.AllowWrite
 		b.cfg.AI.AllowWrite = &v
+		if !v {
+			b.cfg.AI.AllowStockTuning = false
+		}
+	}
+	if patch.AllowStockTuning != nil {
+		if *patch.AllowStockTuning {
+			if !b.cfg.AI.AllowWriteEnabled() {
+				return server.AIStatus{}, errors.New("请先开启「允许 AI 修改配置」，再启用原厂底层联合调优")
+			}
+			if b.stock == nil {
+				return server.AIStatus{}, errors.New("原厂底层调优引擎未初始化")
+			}
+			att := b.stock.Attestation()
+			if !att.Valid {
+				msg := att.Reason
+				if msg == "" {
+					msg = "未检测到有效的 ZTEPlus 工具箱解锁凭证"
+				}
+				return server.AIStatus{}, fmt.Errorf("无法开启原厂底层联合调优：%s", msg)
+			}
+			b.cfg.AI.AllowStockTuning = true
+		} else {
+			b.cfg.AI.AllowStockTuning = false
+		}
 	}
 	if patch.DisabledTools != nil {
 		b.cfg.AI.DisabledTools = slices.Clone(normalizedDisabled)
@@ -148,6 +194,7 @@ func (b *Backend) DeleteAIToken() (server.AIStatus, error) {
 	defer b.mu.Unlock()
 	b.cfg.AI.Token = ""
 	b.cfg.AI.Enabled = false
+	b.cfg.AI.AllowStockTuning = false
 	return b.aiStatusLocked(), nil
 }
 

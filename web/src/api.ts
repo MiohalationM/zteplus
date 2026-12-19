@@ -92,6 +92,8 @@ export function useRemote<T>(path: string | null, pollMs = 0, { reuseWithinPoll 
   const [state, setState] = useState<{ path: string | null; data?: T; error: string }>({ path, error: '' })
   const revision = useRef(0)
   const loading = useRef(false)
+  const pollMsRef = useRef(pollMs)
+  pollMsRef.current = pollMs
   const reload = useCallback(async () => {
     if (!path) return
     const request = ++revision.current
@@ -102,7 +104,7 @@ export function useRemote<T>(path: string | null, pollMs = 0, { reuseWithinPoll 
       if (data == null) throw new Error(t.invalid)
       if (reuseWithinPoll) {
         cache.current ??= new Map()
-        cache.current.set(path, { data, expires: Date.now() + pollMs })
+        cache.current.set(path, { data, expires: Date.now() + pollMsRef.current })
       }
       setState({ path, data, error: '' })
     } catch (error) {
@@ -116,33 +118,45 @@ export function useRemote<T>(path: string | null, pollMs = 0, { reuseWithinPoll 
     } finally {
       if (request === revision.current) loading.current = false
     }
-  }, [path, pollMs, reuseWithinPoll])
+  }, [path, reuseWithinPoll])
   useEffect(() => {
     if (!path) return
-    const remaining = cached ? cached.expires - Date.now() : 0
-    const poll = () => {
-      if (!document.hidden && !loading.current) void reload()
-    }
-    let timer = 0
-    function start() {
-      poll()
-      if (pollMs) timer = window.setInterval(poll, pollMs)
-    }
-    if (cached && remaining > 0) {
-      setState({ path, data: cached.data, error: '' })
-      timer = window.setTimeout(start, remaining)
+    const entry = reuseWithinPoll ? cache.current?.get(path) : undefined
+    const remaining = entry ? entry.expires - Date.now() : 0
+    if (entry && remaining > 0) {
+      setState({ path, data: entry.data, error: '' })
     } else {
       void reload()
-      if (pollMs) timer = window.setInterval(poll, pollMs)
     }
-    if (pollMs) document.addEventListener('visibilitychange', poll)
     return () => {
       revision.current++
       loading.current = false
-      clearInterval(timer)
+    }
+  }, [path, reload, reuseWithinPoll])
+  useEffect(() => {
+    if (!path || !pollMs) return
+    const entry = reuseWithinPoll ? cache.current?.get(path) : undefined
+    const remaining = entry ? entry.expires - Date.now() : 0
+    const poll = () => {
+      if (!document.hidden && !loading.current) void reload()
+    }
+    let timeout = 0
+    let interval = 0
+    if (entry && remaining > 0) {
+      timeout = window.setTimeout(() => {
+        poll()
+        interval = window.setInterval(poll, pollMs)
+      }, remaining)
+    } else {
+      interval = window.setInterval(poll, pollMs)
+    }
+    document.addEventListener('visibilitychange', poll)
+    return () => {
+      clearTimeout(timeout)
+      clearInterval(interval)
       document.removeEventListener('visibilitychange', poll)
     }
-  }, [reload, pollMs])
+  }, [path, pollMs, reload, reuseWithinPoll])
   if (state.path === path) return { data: state.data, error: state.error, reload }
   // On a return visit, start the zoom in the click frame, before the polling effect runs.
   const data = cached && cached.expires > Date.now() ? cached.data : undefined

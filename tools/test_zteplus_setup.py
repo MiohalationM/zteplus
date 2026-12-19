@@ -549,6 +549,15 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(json.loads(blob.decode("utf-8")), config)
         self.assertTrue(blob.endswith(b"\n"))
 
+    def test_sr7410_model_and_memory_override(self):
+        config = zteplus_setup.build_config(
+            model_name="BE7200 Pro+ / ZXSLC SR7410",
+            memory_limit_mb=0,
+        )
+        zteplus_setup.validate_config(config)
+        self.assertEqual(config["model_name"], "BE7200 Pro+ / ZXSLC SR7410")
+        self.assertEqual(config["core"]["memory_limit_mb"], 0)
+
 
 # ---------------------------------------------------------------------------
 # PluginInfo rows
@@ -1376,6 +1385,15 @@ class TransportHelperTests(unittest.TestCase):
     def test_df_bytes(self):
         transport = FakeTransport(free_kib=22564)
         self.assertEqual(transport.df_bytes("/Plugin"), 22564 * 1024)
+
+    def test_df_bytes_wrapped_ubi_sr7410(self):
+        wrapped = (
+            "Filesystem           1K-blocks      Used Available Use% Mounted on\n"
+            "/dev/ubi0_0\n"
+            "                        119716     16732    102984  14% /Plugin\n"
+        )
+        transport = FakeTransport(df_value=wrapped)
+        self.assertEqual(transport.df_bytes("/Plugin"), 102984 * 1024)
 
     def test_df_bytes_bad_output(self):
         transport = FakeTransport(df_value="garbage\n")

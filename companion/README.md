@@ -5,7 +5,7 @@
 
 > **无需安装 ZTEPlus 也可单独使用**：即使只想要原厂 `config.bin` 安全冷备、开启 LAN Telnet、固化永久公钥 SSH 或关闭 4 项后台静默升级，也可以直接下载 `ZTEPlus-Tool` 独立完成，ZTEPlus Web 控制台完全是可选项。
 >
-> **现行实测机型**：**中兴巡天 BE5100（ZXSLC SR7100）**，固件 **`V1.0.0.4B8.8000+`**。
+> **现行实测机型**：**中兴巡天 BE5100（ZXSLC SR7100，固件 `V1.0.0.4B8.8000+`）**、**中兴问天 BE7200 Pro+（ZXSLC SR7410，固件 `V1.0.0.7B4.8000+`）**（默认自动识别机型）。
 > **其他中兴机型**：通过 `companion/core/ztecfg/profile.go` 的 `DeviceProfile` 扩展，无需改动工作流与 UI，欢迎按 [`docs/DEVICE-ADAPTATION.md`](../docs/DEVICE-ADAPTATION.md) 提交适配 PR。
 > **不支持 iOS**：工具面向局域网原厂 Telnet / SSH 引导与离线文件刷写，桌面三端与 Android 侧载 APK 即可完整覆盖，不做 iOS 构建或 App Store 适配。
 
@@ -43,7 +43,7 @@
 | **可选安装 ZTEPlus、关于页与多端验签自更新** | 可选 | 固件 / 坏块 / 闪存预算三重门禁，支持国内 GitHub Releases 加速镜像自动回退（强制校验 Ed25519 签名与 SHA-256）；顶栏内置「关于」页（GitHub 主页 / 作者主页 / 项目主页 / 自动更新开关与检查）；桌面端支持**一键原地验签更新并重启**（绕开 macOS/Windows 二次下载授权弹窗），Android 端支持 **App 内验签下载并唤起系统安装器一键覆盖更新** |
 | **脱敏排障报告与网关探测** | ✅ | 启动时自动探测默认网关并排查 VPN/代理/网段冲突；内置一键复制/下载脱敏排障报告（已自动剔除密码、私钥、配置原文、SN 与本机用户名） |
 | **重置面板密码** | 可选 | 忘记 `:9099` 控制台密码或登录被锁定时，通过 SSH 重设或清空密码并清除现有会话 |
-| **AI 调试与 MCP 桥接** | 可选 | 桌面端内置 `ctl` 诊断控制命令行与 `mcp` Stdio 桥接，合并暴露路由器 `/api/v1/mcp` 工具与 5 个本地工具（`companion_backups_list` / `companion_inspect` / `companion_backup_stock` / `companion_install` / `companion_restore_stock`），即使路由器尚未安装 ZTEPlus 或处于重启期也能离线初始化并执行本地工具 |
+| **AI 调试与 MCP 桥接** | 可选 | 桌面端内置 `ctl` 诊断控制命令行与 `mcp` Stdio 桥接，合并暴露路由器 `/api/v1/mcp` 工具与 6 个本地工具（`companion_backups_list` / `companion_inspect` / `companion_backup_stock` / `companion_install` / `companion_restore_stock` / `companion_rollback_stock_tuning`），即使路由器尚未安装 ZTEPlus 或处于重启期也能离线初始化并执行本地工具 |
 
 ---
 
@@ -197,8 +197,9 @@ ZTEPlus-Tool ctl call config_push --args-file patch.json
 ZTEPlus-Tool ctl logout
 
 # 5) 为仅支持 Stdio 的 MCP 客户端提供 JSON-RPC 2.0 桥接
-#    自动合并路由器工具 + 5 个本地工具（companion_backups_list / companion_inspect /
-#    companion_backup_stock / companion_install / companion_restore_stock）；路由器 MCP 离线时仍可正常初始化并调用本地工具
+#    自动合并路由器工具 + 6 个本地工具（companion_backups_list / companion_inspect /
+#    companion_backup_stock / companion_install / companion_restore_stock /
+#    companion_rollback_stock_tuning）；路由器 MCP 离线时仍可正常初始化并调用本地工具
 ZTEPlus-Tool mcp
 ```
 

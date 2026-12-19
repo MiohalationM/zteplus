@@ -46,8 +46,8 @@ BE7200 Pro+ 与 BE5100 虽然同属中兴自研主控家族，但外围硬件几
 ### 坑 3：WAN 逻辑口为 `nbif0` 且混入 `/proc/net/arp`
 - **现象**：路由器以 DHCP/IPoE 接入上级路由时，原厂 WAN 逻辑接口名为 `nbif0`（而非传统 `ppp0`/`eth0`），且 `/proc/net/arp` 中出现 `nbif0` 上的上级网关表项，导致其被误识别为局域网终端。
 - **修复**：
-  - `ParseARP`（[`src/zteplus/internal/stewards/devices.go`](../src/zteplus/internal/stewards/devices.go)）显式过滤 `nbif*`、`eth0`、`ppp*`、`nas*`、`wan*`、`tun*` 等非局域网桥接口；
-  - `netmon`（[`src/zteplus/internal/stewards/netmon.go`](../src/zteplus/internal/stewards/netmon.go)）在未命中 `ppp*`/`eth0` 时增加 `nbif*` WAN 接口回退。
+  - `ParseARP`（[`src/zteplus/internal/stewards/devicepolicy.go`](../src/zteplus/internal/stewards/devicepolicy.go)）显式过滤 `nbif*`、`eth0`、`ppp*`、`nas*`、`wan*`、`tun*` 等非局域网桥接口；
+  - `netmon`（[`src/zteplus/internal/stewards/netmon.go`](../src/zteplus/internal/stewards/netmon.go)）在未命中 `ppp*` 时优先探测活跃的 `nbif*` 逻辑 WAN 接口，避免被物理口 `eth0` 遮蔽。
 
 ### 坑 4：`/sys/class/net/eth*/speed` 未实现，且物理内存与 `MemTotal` 差 360 MiB
 - **现象 A（物理口速率）**：SR7410 的 5 个物理网口（`eth0`–`eth4`）内核驱动未暴露 sysfs `speed` 节点（读取报错），仅提供 `carrier`（`1`/`0`）与 `operstate`。

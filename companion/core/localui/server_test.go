@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"zteplus-companion/core/workflow"
+	"zteplus-companion/core/ztecfg"
 )
 
 // newTestServer builds a server with a fixed token and no real device access.
@@ -1318,5 +1319,322 @@ func TestHandleRestoreDeletePreExistingSSHPassThrough(t *testing.T) {
 					resp.Data.SSHKept, tc.wantSSHKept, sh.removedSSH32, tc.wantRemoved)
 			}
 		})
+	}
+}
+
+type sr7410ConnectFakeWeb struct {
+	wantPassword string
+	model        string
+	firmware     string
+	configBlob   []byte
+	downloads    int
+}
+
+func (w *sr7410ConnectFakeWeb) Login(_ context.Context, pw string) error {
+	if pw != w.wantPassword {
+		return errors.New("bad password")
+	}
+	return nil
+}
+func (w *sr7410ConnectFakeWeb) DeviceInfo(context.Context) (workflow.WebDeviceInfo, error) {
+	return workflow.WebDeviceInfo{Model: w.model, Firmware: w.firmware}, nil
+}
+func (w *sr7410ConnectFakeWeb) DownloadConfig(context.Context) ([]byte, error) {
+	w.downloads++
+	return append([]byte(nil), w.configBlob...), nil
+}
+func (w *sr7410ConnectFakeWeb) UploadConfig(context.Context, []byte) error             { return nil }
+func (w *sr7410ConnectFakeWeb) WaitForReboot(context.Context, int, func(string)) error { return nil }
+func (w *sr7410ConnectFakeWeb) CloseIdleConnections()                                  {}
+
+func TestMultiModelSR7410AutoDetectPinUnpinAndBackupIsolation(t *testing.T) {
+	workDir := t.TempDir()
+	profDir := t.TempDir()
+
+	// Seed an existing BE5100 verified backup at 192.168.5.1 (cross-model collision test).
+	beProf, _ := ztecfg.ProfileByID("be5100")
+	beXML := []byte(`<DB><Tbl name="TelnetCfg"><Row No="0"><DM name="TS_Enable" val="0"/><DM name="Lan_Enable" val="0"/><DM name="Wan_Enable" val="0"/></Row></Tbl></DB>`)
+	beBlob, err := ztecfg.Encode(beXML, beProf.Keys[0], 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beDir := filepath.Join(workDir, "backups", "20261218-010000-stock")
+	if err := os.MkdirAll(beDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	beCfgPath := filepath.Join(beDir, "config.bin")
+	_ = os.WriteFile(beCfgPath, beBlob, 0o600)
+	beSum, beSz, _ := workflow.FileDigest(beCfgPath)
+	clean := true
+	_ = workflow.WriteManifest(beDir, workflow.Manifest{
+		SchemaVersion: 1, Host: "192.168.5.1", ProfileID: "be5100", Firmware: "V1.0.0.4B8.8000",
+		CleanStock: &clean, Files: []workflow.ManifestEntry{{Path: "config.bin", Size: beSz, SHA256: beSum}},
+	})
+
+	// Build a synthetic SR7410 config.bin.
+	srProf, _ := ztecfg.ProfileByID("sr7410")
+	srBlob, err := ztecfg.Encode(beXML, srProf.Keys[0], 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fw := &sr7410ConnectFakeWeb{
+		wantPassword: "SR7410-Test-PW",
+		model:        "ZXSLC SR7410",
+		firmware:     "V1.0.0.7B4.8000",
+		configBlob:   srBlob,
+	}
+	srv := newTestServer(t)
+	srv.baseWorkDir = workDir
+	srv.enableProfileStore(profDir)
+	deps := offlineDeps()
+	deps.NewWeb = func(workflow.Request) workflow.WebAPI { return fw }
+	srv.deps = deps
+	h := srv.routes()
+	hdrs := map[string]string{"X-ZTEPlus-Token": srv.token, "Content-Type": "application/json"}
+
+	// 1) GET /api/status returns profiles list with be5100 first and sr7410 second.
+	rec := do(t, h, http.MethodGet, "/api/status", nil, hdrs)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var stResp struct {
+		OK       bool                  `json:"ok"`
+		Profiles []deviceProfileOption `json:"profiles"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &stResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(stResp.Profiles) < 2 || stResp.Profiles[0].ID != "be5100" || stResp.Profiles[1].ID != "sr7410" {
+		t.Fatalf("unexpected profiles in /api/status: %+v", stResp.Profiles)
+	}
+
+	// 2) POST /api/connect with profile_id="auto" auto-detects sr7410 AND does NOT skip backup due to BE5100 backup!
+	rec = do(t, h, http.MethodPost, "/api/connect", strings.NewReader(`{"host":"192.168.5.1","profile_id":"auto","web_password":"SR7410-Test-PW","auto_backup":true}`), hdrs)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/connect(sr7410) = %d: %s", rec.Code, rec.Body.String())
+	}
+	if fw.downloads != 1 {
+		t.Fatalf("expected fresh SR7410 auto-backup despite BE5100 backup at same IP, downloads=%d", fw.downloads)
+	}
+	var connResp struct {
+		OK      bool                   `json:"ok"`
+		Data    workflow.InspectResult `json:"data"`
+		Profile profileView            `json:"profile"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &connResp); err != nil {
+		t.Fatal(err)
+	}
+	if connResp.Data.ProfileID != "sr7410" || connResp.Profile.ProfileID != "auto" || connResp.Profile.ActiveProfileID != "sr7410" || connResp.Profile.ProfilePinned {
+		t.Fatalf("unexpected connect profile state: data.ProfileID=%q profile=%+v", connResp.Data.ProfileID, connResp.Profile)
+	}
+
+	// 3) Re-inspect while unpinned still auto-detects sr7410.
+	rec = do(t, h, http.MethodPost, "/api/inspect", strings.NewReader(`{}`), hdrs)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"profile_id":"sr7410"`) {
+		t.Fatalf("POST /api/inspect(sr7410) = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4) POST /api/config pins sr7410, rejects unknown ID, and supports unpinning back to auto.
+	rec = do(t, h, http.MethodPost, "/api/config", strings.NewReader(`{"profile_id":"unknown_model"}`), hdrs)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown profile_id = %d, want 400", rec.Code)
+	}
+	rec = do(t, h, http.MethodPost, "/api/config", strings.NewReader(`{"profile_id":"sr7410"}`), hdrs)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pin sr7410 = %d: %s", rec.Code, rec.Body.String())
+	}
+	if !srv.config().ProfilePinned || srv.config().ProfileID != "sr7410" {
+		t.Fatalf("expected pinned sr7410, got %+v", srv.config())
+	}
+	loaded, _ := loadSavedProfile(profDir)
+	if loaded.ProfileID != "sr7410" {
+		t.Fatalf("persisted profile_id = %q, want sr7410", loaded.ProfileID)
+	}
+	rec = do(t, h, http.MethodPost, "/api/config", strings.NewReader(`{"profile_id":"auto"}`), hdrs)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unpin to auto = %d: %s", rec.Code, rec.Body.String())
+	}
+	if srv.config().ProfilePinned || srv.config().ProfileID != "" {
+		t.Fatalf("expected unpinned auto, got %+v", srv.config())
+	}
+}
+
+type stockTuningLocalUIFakeShell struct {
+	files   map[string][]byte
+	mutated bool
+}
+
+func (s *stockTuningLocalUIFakeShell) Run(_ context.Context, cmd string) (string, string, int, error) {
+	switch {
+	case strings.Contains(cmd, "test -d "+workflow.ConfigDir):
+		return "yes\n", "", 0, nil
+	case strings.Contains(cmd, "cat /proc/zte/verinfo/softVersion"):
+		return "V1.0.0.7B4.8000\n", "", 0, nil
+	case strings.Contains(cmd, "cat /proc/capability/boardtype"):
+		return "type : SR7410\n", "", 0, nil
+	case strings.HasPrefix(cmd, "df -k"):
+		return "Filesystem 1024-blocks Used Available Use% Mounted on\n/dev/ubi 40960 10240 30720 25% /Plugin\n", "", 0, nil
+	case strings.Contains(cmd, "mv -f"):
+		s.files[workflow.StockTuningAttestationPath] = s.files[workflow.StockTuningAttestationPath+".tmp"]
+		return "", "", 0, nil
+	case strings.Contains(cmd, "cat '"+workflow.StockTuningJournalPath+"'"):
+		return `{"schema_version":1,"firmware":"V1.0.0.7B4.8000","baseline":{"sysfs:/sys/class/net/br0/queues/rx-0/rps_cpus":{"kind":"sysfs","path":"/sys/class/net/br0/queues/rx-0/rps_cpus","orig_value":"0"}}}`, "", 0, nil
+	case strings.Contains(cmd, "rps_cpus"):
+		s.mutated = true
+		return "", "", 0, nil
+	default:
+		return "", "", 0, nil
+	}
+}
+func (s *stockTuningLocalUIFakeShell) UploadBytes(_ context.Context, p string, d []byte, _ uint32) error {
+	s.files[p] = append([]byte(nil), d...)
+	return nil
+}
+func (s *stockTuningLocalUIFakeShell) DownloadBytes(_ context.Context, p string) ([]byte, error) {
+	d, ok := s.files[p]
+	if !ok {
+		return nil, errors.New("missing")
+	}
+	return d, nil
+}
+func (*stockTuningLocalUIFakeShell) Close() error { return nil }
+
+func TestStockTuningEndpointsChunkedDecodeAndroidGateAndUIWiring(t *testing.T) {
+	workDir := t.TempDir()
+	srProf, _ := ztecfg.ProfileByID("sr7410")
+	xml := []byte(`<DB><Tbl name="TelnetCfg"><Row No="0"><DM name="TS_Enable" val="0"/></Row></Tbl></DB>`)
+	srBlob, err := ztecfg.Encode(xml, srProf.Keys[0], 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bdir := filepath.Join(workDir, "backups", "20261218-120000-stock")
+	_ = os.MkdirAll(bdir, 0o700)
+	cfgPath := filepath.Join(bdir, "config.bin")
+	_ = os.WriteFile(cfgPath, srBlob, 0o600)
+	sum, sz, _ := workflow.FileDigest(cfgPath)
+	clean := true
+	_ = workflow.WriteManifest(bdir, workflow.Manifest{
+		SchemaVersion: 1, Host: "192.168.5.1", ProfileID: "sr7410", Firmware: "V1.0.0.7B4.8000",
+		CleanStock: &clean, Files: []workflow.ManifestEntry{{Path: "config.bin", Size: sz, SHA256: sum}},
+	})
+
+	sh := &stockTuningLocalUIFakeShell{files: map[string][]byte{}}
+	srv := newTestServer(t)
+	srv.baseWorkDir = workDir
+	srv.platform = "android"
+	deps := offlineDeps()
+	deps.OpenSSH = func(context.Context, workflow.Request) (workflow.Transport, error) { return sh, nil }
+	deps.Probe = func(context.Context, string, int, time.Duration) bool { return true }
+	srv.deps = deps
+	h := srv.routes()
+
+	// 1) Chunked POST (ContentLength = -1) with dry_run:true MUST decode and NOT mutate router!
+	reqDry := httptest.NewRequest(http.MethodPost, "/api/stock-tuning/rollback", strings.NewReader(`{"dry_run":true}`))
+	reqDry.Host = "127.0.0.1:12345"
+	reqDry.ContentLength = -1
+	reqDry.Header.Set("X-ZTEPlus-Token", srv.token)
+	recDry := httptest.NewRecorder()
+	h.ServeHTTP(recDry, reqDry)
+	if recDry.Code != http.StatusOK || !strings.Contains(recDry.Body.String(), `"dry_run":true`) {
+		t.Fatalf("chunked dry_run rollback = %d: %s", recDry.Code, recDry.Body.String())
+	}
+	if sh.mutated {
+		t.Fatal("chunked dry_run=true rollback mutated router!")
+	}
+
+	// 2) Android authorize without external_exported=true fails closed; with external_exported=true succeeds.
+	reqDeny := httptest.NewRequest(http.MethodPost, "/api/stock-tuning/authorize", strings.NewReader(`{}`))
+	reqDeny.Host = "127.0.0.1:12345"
+	reqDeny.ContentLength = -1
+	reqDeny.Header.Set("X-ZTEPlus-Token", srv.token)
+	recDeny := httptest.NewRecorder()
+	h.ServeHTTP(recDeny, reqDeny)
+	if recDeny.Code != http.StatusInternalServerError {
+		t.Fatalf("Android authorize without external_exported = %d, want 500: %s", recDeny.Code, recDeny.Body.String())
+	}
+
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/stock-tuning/authorize", strings.NewReader(`{"external_exported":true}`))
+	reqOK.Host = "127.0.0.1:12345"
+	reqOK.ContentLength = -1
+	reqOK.Header.Set("X-ZTEPlus-Token", srv.token)
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK || !strings.Contains(recOK.Body.String(), `"profile_id":"sr7410"`) {
+		t.Fatalf("Android authorize with external_exported=true = %d: %s", recOK.Code, recOK.Body.String())
+	}
+
+	// 3) Embedded UI wiring and terminology audit (multi-model + v1.1 Stock Tuning, zero forbidden terms).
+	htmlBytes, err := uiFiles.ReadFile("ui/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsBytes, err := uiFiles.ReadFile("ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cssBytes, err := uiFiles.ReadFile("ui/app.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html, js, css := string(htmlBytes), string(jsBytes), string(cssBytes)
+	for _, want := range []string{
+		`id="gateProfile"`,
+		`id="profileId"`,
+		`id="profile-pill"`,
+		`id="stock-tuning-details"`,
+		`id="stockTuningExternalExported"`,
+		`data-action="stock-tuning-authorize"`,
+		`data-action="stock-tuning-rollback-dry"`,
+		`data-action="stock-tuning-rollback"`,
+		"原厂底层联合调优解锁与救援",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("ui/index.html missing %q", want)
+		}
+	}
+	for _, want := range []string{
+		`/api/stock-tuning/authorize`,
+		`/api/stock-tuning/rollback`,
+		`external_exported`,
+		`storage_mode === "app_internal"`,
+		`storage_mode === "sandbox"`,
+		`profile_id`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("ui/app.js missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"伴侣", "仅支持 BE5100", "仅限 BE5100"} {
+		if strings.Contains(html, forbidden) || strings.Contains(js, forbidden) || strings.Contains(css, forbidden) {
+			t.Errorf("embedded UI contains forbidden wording %q", forbidden)
+		}
+	}
+
+	// 4) Empty POST to /api/stock-tuning/rollback defaults to dry_run=true (fail-safe).
+	reqEmpty := httptest.NewRequest(http.MethodPost, "/api/stock-tuning/rollback", nil)
+	reqEmpty.Host = "127.0.0.1:12345"
+	reqEmpty.Header.Set("X-ZTEPlus-Token", srv.token)
+	recEmpty := httptest.NewRecorder()
+	h.ServeHTTP(recEmpty, reqEmpty)
+	if recEmpty.Code != http.StatusOK || !strings.Contains(recEmpty.Body.String(), `"dry_run":true`) {
+		t.Fatalf("empty rollback POST should default to dry_run=true, got %d: %s", recEmpty.Code, recEmpty.Body.String())
+	}
+
+	// 5) Unpinned active profile is kept for display only (requestFromConfig sends "")
+	//    and cleared when host changes via POST /api/config.
+	srv.setConfig(serverConfig{Host: "192.168.5.1", WorkDir: workDir, ProfileID: "sr7410", ProfilePinned: false})
+	if got := srv.requestFromConfig().ProfileID; got != "" {
+		t.Fatalf("unpinned requestFromConfig().ProfileID = %q, want empty string", got)
+	}
+	recHost := do(t, h, http.MethodPost, "/api/config", strings.NewReader(`{"host":"192.168.6.1"}`), map[string]string{
+		"X-ZTEPlus-Token": srv.token,
+		"Content-Type":    "application/json",
+	})
+	if recHost.Code != http.StatusOK {
+		t.Fatalf("POST /api/config host swap = %d: %s", recHost.Code, recHost.Body.String())
+	}
+	if got := srv.config().ProfileID; got != "" {
+		t.Fatalf("active unpinned ProfileID after host change = %q, want empty", got)
 	}
 }

@@ -56,6 +56,11 @@ func (b *Backend) DNS() server.DNSStatus {
 
 func (b *Backend) dnsStatusLocked(proxyReady bool) server.DNSStatus {
 	cfg := b.cfg.DNS
+	ceiling := b.Hardware().EffectiveLimits().DNSCacheCeiling
+	cacheSize := cfg.CacheSize
+	if ceiling > 0 && cacheSize > ceiling {
+		cacheSize = ceiling
+	}
 	view := server.DNSStatus{
 		Config: server.DNSView{
 			Strategy:       cfg.Strategy,
@@ -63,7 +68,7 @@ func (b *Backend) dnsStatusLocked(proxyReady bool) server.DNSStatus {
 			Hosts:          mockDNSHostViews(cfg.Hosts),
 			StockFallback:  cfg.StockFallback,
 			CacheEnabled:   cfg.CacheEnabled,
-			CacheSize:      cfg.CacheSize,
+			CacheSize:      cacheSize,
 			MinTTL:         cfg.MinTTL,
 			MaxTTL:         cfg.MaxTTL,
 			AntiPollution:  cfg.AntiPollution,
@@ -75,7 +80,7 @@ func (b *Backend) dnsStatusLocked(proxyReady bool) server.DNSStatus {
 		Presets:              mockDNSPresets(),
 		UpstreamsHealth:      b.dnsHealthLocked(),
 		Cache:                b.dnsCacheLocked(),
-		CacheCeiling:         b.Hardware().EffectiveLimits().DNSCacheCeiling,
+		CacheCeiling:         ceiling,
 		EffectiveStock:       "192.168.5.1:53",
 		Running:              !b.safeMode && b.mockLocalDNSNeededLocked(),
 		SmartRunning:         !b.safeMode && b.mockSmartDNSNeededLocked(),
@@ -200,10 +205,13 @@ func (b *Backend) dnsHealthLocked() []server.DNSUpstreamHealth {
 }
 
 func (b *Backend) dnsCacheLocked() server.DNSCacheStatus {
-	if !b.cfg.DNS.CacheEnabled {
-		return server.DNSCacheStatus{Capacity: b.cfg.DNS.CacheSize}
-	}
 	capacity := b.cfg.DNS.CacheSize
+	if ceiling := b.Hardware().EffectiveLimits().DNSCacheCeiling; ceiling > 0 && capacity > ceiling {
+		capacity = ceiling
+	}
+	if !b.cfg.DNS.CacheEnabled {
+		return server.DNSCacheStatus{Capacity: capacity}
+	}
 	entries := b.dnsCache.entries
 	if entries == 0 {
 		entries = min(capacity, 137+b.rng.Intn(60))
@@ -271,7 +279,10 @@ func (b *Backend) UpdateDNS(_ context.Context, patch server.DNSPatch) error {
 		return err
 	}
 	if ceiling := b.Hardware().EffectiveLimits().DNSCacheCeiling; ceiling > 0 && next.CacheSize > ceiling {
-		return fmt.Errorf("当前设备 DNS 缓存条数上限为 %d", ceiling)
+		if patch.CacheSize != nil && *patch.CacheSize != b.cfg.DNS.CacheSize {
+			return fmt.Errorf("当前设备 DNS 缓存条数上限为 %d", ceiling)
+		}
+		next.CacheSize = ceiling
 	}
 	prevHours := b.cfg.DNS.AutoProbeHours
 	b.cfg.DNS = next

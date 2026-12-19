@@ -25,6 +25,7 @@ import (
 
 	"zteplus-companion/core/webadapter"
 	"zteplus-companion/core/workflow"
+	"zteplus-companion/core/ztecfg"
 )
 
 // DefaultVersion is reported when Options.Version is empty.
@@ -302,8 +303,7 @@ func newServer(token string) *server {
 		subscribers: map[chan workflow.Event]struct{}{},
 		profile:     defaultProfile(),
 		cfg: serverConfig{
-			Host:      "192.168.5.1",
-			ProfileID: "be5100",
+			Host: "192.168.5.1",
 		},
 	}
 }
@@ -368,6 +368,18 @@ func (s *server) enableProfileStoreWithLegacy(dir, legacyDir string) {
 	s.legacyWorkDir = legacyDir
 	s.profile = p
 	s.cfg.Host = firstNonEmpty(p.Host, "192.168.5.1")
+	if profID := strings.TrimSpace(p.ProfileID); profID != "" && !strings.EqualFold(profID, "auto") {
+		if prof, ok := ztecfg.ProfileByID(profID); ok {
+			s.cfg.ProfileID = prof.ID
+			s.cfg.ProfilePinned = true
+		} else {
+			s.cfg.ProfileID = ""
+			s.cfg.ProfilePinned = false
+		}
+	} else {
+		s.cfg.ProfileID = ""
+		s.cfg.ProfilePinned = false
+	}
 	s.cfg.WorkDir = p.WorkDir
 	s.cfg.SSHKeyPath = p.SSHKeyPath
 	s.cfg.SSHHostKey = p.hostKeyFor(s.cfg.Host)
@@ -390,7 +402,12 @@ func (s *server) profileSnapshot() profileView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	effectiveWD := s.effectiveWorkDir(s.cfg.WorkDir)
-	dir, ts, ok := findExistingVerifiedBackup(effectiveWD, s.cfg.Host)
+	activeProfileID := strings.TrimSpace(s.cfg.ProfileID)
+	savedProfileID := "auto"
+	if s.cfg.ProfilePinned && activeProfileID != "" {
+		savedProfileID = activeProfileID
+	}
+	dir, ts, ok := findExistingVerifiedBackupForProfile(effectiveWD, s.cfg.Host, activeProfileID)
 	lastDir := s.profile.LastBackupDir
 	lastAt := s.profile.LastBackupAt
 	if ok {
@@ -411,6 +428,9 @@ func (s *server) profileSnapshot() profileView {
 	activeHost := firstNonEmpty(s.cfg.Host, "192.168.5.1")
 	return profileView{
 		Host:             activeHost,
+		ProfileID:        savedProfileID,
+		ActiveProfileID:  activeProfileID,
+		ProfilePinned:    s.cfg.ProfilePinned,
 		WorkDir:          s.cfg.WorkDir,
 		EffectiveWorkDir: effectiveWD,
 		ProfileDir:       profDir,
@@ -552,6 +572,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/api/restore", s.handleRestore)
 	mux.HandleFunc("/api/restore/plan", s.handleRestorePlan)
 	mux.HandleFunc("/api/panel-password", s.handlePanelPassword)
+	mux.HandleFunc("/api/stock-tuning/authorize", s.handleStockTuningAuthorize)
+	mux.HandleFunc("/api/stock-tuning/rollback", s.handleStockTuningRollback)
 	mux.HandleFunc("/api/migration/export", s.handleMigrationExport)
 	mux.HandleFunc("/api/migration/import", s.handleMigrationImport)
 	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
@@ -782,6 +804,41 @@ func (s *server) aboutInfo() map[string]any {
 	}
 }
 
+type deviceProfileOption struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"display_name"`
+	Model       string `json:"model"`
+	BoardType   string `json:"board_type,omitempty"`
+	FirmwareMin string `json:"firmware_min,omitempty"`
+}
+
+func deviceProfilesView() []deviceProfileOption {
+	profiles := workflow.Profiles()
+	out := make([]deviceProfileOption, 0, len(profiles))
+	for _, p := range profiles {
+		out = append(out, deviceProfileOption{
+			ID:          p.ID,
+			DisplayName: p.DisplayName,
+			Model:       p.Model,
+			BoardType:   p.BoardType,
+			FirmwareMin: p.FirmwareMin,
+		})
+	}
+	return out
+}
+
+func boardTypeFromInspect(res *workflow.InspectResult) string {
+	if res == nil {
+		return ""
+	}
+	for _, f := range res.Facts {
+		if f.Name == "机型" && strings.TrimSpace(f.Value) != "" {
+			return strings.TrimSpace(f.Value)
+		}
+	}
+	return ""
+}
+
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
@@ -792,6 +849,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"storage_mode":    s.storageMode(),
 		"capabilities":    s.capabilities(),
 		"gateway":         s.gatewayInfo(),
+		"profiles":        deviceProfilesView(),
 		"mirror_defaults": workflow.DefaultGitHubMirrorPrefixes,
 		"running":         s.isRunning(),
 		"about":           s.aboutInfo(),
@@ -847,6 +905,7 @@ func (s *server) handleForgetProfile(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Host             string `json:"host"`
+		ProfileID        string `json:"profile_id"`
 		WebPassword      string `json:"web_password"`
 		UseSavedPassword bool   `json:"use_saved_password"`
 		RememberPassword *bool  `json:"remember_password"`
@@ -868,6 +927,25 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	curCfg := s.config()
+	pinned := curCfg.ProfilePinned
+	inspectProfileID := ""
+	if pinned {
+		inspectProfileID = curCfg.ProfileID
+	}
+	if reqProf := strings.TrimSpace(body.ProfileID); reqProf != "" {
+		if strings.EqualFold(reqProf, "auto") {
+			pinned = false
+			inspectProfileID = ""
+		} else {
+			prof, ok := ztecfg.ProfileByID(reqProf)
+			if !ok {
+				writeError(w, http.StatusBadRequest, fmt.Errorf("未知机型档案 %q", body.ProfileID))
+				return
+			}
+			pinned = true
+			inspectProfileID = prof.ID
+		}
+	}
 	password := body.WebPassword
 	usedSaved := false
 	if password == "" && body.UseSavedPassword {
@@ -902,10 +980,6 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	pinnedHostKey := s.hostKeyFor(host)
 
 	effectiveWD := s.effectiveWorkDir(body.WorkDir)
-	inspectProfileID := ""
-	if curCfg.ProfilePinned {
-		inspectProfileID = curCfg.ProfileID
-	}
 	req := workflow.Request{
 		Host:        host,
 		WebPassword: password,
@@ -939,23 +1013,31 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		pinnedHostKey = res.SSH.HostKeyFingerprint
 	}
 	req.SSHHostKey = firstNonEmpty(s.hostKeyFor(host), pinnedHostKey)
-	if !curCfg.ProfilePinned {
-		req.ProfileID = firstNonEmpty(res.ProfileID, curCfg.ProfileID, "be5100")
+
+	// Track whether Inspect positively identified the device model so we don't
+	// prematurely lock BackupStock / PopulateInspectFromConfigBin to BE5100 when
+	// Web DeviceInfo lacked a model string and config.bin's key can reveal SR7410.
+	detectedProfileID := inspectProfileID
+	if !pinned {
+		if matched, ok := ztecfg.ProfileByBoardOrModel(res.Model, boardTypeFromInspect(res)); ok {
+			detectedProfileID = matched.ID
+		}
 	}
+	backupReq := req
+	backupReq.ProfileID = detectedProfileID
 
-	// Password verified against the router: save active config & encrypted profile.
-	nextCfg := curCfg
-	nextCfg.Host = host
-	nextCfg.WebPassword = password
-	nextCfg.WorkDir = body.WorkDir
-	nextCfg.SSHKeyPath = body.SSHKeyPath
-	nextCfg.SSHHostKey = req.SSHHostKey
-	nextCfg.ProfileID = firstNonEmpty(req.ProfileID, curCfg.ProfileID, "be5100")
-	nextCfg.Dropbear = body.Dropbear
-	s.setConfig(nextCfg)
-
-	var autoBackupRes *workflow.BackupResult
-	existingBackupDir, existingBackupAt, hasBackup := findExistingVerifiedBackup(effectiveWD, host)
+	var (
+		autoBackupRes     *workflow.BackupResult
+		existingBackupDir string
+		existingBackupAt  string
+		hasBackup         bool
+	)
+	// Only reuse an existing local backup when the live device model is already
+	// known; otherwise take a fresh backup so a previous router's config.bin at
+	// the same IP cannot skip auto-backup or poison model detection.
+	if detectedProfileID != "" {
+		existingBackupDir, existingBackupAt, hasBackup = findExistingVerifiedBackupForProfile(effectiveWD, host, detectedProfileID)
+	}
 	if autoBackup && !hasBackup {
 		EnsureDataDirNotice(effectiveWD)
 		autoTitle := "首次连接自动备份路由器配置"
@@ -963,13 +1045,16 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			autoTitle = "首次连接自动保存当前配置快照"
 		}
 		workflow.Emit(emit, workflow.StepBackup, workflow.TotalSteps, autoTitle, host, workflow.LevelInfo, 92)
-		bk, bkErr := workflow.BackupStock(r.Context(), req, s.deps, emit)
+		bk, bkErr := workflow.BackupStock(r.Context(), backupReq, s.deps, emit)
 		if bkErr != nil {
 			workflow.Emit(emit, workflow.StepBackup, workflow.TotalSteps, "自动备份未完成（可稍后手动备份）", workflow.Redact(bkErr.Error()), workflow.LevelWarn, 98)
 		} else if bk != nil {
 			autoBackupRes = bk
 			existingBackupDir = bk.Dir
 			existingBackupAt = time.Now().UTC().Format(time.RFC3339)
+			if !pinned && bk.ProfileID != "" {
+				detectedProfileID = bk.ProfileID
+			}
 			if !bk.CleanStock {
 				workflow.Emit(emit, workflow.StepBackup, workflow.TotalSteps,
 					"已保存当前配置快照（非出厂纯净版）",
@@ -985,14 +1070,43 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			cfgPath = filepath.Join(existingBackupDir, "config.bin")
 		}
 		if cfgPath != "" {
-			workflow.PopulateInspectFromConfigBin(res, cfgPath, req.ProfileID)
+			popProfileID := ""
+			if pinned {
+				popProfileID = inspectProfileID
+			}
+			workflow.PopulateInspectFromConfigBin(res, cfgPath, popProfileID)
+			if !pinned && res.ProfileID != "" {
+				detectedProfileID = res.ProfileID
+			}
 		}
 		s.setLastInspect(res)
 	}
+	activeProfileID := firstNonEmpty(detectedProfileID, res.ProfileID)
+	if !pinned && activeProfileID != "" && res != nil {
+		res.ProfileID = activeProfileID
+		s.setLastInspect(res)
+	}
+
+	// Password verified against the router: save active config & encrypted profile.
+	nextCfg := curCfg
+	nextCfg.Host = host
+	nextCfg.WebPassword = password
+	nextCfg.WorkDir = body.WorkDir
+	nextCfg.SSHKeyPath = body.SSHKeyPath
+	nextCfg.SSHHostKey = req.SSHHostKey
+	nextCfg.ProfileID = activeProfileID
+	nextCfg.ProfilePinned = pinned
+	nextCfg.Dropbear = body.Dropbear
+	s.setConfig(nextCfg)
 
 	s.mu.Lock()
 	nextProfile := s.profile
 	nextProfile.Host = host
+	if pinned {
+		nextProfile.ProfileID = activeProfileID
+	} else {
+		nextProfile.ProfileID = ""
+	}
 	nextProfile.WorkDir = body.WorkDir
 	nextProfile.SSHKeyPath = body.SSHKeyPath
 	nextProfile.Dropbear = body.Dropbear
@@ -1120,6 +1234,25 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	} else if strings.TrimSpace(body.SSHHostKey) != "" {
 		hostKey = strings.TrimSpace(body.SSHHostKey)
 	}
+	nextProfileID := prev.ProfileID
+	nextPinned := prev.ProfilePinned
+	if !nextPinned && !strings.EqualFold(nextHost, prev.Host) {
+		nextProfileID = ""
+	}
+	if reqProf := strings.TrimSpace(body.ProfileID); reqProf != "" {
+		if strings.EqualFold(reqProf, "auto") {
+			nextPinned = false
+			nextProfileID = ""
+		} else {
+			prof, ok := ztecfg.ProfileByID(reqProf)
+			if !ok {
+				writeError(w, http.StatusBadRequest, fmt.Errorf("未知机型档案 %q", body.ProfileID))
+				return
+			}
+			nextPinned = true
+			nextProfileID = prof.ID
+		}
+	}
 	next := serverConfig{
 		Host:          nextHost,
 		WebPassword:   pw,
@@ -1128,8 +1261,8 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		SSHHostKey:    hostKey,
 		SSHBindAddr:   body.SSHBindAddr,
 		SSHUser:       body.SSHUser,
-		ProfileID:     firstNonEmpty(body.ProfileID, prev.ProfileID, "be5100"),
-		ProfilePinned: prev.ProfilePinned || strings.TrimSpace(body.ProfileID) != "",
+		ProfileID:     nextProfileID,
+		ProfilePinned: nextPinned,
 		Dropbear:      body.Dropbear,
 		ManifestURL:   body.ManifestURL,
 		MirrorMode:    mirrorMode,
@@ -1140,6 +1273,11 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	p := s.profile
 	p.Host = next.Host
+	if next.ProfilePinned {
+		p.ProfileID = next.ProfileID
+	} else {
+		p.ProfileID = ""
+	}
 	p.WorkDir = next.WorkDir
 	p.SSHKeyPath = next.SSHKeyPath
 	p.Dropbear = next.Dropbear
@@ -1192,10 +1330,17 @@ func isHostLike(host string) bool {
 }
 
 // requestFromConfig builds a workflow.Request from the stored config.
+// When the user has not pinned a profile (ProfilePinned=false), ProfileID is
+// intentionally left empty so every workflow re-detects the live router model
+// instead of locking onto an earlier device at the same IP.
 func (s *server) requestFromConfig() workflow.Request {
 	cfg := s.config()
 	host := firstNonEmpty(cfg.Host, "192.168.5.1")
 	hostKey := firstNonEmpty(cfg.SSHHostKey, s.hostKeyFor(host))
+	reqProfileID := ""
+	if cfg.ProfilePinned {
+		reqProfileID = cfg.ProfileID
+	}
 	return workflow.Request{
 		Host:        host,
 		WebPassword: cfg.WebPassword,
@@ -1204,7 +1349,7 @@ func (s *server) requestFromConfig() workflow.Request {
 		SSHHostKey:  hostKey,
 		SSHBindAddr: cfg.SSHBindAddr,
 		SSHUser:     cfg.SSHUser,
-		ProfileID:   cfg.ProfileID,
+		ProfileID:   reqProfileID,
 	}
 }
 
@@ -1340,7 +1485,11 @@ func (s *server) handleInspect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer done()
+	cfg := s.config()
 	req := s.requestFromConfig()
+	if !cfg.ProfilePinned {
+		req.ProfileID = ""
+	}
 	res, err := workflow.Inspect(r.Context(), req, s.deps, emit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -1350,14 +1499,37 @@ func (s *server) handleInspect(w http.ResponseWriter, r *http.Request) {
 		s.rememberSSHHostKey(firstNonEmpty(res.Host, req.Host), res.SSH.HostKeyFingerprint)
 	}
 	if res != nil && !res.SSH.Authenticated {
-		if bks, bErr := ListBackups(req.WorkDir); bErr == nil && len(bks) > 0 {
-			for _, b := range bks {
-				if b.ConfigBinPath != "" && (b.Host == "" || strings.EqualFold(b.Host, req.Host)) {
-					workflow.PopulateInspectFromConfigBin(res, b.ConfigBinPath, req.ProfileID)
+		matchedProfile := ""
+		if cfg.ProfilePinned {
+			matchedProfile = cfg.ProfileID
+		} else if matched, ok := ztecfg.ProfileByBoardOrModel(res.Model, boardTypeFromInspect(res)); ok {
+			matchedProfile = matched.ID
+		}
+		if matchedProfile != "" {
+			if bks, bErr := ListBackups(req.WorkDir); bErr == nil && len(bks) > 0 {
+				for _, b := range bks {
+					if b.ConfigBinPath == "" || (b.Host != "" && !strings.EqualFold(b.Host, req.Host)) {
+						continue
+					}
+					if b.ProfileID != "" && !strings.EqualFold(b.ProfileID, matchedProfile) {
+						continue
+					}
+					popProfileID := ""
+					if cfg.ProfilePinned {
+						popProfileID = cfg.ProfileID
+					}
+					workflow.PopulateInspectFromConfigBin(res, b.ConfigBinPath, popProfileID)
 					break
 				}
 			}
 		}
+	}
+	if res != nil && !cfg.ProfilePinned && res.ProfileID != "" {
+		s.mu.Lock()
+		if !s.cfg.ProfilePinned {
+			s.cfg.ProfileID = res.ProfileID
+		}
+		s.mu.Unlock()
 	}
 	s.setLastInspect(res)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
@@ -1478,6 +1650,74 @@ func (s *server) handleLockUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	defer done()
 	res, err := workflow.LockUpgradeSwitches(r.Context(), s.requestFromConfig(), s.deps, emit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
+}
+
+func (s *server) handleStockTuningAuthorize(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ExternalExported *bool `json:"external_exported"`
+		AllowFreshBackup *bool `json:"allow_fresh_backup"`
+	}
+	if r.Body != nil {
+		if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	emit, done, ok := s.startWorkflow(w, "正在核验冷备并签发原厂底层调优解锁凭证")
+	if !ok {
+		return
+	}
+	defer done()
+	extExported := s.platform != "android"
+	if body.ExternalExported != nil {
+		extExported = *body.ExternalExported
+	}
+	allowFresh := true
+	if body.AllowFreshBackup != nil {
+		allowFresh = *body.AllowFreshBackup
+	}
+	res, err := workflow.AuthorizeStockTuning(r.Context(), s.requestFromConfig(), s.deps, workflow.AuthorizeStockTuningOptions{
+		ToolVersion:      "ZTEPlus-Tool " + s.version,
+		Platform:         s.platform,
+		ExternalExported: extExported,
+		AllowFreshBackup: allowFresh,
+	}, emit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
+}
+
+func (s *server) handleStockTuningRollback(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		DryRun *bool `json:"dry_run"`
+	}
+	if r.Body != nil {
+		if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	// Fail-safe default: an empty body previews (dry_run=true) rather than
+	// executing a live rollback; callers must pass {"dry_run":false} explicitly.
+	dryRun := true
+	if body.DryRun != nil {
+		dryRun = *body.DryRun
+	}
+	emit, done, ok := s.startWorkflow(w, "正在通过 SSH 救援回滚原厂底层调优")
+	if !ok {
+		return
+	}
+	defer done()
+	res, err := workflow.RollbackStockTuning(r.Context(), s.requestFromConfig(), s.deps, workflow.RollbackStockTuningOptions{
+		DryRun: dryRun,
+	}, emit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

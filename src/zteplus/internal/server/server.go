@@ -274,6 +274,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/v1/ai", s.authMutate(s.handleAIPatch))
 	mux.HandleFunc("POST /api/v1/ai/token", s.authMutate(s.handleAITokenRotate))
 	mux.HandleFunc("DELETE /api/v1/ai/token", s.authMutate(s.handleAITokenDelete))
+	mux.HandleFunc("GET /api/v1/ai/stock-tuning", s.authRead(s.handleStockTuningGet))
+	mux.HandleFunc("POST /api/v1/ai/stock-tuning/confirm", s.authMutate(s.handleStockTuningConfirm))
+	mux.HandleFunc("POST /api/v1/ai/stock-tuning/cancel", s.authMutate(s.handleStockTuningCancel))
+	mux.HandleFunc("POST /api/v1/ai/stock-tuning/rollback-all", s.authMutate(s.handleStockTuningRollbackAll))
 
 	// AI Streamable HTTP MCP endpoint (AI Bearer token auth, LAN-only).
 	mux.HandleFunc("/api/v1/mcp", s.aiAuth(s.handleMCP))
@@ -1608,16 +1612,25 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	st := s.be.Status()
 	hw := s.be.Hardware()
 	lim := hw.EffectiveLimits()
+	curFW := ""
+	if stockSt := s.be.StockTuningStatus(); stockSt.Attestation.CurrentFirmware != "" {
+		curFW = stockSt.Attestation.CurrentFirmware
+	}
+	fwBaseline := model.FirmwareBaseline
+	ident := strings.ToUpper(hw.BoardType + " " + st.Model)
+	if curFW != "" && !strings.Contains(ident, "SR7100") && !strings.Contains(ident, "BE5100") {
+		fwBaseline = curFW
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version": model.Version, "api_version": model.APIVersion,
-		"firmware_baseline": model.FirmwareBaseline, "model": st.Model,
+		"firmware": curFW, "firmware_baseline": fwBaseline, "model": st.Model,
 		"kernel": st.Kernel, "dev_mock": s.cfg.DevMock,
 		"uptime_seconds": int64(time.Since(s.started).Seconds()),
 		"hardware":       hw,
 		"features": map[string]bool{
 			"hybrid_redirect": true, "tun_only": true, "real_ip_adblock_dns": true,
 			"cpk_plugins": true, "ipv6_guard": true, "wol": true,
-			"ha_bridge": true, "telemetry_sse": true, "ai_mcp": true,
+			"ha_bridge": true, "telemetry_sse": true, "ai_mcp": true, "stock_tuning": true,
 		},
 		"limits": map[string]any{
 			"resource_tier":              hw.Tier,

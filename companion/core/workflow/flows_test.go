@@ -2934,3 +2934,133 @@ func TestAudit18HonestNANDBadBlocksCheck(t *testing.T) {
 		}
 	})
 }
+
+func TestSR7410BackupInspectConfigBinAndCrossModelRestorePreflight(t *testing.T) {
+	srProf, ok := ztecfg.ProfileByID("sr7410")
+	if !ok {
+		t.Fatal("missing sr7410 profile")
+	}
+	srXML := []byte(`<DB>
+<Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/><DM name="Lan_Enable" val="0"/><DM name="Wan_Enable" val="0"/></Row></Tbl>
+<Tbl name="PortControl" RowCount="1"><Row No="0"><DM name="ServName" val="TELNET"/><DM name="ServIPMode" val="0"/></Row></Tbl>
+<Tbl name="CloudServer" RowCount="1"><Row No="0"><DM name="AutoUpgrade" val="1"/><DM name="ScheduledUpgrade" val="1"/></Row></Tbl>
+</DB>`)
+	srBlob, err := ztecfg.Encode(srXML, srProf.Keys[0], srProf.DefaultChunkSize())
+	if err != nil {
+		t.Fatalf("Encode(sr7410): %v", err)
+	}
+
+	t.Run("backup_auto_detects_sr7410_without_ssh", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.configBin = srBlob
+		env.web.configBlob = srBlob
+		env.web.deviceInfo.Model = "" // Force key-based auto-detection from SR7410Key80748010
+		env.web.deviceInfo.Firmware = "V1.0.0.7B4.8000"
+		env.deps.OpenSSH = func(context.Context, Request) (Transport, error) {
+			return nil, errors.New("ssh closed")
+		}
+		req := env.req()
+		req.ProfileID = "auto"
+
+		bk, err := BackupStock(context.Background(), req, env.deps, nil)
+		if err != nil {
+			t.Fatalf("BackupStock(sr7410): %v", err)
+		}
+		if bk.ProfileID != "sr7410" {
+			t.Fatalf("BackupResult.ProfileID = %q, want sr7410", bk.ProfileID)
+		}
+		if bk.Firmware != "V1.0.0.7B4.8000" {
+			t.Fatalf("BackupResult.Firmware = %q, want V1.0.0.7B4.8000", bk.Firmware)
+		}
+		if !strings.Contains(bk.Model, "BE7200 Pro+") {
+			t.Fatalf("BackupResult.Model = %q, want BE7200 Pro+", bk.Model)
+		}
+		raw, err := os.ReadFile(filepath.Join(bk.Dir, "manifest.json"))
+		if err != nil {
+			t.Fatalf("read manifest.json: %v", err)
+		}
+		var m Manifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal manifest: %v", err)
+		}
+		if m.ProfileID != "sr7410" || m.Firmware != "V1.0.0.7B4.8000" {
+			t.Fatalf("manifest = %+v, want sr7410 + V1.0.0.7B4.8000", m)
+		}
+
+		// PopulateInspectFromConfigBin with "auto" upgrades InspectResult to sr7410
+		// and reconciles SR7410's 7B4 firmware baseline warning.
+		res := &InspectResult{
+			Host:      "192.168.5.1",
+			ProfileID: "be5100",
+			Model:     ztecfg.DefaultProfiles()[0].DisplayName,
+			Firmware:  "V1.0.0.6B1.8000",
+		}
+		if !PopulateInspectFromConfigBin(res, bk.ConfigPath, "auto") {
+			t.Fatal("PopulateInspectFromConfigBin returned false")
+		}
+		if res.ProfileID != "sr7410" || !strings.Contains(res.Model, "BE7200 Pro+") {
+			t.Fatalf("upgraded inspect = (%q, %q), want sr7410 / BE7200 Pro+", res.ProfileID, res.Model)
+		}
+		foundWarn := false
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "V1.0.0.7B4.8000") {
+				foundWarn = true
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected reconciled SR7410 firmware baseline warning, got %v", res.Warnings)
+		}
+	})
+
+	t.Run("restore_preflight_rejects_be5100_backup_on_sr7410_before_teardown", func(t *testing.T) {
+		env := newTestEnv(t)
+		// Router is SR7410; backup file is BE5100 (stock-fixture).
+		env.web.deviceInfo.Model = "ZXSLC SR7410"
+		env.web.deviceInfo.Firmware = "V1.0.0.7B4.8000"
+		beCfgPath := filepath.Join(t.TempDir(), "be5100-config.bin")
+		if err := os.WriteFile(beCfgPath, env.configBin, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		req := env.req()
+		req.ProfileID = "auto"
+
+		_, err := RestoreStock(context.Background(), req, env.deps, RestoreOptions{
+			Tier:             RestoreFull,
+			ConfirmFull:      true,
+			RestoreConfigBin: true,
+			ConfigBinPath:    beCfgPath,
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "机型档案") {
+			t.Fatalf("expected cross-model preflight rejection, got: %v", err)
+		}
+		if len(env.shell.seen) != 0 {
+			t.Fatalf("restore mutated router over SSH despite cross-model preflight failure: %v", env.shell.seen)
+		}
+	})
+
+	t.Run("backup_rejects_pinned_be5100_on_sr7410_device", func(t *testing.T) {
+		env := newTestEnv(t)
+		sr7410, ok := ztecfg.ProfileByID("sr7410")
+		if !ok {
+			t.Fatal("sr7410 profile missing")
+		}
+		srBlob, err := ztecfg.Encode(
+			[]byte(`<DB><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/></Row></Tbl></DB>`),
+			sr7410.Keys[0], sr7410.ChunkSize,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.web.configBlob = srBlob
+		env.web.deviceInfo.Model = ""
+		env.web.deviceInfo.Firmware = "V1.0.0.7B4.8000"
+		env.deps.OpenSSH = func(context.Context, Request) (Transport, error) {
+			return nil, errors.New("ssh closed")
+		}
+		req := env.req()
+		req.ProfileID = "be5100"
+		if _, err := BackupStock(context.Background(), req, env.deps, nil); err == nil || !strings.Contains(err.Error(), "已固定机型档案") {
+			t.Fatalf("expected pinned profile mismatch error on BackupStock, got %v", err)
+		}
+	})
+}

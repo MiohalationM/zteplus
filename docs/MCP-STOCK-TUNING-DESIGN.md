@@ -1,7 +1,7 @@
 # ZTEPlus `v1.1` 规划设计：高级 MCP 原厂底层联合调优与工具箱兜底恢复
 
-> **文档状态**：`v1.1` 架构与安全设计草案（规划阶段，待真机摸底与逐步实现）  
-> **关联文档**：[`docs/ROADMAP.md`](ROADMAP.md)、[`docs/API-CONTRACT.md`](API-CONTRACT.md)、[`docs/DEVICE-PROFILE-SR7100.md`](DEVICE-PROFILE-SR7100.md)、[`docs/COMPANION-ARCHITECTURE.md`](COMPANION-ARCHITECTURE.md)、[`skills/zteplus-router/SKILL.md`](../skills/zteplus-router/SKILL.md)
+> **文档状态**：`v1.1` M1 / M2 / M3 已全量实现落地（路由器端 `internal/stocktune` + 38 工具三级 MCP + `ZTEPlus-Tool` 冷备解锁与 SSH 救援回滚 + Web UI 高级折叠区）  
+> **关联文档**：[`docs/ROADMAP.md`](ROADMAP.md)、[`docs/API-CONTRACT.md`](API-CONTRACT.md)、[`docs/DEVICE-PROFILE-SR7100.md`](DEVICE-PROFILE-SR7100.md)、[`docs/DEVICE-PROFILE-SR7410.md`](DEVICE-PROFILE-SR7410.md)、[`docs/COMPANION-ARCHITECTURE.md`](COMPANION-ARCHITECTURE.md)、[`skills/zteplus-router/SKILL.md`](../skills/zteplus-router/SKILL.md)
 
 ---
 
@@ -36,7 +36,7 @@
 
 ### 2.1 `ZTEPlus-Tool` 强制核验流程（`AuthorizeStockTuning`）
 
-在 Web 控制台「AI 调试与 MCP → 高级：原厂底层联合调优（折叠区）」点击开启时，若路由器端没有有效的工具箱核验凭证，界面禁止开启并引导用户打开 **`ZTEPlus 工具箱`（`ZTEPlus-Tool`）** 执行 **「校验冷备并解锁高级调优」**（CLI 等效命令：`zteplus-tool unlock-stock-tuning`）：
+在 Web 控制台「AI 调试与 MCP → 高级：原厂底层联合调优（折叠区）」点击开启时，若路由器端没有有效的工具箱核验凭证，界面禁止开启并引导用户打开 **`ZTEPlus 工具箱`（`ZTEPlus-Tool`）** 执行 **「校验冷备并解锁高级调优」**（CLI 等效命令：`zteplus-tool --cli unlock-stock-tuning`）：
 
 1. **本机冷备真实性核验**
    - 检查本机冷备库是否存在当前路由器、**当前固件版本（`softVersion`）**的已校验 `config.bin` 冷备（须同时通过 `VerifyManifest` 与 `ztecfg.RoundTripVerify`）；
@@ -193,7 +193,7 @@ flowchart LR
 
 ### 里程碑 M2：安全气囊先落地（工具箱强制核验 + 回滚引擎 + 救援撤销）
 - **开发内容**：
-  - `companion/` 实现 `AuthorizeStockTuning`（冷备校验 + Android SAF 导出确认 + SSH/Web 体检 + 写入 `stock-tuning-attestation.json`）与 `RollbackStockTuning`（按 journal 精确回滚 + 命令行 `zteplus-tool unlock-stock-tuning` / `rollback-stock-tuning` + 本地 MCP `companion_rollback_stock_tuning`）；
+  - `companion/` 实现 `AuthorizeStockTuning`（冷备校验 + Android SAF 导出确认 + SSH/Web 体检 + 写入 `stock-tuning-attestation.json`）与 `RollbackStockTuning`（按 journal 精确回滚 + 命令行 `zteplus-tool --cli unlock-stock-tuning` / `zteplus-tool --cli rollback-stock-tuning` + 本地 MCP `companion_rollback_stock_tuning`）；
   - `src/zteplus/` 实现 `stock-tuning-attestation.json` 固件绑定门禁、单事务互斥锁、两阶段状态感知自动回滚引擎（硬件就绪探测 + 回连确认窗 + 防卡死硬护栏，零用户参数）与 `stock-tuning-journal.json`；
   - Web 控制台增加「待确认调优倒计时横幅（支持提前确认/一键撤销）」与「一键还原全部底层调优」。
 - **验收门禁**：在离线单测与真机上实测「故意不确认 → 超时自动回滚成功」以及「面板停服后由 `ZTEPlus-Tool` 走 SSH 精确撤销成功」。

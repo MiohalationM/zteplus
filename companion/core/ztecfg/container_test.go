@@ -339,8 +339,11 @@ func TestSR7410ProfileAndRoundTrip(t *testing.T) {
 		wantOK               bool
 	}{
 		{"ZXSLC SR7410", "", "sr7410", true},
+		{"BE7200 Pro+", "", "sr7410", true},
+		{"中兴问天 BE7200 Pro+", "", "sr7410", true},
 		{"", "type       : SR7410\nflag       : 1\n", "sr7410", true},
 		{"ZXSLC SR7100", "", "be5100", true},
+		{"BE5100", "", "be5100", true},
 		{"", "SR7100", "be5100", true},
 		{"Unknown Router", "", "", false},
 	} {
@@ -348,6 +351,27 @@ func TestSR7410ProfileAndRoundTrip(t *testing.T) {
 		if gotOK != tc.wantOK || (gotOK && got.ID != tc.wantID) {
 			t.Errorf("ProfileByBoardOrModel(%q, %q) = (%q, %v), want (%q, %v)",
 				tc.model, tc.board, got.ID, gotOK, tc.wantID, tc.wantOK)
+		}
+	}
+
+	// Key-to-profile matching (must resolve SR7410Key80748010 to sr7410, not be5100).
+	for _, tc := range []struct {
+		key    string
+		wantID string
+		wantOK bool
+	}{
+		{"SR7410Key80748010", "sr7410", true},
+		{"SR7110Key80718010", "be5100", true},
+		{"SR7100Key80748010", "be5100", true},
+		{"SR7115Key80718010", "be5100", true},
+		{"SR7420Key80748010", "", false},
+		{"UnknownKey123", "", false},
+		{"", "", false},
+	} {
+		got, gotOK := ProfileByKey(tc.key)
+		if gotOK != tc.wantOK || (gotOK && got.ID != tc.wantID) {
+			t.Errorf("ProfileByKey(%q) = (%q, %v), want (%q, %v)",
+				tc.key, got.ID, gotOK, tc.wantID, tc.wantOK)
 		}
 	}
 

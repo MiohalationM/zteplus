@@ -21,8 +21,12 @@ const (
 	backupPlainHeader = "ZTEP0"
 	backupHeader      = "ZTEP1"
 	maxBackup         = 14 << 20
+	// MaxBackupLocalAdBytes bounds raw gzipped local adblock payloads embedded in
+	// portable JSON exports so base64 (+33.3%) stays safely inside maxBackup (14 MiB)
+	// and the outer HTTP/Web UI 20 MiB upload ceiling across Standard/Pro/Ultra tiers.
+	MaxBackupLocalAdBytes = 10 << 20
 
-	// MaxSnapshots and MaxSnapshotsBytes bound built-in router snapshots on BE5100 JFFS2 flash.
+	// MaxSnapshots and MaxSnapshotsBytes bound built-in router snapshots on Standard JFFS2 flash.
 	MaxSnapshots      = 5
 	MaxSnapshotsBytes = 512 << 10
 )

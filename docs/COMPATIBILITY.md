@@ -8,7 +8,7 @@
 | 机型 | 后台型号 | 固件 | Tier 1 (`ZTEPlus-Tool`) | Tier 2 (`ZTEPlus`) | 说明 |
 | --- | --- | --- | :---: | :---: | --- |
 | 巡天 BE5100 | ZXSLC SR7100 | V1.0.0.3B7.8000 | ✅ 历史基线 | ⚪ 已停止维护 | 早期研究基线（备份/SSH/基准已实测）；Phase 1 聚焦 4B8+，不再维护旧代兼容 |
-| **巡天 BE5100** | **ZXSLC SR7100** | **V1.0.0.4B8.8000+** | ✅ **真机验证** | ✅ **现行主力** | 唯一现行主力实测基线；已完成带载只读验证、独立 `PluginInfo` 永久 SSH 自启与静默升级闭锁，双槽已同步为 4/4 |
+| **巡天 BE5100** | **ZXSLC SR7100** | **V1.0.0.4B8.8000+** | ✅ **真机验证** | ✅ **现行主力** | 首批主力实测基线（512 MiB 标准档位参考机）；已完成带载只读验证、独立 `PluginInfo` 永久 SSH 自启与静默升级闭锁，双槽已同步为 4/4 |
 | 巡天/晴天 BE5100 Pro+ | ZXSLC SR7110 / SR7115 | V1.0.0.3B7 / 4B8+ | 🟡 同平台推断 | ⚪ 待实测 | 同一 CSP 固件族、同一 Type-4 密钥前缀；欢迎提交实测 PR |
 | **问天 BE7200 Pro+** | **ZXSLC SR7410** | **V1.0.0.7B4.8000** | ✅ **真机验证** | ✅ **真机验证** | 已完成全链路真机验收：冷备往返校验、独立 `PluginInfo` 永久 SSH 与 `:9099` / `meow-rs` 双冷启自启、高通 Wi-Fi 7 `apstats` 测速、原地保留重装及 `standard` 零残留卸载还原（安装后 `/Plugin` 仍余 `30.6 MiB`），详见 [`docs/DEVICE-PROFILE-SR7410.md`](DEVICE-PROFILE-SR7410.md) |
 | 问天 BE7200 MAX | ZXSLC SR7420 | V1.0.0.2B4.8000 | 🔵 上游已验 | ⚪ 待评估 | 社区项目已验证 4 字段改法（mouzhi/zte-sr7420-telnet），欢迎按规范提交 Tier 1 PR |
@@ -43,4 +43,4 @@
 | **iOS** | — | — | ❌ 不支持 | — | 面向局域网原厂 Telnet/SSH 引导与离线文件刷写，不做 iOS 构建或 App Store 适配 |
 | **Python CLI（`tools/`）** | Windows 10+ / macOS 12+ / Linux + **Python 3.10+** | 跨架构 | 源码脚本（零 pip 依赖） | ✅ CI 单测 + 实机验证 | CI 在 **Python 3.12** 持续验证（277+ 项单测全绿），适合自动化脚本或高级排查 |
 
-> 四端工具箱 `ZTEPlus-Tool` 的下载、独立使用场景、CLI 子命令（含 `zteplus-tool ctl` / `mcp` 及 5 个本地工具）与离线打包方式详见 [`companion/README.md`](../companion/README.md)。
+> 四端工具箱 `ZTEPlus-Tool` 的下载、独立使用场景、CLI 子命令（含 `zteplus-tool ctl` / `mcp` 及 6 个本地工具）与离线打包方式详见 [`companion/README.md`](../companion/README.md)。

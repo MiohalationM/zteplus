@@ -248,7 +248,7 @@ func renderDiagnosticMarkdown(rep DiagnosticReport) string {
 	if rep.Inspect != nil {
 		ins := rep.Inspect
 		b.WriteString("\n#### 最近一次路由器检测\n")
-		fmt.Fprintf(&b, "- **目标地址 / 档案**：`%s` / `%s`\n", ins.Host, firstNonEmpty(ins.ProfileID, "be5100"))
+		fmt.Fprintf(&b, "- **目标地址 / 档案**：`%s` / `%s`\n", ins.Host, firstNonEmpty(ins.ProfileID, "auto"))
 		fmt.Fprintf(&b, "- **机型 / 固件 / 硬件**：%s / `%s` / `%s`\n",
 			firstNonEmpty(ins.Model, "未知"), firstNonEmpty(ins.Firmware, "未知"), firstNonEmpty(ins.Hardware, "未知"))
 		fmt.Fprintf(&b, "- **通道状态**：原厂 Web=%v, Telnet=%v, SSH 端口=%v (已登录=%v)\n",

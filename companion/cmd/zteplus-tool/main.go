@@ -115,6 +115,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	autoSSH := fs.Bool("auto-ssh", true, "install 子命令：SSH 不可用时自动固化")
 	panelPassword := fs.String("panel-password", "", "reset-panel-password 子命令：新面板密码（也可用 ZTEPLUS_NEW_PW 环境变量）")
 	clearPanelPassword := fs.Bool("clear-panel-password", false, "reset-panel-password 子命令：清空面板密码以便重新设置")
+	dryRun := fs.Bool("dry-run", false, "rollback-stock-tuning 子命令：仅预演不执行修改")
 	asJSON := fs.Bool("json", false, "以 JSON 输出结果")
 
 	if err := fs.Parse(args); err != nil {
@@ -151,6 +152,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			AutoSSH:              *autoSSH,
 			PanelPassword:        firstNonEmpty(*panelPassword, os.Getenv("ZTEPLUS_NEW_PW")),
 			ClearPanelPassword:   *clearPanelPassword,
+			DryRun:               *dryRun,
 			JSON:                 *asJSON,
 		}, stderr)
 	}

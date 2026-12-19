@@ -16,6 +16,7 @@ import (
 	"zteplus/internal/netcap"
 	"zteplus/internal/plugins"
 	"zteplus/internal/stewards"
+	"zteplus/internal/stocktune"
 )
 
 // ErrIPv6RuleNotFound indicates that an IPv6 rule ID does not exist.
@@ -250,4 +251,18 @@ type Backend interface {
 	CloseProxyConnection(ctx context.Context, id string) error
 	ProxyRules(ctx context.Context) ([]core.RuleSummary, error)
 	ProxyRuleProviders(ctx context.Context) (map[string]core.RuleProviderInfo, error)
+
+	// Stock system telemetry (Level 1 read-only) & controlled tuning (Level 3)
+	StockTuningStatus() stocktune.Status
+	InspectStockWiFi(ctx context.Context) (stocktune.WiFiStatusReport, error)
+	InspectStockHardwarePerf(ctx context.Context) (stocktune.HardwarePerfReport, error)
+	InspectStockCSP(ctx context.Context, table string) (stocktune.CSPInspectReport, error)
+	StockRuntimeTune(ctx context.Context, req stocktune.RuntimeTuneRequest) (stocktune.ActionResult, error)
+	StockWiFiTune(ctx context.Context, req stocktune.WiFiTuneRequest) (stocktune.ActionResult, error)
+	StockDHCPLeases(ctx context.Context, req stocktune.DHCPLeaseRequest) (stocktune.ActionResult, error)
+	StockPortForward(ctx context.Context, req stocktune.PortForwardRequest) (stocktune.ActionResult, error)
+	StockSystemPrefs(ctx context.Context, req stocktune.SystemPrefsRequest) (stocktune.ActionResult, error)
+	StockTuningConfirm(ctx context.Context, txID string) (stocktune.ActionResult, error)
+	StockTuningCancel(ctx context.Context, txID string) (stocktune.ActionResult, error)
+	StockTuningRollbackAll(ctx context.Context) (stocktune.ActionResult, error)
 }

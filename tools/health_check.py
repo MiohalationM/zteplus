@@ -468,20 +468,32 @@ def row_count(tables, table):
 
 
 def parse_df(text, mount="/Plugin"):
+    prev_fs = ""
     for line in (text or "").splitlines():
         parts = line.split()
-        if len(parts) >= 6 and parts[-1] == mount:
-            total = parse_int(parts[1])
-            used = parse_int(parts[2])
-            available = parse_int(parts[3])
+        if len(parts) == 1:
+            prev_fs = parts[0]
+            continue
+        if len(parts) >= 5 and parts[-1] == mount:
+            if len(parts) >= 6:
+                fs = parts[0]
+                total = parse_int(parts[-5])
+                used = parse_int(parts[-4])
+                available = parse_int(parts[-3])
+            else:
+                fs = prev_fs or "unknown"
+                total = parse_int(parts[0])
+                used = parse_int(parts[1])
+                available = parse_int(parts[2])
             if total is not None and used is not None and available is not None:
                 return {
-                    "filesystem": parts[0],
+                    "filesystem": fs,
                     "total_kib": total,
                     "used_kib": used,
                     "available_kib": available,
                     "mount": mount,
                 }
+        prev_fs = ""
     return None
 
 
@@ -1555,10 +1567,21 @@ def eval_runtime_resources(sections):
         else:
             detail_parts.append("NET_RX per-CPU data unavailable")
     detail = "; ".join(detail_parts)
+    if ct_max is not None:
+        ffe_max = ffe.get("max_flow")
+        if ffe_max is not None:
+            ct_note = (
+                "Current conntrack limit is %d while FFE max flow is %s."
+                % (ct_max, ffe_max)
+            )
+        else:
+            ct_note = "Current conntrack limit is %d." % ct_max
+    else:
+        ct_note = "Verify nf_conntrack_max and FFE max flow on this model."
     recommendation = (
-        "No swap is configured; keep MemAvailable above 128 MiB. conntrack 20k is the "
-        "practical NAT limit even though FFE supports 40k. Watch overflow_cnt and "
-        "CPU0 NET_RX share during load."
+        "No swap is configured; keep MemAvailable above 128 MiB. %s "
+        "Watch overflow_cnt and CPU0 NET_RX share during load."
+        % ct_note
     )
     return make_check(
         "runtime_resources_ffe",

@@ -204,3 +204,35 @@ func TestClassifyTierFallbackWithoutBoardType(t *testing.T) {
 		t.Fatalf("parseSambaCfg leaked val across tags: en=%v nb=%q", en, nb)
 	}
 }
+
+func TestCoreMemoryCeilingsPartialLimitsMLD1AndProRAMFloor(t *testing.T) {
+	// Per-tier upper safety ceilings for EffectiveCoreMemoryMB.
+	if got := (Profile{Tier: TierStandard}).EffectiveCoreMemoryMB(512); got != 192 {
+		t.Fatalf("standard EffectiveCoreMemoryMB(512) = %d, want 192", got)
+	}
+	if got := (Profile{Tier: TierPro}).EffectiveCoreMemoryMB(512); got != 384 {
+		t.Fatalf("pro EffectiveCoreMemoryMB(512) = %d, want 384", got)
+	}
+	if got := (Profile{Tier: TierUltra}).EffectiveCoreMemoryMB(1024); got != 768 {
+		t.Fatalf("ultra EffectiveCoreMemoryMB(1024) = %d, want 768", got)
+	}
+	// Partial TierLimits must fill zero-valued fields from tier defaults.
+	partial := Profile{Tier: TierPro, Limits: TierLimits{CoreMemoryLimitMB: 300}}
+	eff := partial.EffectiveLimits()
+	if eff.CoreMemoryLimitMB != 300 || eff.DNSCacheCeiling != 24576 || eff.AdblockMaxRules != 1_500_000 {
+		t.Fatalf("partial effectiveLimits did not fill zero fields: %+v", eff)
+	}
+	// Without boardtype, 663 MiB MemTotal classifies as TierPro and sets RAMMB >= 768 + mld1 MLO detection.
+	fs := &fakeFS{
+		files: map[string]string{
+			"/proc/meminfo": "MemTotal: 678912 kB\n",
+		},
+		stats: map[string]bool{
+			"/sys/class/net/mld1": true,
+		},
+	}
+	p := Probe(context.Background(), fs, nil)
+	if p.Tier != TierPro || p.RAMMB < 768 || !p.HasMLO || !p.HasCapability(CapProRAM) || !p.HasCapability(CapMLO) {
+		t.Fatalf("Pro fallback without boardtype / mld1 failed: %+v", p)
+	}
+}

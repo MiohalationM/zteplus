@@ -1,30 +1,33 @@
 ---
 name: zteplus-router
-description: Diagnose connectivity, DNS, adblock, and proxy issues, optimize routing or device policies, and migrate Loon/Clash/Surge/Shadowrocket rules on a ZTE BE5100 (SR7100) router running ZTEPlus via MCP or zteplus-tool ctl.
+description: Diagnose connectivity, DNS, adblock, proxy, and stock Wi-Fi/FFE/hardware issues, optimize routing or stock router parameters safely, and migrate Loon/Clash/Surge/Shadowrocket rules on ZTE routers (BE5100 / BE7200 Pro+ & compatible models) running ZTEPlus via MCP or zteplus-tool ctl.
 ---
 
-# ZTEPlus Router Operations Playbook (BE5100 / SR7100)
+# ZTEPlus Router Operations Playbook (Multi-Model ZTE Routers)
 
-Use this skill whenever troubleshooting a site/app failure, inspecting packets/DNS/connections, tuning routing/DNS/adblock/devices, or migrating client proxy rules onto a ZTEPlus router.
+Use this skill whenever troubleshooting a site/app failure, inspecting packets/DNS/connections/Wi-Fi/FFE hardware perf, tuning routing/DNS/adblock/devices/stock radio parameters, or migrating client proxy rules onto a ZTEPlus router.
 
-## 1. BE5100 Architecture & Hard Redlines
+## 1. Hardware Tiers & Hard Redlines
 
-- **Hardware budget**: ZTE ZX279133 (`2x Cortex-A53 @ 1.0 GHz`, **no ARMv8 AES-CE** — prefer ChaCha20-Poly1305 or lean nodes), **512 MiB RAM** (no swap; ~249 MiB steady available; `meow-rs` pinned to CPU1 under a 128 MiB cgroup), 128 MiB NAND with 30 MiB `/Plugin` JFFS2.
-- **Flash & zero-wear rule**: Keep `/Plugin` **>= 2.5 MiB JFFS2 free** at all times. Logs, DNS ring buffers, caches, and captures run in `64 MiB tmpfs`; never import oversized rule lists onto flash (`MaxCustomRuleSets = 16`, `MaxDNSHosts = 256`, `MaxDNSUpstreams = 12`).
+- **Hardware budget (`hwprofile`)**:
+  - **Standard (512 MiB RAM, e.g. BE5100 / ZXSLC SR7100)**: Dual-core Cortex-A53 @ 1.0 GHz (no ARMv8 AES-CE — prefer ChaCha20-Poly1305), ~249 MiB steady available (no swap), `meow-rs` pinned to CPU1 under `128 MiB` cgroup, 800k adblock / 8,192 DNS cache / 5 snapshots.
+  - **Pro (1 GiB RAM, e.g. BE7200 Pro+ / ZXSLC SR7410)**: Dual-core Cortex-A53 @ 1.0 GHz (no AES-CE), QCN6224 Wi-Fi 7 MLO, `256 MiB` core cgroup, 1.5M adblock (`14 MiB` flash budget) / 24,576 DNS cache / 10 snapshots. Always inspect `router_status` and `stock_hardware_perf` first.
+- **Flash & zero-wear rule**: Keep `/Plugin` **>= 2.5 MiB free** at all times. Logs, DNS ring buffers, caches, and captures run in `64 MiB tmpfs`; never import oversized rule lists onto flash (`MaxCustomRuleSets = 16`, `MaxDNSHosts = 256`, `MaxDNSUpstreams = 12`).
 - **Dataplane & FFE/NPU offload caveat**: Default `hybrid` mode keeps stock `ip_forward=0` + FFE hardware offload for established direct LAN<->WAN flows (`br0`/WAN captures always see DNS `:53`, TCP SYN/SYN-ACK, TLS ClientHello, ICMP Reject, and all proxied/`:1054`/`:1055`/`tun0`/`sidestore` packets, but established direct FFE flows bypass Linux slowpath). No `TPROXY`, `nftables`, or `ipset`; `iptables` is v1.4.13.
 - **DNS pipeline (`:53` -> `:1055` -> `:1054` -> stock `:53`)**:
   - `:1055` (`smart`): Fake-IP (`198.18.0.0/15`), Adblock, LAN `dns.hosts`, and split policy.
   - `:1054` (`real`): Real-IP optimiser (domestic UDP/DoH/DoT + overseas DoH/DoT via proxy + LRU cache), falling back to stock `:53`.
   - `anti_dot` blocks TCP `:853`; `quic_reject` rejects UDP `:443` on proxied flows to prevent bypass/HTTP3 stalls. Always keep >=1 domestic upstream or `stock_fallback: true`.
 - **Per-device roles**: `smart` (split + adblock), `adblock_only` (real-IP direct + adblock), `direct_clean` (pure direct — **mandatory for game consoles PS5/Switch/Xbox and UU/Wanchen accelerators**), `global` (all proxied).
-- **Safety boundaries**: Admin password, sessions, AI token, `ha_token`, self-update, and `.cpk` binaries are excluded from AI forever. HTTP `423 update_pending_readonly` blocks writes during upgrade trials (read tools still work). Never pause the caller's own device IP.
+- **Safety boundaries**: Admin password, sessions, AI token, `ha_token`, self-update, `.cpk` binaries, Wi-Fi passwords/SSIDs, WAN PPPoE credentials, MTD partitions, and management port forwards (`22/23/53/80/443/7890/7892/8085/8086/9090/9099`) are excluded from AI forever. HTTP `423 update_pending_readonly` blocks writes during upgrade trials (read tools still work). Never pause the caller's own device IP.
 
 ## 2. MCP-First Strategy & CLI Fallback
 
-1. **MCP-first (preferred)**: Call the connected ZTEPlus MCP server directly (**29** router tools: **18** read-only diagnostic tools and **11** write tools when full mode is enabled; plus **5** local companion lifecycle tools when bridged through `zteplus-tool mcp`). Check `tools/list` to confirm enabled tools; read `zteplus://status`, `zteplus://config`, or `zteplus://guide` for fast context.
-2. **CLI fallback (`zteplus-tool ctl`)**: When MCP is not attached, shell out to `zteplus-tool ctl` (auth via `zteplus-tool ctl login --url <router> --token <token>` or `ZTEPLUS_URL` / `ZTEPLUS_AI_TOKEN`):
+1. **MCP-first (preferred)**: Call the connected ZTEPlus MCP server directly (**38** router tools across 3 permission tiers: **21** Level-1 read-only diagnostic/telemetry tools, **11** Level-2 standard ZTEPlus write tools, and **6** Level-3 stock router tuning tools locked behind `ZTEPlus-Tool` firmware-bound cold-backup attestation + admin opt-in; plus **6** local companion lifecycle/rescue tools when bridged through `zteplus-tool mcp`). Check `tools/list` to confirm enabled tools; read `zteplus://status`, `zteplus://config`, or `zteplus://guide` for fast context.
+2. **CLI fallback (`zteplus-tool ctl` & rescue)**: When MCP is not attached, shell out to `zteplus-tool ctl` (auth via `zteplus-tool ctl login --url <router> --token <token>` or `ZTEPLUS_URL` / `ZTEPLUS_AI_TOKEN`):
    - Diagnostics: `status`, `doctor`, `dns-logs`, `adblock-lookup <domain>`, `connections`, `capture`, `probe <target>`, `logs`, `iptables`, `export`, `tools`.
    - Generic tool call: `zteplus-tool ctl call <tool> '<json>'` (or `--args-file -` via stdin).
+   - Stock tuning unlock / SSH rescue: `zteplus-tool --cli unlock-stock-tuning` (issues firmware-bound attestation after verifying cold backup + SSH) and `zteplus-tool --cli rollback-stock-tuning` (SSH rescue rollback even if `:9099` is down).
 
 ## 3. Site-Failure Diagnosis Tree
 
@@ -57,7 +60,12 @@ Follow this order to isolate root cause with minimal router load:
      - Adblock: `adblock_control` (`whitelist_add` for false positives, `pause`, `apply_bundle`, `refresh_all`).
      - Routing / Nodes: `proxy_sites_update` (`add_proxy`, `add_direct`, `add_route`, `scenes`), `proxy_outlet_set` (`policy`, `select`, `auto`, `probe`, `speedtest`, `chain_set`), `proxy_rulesets_manage`, `proxy_feeds_manage`, `proxy_mode_set`.
      - Devices & Utilities: `device_update` (set consoles/UU to `direct_clean`), `utilities_manage` (SideStore, WOL, IPv6 rules, clock sync).
-4. **Re-verify**: Run `net_probe`, `dns_logs`, `proxy_connections`, or `router_doctor` immediately after applying to confirm the fix took effect without regressing DNS or flash/RAM headroom.
+4. **Stock Router Joint Tuning (Level 3 — only when unlocked)**:
+   - Start with zero-risk Level-1 telemetry: `stock_wifi_status`, `stock_hardware_perf`, `stock_csp_inspect`.
+   - Always preview Level-3 mutations with `dry_run: true` (default) first and summarize the exact diff/warnings to the user.
+   - Apply one transaction at a time (`dry_run: false`). Changes run in RAM with two-stage readiness-aware auto-rollback (Stage 1 waits for radio/DFS UP; Stage 2 counts down for explicit confirmation; never persists to flash before confirm).
+   - Verify connectivity, then call `stock_tuning_control(action: "confirm", transaction_id: ...)` (or `cancel` / `rollback_all`). If the router console becomes unreachable, recover via `companion_rollback_stock_tuning` or `zteplus-tool --cli rollback-stock-tuning`.
+5. **Re-verify**: Run `net_probe`, `dns_logs`, `proxy_connections`, or `router_doctor` immediately after applying to confirm the fix took effect without regressing DNS or flash/RAM headroom.
 
 ## 5. Loon / Clash / Surge / Shadowrocket Rule Migration
 
@@ -89,10 +97,11 @@ Translate client configs to ZTEPlus native primitives rather than importing raw 
 | Site works on HTTP/2, stalls on QUIC | `net_capture` (`port:443, proto:"udp"`) + `dns_status` | Ensure `quic_reject: true` in `dns_update` so browsers fall back to proxied TCP/TLS. |
 | Write tool returns `423` or `isError` | `router_status` (`update_pending`) / `tools/list` | Wait for 35s upgrade confirmation (or confirm in Web UI); if read-only mode, ask user to enable write access in Web UI. |
 
-## 7. MCP Tool Quick Reference (29 Router Tools + 5 Companion Tools)
+## 7. MCP Tool Quick Reference (38 Router Tools + 6 Companion Tools)
 
-- **Router Read (18)**: `router_status`, `router_doctor`, `router_logs`, `router_iptables_stats`, `traffic_stats`, `dns_logs`, `adblock_status`, `adblock_lookup`, `proxy_connections`, `net_capture`, `net_probe`, `dns_status`, `dns_probe`, `proxy_status`, `proxy_core_config`, `devices_list`, `config_export`, `config_backups_list`.
-- **Router Write (11)**: `dns_update`, `adblock_control` (supports presets/slots/bundles/undo/whitelist/blacklist), `proxy_mode_set`, `proxy_outlet_set`, `proxy_sites_update`, `proxy_rulesets_manage`, `proxy_feeds_manage`, `device_update`, `utilities_manage`, `config_backup` (on-router 5-slot / 512 KiB snapshots with pinned `baseline` & hot restore), `config_push` (`dry_run: true` by default, supports `auto_backup: true`).
-- **Companion Local (5, via `zteplus-tool mcp`)**: `companion_backups_list`, `companion_inspect`, `companion_backup_stock`, `companion_install`, `companion_restore_stock`.
+- **Router Level-1 Read (21)**: `router_status`, `router_doctor`, `router_logs`, `router_iptables_stats`, `traffic_stats`, `dns_logs`, `adblock_status`, `adblock_lookup`, `proxy_connections`, `net_capture`, `net_probe`, `dns_status`, `dns_probe`, `proxy_status`, `proxy_core_config`, `devices_list`, `config_export`, `config_backups_list`, `stock_wifi_status`, `stock_hardware_perf`, `stock_csp_inspect`.
+- **Router Level-2 Standard Write (11)**: `dns_update`, `adblock_control` (supports presets/slots/bundles/undo/whitelist/blacklist), `proxy_mode_set`, `proxy_outlet_set`, `proxy_sites_update`, `proxy_rulesets_manage`, `proxy_feeds_manage`, `device_update`, `utilities_manage`, `config_backup` (on-router snapshots with pinned `baseline` & hot restore), `config_push` (`dry_run: true` by default, supports `auto_backup: true`).
+- **Router Level-3 Stock System Tuning (6, default locked)**: `stock_runtime_tune`, `stock_wifi_tune`, `stock_dhcp_leases`, `stock_port_forward`, `stock_system_prefs`, `stock_tuning_control`.
+- **Companion Local (6, via `zteplus-tool mcp`)**: `companion_backups_list`, `companion_inspect`, `companion_backup_stock`, `companion_install`, `companion_restore_stock`, `companion_rollback_stock_tuning`.
 - **Resources / Prompts**: `zteplus://status`, `zteplus://config`, `zteplus://guide`; prompts `diagnose-site`, `optimize-network`, `migrate-rules`.
 

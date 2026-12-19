@@ -16,7 +16,7 @@ import (
 	"zteplus-companion/core/ztecfg"
 )
 
-// CompanionToolConfig configures the 5 local companion_* MCP tools registered
+// CompanionToolConfig configures the 6 local companion_* MCP tools registered
 // in zteplus-tool mcp.
 type CompanionToolConfig struct {
 	// WorkDir optionally overrides the companion data directory (<workDir>/backups, keys).
@@ -31,18 +31,19 @@ type CompanionToolConfig struct {
 	Deps func(workflow.Request) workflow.Deps
 }
 
-// CompanionToolNames lists the 5 companion-local MCP tools in registration order.
+// CompanionToolNames lists the 6 companion-local MCP tools in registration order.
 var CompanionToolNames = []string{
 	"companion_backups_list",
 	"companion_inspect",
 	"companion_backup_stock",
 	"companion_install",
 	"companion_restore_stock",
+	"companion_rollback_stock_tuning",
 }
 
 func boolPtr(v bool) *bool { return &v }
 
-// CompanionTools constructs the 5 companion-local MCP tools that work even when
+// CompanionTools constructs the 6 companion-local MCP tools that work even when
 // the router HTTP MCP endpoint (/api/v1/mcp) is offline or not yet installed.
 func CompanionTools(cfg CompanionToolConfig) []LocalTool {
 	r := &companionRunner{cfg: cfg}
@@ -80,7 +81,7 @@ func CompanionTools(cfg CompanionToolConfig) []LocalTool {
 						"ssh_key_path": {"type": "string", "description": "Path to local Ed25519 SSH private key (default from saved profile or <workDir>/keys/zteplus_ed25519)."},
 						"ssh_user": {"type": "string", "description": "Optional SSH username override."},
 						"work_dir": {"type": "string", "description": "Optional override for the local companion data directory."},
-						"profile_id": {"type": "string", "description": "Device profile ID (default be5100)."}
+						"profile_id": {"type": "string", "description": "Device profile ID (optional: auto, be5100, sr7410; empty auto-detects device model)."}
 					},
 					"additionalProperties": false
 				}`),
@@ -105,7 +106,7 @@ func CompanionTools(cfg CompanionToolConfig) []LocalTool {
 						"web_password": {"type": "string", "description": "Stock router admin password (default from saved encrypted profile or ROUTER_PW)."},
 						"ssh_key_path": {"type": "string", "description": "Optional SSH private key path to also capture device.json."},
 						"work_dir": {"type": "string", "description": "Optional override for the local companion data directory."},
-						"profile_id": {"type": "string", "description": "Device profile ID (default be5100)."}
+						"profile_id": {"type": "string", "description": "Device profile ID (optional: auto, be5100, sr7410; empty auto-detects device model)."}
 					},
 					"additionalProperties": false
 				}`),
@@ -130,7 +131,7 @@ func CompanionTools(cfg CompanionToolConfig) []LocalTool {
 						"web_password": {"type": "string", "description": "Stock router admin password (required for mandatory cold backup and Telnet/SSH bootstrap)."},
 						"ssh_key_path": {"type": "string", "description": "Optional local Ed25519 SSH private key path."},
 						"work_dir": {"type": "string", "description": "Optional override for the local companion data directory."},
-						"profile_id": {"type": "string", "description": "Device profile ID (default be5100)."},
+						"profile_id": {"type": "string", "description": "Device profile ID (optional: auto, be5100, sr7410; empty auto-detects device model)."},
 						"zteplus_xz": {"type": "string", "description": "Local path to zteplus.xz (if omitted, fetched from manifest_url)."},
 						"core_xz": {"type": "string", "description": "Local path to proxy core .xz (e.g. meow-rs.xz)."},
 						"core_name": {"type": "string", "description": "Proxy core driver name (default meow-rs)."},
@@ -171,7 +172,7 @@ func CompanionTools(cfg CompanionToolConfig) []LocalTool {
 						"web_password": {"type": "string", "description": "Stock router admin password (needed when restore_config_bin=true)."},
 						"ssh_key_path": {"type": "string", "description": "Path to local Ed25519 SSH private key."},
 						"work_dir": {"type": "string", "description": "Optional override for the local companion data directory."},
-						"profile_id": {"type": "string", "description": "Device profile ID (default be5100)."}
+						"profile_id": {"type": "string", "description": "Device profile ID (optional: auto, be5100, sr7410; empty auto-detects device model)."}
 					},
 					"additionalProperties": false
 				}`),
@@ -184,6 +185,32 @@ func CompanionTools(cfg CompanionToolConfig) []LocalTool {
 				},
 			},
 			Handler: r.handleRestoreStock,
+		},
+		{
+			Definition: Tool{
+				Name:        "companion_rollback_stock_tuning",
+				Description: "SSH rescue rollback for Level-3 stock system tuning: connects over SSH (works even when ZTEPlus :9099 is down), reads stock-tuning-journal.json from router or local mirror, and restores every tuned stock CSP/sysctl/RPS setting back to its original pre-tuning baseline. Supports dry_run=true.",
+				InputSchema: json.RawMessage(`{
+					"type": "object",
+					"properties": {
+						"dry_run": {"type": "boolean", "description": "Preview planned restoration keys without mutating the router (default true; pass dry_run=false to execute live SSH rollback)."},
+						"host": {"type": "string", "description": "Router IP or hostname (default from saved profile or 192.168.5.1)."},
+						"ssh_key_path": {"type": "string", "description": "Path to local Ed25519 SSH private key."},
+						"ssh_user": {"type": "string", "description": "Optional SSH username override."},
+						"work_dir": {"type": "string", "description": "Optional override for the local companion data directory."},
+						"profile_id": {"type": "string", "description": "Device profile ID (optional: auto, be5100, sr7410; empty auto-detects device model)."}
+					},
+					"additionalProperties": false
+				}`),
+				Annotations: &ToolAnnotations{
+					Title:           "SSH Rescue Rollback Stock Tuning",
+					ReadOnlyHint:    boolPtr(false),
+					DestructiveHint: boolPtr(true),
+					IdempotentHint:  boolPtr(true),
+					OpenWorldHint:   boolPtr(true),
+				},
+			},
+			Handler: r.handleRollbackStockTuning,
 		},
 	}
 }
@@ -211,6 +238,14 @@ func (r *companionRunner) resolveBaseRequest(host, webPassword, sshKeyPath, sshU
 	effHost := firstNonEmptyStr(host, r.cfg.DefaultHost, saved.Host, "192.168.5.1")
 	effPassword := firstNonEmptyStr(webPassword, os.Getenv("ROUTER_PW"), saved.WebPassword)
 	effSSHKey := firstNonEmptyStr(sshKeyPath, saved.SSHKeyPath)
+	savedProfile := ""
+	if strings.TrimSpace(host) == "" || strings.EqualFold(effHost, saved.Host) {
+		savedProfile = saved.ProfileID
+	}
+	effProfile := firstNonEmptyStr(profileID, savedProfile)
+	if strings.EqualFold(effProfile, "auto") {
+		effProfile = ""
+	}
 	req := workflow.Request{
 		Host:        effHost,
 		WebPassword: effPassword,
@@ -218,7 +253,7 @@ func (r *companionRunner) resolveBaseRequest(host, webPassword, sshKeyPath, sshU
 		SSHKeyPath:  effSSHKey,
 		SSHHostKey:  saved.SSHHostKey,
 		SSHUser:     strings.TrimSpace(sshUser),
-		ProfileID:   firstNonEmptyStr(profileID, "be5100"),
+		ProfileID:   effProfile,
 	}
 	if req.SSHKeyPath == "" {
 		if cand := webadapter.DefaultKeyPath(req); cand != "" {
@@ -530,6 +565,33 @@ func previewRestoreStock(
 		out["warnings"] = warnings
 	}
 	return out, nil
+}
+
+func (r *companionRunner) handleRollbackStockTuning(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		DryRun     *bool  `json:"dry_run"`
+		Host       string `json:"host"`
+		SSHKeyPath string `json:"ssh_key_path"`
+		SSHUser    string `json:"ssh_user"`
+		WorkDir    string `json:"work_dir"`
+		ProfileID  string `json:"profile_id"`
+	}
+	if err := decodeToolArgs(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	dryRun := true
+	if args.DryRun != nil {
+		dryRun = *args.DryRun
+	}
+	req, _ := r.resolveBaseRequest(args.Host, "", args.SSHKeyPath, args.SSHUser, args.WorkDir, args.ProfileID)
+	deps := r.depsFor(req)
+	res, err := workflow.RollbackStockTuning(ctx, req, deps, workflow.RollbackStockTuningOptions{
+		DryRun: dryRun,
+	}, nil)
+	if err != nil {
+		return nil, errors.New(workflow.Redact(err.Error()))
+	}
+	return res, nil
 }
 
 func resolveConfigBinPath(workDir, raw string) (string, error) {

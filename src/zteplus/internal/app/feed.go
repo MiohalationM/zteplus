@@ -1267,7 +1267,7 @@ func (a *App) Feed(ctx context.Context, kind string, req server.FeedRequest) (se
 				c.runtimeFile = previewPath
 				c.Bytes = size
 				c.Status.Bytes = size
-			} else if err := packAd(c); err != nil {
+			} else if err := packAdWithLimit(c, a.adblockMaxRules()); err != nil {
 				return a.feedStatusView(kind, f), err
 			}
 		}
@@ -1462,7 +1462,7 @@ func (a *App) refreshAllAdsLocked(ctx context.Context, kind string, f *feed) (se
 				cand.runtimeFile = tmpPath
 				cand.Bytes = size
 				cand.File = tgt.origFile
-			} else if perr := packAd(cand); perr != nil {
+			} else if perr := packAdWithLimit(cand, a.adblockMaxRules()); perr != nil {
 				resMu.Lock()
 				slotErrs[tgt.slot] = fmt.Errorf("%s: %w", tgt.kind, perr)
 				resMu.Unlock()
@@ -1636,7 +1636,7 @@ func (a *App) installAdBatchLocked(ctx context.Context, kind string, f *feed, pr
 				}
 				cand.runtimeFile = tmpPath
 				cand.Bytes = size
-			} else if perr := packAd(cand); perr != nil {
+			} else if perr := packAdWithLimit(cand, a.adblockMaxRules()); perr != nil {
 				recordErr(perr)
 				return
 			}

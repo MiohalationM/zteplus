@@ -143,12 +143,23 @@ type Profile struct {
 
 // EffectiveCoreMemoryMB resolves the effective proxy core cgroup memory cap.
 // A configured value of 0 means automatic; the shipped BE5100 default (128)
-// also scales up automatically on Pro/Ultra tiers while respecting any other
-// explicit operator override.
+// also scales up automatically on Pro/Ultra tiers while respecting explicit
+// operator overrides within a per-tier safety ceiling (192 MiB standard /
+// 384 MiB pro / 768 MiB ultra).
 func (p Profile) EffectiveCoreMemoryMB(configured int) int {
 	lim := p.effectiveLimits().CoreMemoryLimitMB
 	if configured <= 0 || (configured == 128 && lim > 128) {
 		return lim
+	}
+	maxCap := 192
+	switch p.Tier {
+	case TierPro:
+		maxCap = 384
+	case TierUltra:
+		maxCap = 768
+	}
+	if configured > maxCap {
+		return maxCap
 	}
 	return configured
 }
@@ -182,10 +193,39 @@ func (p Profile) EffectiveLimits() TierLimits {
 }
 
 func (p Profile) effectiveLimits() TierLimits {
-	if p.Limits.CoreMemoryLimitMB > 0 {
-		return p.Limits
+	def := LimitsForTier(p.Tier)
+	if p.Limits == (TierLimits{}) {
+		return def
 	}
-	return LimitsForTier(p.Tier)
+	out := p.Limits
+	if out.CoreMemoryLimitMB <= 0 {
+		out.CoreMemoryLimitMB = def.CoreMemoryLimitMB
+	}
+	if out.GoMemoryLimitMB <= 0 {
+		out.GoMemoryLimitMB = def.GoMemoryLimitMB
+	}
+	if out.PluginMemoryCapMB <= 0 {
+		out.PluginMemoryCapMB = def.PluginMemoryCapMB
+	}
+	if out.DNSCacheCeiling <= 0 {
+		out.DNSCacheCeiling = def.DNSCacheCeiling
+	}
+	if out.DNSCacheMaxBytes <= 0 {
+		out.DNSCacheMaxBytes = def.DNSCacheMaxBytes
+	}
+	if out.MaxSnapshots <= 0 {
+		out.MaxSnapshots = def.MaxSnapshots
+	}
+	if out.MaxSnapshotsBytes <= 0 {
+		out.MaxSnapshotsBytes = def.MaxSnapshotsBytes
+	}
+	if out.AdblockMaxRules <= 0 {
+		out.AdblockMaxRules = def.AdblockMaxRules
+	}
+	if out.AdblockFlashBudget <= 0 {
+		out.AdblockFlashBudget = def.AdblockFlashBudget
+	}
+	return out
 }
 
 // HasCapability reports whether capability token cap is present.
@@ -289,6 +329,21 @@ func Probe(ctx context.Context, fs FSReader, cmd CmdRunner) Profile {
 	// not exist, stay on TierStandard so dev-mock / offline tests match baseline.
 	if boardRAMMB > 0 || p.MemTotalBytes > 0 {
 		p.Tier = ClassifyTier(boardRAMMB, p.MemTotalBytes)
+		// When boardtype is missing on 1 GiB/2 GiB Wi-Fi 7 routers where kernel/NPU
+		// reservations reduce MemTotal (~663 MiB on 1 GiB DDR), ensure RAMMB reflects
+		// the tier physical floor so pro_ram .cpk plugins (e.g. min_ram_mb: 768) pass.
+		if boardRAMMB == 0 {
+			switch p.Tier {
+			case TierPro:
+				if p.RAMMB < 768 {
+					p.RAMMB = 1024
+				}
+			case TierUltra:
+				if p.RAMMB < 1536 {
+					p.RAMMB = 2048
+				}
+			}
+		}
 	}
 	p.Limits = LimitsForTier(p.Tier)
 
@@ -311,10 +366,11 @@ func Probe(ctx context.Context, fs FSReader, cmd CmdRunner) Profile {
 
 	// 6. Wi-Fi vendor & MLO detection.
 	p.WiFiVendor = detectWiFiVendor(fs)
-	if _, err := fs.Stat("/sys/class/net/mld0"); err == nil {
-		p.HasMLO = true
-	} else if _, err := fs.Stat("/sys/class/net/mld-wifi0"); err == nil {
-		p.HasMLO = true
+	for _, mld := range []string{"/sys/class/net/mld0", "/sys/class/net/mld1", "/sys/class/net/mld-wifi0"} {
+		if _, err := fs.Stat(mld); err == nil {
+			p.HasMLO = true
+			break
+		}
 	}
 
 	// 7. USB capability (/proc/capability/portinfo).

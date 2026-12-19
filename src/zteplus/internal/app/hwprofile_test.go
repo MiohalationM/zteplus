@@ -1,13 +1,20 @@
 package app
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"zteplus/internal/config"
 	"zteplus/internal/hwprofile"
 	"zteplus/internal/server"
+	"zteplus/internal/stocktune"
 )
 
 func TestAppAdaptiveHardwareTierLimits(t *testing.T) {
@@ -109,5 +116,93 @@ func TestAppAdaptiveHardwareTierLimits(t *testing.T) {
 	}
 	if got := stdApp.Store().Get().DNS.CacheSize; got != 8192 {
 		t.Fatalf("unrelated UpdateDNS did not clamp persisted cache_size: got %d, want 8192", got)
+	}
+
+	// Cross-tier DNS() view must ALSO return clamped CacheSize and allow full-config
+	// PATCH when patch.CacheSize equals the persisted (pre-clamp) oversized value.
+	if err := stdApp.Store().Update(func(c *config.Config) error {
+		c.DNS.CacheSize = 24576
+		return nil
+	}); err != nil {
+		t.Fatalf("re-seed cross-tier cache size: %v", err)
+	}
+	if got := stdApp.DNS().Config.CacheSize; got != 8192 {
+		t.Fatalf("DNS().Config.CacheSize not clamped: got %d, want 8192", got)
+	}
+	sameOversized := 24576
+	antiPol2 := false
+	if err := stdApp.UpdateDNS(context.Background(), server.DNSPatch{CacheSize: &sameOversized, AntiPollution: &antiPol2}); err != nil {
+		t.Fatalf("unrelated UpdateDNS with unchanged oversized CacheSize failed: %v", err)
+	}
+	if got := stdApp.Store().Get().DNS.CacheSize; got != 8192 {
+		t.Fatalf("UpdateDNS did not clamp unchanged oversized CacheSize: got %d, want 8192", got)
+	}
+
+	// Pro-tier checkBackup must inherit a.hwLimits so >800k adblock lists succeed on Pro.
+	var gzBuf bytes.Buffer
+	gzw, _ := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
+	_, _ = gzw.Write([]byte("# zteplus-rev-v1\n"))
+	for i := 0; i < 800_005; i++ {
+		_, _ = fmt.Fprintf(gzw, "b.a.d%06d\n", i)
+	}
+	_ = gzw.Close()
+	proBackup := portableSettings{
+		Created: time.Now().UTC(),
+		Lists: []snapshot{
+			{Normalized: true, SortedRev: true, Packed: gzBuf.Bytes()},
+		},
+	}
+	if _, err := a.checkBackup(context.Background(), &proBackup, "192.168.5.20"); err != nil {
+		t.Fatalf("Pro checkBackup rejected 800,005 adblock rules: %v", err)
+	}
+}
+
+func TestUpdateAIDisableWriteClearsAllowStockTuningAndRouterIPResolution(t *testing.T) {
+	// resolveStockRouterIP rejects wildcard/loopback and accepts concrete LAN gateway.
+	if got := resolveStockRouterIP("nonexistent-br-test0", "0.0.0.0", "192.168.5.0/24"); got != "" {
+		t.Fatalf("wildcard bind address should not be accepted as RouterIP, got %q", got)
+	}
+	if got := resolveStockRouterIP("nonexistent-br-test0", "127.0.0.1", "192.168.5.0/24"); got != "" {
+		t.Fatalf("loopback bind address should not be accepted as RouterIP, got %q", got)
+	}
+	if got := resolveStockRouterIP("nonexistent-br-test0", "192.168.5.1", "192.168.5.0/24"); got != "192.168.5.1" {
+		t.Fatalf("concrete LAN IP should be accepted, got %q", got)
+	}
+
+	// Disabling allow_write must automatically clear persisted AllowStockTuning so
+	// re-enabling allow_write later never silently re-activates Level-3.
+	a := newTestApp(t)
+	attDir := filepath.Dir(a.Store().Path())
+	attJSON := `{"schema_version":1,"attested_by":"ZTEPlus-Tool","attested_at":"2026-12-18T00:00:00Z","firmware":"V1.0.0.4B8.8000","backup_sha256":"` + strings.Repeat("a", 64) + `","clean_stock":true,"external_exported":true,"ssh_verified":true}`
+	a.stock = stocktune.NewEngine(stocktune.Options{
+		ConfigDir:        attDir,
+		FallbackFirmware: "V1.0.0.4B8.8000",
+		RouterIP:         "192.168.5.1",
+		LanCIDR:          "192.168.5.0/24",
+		SkipProbe:        true,
+		FreeSpace:        func(string) (int64, error) { return 30 << 20, nil },
+	})
+	if err := os.WriteFile(stocktune.AttestationPath(attDir), []byte(attJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	enTrue, enFalse := true, false
+	if _, err := a.UpdateAI(server.AIPatch{Enabled: &enTrue, AllowWrite: &enTrue, AllowStockTuning: &enTrue}); err != nil {
+		t.Fatalf("enable AllowStockTuning: %v", err)
+	}
+	if !a.Store().Get().AI.AllowStockTuning {
+		t.Fatal("expected AllowStockTuning=true after opt-in")
+	}
+	if _, err := a.UpdateAI(server.AIPatch{AllowWrite: &enFalse}); err != nil {
+		t.Fatalf("disable AllowWrite: %v", err)
+	}
+	if a.Store().Get().AI.AllowStockTuning {
+		t.Fatal("disabling AllowWrite must clear persisted AllowStockTuning")
+	}
+	st, err := a.UpdateAI(server.AIPatch{AllowWrite: &enTrue})
+	if err != nil {
+		t.Fatalf("re-enable AllowWrite: %v", err)
+	}
+	if st.AllowStockTuning {
+		t.Fatal("re-enabling AllowWrite silently reactivated AllowStockTuning")
 	}
 }

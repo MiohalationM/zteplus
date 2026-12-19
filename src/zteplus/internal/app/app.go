@@ -35,6 +35,7 @@ import (
 	"zteplus/internal/plugins"
 	"zteplus/internal/server"
 	"zteplus/internal/stewards"
+	"zteplus/internal/stocktune"
 	"zteplus/internal/supervisor"
 	"zteplus/internal/util"
 	"zteplus/internal/wifi"
@@ -102,6 +103,8 @@ type Options struct {
 	DoctorDial  func(context.Context, string, time.Duration) error
 	DoctorDNS   func(context.Context) ([]string, error)
 	DoctorProbe func(context.Context) error
+	// StockTune overrides the stock system telemetry/tuning engine (tests).
+	StockTune *stocktune.Engine
 }
 
 // GuardPlane is the subset SecGuard needs.  It is a separate interface so the
@@ -143,6 +146,7 @@ type App struct {
 	ip6       *stewards.IPv6Guard
 	sidestore *stewards.SideStoreReflector
 	plugs     *plugins.Manager
+	stock     *stocktune.Engine
 
 	hwMu        sync.Mutex
 	hwRefreshMu sync.Mutex // prevents concurrent 2s subprocess probes without blocking hwMu readers
@@ -492,6 +496,35 @@ func New(opts Options) (*App, error) {
 		return nil, err
 	}
 	a.plugs = pm
+	if opts.StockTune != nil {
+		a.stock = opts.StockTune
+	} else {
+		stOpts := stocktune.Options{
+			ConfigDir:        filepath.Dir(store.Path()),
+			FallbackFirmware: cfg.Plugins.CurrentFirmware,
+			RouterIP:         resolveStockRouterIP(cfg.Dataplane.BrIface, cfg.Proxy.BindAddress, cfg.Dataplane.LanCIDR),
+			LanCIDR:          cfg.Dataplane.LanCIDR,
+			Hardware:         a.hw,
+			FlashFloorBytes:  cfg.Plugins.FlashFloorBytes,
+			FreeSpace:        a.freeFunc,
+			Cmd:              commandRunner{},
+			OnAutoRollback: func(tx stocktune.PendingTx, reason string) {
+				a.raiseAlert(model.Alert{
+					ID:      fmt.Sprintf("stocktune-rb-%d", time.Now().UnixNano()),
+					Level:   "warn",
+					Code:    "stock_tuning_auto_rollback",
+					Message: fmt.Sprintf("[StockTune] %s：%s", reason, tx.Summary),
+					Time:    a.now(),
+				})
+				a.log.Printf("[StockTune] auto_rollback tx=%s domain=%s reason=%s", tx.ID, tx.Domain, reason)
+			},
+		}
+		if opts.Plane != nil {
+			// Offline unit tests inject a fake Plane: never touch host /proc or sendcmd.
+			stOpts.SkipProbe = true
+		}
+		a.stock = stocktune.NewEngine(stOpts)
+	}
 	return a, nil
 }
 
@@ -701,6 +734,9 @@ func (a *App) Close(ctx context.Context) error {
 	var first error
 	a.closeOnce.Do(func() {
 		a.clearPendingUpdate()
+		if a.stock != nil {
+			a.stock.Close()
+		}
 		a.speed.mu.Lock()
 		if a.speed.cancel != nil {
 			a.speed.cancel()
@@ -1883,7 +1919,7 @@ func (a *App) Status() model.Status {
 		Onboarding: a.OnboardingStatus(),
 		Clock:      a.clockStatus(),
 		IPv6Direct: true,
-		Model:      cfg.ModelName,
+		Model:      a.displayModelName(cfg),
 		Kernel:     kernelVersion(),
 	}
 	if plane, ok := a.dp.(interface{ CaptureActive() bool }); ok {
@@ -1983,30 +2019,41 @@ func (a *App) Hardware() hwprofile.Profile {
 
 	if needRefresh && a.hwRefreshMu.TryLock() {
 		defer a.hwRefreshMu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		hwprofile.RefreshDynamic(ctx, &probeCopy, nil, commandRunner{})
-		if a.wifiDrv != nil {
-			onlineByIface := map[string]int{}
-			if a.devs != nil {
-				for _, d := range a.devs.List() {
-					if d.Online && !d.Internal && d.Interface != "" {
-						onlineByIface[d.Interface]++
+		a.hwMu.Lock()
+		stillStale := a.opts.Plane == nil && (a.hwRefreshed.IsZero() || a.now().Sub(a.hwRefreshed) >= 5*time.Second)
+		if stillStale {
+			probeCopy = a.hw
+			probeCopy.Ports = slices.Clone(a.hw.Ports)
+			probeCopy.Radios = slices.Clone(a.hw.Radios)
+			probeCopy.Capabilities = slices.Clone(a.hw.Capabilities)
+		}
+		a.hwMu.Unlock()
+		if stillStale {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			hwprofile.RefreshDynamic(ctx, &probeCopy, nil, commandRunner{})
+			if a.wifiDrv != nil {
+				onlineByIface := map[string]int{}
+				if a.devs != nil {
+					for _, d := range a.devs.List() {
+						if d.Online && !d.Internal && d.Interface != "" {
+							onlineByIface[d.Interface]++
+						}
 					}
 				}
+				if radios := a.wifiDrv.Radios(ctx, onlineByIface); len(radios) > 0 {
+					probeCopy.Radios = radios
+				}
 			}
-			if radios := a.wifiDrv.Radios(ctx, onlineByIface); len(radios) > 0 {
-				probeCopy.Radios = radios
+			a.hwMu.Lock()
+			a.hw.Ports = probeCopy.Ports
+			a.hw.USB = probeCopy.USB
+			if len(probeCopy.Radios) > 0 {
+				a.hw.Radios = probeCopy.Radios
 			}
+			a.hwRefreshed = a.now()
+			a.hwMu.Unlock()
 		}
-		a.hwMu.Lock()
-		a.hw.Ports = probeCopy.Ports
-		a.hw.USB = probeCopy.USB
-		if len(probeCopy.Radios) > 0 {
-			a.hw.Radios = probeCopy.Radios
-		}
-		a.hwRefreshed = a.now()
-		a.hwMu.Unlock()
 	}
 
 	a.hwMu.Lock()
@@ -2023,6 +2070,67 @@ func (a *App) clampDNSCacheSize(size int) int {
 		return c
 	}
 	return size
+}
+
+func (a *App) displayModelName(cfg config.Config) string {
+	name := strings.TrimSpace(cfg.ModelName)
+	a.hwMu.Lock()
+	board := strings.TrimSpace(a.hw.BoardType)
+	a.hwMu.Unlock()
+	if board != "" {
+		upBoard := strings.ToUpper(board)
+		isDefaultBE5100 := name == "" || name == "BE5100 / ZXSLC SR7100"
+		if isDefaultBE5100 && !strings.Contains(upBoard, "SR7100") {
+			if strings.Contains(upBoard, "SR7410") {
+				return "BE7200 Pro+ / ZXSLC SR7410"
+			}
+			return board
+		}
+	}
+	return name
+}
+
+// resolveStockRouterIP derives the concrete router LAN gateway IPv4 for
+// stocktune redline enforcement. It rejects wildcard (0.0.0.0/*) and loopback
+// bind addresses, falling back to brIface's IPv4 address inside lanCIDR, and
+// returning "" (fail-closed) if no valid LAN gateway IPv4 can be determined.
+func resolveStockRouterIP(brIface, bindAddr, lanCIDR string) string {
+	pfx, pfxErr := netip.ParsePrefix(strings.TrimSpace(lanCIDR))
+	validLANIP := func(addr netip.Addr) bool {
+		if !addr.Is4() || addr.IsUnspecified() || addr.IsLoopback() {
+			return false
+		}
+		if pfxErr == nil && pfx.Addr().Is4() {
+			return pfx.Contains(addr)
+		}
+		return true
+	}
+	if addr, err := netip.ParseAddr(strings.TrimSpace(bindAddr)); err == nil && validLANIP(addr) {
+		return addr.String()
+	}
+	ifaceName := strings.TrimSpace(brIface)
+	if ifaceName == "" {
+		ifaceName = "br0"
+	}
+	if ifc, err := net.InterfaceByName(ifaceName); err == nil {
+		if addrs, err := ifc.Addrs(); err == nil {
+			for _, a := range addrs {
+				var ip net.IP
+				switch v := a.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				if ip4 := ip.To4(); ip4 != nil {
+					if addr, ok := netip.AddrFromSlice(ip4); ok && validLANIP(addr) {
+						return addr.String()
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // History implements server.Backend.

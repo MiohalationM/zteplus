@@ -303,7 +303,7 @@ func (b *stdioBridge) handleInitialize(ctx context.Context, id json.RawMessage, 
 	if remoteErr != nil {
 		note += fmt.Sprintf(" (%v)", remoteErr)
 	}
-	note += ". Running in companion-only offline mode: local companion_* tools (companion_backups_list, companion_inspect, companion_backup_stock, companion_install, companion_restore_stock) remain available. Router tools will merge automatically once the router MCP endpoint is online."
+	note += ". Running in companion-only offline mode: local companion_* tools (companion_backups_list, companion_inspect, companion_backup_stock, companion_install, companion_restore_stock, companion_rollback_stock_tuning) remain available. Router tools will merge automatically once the router MCP endpoint is online."
 
 	return buildResultEnvelope(id, InitializeResult{
 		ProtocolVersion: DefaultProtocolVersion,
@@ -452,7 +452,7 @@ func (b *stdioBridge) forwardRemote(ctx context.Context, id json.RawMessage, lab
 			data = map[string]any{}
 		}
 		data["router_offline"] = true
-		msg := fmt.Sprintf("路由器 MCP 端点（%s）当前不可达或拒绝访问：%v。本地 companion_* 工具（companion_inspect / companion_backups_list / companion_backup_stock / companion_install / companion_restore_stock）仍可正常使用。",
+		msg := fmt.Sprintf("路由器 MCP 端点（%s）当前不可达或拒绝访问：%v。本地 companion_* 工具（companion_inspect / companion_backups_list / companion_backup_stock / companion_install / companion_restore_stock / companion_rollback_stock_tuning）仍可正常使用。",
 			b.endpointLabel(), err)
 		return buildErrorEnvelope(id, code, msg, data)
 	}

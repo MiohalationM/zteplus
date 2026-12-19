@@ -20,7 +20,7 @@ BB="${ZTEPLUS_BUSYBOX:-/lxc/lxclower/bin/busybox}"
 APP_DIR="${ZTEPLUS_APP_DIR:-/Plugin/apps/zteplus}"
 PKG_DIR="${ZTEPLUS_PKG_DIR:-/Plugin/zteplus}"
 RUN_DIR="${ZTEPLUS_RUN_DIR:-/var/run/zteplus}"
-TMPFS_SIZE="${ZTEPLUS_TMPFS_SIZE:-64m}"
+TMPFS_SIZE="${ZTEPLUS_TMPFS_SIZE:-}"
 CONFIG="${ZTEPLUS_CONFIG:-$PKG_DIR/config/config.json}"
 LOG="$RUN_DIR/logs/init.log"
 
@@ -37,8 +37,33 @@ die() {
 [ -x "$BB" ] || die "ROM busybox not found at $BB"
 
 # ---------------------------------------------------------------------------
-# 1. tmpfs runtime area (64 MiB, RAM only, disappears on reboot)
+# 1. tmpfs runtime area (64 MiB on 512 MiB models; 96 MiB on >=1 GiB models)
 # ---------------------------------------------------------------------------
+if [ -z "$TMPFS_SIZE" ]; then
+  TMPFS_SIZE="64m"
+  if [ -r /proc/capability/boardtype ]; then
+    TOTAL_RAM_MB=$($BB awk -F: 'tolower($1) ~ /totalram/ {
+      v=$2; gsub(/[[:space:]]/, "", v); u=toupper(v);
+      if (u ~ /GIB$/ || u ~ /GB$/ || u ~ /G$/) { gsub(/[^0-9]/, "", u); print u*1024; }
+      else { gsub(/[^0-9]/, "", u); print u; }
+      exit
+    }' /proc/capability/boardtype 2>/dev/null || echo 0)
+    case "$TOTAL_RAM_MB" in
+      ''|*[!0-9]*) TOTAL_RAM_MB=0 ;;
+    esac
+    if [ "$TOTAL_RAM_MB" -ge 1024 ]; then
+      TMPFS_SIZE="96m"
+    fi
+  elif [ -r /proc/meminfo ]; then
+    MEM_KB=$($BB awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
+    case "$MEM_KB" in
+      ''|*[!0-9]*) MEM_KB=0 ;;
+    esac
+    if [ "$MEM_KB" -ge 614400 ]; then
+      TMPFS_SIZE="96m"
+    fi
+  fi
+fi
 if ! $BB mountpoint -q "$RUN_DIR" 2>/dev/null; then
   $BB mkdir -p "$RUN_DIR" || die "cannot create $RUN_DIR"
   if ! $BB mount -t tmpfs -o size="$TMPFS_SIZE",mode=0700 tmpfs "$RUN_DIR" 2>/dev/null; then

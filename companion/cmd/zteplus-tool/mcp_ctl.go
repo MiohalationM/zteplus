@@ -773,9 +773,9 @@ func ctlUsageError() error {
 func ctlUsageText() string {
 	return `用法:
   zteplus-tool mcp [--url URL] [--token TOKEN] [--profile-dir DIR] [--work-dir DIR]
-      启动 Stdio JSON-RPC 2.0 桥接，将路由器 /api/v1/mcp 工具与 5 个本地工具
+      启动 Stdio JSON-RPC 2.0 桥接，将路由器 /api/v1/mcp 工具与 6 个本地工具
       （companion_backups_list / companion_inspect / companion_backup_stock /
-      companion_install / companion_restore_stock）合并暴露；即使路由器 MCP 离线仍可使用本地工具。
+      companion_install / companion_restore_stock / companion_rollback_stock_tuning）合并暴露；即使路由器 MCP 离线仍可使用本地工具。
 
   zteplus-tool ctl [通用选项] <子命令> [子命令参数]
 

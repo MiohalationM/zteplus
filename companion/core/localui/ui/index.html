@@ -73,7 +73,15 @@
       </div>
 
       <details class="adv">
-        <summary>高级选项（私钥与数据目录）</summary>
+        <summary>高级选项（机型档案、私钥与数据目录）</summary>
+        <div class="field compact">
+          <span>路由器机型档案</span>
+          <select id="gateProfile" class="select">
+            <option value="auto">自动识别（推荐 · 支持 BE5100 / 问天 BE7200 Pro+）</option>
+            <option value="be5100">中兴巡天 BE5100（ZXSLC SR7100）</option>
+            <option value="sr7410">中兴问天 BE7200 Pro+（ZXSLC SR7410）</option>
+          </select>
+        </div>
         <div class="field compact">
           <span>SSH 私钥</span>
           <div class="input-row">
@@ -109,6 +117,7 @@
       <div class="card-head">
         <div class="head-left">
           <h2 id="conn-title">路由器状态</h2>
+          <span id="profile-pill" class="tag info" hidden></span>
           <span id="telnet-pill" class="tag neutral" hidden>Telnet 已关闭</span>
         </div>
         <span id="discover-hint" class="muted"></span>
@@ -455,8 +464,46 @@
           </article>
         </div>
 
+        <div class="adv-group">
+          <div class="group-title">高阶运维与救援（v1.1）</div>
+          <details id="stock-tuning-details" class="adv stock-tuning-details">
+            <summary>原厂底层联合调优解锁与救援（需先安装 ZTEPlus 与 SSH）</summary>
+            <article class="action stock-tuning-card" id="card-stock-tuning">
+              <div class="action-head">
+                <h3>原厂底层联合调优解锁与救援</h3>
+                <span id="stock-tuning-tag" class="tag neutral">高阶</span>
+              </div>
+              <p class="muted">配合路由器端 ZTEPlus v1.1 的高权限 MCP 原厂底层调优（Wi-Fi 射频、静态 DHCP、端口转发、LED/QoS 与内核参数）。签发解锁凭证前会强制核验 SSH 救援通道、原厂 Web 可达性、/Plugin ≥ 2.5 MiB 安全底线与匹配当前固件的 config.bin 冷备；若调优后异常或面板失联，可随时通过 SSH 一键救援回滚全部已记录的原厂基线。</p>
+              <div id="stock-tuning-android-wrap" class="stock-tuning-android" hidden>
+                <p class="muted">Android 端冷备保存在应用内部存储中，卸载应用会一并清除。签发解锁凭证前，请先将原厂 config.bin 冷备导出到手机下载目录或云盘，再勾选下方确认。</p>
+                <div class="row tight">
+                  <label class="check">
+                    <input id="stockTuningExternalExported" type="checkbox">
+                    <span>我已将原厂 config.bin 冷备导出到外部存储或云盘</span>
+                  </label>
+                  <button id="btn-stock-tuning-goto-vault" type="button" class="ghost tiny">前往备份列表导出</button>
+                </div>
+              </div>
+              <div id="stock-tuning-result" class="stock-tuning-result" hidden></div>
+              <div class="row tight-btns">
+                <button id="btn-stock-tuning-authorize" type="button" data-action="stock-tuning-authorize" class="primary small">核验冷备并签发解锁凭证</button>
+                <button id="btn-stock-tuning-rollback-dry" type="button" data-action="stock-tuning-rollback-dry" class="ghost small">预演救援回滚</button>
+                <button id="btn-stock-tuning-rollback" type="button" data-action="stock-tuning-rollback" class="danger small">SSH 一键救援回滚</button>
+              </div>
+            </article>
+          </details>
+        </div>
+
         <details class="adv dir-settings">
-          <summary>自定义备份与密钥保存目录</summary>
+          <summary>机型档案与数据目录</summary>
+          <div class="field compact">
+            <span>路由器机型档案</span>
+            <select id="profileId" class="select">
+              <option value="auto">自动识别（推荐 · 支持 BE5100 / 问天 BE7200 Pro+）</option>
+              <option value="be5100">中兴巡天 BE5100（ZXSLC SR7100）</option>
+              <option value="sr7410">中兴问天 BE7200 Pro+（ZXSLC SR7410）</option>
+            </select>
+          </div>
           <div class="field compact">
             <span>备份与密钥目录</span>
             <div class="input-row">

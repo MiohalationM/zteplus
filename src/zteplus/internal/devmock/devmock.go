@@ -33,6 +33,7 @@ import (
 	"zteplus/internal/plugins"
 	"zteplus/internal/server"
 	"zteplus/internal/stewards"
+	"zteplus/internal/stocktune"
 	"zteplus/internal/util"
 )
 
@@ -128,6 +129,9 @@ type Backend struct {
 	mockConns      []core.ConnectionSummary
 	snapshots      []devSnapshot
 	lastSnapTime   time.Time
+
+	stockFS *mockStockFS
+	stock   *stocktune.Engine
 
 	// coreMu guards the mock core's mutable selector state.  The core API is
 	// served by its own HTTP goroutines, so this deliberately does not share
@@ -285,6 +289,7 @@ func New() (*Backend, error) {
 	b.buildMockConns(now)
 	b.buildPlugins(now)
 	b.buildNotifications()
+	b.initMockStockTuning()
 	b.sec = stewards.SecurityStatus{
 		SecGuard: true, ProtectedPorts: []int{8085, 8086}, LanCIDR: "192.168.5.0/24",
 		SilentUpgrade: stewards.SilentUpgrade{
@@ -335,6 +340,9 @@ func (b *Backend) Close() {
 			close(b.coreDone)
 		}
 	})
+	if b.stock != nil {
+		b.stock.Close()
+	}
 	if b.coreSrv != nil {
 		b.coreSrv.Close()
 	}
@@ -1647,14 +1655,18 @@ func (b *Backend) SetPluginEnabled(id string, enabled bool) error {
 		return errors.New("plugin not found")
 	}
 	if enabled {
+		capMB := b.pluginSummaryLocked().MemoryCapMB
+		if capMB <= 0 {
+			capMB = 32
+		}
 		used := 0
 		for _, other := range b.plugins {
 			if other.Enabled && other.ID != id {
 				used += other.MemoryMB
 			}
 		}
-		if used+p.MemoryMB > 128 {
-			return fmt.Errorf("plugins: gate memory: enabling would need %d MiB, cap 128 MiB", used+p.MemoryMB)
+		if used+p.MemoryMB > capMB {
+			return fmt.Errorf("plugins: gate memory: enabling would need %d MiB, cap %d MiB", used+p.MemoryMB, capMB)
 		}
 	} else {
 		p.Running = false

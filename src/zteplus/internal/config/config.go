@@ -696,10 +696,11 @@ type AuthConfig struct {
 
 // AIConfig controls the LAN-only AI debugging / MCP Streamable HTTP endpoint.
 type AIConfig struct {
-	Enabled       bool     `json:"enabled"`
-	AllowWrite    *bool    `json:"allow_write,omitempty"`    // nil => true (Full Debug & Tune); false => Read-Only Diagnostics
-	Token         string   `json:"token,omitempty"`          // 32-byte RawURLEncoding Bearer token; minted lazily on first enable or rotate
-	DisabledTools []string `json:"disabled_tools,omitempty"` // individual MCP tool names disabled by admin
+	Enabled          bool     `json:"enabled"`
+	AllowWrite       *bool    `json:"allow_write,omitempty"`        // nil => true (Full Debug & Tune); false => Read-Only Diagnostics
+	AllowStockTuning bool     `json:"allow_stock_tuning,omitempty"` // default false; requires valid ZTEPlus-Tool firmware-bound attestation
+	Token            string   `json:"token,omitempty"`              // 32-byte RawURLEncoding Bearer token; minted lazily on first enable or rotate
+	DisabledTools    []string `json:"disabled_tools,omitempty"`     // individual MCP tool names disabled by admin
 }
 
 // AllowWriteEnabled reports whether AI write/tuning tools are allowed (default true).
@@ -772,6 +773,10 @@ type PCDNConfig struct {
 	MinUploadMiB   uint64  `json:"min_upload_mib"`
 	WindowMinutes  int     `json:"window_minutes"`
 }
+
+// MaxCoreMemoryLimitMB is the global upper bound for persisted proxy core
+// cgroup memory limits across hardware tiers (0 means auto per hardware tier).
+const MaxCoreMemoryLimitMB = 1024
 
 // MaxPluginMemoryCapMB is the global upper bound for persisted plugin memory
 // caps across hardware tiers (runtime auto-tier sets 32 MiB standard / 96 MiB
@@ -992,6 +997,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Core.Driver != "meow-rs" && c.Core.Driver != "mihomo-lite" {
 		return fmt.Errorf("config: unsupported core driver %q", c.Core.Driver)
+	}
+	if c.Core.MemoryLimitMB < 0 || c.Core.MemoryLimitMB > MaxCoreMemoryLimitMB {
+		return fmt.Errorf("代理核心内存上限应为 0（自动）至 %d MiB", MaxCoreMemoryLimitMB)
 	}
 	if c.Proxy.TunStack != "system" {
 		return fmt.Errorf("config: tun.stack must be system, got %q (gVisor is forbidden on 4B8)", c.Proxy.TunStack)

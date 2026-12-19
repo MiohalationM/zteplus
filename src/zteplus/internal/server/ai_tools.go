@@ -19,17 +19,18 @@ import (
 	"zteplus/internal/model"
 	"zteplus/internal/netcap"
 	"zteplus/internal/stewards"
+	"zteplus/internal/stocktune"
 	"zteplus/internal/util"
 )
 
-const aiServerInstructions = "ZTEPlus BE5100 router MCP server. Read zteplus://guide for BE5100 hardware redlines (512 MiB RAM, 2.5 MiB JFFS2 floor, FFE offload caveat, :1055/:1054/:53 DNS pipeline). Always diagnose with read-only tools first, preview multi-section changes with config_push(dry_run=true), and re-verify after applying."
+const aiServerInstructions = "ZTEPlus router MCP server (BE5100 / BE7200 Pro+ & compatible ZTE routers). Read zteplus://guide for hardware redlines, FFE offload caveat, :1055/:1054/:53 DNS pipeline, and v1.1 stock system tuning safeguards. Always diagnose with read-only tools first (including stock_wifi_status / stock_hardware_perf / stock_csp_inspect), preview changes with dry_run=true, and confirm or cancel pending Level-3 stock tuning transactions explicitly."
 
-const aiBuiltinGuide = `# ZTEPlus BE5100 Router Operations & Debugging Guide
+const aiBuiltinGuide = `# ZTEPlus Router Operations & Debugging Guide
 
-## 1. Hardware & Kernel Constraints (BE5100 / ZXSLC SR7100)
-- **SoC / RAM**: Dual-core Cortex-A53 @ 1.0 GHz, 512 MiB DDR (~250 MiB steady available, NO swap). Keep captures short (<=10s) and bounded.
-- **Flash (JFFS2)**: Mandatory >= 2.5 MiB free floor on /Plugin. Never waste flash writes; logs/telemetry live in 64 MiB tmpfs (/var/run/zteplus).
-- **Kernel**: Linux 5.4.196 aarch64, legacy iptables v1.4.13 (no nftables, no ipset, no TPROXY).
+## 1. Hardware & Kernel Constraints (Multi-Model ZTE Routers)
+- **Hardware Tiers**: Standard (e.g. BE5100 / ZXSLC SR7100, 512 MiB RAM, 128 MiB core cgroup) and Pro (e.g. BE7200 Pro+ / ZXSLC SR7410, 1 GiB RAM, 256 MiB core cgroup, Wi-Fi 7 MLO). Inspect router_status and stock_hardware_perf to check live RAM, thermals, conntrack, and FFE limits.
+- **Flash (JFFS2 / UBIFS)**: Mandatory >= 2.5 MiB free floor on /Plugin. Never waste flash writes; logs/telemetry live in 64 MiB tmpfs (/var/run/zteplus).
+- **Kernel**: Legacy iptables v1.4.13 (no nftables, no ipset, no TPROXY).
 - **FFE/NPU Offload Caveat**: Established direct LAN<->WAN flows offloaded to hardware FFE bypass Linux slowpath after initial packets. DNS (:53), TCP SYN/SYN-ACK, TLS ClientHello, ICMP errors, and ALL proxy-redirected / :1054 / :1055 / tun0 / sidestore packets ALWAYS traverse Linux and are captured by net_capture.
 
 ## 2. Traffic & DNS Pipeline
@@ -40,25 +41,29 @@ const aiBuiltinGuide = `# ZTEPlus BE5100 Router Operations & Debugging Guide
   - :53 (stock dnsmasq): ISP/factory resolver.
 - **Device Roles**: smart (default split proxy+adblock) | global (all proxy) | adblock_only (real-IP :1054, no proxy) | direct_clean (bypass proxy & adblock — recommended for PS5/Switch/Xbox & UU Accelerator).
 
-## 3. Site Failure Diagnosis Playbook
+## 3. Site Failure & Performance Diagnosis Playbook
 1. Run adblock_lookup(domain) to check if adblock or LAN hosts intercepted it.
 2. Run dns_logs(domain=...) to inspect listener (:1054 vs :1055), winning upstream, rcode, and returned IPs (Fake-IP 198.18.x.x vs real IP).
 3. Run net_probe(target=domain) to compare DNS resolvers and Direct vs Proxy TCP/TLS/HTTP reachability.
 4. Run proxy_connections(host=domain, include_rules=true) to verify matched rule, hit_count, and outbound chain.
-5. If still unclear, run router_iptables_stats(include_conntrack=true, client_ip=...) and a targeted 5s net_capture(iface="br0", client_ip=..., domain_contains=...).
+5. Run stock_wifi_status() and stock_hardware_perf() (Level-1 read-only, zero risk) to inspect Wi-Fi RSSI/MCS/retries, FFE overflow/slowpath, per-CPU NET_RX skew, and SoC/Wi-Fi thermals.
+6. If still unclear, run router_iptables_stats(include_conntrack=true, client_ip=...) and a targeted 5s net_capture(iface="br0", client_ip=..., domain_contains=...).
 
 ## 4. Safe Tuning & Configuration Workflow
 - Never alter admin password, sessions, AI/HA tokens, or self-update state (excluded by design).
-- Before tuning, call config_backups_list() to check existing router snapshots. If has_baseline is false, create a pinned baseline snapshot first via config_backup(action="create", name="baseline", pin=true) so you can always roll back cleanly.
-- For multi-section tuning, inspect config_export first, preview with config_push(dry_run=true), review changes/warnings, then apply with config_push(dry_run=false) (auto_backup=true by default creates a rolling "auto-before-push" snapshot before applying).
-- To roll back without restarting the daemon or dropping MCP, preview with config_backup(action="preview", id=...) and hot-restore with config_backup(action="restore", id=...).
+- Before ZTEPlus config tuning, call config_backups_list() to check existing router snapshots. If has_baseline is false, create a pinned baseline snapshot first via config_backup(action="create", name="baseline", pin=true) so you can always roll back cleanly.
+- For multi-section ZTEPlus tuning, inspect config_export first, preview with config_push(dry_run=true), review changes/warnings, then apply with config_push(dry_run=false).
+- For Level-3 stock router tuning (stock_runtime_tune, stock_wifi_tune, stock_dhcp_leases, stock_port_forward, stock_system_prefs — requires ZTEPlus-Tool attestation + admin opt-in):
+  1. Always call with dry_run=true first (the default) and show the exact diff/warnings to the user.
+  2. When applying (dry_run=false), changes enter a readiness-aware auto-rollback window (Stage 1 waits for radio/DFS UP; Stage 2 counts down for explicit confirmation; never persists to flash before confirm).
+  3. After verifying connectivity, call stock_tuning_control(action="confirm", transaction_id=...) or let the user confirm/cancel in the Web UI. Use stock_tuning_control(action="rollback_all") or ZTEPlus-Tool (zteplus-tool --cli rollback-stock-tuning) to restore every tuned stock key back to its original pre-tuning baseline.
 - Always re-verify with router_doctor and net_probe after changes.
 `
 
 func (s *Server) buildMCPServer() *mcp.Server {
 	srv := mcp.NewServer(mcp.ServerInfo{
 		Name:    "zteplus",
-		Title:   "ZTEPlus BE5100 Router",
+		Title:   "ZTEPlus Router",
 		Version: model.Version,
 	}, aiServerInstructions)
 
@@ -967,7 +972,7 @@ func (s *Server) registerReadTools(srv *mcp.Server) {
 	srv.RegisterTool(mcp.ToolDef{
 		Name:        "config_backups_list",
 		Title:       "List Router Config Snapshots",
-		Description: "List built-in router configuration snapshots stored on flash, including pin status, baseline flag (has_baseline), and BE5100 storage budget (max 5 snapshots / 512 KiB).",
+		Description: "List built-in router configuration snapshots stored on flash, including pin status, baseline flag (has_baseline), and adaptive hardware-tier storage budget.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 		ReadOnly:    true,
 		Idempotent:  true,
@@ -986,9 +991,77 @@ func (s *Server) registerReadTools(srv *mcp.Server) {
 			return mcp.JSONResult(list, fmt.Sprintf("%d/%d snapshots (%d/%d bytes, baseline=%v)", list.Count, list.MaxCount, list.TotalBytes, list.MaxBytes, list.HasBaseline)), nil
 		},
 	})
+
+	// 19. stock_wifi_status (Level 1 read-only stock Wi-Fi telemetry)
+	srv.RegisterTool(mcp.ToolDef{
+		Name:        "stock_wifi_status",
+		Title:       "Stock Wi-Fi Radio & Station Telemetry",
+		Description: "Read-only stock Wi-Fi radio and associated client telemetry (2.4G/5G channel, width, txpower, legal channel list, MLO flag, per-client RSSI/SNR/MCS/TX-RX rate/retries). Never exposes Wi-Fi passwords or PMK hashes.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		ReadOnly:    true,
+		Idempotent:  true,
+		Handler: func(ctx context.Context, _ json.RawMessage) (mcp.ToolResult, error) {
+			rep, err := s.be.InspectStockWiFi(ctx)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			return mcp.JSONResult(rep, fmt.Sprintf("vendor=%s radios=%d stations=%d", rep.Vendor, len(rep.Radios), len(rep.Stations))), nil
+		},
+	})
+
+	// 20. stock_hardware_perf (Level 1 read-only stock hardware/FFE/thermal telemetry)
+	srv.RegisterTool(mcp.ToolDef{
+		Name:        "stock_hardware_perf",
+		Title:       "Stock Hardware Acceleration & Thermal Telemetry",
+		Description: "Read-only hardware performance snapshot: conntrack usage, memory/slab, FFE hardware offload flow counts/overflow/slowpath, per-CPU NET_RX softirq distribution, top IRQs, RPS masks, SoC & Wi-Fi chip temperatures, and NAND/MTD bad block count.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		ReadOnly:    true,
+		Idempotent:  true,
+		Handler: func(ctx context.Context, _ json.RawMessage) (mcp.ToolResult, error) {
+			rep, err := s.be.InspectStockHardwarePerf(ctx)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			return mcp.JSONResult(rep, fmt.Sprintf("conntrack=%d/%d ffe=%d/%d thermals=%d", rep.ConntrackCount, rep.ConntrackMax, rep.FFE.Current, rep.FFE.MaxFlows, len(rep.Thermals))), nil
+		},
+	})
+
+	// 21. stock_csp_inspect (Level 1 read-only whitelisted CSP table inspection)
+	allowedCSPList := strings.Join(stocktune.AllowedCSPTables, ", ")
+	srv.RegisterTool(mcp.ToolDef{
+		Name:        "stock_csp_inspect",
+		Title:       "Inspect Whitelisted Stock CSP Table",
+		Description: "Read-only inspection of a strictly whitelisted stock ZTE CSP database table (" + allowedCSPList + "). Automatically redacts any sensitive fields and blocks credential tables.",
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"table"},
+			"properties": map[string]any{
+				"table": map[string]any{
+					"type":        "string",
+					"enum":        stocktune.AllowedCSPTables,
+					"description": "Whitelisted CSP table name (" + allowedCSPList + ")",
+				},
+			},
+		},
+		ReadOnly:   true,
+		Idempotent: true,
+		Handler: func(ctx context.Context, raw json.RawMessage) (mcp.ToolResult, error) {
+			args, err := mcp.DecodeArgs[struct {
+				Table string `json:"table"`
+			}](raw)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			rep, err := s.be.InspectStockCSP(ctx, args.Table)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			return mcp.JSONResult(rep, fmt.Sprintf("table=%s rows=%d redacted=%d", rep.Table, rep.RowCount, len(rep.RedactedFields))), nil
+		},
+	})
 }
 
-// ---- Write Tools (19..29) ----
+// ---- Write Tools (22..38, including Level-3 Stock Tuning 33..38) ----
 
 func (s *Server) registerWriteTools(srv *mcp.Server) {
 	// 16. dns_update
@@ -2071,7 +2144,7 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 	srv.RegisterTool(mcp.ToolDef{
 		Name:        "config_backup",
 		Title:       "Manage & Restore Router Config Snapshots",
-		Description: "Create, preview diff, hot-restore (in-process without dropping MCP), pin/unpin (lock against eviction), or delete built-in router configuration snapshots (max 5 slots / 512 KiB).",
+		Description: "Create, preview diff, hot-restore (in-process without dropping MCP), pin/unpin (lock against eviction), or delete built-in router configuration snapshots (bounded by hardware-tier flash budget).",
 		InputSchema: map[string]any{
 			"type":     "object",
 			"required": []string{"action"},
@@ -2177,6 +2250,328 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 			}
 		},
 	})
+
+	// ---- Level-3 Stock System Tuning Tools (33..38; requires ZTEPlus-Tool attestation + admin opt-in) ----
+
+	// 33. stock_runtime_tune
+	srv.RegisterTool(mcp.ToolDef{
+		Name:        "stock_runtime_tune",
+		Title:       "Tune Stock Kernel Network Runtime",
+		Description: "Level-3 stock tuning: adjust in-memory kernel network parameters (nf_conntrack_max, tcp_timeout_established, udp_timeout, per-interface rps_cpus) with automatic rollback protection. Reboot always restores defaults. dry_run defaults to true; pass dry_run=false to apply, then confirm via stock_tuning_control.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"dry_run":                 map[string]any{"type": "boolean", "description": "Preview diff only (default true)"},
+				"reset":                   map[string]any{"type": "boolean", "description": "Reset runtime parameters to previously recorded baseline"},
+				"nf_conntrack_max":        map[string]any{"type": "integer", "minimum": 16384, "maximum": 120000, "description": "Conntrack table limit (safe ceiling is 40000 standard / 90000 pro / 120000 ultra)"},
+				"tcp_timeout_established": map[string]any{"type": "integer", "minimum": 600, "maximum": 86400},
+				"udp_timeout":             map[string]any{"type": "integer", "minimum": 30, "maximum": 180},
+				"rps_cpus":                map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Map of interface name (e.g. br0, eth0, wlan0) to hex CPU bitmask (e.g. '3' for dual-core)"},
+			},
+		},
+		ReadOnly:    false,
+		StockTuning: true,
+		Destructive: true,
+		Handler: func(ctx context.Context, raw json.RawMessage) (mcp.ToolResult, error) {
+			args, err := mcp.DecodeArgs[struct {
+				DryRun           *bool             `json:"dry_run"`
+				Reset            bool              `json:"reset"`
+				ConntrackMax     *int              `json:"nf_conntrack_max"`
+				TCPTimeoutEstSec *int              `json:"tcp_timeout_established"`
+				UDPTimeoutSec    *int              `json:"udp_timeout"`
+				RPSCPUs          map[string]string `json:"rps_cpus"`
+			}](raw)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			dryRun := args.DryRun == nil || *args.DryRun
+			res, err := s.be.StockRuntimeTune(ctx, stocktune.RuntimeTuneRequest{
+				DryRun:           dryRun,
+				Reset:            args.Reset,
+				ConntrackMax:     args.ConntrackMax,
+				TCPTimeoutEstSec: args.TCPTimeoutEstSec,
+				UDPTimeoutSec:    args.UDPTimeoutSec,
+				RPSCPUs:          args.RPSCPUs,
+			})
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			summary := res.Summary
+			if dryRun {
+				summary = "dry_run: " + summary
+			}
+			return mcp.ToolResult{Data: res, Summary: summary, DryRun: dryRun}, nil
+		},
+	})
+
+	// 34. stock_wifi_tune
+	srv.RegisterTool(mcp.ToolDef{
+		Name:        "stock_wifi_tune",
+		Title:       "Tune Stock Wi-Fi Radio Parameters",
+		Description: "Level-3 stock tuning: adjust 2.4G or 5G legal channel, bandwidth, or TX power mode (high/standard/eco) with two-stage readiness-aware auto-rollback (waits for radio/DFS UP before starting confirmation countdown; never persists to flash before confirm). Never modifies SSID/PSK or disables radios. dry_run defaults to true.",
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"band"},
+			"properties": map[string]any{
+				"dry_run":       map[string]any{"type": "boolean", "description": "Preview diff only (default true)"},
+				"band":          map[string]any{"type": "string", "enum": []string{"2.4g", "5g"}},
+				"channel":       map[string]any{"type": "integer", "description": "0 for Auto, or a legal channel from stock_wifi_status"},
+				"bandwidth":     map[string]any{"type": "string", "enum": []string{"auto", "20MHz", "40MHz", "80MHz", "160MHz"}},
+				"tx_power_mode": map[string]any{"type": "string", "enum": []string{"high", "standard", "eco"}},
+			},
+		},
+		ReadOnly:    false,
+		StockTuning: true,
+		Destructive: true,
+		Handler: func(ctx context.Context, raw json.RawMessage) (mcp.ToolResult, error) {
+			args, err := mcp.DecodeArgs[struct {
+				DryRun      *bool   `json:"dry_run"`
+				Band        string  `json:"band"`
+				Channel     *int    `json:"channel"`
+				Bandwidth   *string `json:"bandwidth"`
+				TxPowerMode *string `json:"tx_power_mode"`
+			}](raw)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			dryRun := args.DryRun == nil || *args.DryRun
+			res, err := s.be.StockWiFiTune(ctx, stocktune.WiFiTuneRequest{
+				DryRun:      dryRun,
+				Band:        args.Band,
+				Channel:     args.Channel,
+				Bandwidth:   args.Bandwidth,
+				TxPowerMode: args.TxPowerMode,
+			})
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			summary := res.Summary
+			if dryRun {
+				summary = "dry_run: " + summary
+			}
+			return mcp.ToolResult{Data: res, Summary: summary, DryRun: dryRun}, nil
+		},
+	})
+
+	// 35. stock_dhcp_leases
+	srv.RegisterTool(mcp.ToolDef{
+		Name:        "stock_dhcp_leases",
+		Title:       "Manage Stock Static DHCP Leases",
+		Description: "Level-3 stock tuning: list, upsert, or delete LAN MAC-to-IP static DHCP reservations in DHCP4sStaticAddr (validates LAN subnet, forbids router gateway IP and conflicts, applies with auto-rollback). For upsert/delete, dry_run defaults to true.",
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"action"},
+			"properties": map[string]any{
+				"dry_run": map[string]any{"type": "boolean", "description": "Preview diff only for upsert/delete (default true)"},
+				"action":  map[string]any{"type": "string", "enum": []string{"list", "upsert", "delete"}},
+				"name":    map[string]any{"type": "string", "description": "Optional device alias"},
+				"mac":     map[string]any{"type": "string", "description": "Client MAC address"},
+				"ip":      map[string]any{"type": "string", "description": "Static LAN IPv4 address (required for upsert)"},
+			},
+		},
+		ReadOnly:    false,
+		StockTuning: true,
+		Destructive: true,
+		Handler: func(ctx context.Context, raw json.RawMessage) (mcp.ToolResult, error) {
+			args, err := mcp.DecodeArgs[struct {
+				DryRun *bool  `json:"dry_run"`
+				Action string `json:"action"`
+				Name   string `json:"name"`
+				MAC    string `json:"mac"`
+				IP     string `json:"ip"`
+			}](raw)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			action := strings.ToLower(strings.TrimSpace(args.Action))
+			dryRun := action != "list" && (args.DryRun == nil || *args.DryRun)
+			res, err := s.be.StockDHCPLeases(ctx, stocktune.DHCPLeaseRequest{
+				DryRun: dryRun,
+				Action: action,
+				Name:   args.Name,
+				MAC:    args.MAC,
+				IP:     args.IP,
+			})
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			summary := res.Summary
+			isDry := dryRun || action == "list"
+			if dryRun {
+				summary = "dry_run: " + summary
+			}
+			return mcp.ToolResult{Data: res, Summary: summary, DryRun: isDry}, nil
+		},
+	})
+
+	// 36. stock_port_forward
+	srv.RegisterTool(mcp.ToolDef{
+		Name:        "stock_port_forward",
+		Title:       "Manage Stock Port Forwarding & UPnP",
+		Description: "Level-3 stock tuning: list, upsert, or delete FWPM port-forwarding rules or toggle UPnP (UPnPCfg). Permanently blocks forwarding management/proxy ports (22, 23, 53, 80, 443, 7890, 7892, 8085, 8086, 9090, 9099) or targeting the router gateway IP. For mutations, dry_run defaults to true.",
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"action"},
+			"properties": map[string]any{
+				"dry_run":           map[string]any{"type": "boolean", "description": "Preview diff only for mutations (default true)"},
+				"action":            map[string]any{"type": "string", "enum": []string{"list", "upsert", "delete", "set_upnp"}},
+				"name":              map[string]any{"type": "string"},
+				"protocol":          map[string]any{"type": "string", "enum": []string{"TCP", "UDP", "BOTH"}},
+				"external_port":     map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
+				"external_end_port": map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
+				"internal_ip":       map[string]any{"type": "string"},
+				"internal_port":     map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
+				"internal_end_port": map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
+				"enabled":           map[string]any{"type": "boolean"},
+				"upnp_enabled":      map[string]any{"type": "boolean"},
+			},
+		},
+		ReadOnly:    false,
+		StockTuning: true,
+		Destructive: true,
+		Handler: func(ctx context.Context, raw json.RawMessage) (mcp.ToolResult, error) {
+			args, err := mcp.DecodeArgs[struct {
+				DryRun       *bool  `json:"dry_run"`
+				Action       string `json:"action"`
+				Name         string `json:"name"`
+				Protocol     string `json:"protocol"`
+				ExternalPort int    `json:"external_port"`
+				ExternalEnd  int    `json:"external_end_port"`
+				InternalIP   string `json:"internal_ip"`
+				InternalPort int    `json:"internal_port"`
+				InternalEnd  int    `json:"internal_end_port"`
+				Enabled      *bool  `json:"enabled"`
+				UPnPEnabled  *bool  `json:"upnp_enabled"`
+			}](raw)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			action := strings.ToLower(strings.TrimSpace(args.Action))
+			dryRun := action != "list" && (args.DryRun == nil || *args.DryRun)
+			res, err := s.be.StockPortForward(ctx, stocktune.PortForwardRequest{
+				DryRun:       dryRun,
+				Action:       action,
+				Name:         args.Name,
+				Protocol:     args.Protocol,
+				ExternalPort: args.ExternalPort,
+				ExternalEnd:  args.ExternalEnd,
+				InternalIP:   args.InternalIP,
+				InternalPort: args.InternalPort,
+				InternalEnd:  args.InternalEnd,
+				Enabled:      args.Enabled,
+				UPnPEnabled:  args.UPnPEnabled,
+			})
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			summary := res.Summary
+			isDry := dryRun || action == "list"
+			if dryRun {
+				summary = "dry_run: " + summary
+			}
+			return mcp.ToolResult{Data: res, Summary: summary, DryRun: isDry}, nil
+		},
+	})
+
+	// 37. stock_system_prefs
+	srv.RegisterTool(mcp.ToolDef{
+		Name:        "stock_system_prefs",
+		Title:       "Tune Stock LED & Dynamic QoS Preferences",
+		Description: "Level-3 stock tuning: toggle front-panel LED (LEDCfg) and stock dynamic QoS bandwidth settings (dynQoS) with auto-rollback protection. dry_run defaults to true.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"dry_run":           map[string]any{"type": "boolean", "description": "Preview diff only (default true)"},
+				"led_enabled":       map[string]any{"type": "boolean"},
+				"dyn_qos_enabled":   map[string]any{"type": "boolean"},
+				"dyn_qos_up_mbps":   map[string]any{"type": "integer", "minimum": 10, "maximum": 10000},
+				"dyn_qos_down_mbps": map[string]any{"type": "integer", "minimum": 10, "maximum": 10000},
+			},
+		},
+		ReadOnly:    false,
+		StockTuning: true,
+		Destructive: true,
+		Handler: func(ctx context.Context, raw json.RawMessage) (mcp.ToolResult, error) {
+			args, err := mcp.DecodeArgs[struct {
+				DryRun         *bool `json:"dry_run"`
+				LEDEnabled     *bool `json:"led_enabled"`
+				DynQoSEnabled  *bool `json:"dyn_qos_enabled"`
+				DynQoSUpMbps   *int  `json:"dyn_qos_up_mbps"`
+				DynQoSDownMbps *int  `json:"dyn_qos_down_mbps"`
+			}](raw)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			dryRun := args.DryRun == nil || *args.DryRun
+			res, err := s.be.StockSystemPrefs(ctx, stocktune.SystemPrefsRequest{
+				DryRun:         dryRun,
+				LEDEnabled:     args.LEDEnabled,
+				DynQoSEnabled:  args.DynQoSEnabled,
+				DynQoSUpMbps:   args.DynQoSUpMbps,
+				DynQoSDownMbps: args.DynQoSDownMbps,
+			})
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			summary := res.Summary
+			if dryRun {
+				summary = "dry_run: " + summary
+			}
+			return mcp.ToolResult{Data: res, Summary: summary, DryRun: dryRun}, nil
+		},
+	})
+
+	// 38. stock_tuning_control
+	srv.RegisterTool(mcp.ToolDef{
+		Name:        "stock_tuning_control",
+		Title:       "Control Stock Tuning Transaction & Rollback",
+		Description: "Level-3 stock tuning lifecycle control: check pending transaction & attestation status ('status'), confirm and persist the pending transaction ('confirm'), cancel and revert the pending transaction immediately ('cancel'), or restore every modified stock key back to its original pre-tuning factory baseline ('rollback_all').",
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"action"},
+			"properties": map[string]any{
+				"action":         map[string]any{"type": "string", "enum": []string{"status", "confirm", "cancel", "rollback_all"}},
+				"transaction_id": map[string]any{"type": "string", "description": "Optional transaction ID for confirm/cancel"},
+			},
+		},
+		ReadOnly:    false,
+		StockTuning: true,
+		Destructive: true,
+		Handler: func(ctx context.Context, raw json.RawMessage) (mcp.ToolResult, error) {
+			args, err := mcp.DecodeArgs[struct {
+				Action        string `json:"action"`
+				TransactionID string `json:"transaction_id"`
+			}](raw)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			switch strings.ToLower(strings.TrimSpace(args.Action)) {
+			case "status":
+				st := s.be.StockTuningStatus()
+				return mcp.ToolResult{Data: st, Summary: fmt.Sprintf("valid=%v baseline=%d pending=%v", st.Attestation.Valid, st.BaselineCount, st.Pending != nil), DryRun: true}, nil
+			case "confirm":
+				res, err := s.be.StockTuningConfirm(ctx, args.TransactionID)
+				if err != nil {
+					return mcp.ErrorResult(err.Error()), nil
+				}
+				return mcp.JSONResult(res, res.Summary), nil
+			case "cancel":
+				res, err := s.be.StockTuningCancel(ctx, args.TransactionID)
+				if err != nil {
+					return mcp.ErrorResult(err.Error()), nil
+				}
+				return mcp.JSONResult(res, res.Summary), nil
+			case "rollback_all":
+				res, err := s.be.StockTuningRollbackAll(ctx)
+				if err != nil {
+					return mcp.ErrorResult(err.Error()), nil
+				}
+				return mcp.JSONResult(res, res.Summary), nil
+			default:
+				return mcp.ErrorResult("unknown stock_tuning_control action: " + args.Action), nil
+			}
+		},
+	})
 }
 
 // ---- MCP Resources (3) ----
@@ -2186,7 +2581,7 @@ func (s *Server) registerResources(srv *mcp.Server) {
 		URI:         "zteplus://status",
 		Name:        "status",
 		Title:       "ZTEPlus Live Status",
-		Description: "Live BE5100 router status snapshot (proxy mode, core, WAN, adblock, devices, storage, alerts, clock).",
+		Description: "Live ZTEPlus router status snapshot (proxy mode, core, WAN, adblock, devices, storage, alerts, clock).",
 		MimeType:    "application/json",
 		Handler: func(ctx context.Context) (string, error) {
 			st := s.be.Status()
@@ -2218,8 +2613,8 @@ func (s *Server) registerResources(srv *mcp.Server) {
 	srv.RegisterResource(mcp.ResourceDef{
 		URI:         "zteplus://guide",
 		Name:        "guide",
-		Title:       "ZTEPlus BE5100 Debugging & Tuning Playbook",
-		Description: "Built-in architecture overview, BE5100 hardware constraints, packet/DNS pipeline, troubleshooting workflow, and safe-tuning guidelines.",
+		Title:       "ZTEPlus Router Debugging & Tuning Playbook",
+		Description: "Built-in architecture overview, multi-model ZTE router hardware constraints, packet/DNS pipeline, troubleshooting workflow, and safe-tuning guidelines.",
 		MimeType:    "text/markdown",
 		Handler: func(ctx context.Context) (string, error) {
 			return aiBuiltinGuide, nil
@@ -2233,7 +2628,7 @@ func (s *Server) registerPrompts(srv *mcp.Server) {
 	srv.RegisterPrompt(mcp.PromptDef{
 		Name:        "diagnose-site",
 		Title:       "Diagnose Site Connectivity",
-		Description: "Step-by-step diagnosis for why a domain fails to load, resolves incorrectly, or routes slowly on ZTEPlus BE5100.",
+		Description: "Step-by-step diagnosis for why a domain fails to load, resolves incorrectly, or routes slowly on ZTEPlus.",
 		Arguments: []mcp.PromptArgument{
 			{Name: "domain", Description: "Target domain name (e.g. api.openai.com)", Required: true},
 			{Name: "client_ip", Description: "Optional LAN client IP (e.g. 192.168.5.11)", Required: false},
@@ -2247,14 +2642,14 @@ func (s *Server) registerPrompts(srv *mcp.Server) {
 			if ip := strings.TrimSpace(args["client_ip"]); ip != "" {
 				clientFilter = fmt.Sprintf(" for LAN client %s", ip)
 			}
-			text := fmt.Sprintf(`Diagnose why %q is failing or slow%s on this ZTEPlus BE5100 router.
+			text := fmt.Sprintf(`Diagnose why %q is failing or slow%s on this ZTEPlus router.
 
 Follow this diagnostic sequence using the MCP tools:
 1. Call adblock_lookup(domain=%q) to check if adblock or a LAN dns.hosts entry intercepted it.
 2. Call dns_logs(domain=%q, client=%q) to inspect which listener (:1054 real vs :1055 smart) handled it, winning upstream, rcode, and returned IP(s) (check for 198.18.x.x Fake-IP vs real IP vs NXDOMAIN/SERVFAIL).
 3. Call net_probe(target=%q, mode="both", http_head=true) to compare DNS resolvers and Direct vs Proxy TCP/TLS/HTTP reachability.
 4. Call proxy_connections(host=%q, client_ip=%q, include_rules=true) to check which rule and outbound chain matched.
-5. If packets are dropping or timing out, call router_iptables_stats(include_conntrack=true, client_ip=%q) and optionally a short 5s net_capture(iface="br0", domain_contains=%q, client_ip=%q). Remember the BE5100 FFE offload caveat for established direct flows.
+5. If packets are dropping or timing out, call router_iptables_stats(include_conntrack=true, client_ip=%q) and optionally a short 5s net_capture(iface="br0", domain_contains=%q, client_ip=%q). Remember the stock FFE/NPU offload caveat for established direct flows.
 6. Present root cause + minimal recommended fix. Before modifying config, preview changes cleanly.`,
 				domain, clientFilter, domain, domain, strings.TrimSpace(args["client_ip"]),
 				domain, domain, strings.TrimSpace(args["client_ip"]),
@@ -2281,12 +2676,12 @@ Follow this diagnostic sequence using the MCP tools:
 			if goal == "" {
 				goal = "general"
 			}
-			text := fmt.Sprintf(`Audit and optimize this ZTEPlus BE5100 router with focus: %q.
+			text := fmt.Sprintf(`Audit and optimize this ZTEPlus router with focus: %q.
 
 1. Read zteplus://guide and zteplus://config, then call config_backups_list(), router_status(include_vendors=true), router_doctor(), dns_status(), proxy_status(include_rulesets=true), and devices_list().
 2. If config_backups_list() reports has_baseline=false, create a pinned baseline snapshot first via config_backup(action="create", name="baseline", pin=true) before applying any tuning changes.
 3. Run dns_probe() to benchmark domestic encrypted/UDP and overseas resolvers from this router.
-4. Respect BE5100 redlines: 512 MiB RAM, 2.5 MiB flash floor, keep game consoles/UU on direct_clean when gaming, prefer lightweight .mrs scene rulesets for streaming/AI.
+4. Respect router hardware-tier redlines (check live RAM / tier / limits in router_status & stock_hardware_perf, preserve >= 2.5 MiB /Plugin flash floor, keep game consoles/UU on direct_clean when gaming, prefer lightweight .mrs scene rulesets for streaming/AI).
 5. Summarize concrete bottlenecks found and propose a minimal config change set.
 6. Preview changes with config_push(dry_run=true) first; apply with config_push(dry_run=false) (auto_backup=true creates a rolling auto-before-push safety snapshot) only after verifying the diff, then re-run router_doctor().`, goal)
 			return mcp.GetPromptResult{
@@ -2311,7 +2706,7 @@ Follow this diagnostic sequence using the MCP tools:
 			if src == "" {
 				src = "clash"
 			}
-			text := fmt.Sprintf(`Migrate routing & adblock rules from %q to this ZTEPlus BE5100 router.
+			text := fmt.Sprintf(`Migrate routing & adblock rules from %q to this ZTEPlus router.
 
 1. Inspect current state via config_export() and proxy_status(include_rulesets=true).
 2. Map source rules cleanly to ZTEPlus primitives:
@@ -2711,7 +3106,7 @@ func (s *Server) handleConfigPushTool(ctx context.Context, raw json.RawMessage) 
 		}
 		if vErr := candidate.Validate(); vErr != nil {
 			validationErrors = append(validationErrors, "dns: "+vErr.Error())
-		} else if ceiling := curDNSStatus.CacheCeiling; ceiling > 0 && candidate.CacheSize > ceiling && p.CacheSize != nil {
+		} else if ceiling := curDNSStatus.CacheCeiling; ceiling > 0 && candidate.CacheSize > ceiling && p.CacheSize != nil && *p.CacheSize != curDNS.CacheSize {
 			validationErrors = append(validationErrors, fmt.Sprintf("dns: 当前设备 DNS 缓存条数上限为 %d", ceiling))
 		} else {
 			plannedDNSPatch = &p

@@ -356,6 +356,10 @@ func (a *App) stageAdSnapshot(s *snapshot, dstPath string) (int64, error) {
 // packAd normalizes an in-memory snapshot into Packed gzip bytes (used when no
 // filesystem runtime dir is available, such as isolated preview/tests).
 func packAd(s *snapshot) error {
+	return packAdWithLimit(s, dnsguard.MaxImportDomains)
+}
+
+func packAdWithLimit(s *snapshot, maxRules int) error {
 	if int64(len(s.Text)) > adFeedLimit {
 		return errors.New("列表过大")
 	}
@@ -365,7 +369,7 @@ func packAd(s *snapshot) error {
 	rules := s.rules
 	if rules == nil {
 		var err error
-		rules, err = dnsguard.ParseImportReader(strings.NewReader(s.Text))
+		rules, err = dnsguard.ParseImportReaderLimit(strings.NewReader(s.Text), maxRules)
 		if err != nil {
 			return err
 		}
@@ -504,7 +508,8 @@ func (a *App) mergeAdsMulti(overrides map[int]*snapshot) (*dnsguard.Import, erro
 	if prevData > 0 {
 		capHint = prevData
 	} else if estBytes > 0 {
-		capHint = int(min(estBytes*2, 16<<20))
+		maxHint := min(max(int64(16<<20), a.adblockFlashBudget()*2), int64(32<<20))
+		capHint = int(min(estBytes*2, maxHint))
 	}
 
 	maxRules := a.adblockMaxRules()
@@ -918,7 +923,7 @@ func (a *App) commitAd(i int, candidate *snapshot, save, undo bool) error {
 		if save {
 			stageDir := a.adStageDir()
 			if stageDir == "" {
-				if err := packAd(&s); err != nil {
+				if err := packAdWithLimit(&s, a.adblockMaxRules()); err != nil {
 					return err
 				}
 			} else {
@@ -937,7 +942,7 @@ func (a *App) commitAd(i int, candidate *snapshot, save, undo bool) error {
 			// never clobbers an existing runtimeFile.
 			rtDir := a.adRuntimeDir()
 			if rtDir == "" {
-				if err := packAd(&s); err != nil {
+				if err := packAdWithLimit(&s, a.adblockMaxRules()); err != nil {
 					return err
 				}
 			} else {
@@ -1313,7 +1318,7 @@ func (a *App) commitAdBatch(staged map[int]*snapshot) error {
 				stagedFiles[i] = p
 				s.runtimeFile = p
 				s.Bytes = size
-			} else if err := packAd(&s); err != nil {
+			} else if err := packAdWithLimit(&s, a.adblockMaxRules()); err != nil {
 				return err
 			}
 		}

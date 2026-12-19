@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -122,15 +123,15 @@ func (a *App) captureSettings(cfg config.Config) (portableSettings, error) {
 				return portableSettings{}, errors.New("无法读取本地过滤列表")
 			}
 			if rc != nil {
-				budget := a.adblockFlashBudget()
+				budget := min(a.adblockFlashBudget(), int64(server.MaxBackupLocalAdBytes))
 				raw, err := io.ReadAll(io.LimitReader(rc, budget+1))
 				_ = rc.Close()
 				if err != nil || int64(len(raw)) > budget {
-					return portableSettings{}, errors.New("本地过滤列表超出备份大小限制")
+					return portableSettings{}, fmt.Errorf("本地过滤列表超出导出备份上限（%d MiB），请改为在线订阅链接或精简本地列表", budget>>20)
 				}
 				localBytes += int64(len(raw))
 				if localBytes > budget {
-					return portableSettings{}, errors.New("本地过滤列表合计超出备份大小限制")
+					return portableSettings{}, fmt.Errorf("本地过滤列表合计超出导出备份上限（%d MiB），请改为在线订阅链接或精简本地列表", budget>>20)
 				}
 				exported.Packed = raw
 			}
@@ -443,7 +444,7 @@ func (a *App) checkBackup(ctx context.Context, p *portableSettings, client strin
 	if len(p.Lists) > server.MaxAdLists {
 		return info, errors.New("过滤列表数量超过上限")
 	}
-	var isolated App
+	isolated := App{hwLimits: a.hwLimits}
 	var packedTotal int64
 	for i, s := range p.Lists {
 		if err := checkSchedule(s); err != nil {
@@ -457,8 +458,8 @@ func (a *App) checkBackup(ctx context.Context, p *portableSettings, client strin
 			continue
 		}
 		packedTotal += int64(len(s.Packed))
-		if packedTotal > a.adblockFlashBudget() {
-			return info, errors.New("过滤缓存合计超过 8 MiB 上限")
+		if budget := a.adblockFlashBudget(); packedTotal > budget {
+			return info, fmt.Errorf("过滤缓存合计超过 %d MiB 上限", budget>>20)
 		}
 		info.Lists++
 		status := server.FeedStatus{Disabled: s.Status.Disabled, Hours: s.Status.Hours, Updated: s.Status.Updated, Online: s.URL != ""}

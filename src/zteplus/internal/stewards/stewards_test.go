@@ -190,6 +190,34 @@ func TestMonitorTicksAndBuckets(t *testing.T) {
 	}
 }
 
+func TestDetectWANPrefersActiveNbifOverEth0UnderPolicyRouting(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	netdev := "Inter-| Receive | Transmit\n" +
+		" face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n" +
+		" eth0: 50000 50 0 0 0 0 0 0 25000 25 0 0 0 0 0 0\n" +
+		" nbif0: 80000 80 0 0 0 0 0 0 40000 40 0 0 0 0 0 0\n" +
+		" br0: 10000 10 0 0 0 0 0 0 5000 5 0 0 0 0 0 0\n"
+	proc := &fakeProc{files: map[string]string{
+		"/proc/net/route":              "Iface Destination Gateway Flags\n", // table-90 policy routing: no main default route
+		"/proc/net/dev":                netdev,
+		"/sys/class/net/eth0/carrier":  "1\n",
+		"/sys/class/net/nbif0/carrier": "1\n",
+		"/proc/meminfo":                "MemTotal: 1000 kB\nMemAvailable: 500 kB\n",
+		"/proc/stat":                   "cpu 100 0 50 800 50 0 0 0 0 0\n",
+	}}
+	m := NewMonitor(proc, "", func() time.Time { return now }, nil)
+	m.Tick()
+	if got := m.WAN().Iface; got != "nbif0" {
+		t.Fatalf("expected nbif0 to take precedence over eth0 under policy routing, got %q", got)
+	}
+	// When ppp0 is also present, ppp0 still wins (BE5100 PPPoE parity).
+	proc.set("/proc/net/dev", netdev+" ppp0: 90000 90 0 0 0 0 0 0 45000 45 0 0 0 0 0 0\n")
+	m.Tick()
+	if got := m.WAN().Iface; got != "ppp0" {
+		t.Fatalf("expected ppp0 to win over nbif0 when present, got %q", got)
+	}
+}
+
 func netdevLine(rx, tx uint64) string {
 	return fmt.Sprintf("Inter-| Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n ppp0: %d 1 0 0 0 0 0 0 %d 1 0 0 0 0 0 0\n", rx, tx)
 }

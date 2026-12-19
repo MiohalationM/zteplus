@@ -298,10 +298,15 @@ def main():
         )
         facts[name] = out.strip()[:20000] if code == 0 else {"error": err.strip()[:400]}
 
-    # 5) ssh facts
+    # 5) ssh facts (use ld-linux.so.3 when present for 32-bit ARM Dropbear on
+    # aarch64 kernels such as SR7410/SR7100, falling back cleanly without
+    # polluting stdout with a failed probe error).
     code, out, _ = ssh(
         args.host, args.ssh_user, args.ssh_key,
+        "if [ -x /lib/ld-linux.so.3 ]; then "
+        "/lib/ld-linux.so.3 --library-path /kmodule/lib:/lib "
         "/Plugin/ssh32/dropbearkey -y -f /Plugin/ssh32/host_ed25519 2>&1; "
+        "else /Plugin/ssh32/dropbearkey -y -f /Plugin/ssh32/host_ed25519 2>&1; fi; "
         "echo ---; /lxc/lxclower/bin/busybox sha256sum /Plugin/ssh32/dbd/authorized_keys 2>/dev/null "
         "|| sha256sum /Plugin/ssh32/dbd/authorized_keys 2>/dev/null; "
         "echo ---; netstat -ln | grep ':22'",

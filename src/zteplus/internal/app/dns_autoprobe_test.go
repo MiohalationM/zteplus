@@ -563,6 +563,15 @@ func TestDNSAutoProbeSchedulerBackgroundLoop(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("background DNS auto-probe loop did not fire")
 	}
+	cancel()
+	// Wait for the in-flight probe goroutine to finish writing state before TempDir cleanup.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !a.DNS().AutoProbeRunning {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func TestDNSAutoProbeBypassAndExplicitApplyDomesticWithStaleCustomYAML(t *testing.T) {

@@ -21,6 +21,7 @@ type BackupEntry struct {
 	RelPath       string   `json:"rel_path"`
 	DirName       string   `json:"dir_name"`
 	Host          string   `json:"host,omitempty"`
+	ProfileID     string   `json:"profile_id,omitempty"`
 	Model         string   `json:"model,omitempty"`
 	Firmware      string   `json:"firmware,omitempty"`
 	CreatedAt     string   `json:"created_at"`
@@ -142,18 +143,37 @@ func ListBackups(workDir string) ([]BackupEntry, error) {
 					}
 				}
 			}
-			// Backward compatibility for backups created before CleanStock was
-			// recorded in manifest.json: inspect small config.bin on demand.
-			if cleanStock == nil && cfgFi.Size() > 72 && cfgFi.Size() <= 2*1024*1024 {
+			// Inspect small config.bin files on demand so:
+			// 1) legacy backups missing CleanStock or ProfileID get accurate metadata, and
+			// 2) primary container keys (e.g. SR7410Key80748010) always override stale
+			//    Stage 1/2 manifest labels that mislabelled SR7410 backups as be5100.
+			if cfgFi.Size() > 72 && cfgFi.Size() <= 2*1024*1024 {
 				if blob, rErr := os.ReadFile(realCfg); rErr == nil {
 					if container, decErr := ztecfg.DecodeAuto(blob); decErr == nil {
+						keyProf, keyOK := ztecfg.ProfileByKey(container.Key)
 						prof, ok := ztecfg.ProfileByID(profileID)
-						if !ok {
-							prof, _ = ztecfg.ProfileByID("be5100")
+						if keyOK {
+							if !ok || !strings.EqualFold(prof.ID, keyProf.ID) {
+								prof = keyProf
+								profileID = keyProf.ID
+								model = keyProf.DisplayName
+							}
+							ok = true
 						}
-						isClean, flags := workflow.InspectConfigBinState(container.XML, prof)
-						cleanStock = &isClean
-						configFlags = flags
+						if !ok {
+							prof = ztecfg.DefaultProfiles()[0]
+						}
+						if profileID == "" || strings.EqualFold(profileID, "auto") {
+							profileID = prof.ID
+						}
+						if model == "" {
+							model = prof.DisplayName
+						}
+						if cleanStock == nil {
+							isClean, flags := workflow.InspectConfigBinState(container.XML, prof)
+							cleanStock = &isClean
+							configFlags = flags
+						}
 					}
 				}
 			}
@@ -178,6 +198,7 @@ func ListBackups(workDir string) ([]BackupEntry, error) {
 					RelPath:       name,
 					DirName:       name,
 					Host:          host,
+					ProfileID:     profileID,
 					Model:         model,
 					Firmware:      firmware,
 					CreatedAt:     createdAt.Format(time.RFC3339),

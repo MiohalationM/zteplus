@@ -10,6 +10,8 @@ Format confirmed on this device (backup head 01 02 03 04 | 00 00 00 04):
     28..60   32 bytes zero padding
     60..     12-byte chunk headers + zlib chunks, last chunk flagged with 0
 """
+import argparse
+import re
 import struct
 import sys
 import zlib
@@ -22,7 +24,10 @@ LIMIT = 8 * 1024 * 1024
 # attacker-controlled in a restored backup, so they are never trusted alone.
 MAX_XML = 16 * 1024 * 1024
 
-# Public model-wide constants (upstream mkst/zte-config-utility, examples/auto.py).
+FIRMWARE_MIN = "V1.0.0.4B8.8000"
+
+# Public model-wide constants (upstream mkst/zte-config-utility, examples/auto.py
+# and real-hardware verification on ZXSLC SR7100 / SR7410).
 # These are format constants, not device credentials.
 KEY_CANDIDATES = [
     ("SR7110Key80718010", "SR7110Iv80718010"),
@@ -33,6 +38,159 @@ KEY_CANDIDATES = [
     ("SR7410Key80748010", "SR7410Iv80748010"),
     ("SR7420Key80748010", "SR7420Iv80748010"),
 ]
+
+# Device profile registry mirroring companion/core/ztecfg/profile.go.
+# Keep be5100 first as the reference device.
+DEVICE_PROFILES = [
+    {
+        "id": "be5100",
+        "display_name": "中兴巡天 BE5100（ZXSLC SR7100）",
+        "model": "BE5100 / ZXSLC SR7100",
+        "board_type": "SR7100",
+        "keys": list(KEY_CANDIDATES),
+        "chunk_size": 65536,
+        "firmware_min": FIRMWARE_MIN,
+        "telnet_table": "TelnetCfg",
+        "port_control_table": "PortControl",
+        "port_control_server": "TELNET",
+    },
+    {
+        "id": "sr7410",
+        "display_name": "中兴问天 BE7200 Pro+（ZXSLC SR7410）",
+        "model": "BE7200 Pro+ / ZXSLC SR7410",
+        "board_type": "SR7410",
+        "keys": [
+            ("SR7410Key80748010", "SR7410Iv80748010"),
+        ],
+        "chunk_size": 65536,
+        "firmware_min": "V1.0.0.7B4.8000",
+        "telnet_table": "TelnetCfg",
+        "port_control_table": "PortControl",
+        "port_control_server": "TELNET",
+    },
+]
+
+_FIRMWARE_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)\.(\d+)([A-Za-z]*)(\d*)\.(\d+)$")
+
+
+def default_profiles():
+    """Return shallow copies of all built-in device profiles (be5100 first)."""
+    out = []
+    for p in DEVICE_PROFILES:
+        cp = dict(p)
+        cp["keys"] = list(p["keys"])
+        out.append(cp)
+    return out
+
+
+def profile_by_id(profile_id):
+    """Look up a registered device profile by its stable ID (case-insensitive)."""
+    want = (profile_id or "").strip().lower()
+    if not want:
+        return None
+    for p in default_profiles():
+        if p["id"].lower() == want:
+            return p
+    return None
+
+
+def profile_by_board_or_model(model="", board_type=""):
+    """Match a registered profile from /proc/capability/boardtype or Web model."""
+    board_upper = (board_type or "").strip().upper()
+    model_upper = (model or "").strip().upper()
+    profiles = default_profiles()
+    if board_upper:
+        for p in profiles:
+            bt = (p.get("board_type") or "").strip().upper()
+            if bt and bt in board_upper:
+                return p
+    if model_upper:
+        for p in profiles:
+            bt = (p.get("board_type") or "").strip().upper()
+            if bt and bt in model_upper:
+                return p
+        for p in profiles:
+            for tok in (p.get("model") or "").split("/"):
+                tok_upper = tok.strip().upper()
+                if tok_upper and tok_upper in model_upper:
+                    return p
+    return None
+
+
+def profile_by_key(key_str):
+    """Map a discovered Type-4 container key string back to its owning profile.
+
+    Checks each profile's primary key (keys[0]) and exact board_type prefix
+    before secondary fallback keys so SR7410Key80748010 maps to sr7410 (never
+    shadowed by be5100's catch-all list) and unknown cross-family keys such as
+    SR7420Key80748010 return None.
+    """
+    want = (key_str or "").strip()
+    if not want:
+        return None
+    want_upper = want.upper()
+    profiles = default_profiles()
+    # 1) Primary key match.
+    for p in profiles:
+        keys = p.get("keys") or []
+        if keys and keys[0][0].strip().upper() == want_upper:
+            return p
+    # 2) Exact board_type prefix match.
+    for p in profiles:
+        bt = (p.get("board_type") or "").strip().upper()
+        if bt and want_upper.startswith(bt):
+            return p
+    # 3) Secondary key match within the same SRxx family.
+    for p in profiles:
+        bt = (p.get("board_type") or "").strip().upper()
+        for kp in (p.get("keys") or [])[1:]:
+            if kp[0].strip().upper() != want_upper:
+                continue
+            if len(bt) >= 4 and len(want_upper) >= 4 and bt.startswith("SR") and want_upper.startswith("SR"):
+                if bt[:4] != want_upper[:4]:
+                    continue
+            return p
+    return None
+
+
+def parse_firmware(value):
+    """Convert a stock version string into a comparable 7-int tuple, or None."""
+    m = _FIRMWARE_RE.match((value or "").strip())
+    if not m:
+        return None
+    nums = [int(m.group(i)) for i in (1, 2, 3, 4)]
+    letter = ord(m.group(5).upper()[0]) if m.group(5) else 0
+    build = int(m.group(6)) if m.group(6) else 0
+    patch = int(m.group(7))
+    return tuple(nums + [letter, build, patch])
+
+
+def compare_firmware(current, minimum):
+    """Return -1, 0, or +1 comparing two stock firmware strings."""
+    cur = parse_firmware(current)
+    req = parse_firmware(minimum)
+    if cur is None or req is None:
+        a = (current or "").strip().lower()
+        b = (minimum or "").strip().lower()
+        return -1 if a < b else (1 if a > b else 0)
+    return -1 if cur < req else (1 if cur > req else 0)
+
+
+def firmware_supported(version, minimum=FIRMWARE_MIN):
+    """Return True if version is at or above minimum."""
+    eff_min = (minimum or "").strip() or FIRMWARE_MIN
+    return compare_firmware(version, eff_min) >= 0
+
+
+def keys_for_profile(profile_id=None):
+    """Return candidate (key, iv) pairs for profile_id (None/empty/'auto' -> all)."""
+    pid = (profile_id or "").strip()
+    if not pid or pid.lower() == "auto":
+        return list(KEY_CANDIDATES)
+    profile = profile_by_id(pid)
+    if profile is None:
+        raise ValueError("unknown device profile: %r" % profile_id)
+    return list(profile["keys"])
 
 
 def sha256(data):
@@ -114,8 +272,8 @@ def first_block_ok(blob, key_str, iv_str):
     return plain[:4] == b"\x01\x02\x03\x04" and plain[4:8] == b"\x00\x00\x00\x00"
 
 
-def discover_key(blob):
-    for key_str, iv_str in KEY_CANDIDATES:
+def discover_key(blob, profile_id=None):
+    for key_str, iv_str in keys_for_profile(profile_id):
         if first_block_ok(blob, key_str, iv_str):
             return key_str, iv_str
     raise ValueError("no candidate key matched; add the model key to KEY_CANDIDATES")
@@ -140,11 +298,17 @@ def encode(xml, key_str, iv_str, chunk_size):
     return blob
 
 
-def roundtrip_report(blob):
-    key_str, iv_str = discover_key(blob)
+def roundtrip_report(blob, profile_id=None):
+    key_str, iv_str = discover_key(blob, profile_id=profile_id)
     xml, chunk, plain_size = decode(blob, key_str, iv_str)
     rebuilt = encode(xml, key_str, iv_str, chunk)
+    pid = (profile_id or "").strip()
+    if pid and pid.lower() != "auto":
+        matched = profile_by_id(pid)
+    else:
+        matched = profile_by_key(key_str)
     return {
+        "profile_id": matched["id"] if matched else "",
         "key": key_str,
         "iv": iv_str,
         "xml_size": len(xml),
@@ -155,14 +319,46 @@ def roundtrip_report(blob):
     }, xml
 
 
-if __name__ == "__main__":
-    path = sys.argv[1]
-    with open(path, "rb") as fh:
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Decode and round-trip verify a ZTE Type-4 config.bin container."
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        help="Path to config.bin to decode and verify.",
+    )
+    parser.add_argument(
+        "--profile",
+        default="auto",
+        help="Device profile ID (auto, be5100, sr7410; default: auto).",
+    )
+    parser.add_argument(
+        "--list-profiles",
+        action="store_true",
+        help="List registered device profiles and exit.",
+    )
+    args = parser.parse_args(argv)
+    if args.list_profiles:
+        for p in default_profiles():
+            print(
+                "%s\t%s\t%s\t%s"
+                % (p["id"], p["board_type"], p["firmware_min"], p["model"])
+            )
+        return 0
+    if not args.path:
+        parser.error("the following arguments are required: path")
+    with open(args.path, "rb") as fh:
         blob = fh.read()
-    report, xml = roundtrip_report(blob)
+    report, xml = roundtrip_report(blob, profile_id=args.profile)
     for k, v in report.items():
         print("%-14s %s" % (k + ":", v))
-    out = path + ".xml"
+    out = args.path + ".xml"
     with open(out, "wb") as fh:
         fh.write(xml)
     print("xml written:", out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

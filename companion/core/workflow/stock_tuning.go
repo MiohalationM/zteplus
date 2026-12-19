@@ -1,0 +1,960 @@
+package workflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"zteplus-companion/core/ztecfg"
+)
+
+// StockTuningAttestation mirrors src/zteplus/internal/stocktune.Attestation.
+// It is written exclusively by ZTEPlus-Tool over SSH after verifying a matching
+// stock config.bin cold backup and live recovery channels.
+type StockTuningAttestation struct {
+	SchemaVersion    int    `json:"schema_version"`
+	AttestedBy       string `json:"attested_by"`
+	AttestedAt       string `json:"attested_at"`
+	Host             string `json:"host,omitempty"`
+	ProfileID        string `json:"profile_id,omitempty"`
+	Firmware         string `json:"firmware"`
+	BackupSHA256     string `json:"backup_sha256"`
+	CleanStock       bool   `json:"clean_stock"`
+	ExternalExported bool   `json:"external_exported"`
+	SSHVerified      bool   `json:"ssh_verified"`
+}
+
+// StockTuningBaselineEntry mirrors stocktune.BaselineEntry.
+type StockTuningBaselineEntry struct {
+	Kind       string            `json:"kind"` // csp_set | csp_row_added | csp_row_deleted | sysctl | sysfs
+	Table      string            `json:"table,omitempty"`
+	Row        int               `json:"row,omitempty"`
+	Field      string            `json:"field,omitempty"`
+	Path       string            `json:"path,omitempty"`
+	OrigValue  string            `json:"orig_value,omitempty"`
+	OrigRow    map[string]string `json:"orig_row,omitempty"`
+	RecordedAt string            `json:"recorded_at"`
+}
+
+// StockTuningJournalEntry mirrors stocktune.JournalEntry.
+type StockTuningJournalEntry struct {
+	Time    string `json:"time"`
+	TxID    string `json:"tx_id"`
+	Tool    string `json:"tool"`
+	Domain  string `json:"domain"`
+	Summary string `json:"summary"`
+	Status  string `json:"status"`
+}
+
+// StockTuningJournal mirrors stocktune.Journal.
+type StockTuningJournal struct {
+	SchemaVersion int                                 `json:"schema_version"`
+	UpdatedAt     string                              `json:"updated_at,omitempty"`
+	Firmware      string                              `json:"firmware,omitempty"`
+	Baseline      map[string]StockTuningBaselineEntry `json:"baseline"`
+	Entries       []StockTuningJournalEntry           `json:"entries"`
+}
+
+// AuthorizeStockTuningOptions configures AuthorizeStockTuning.
+type AuthorizeStockTuningOptions struct {
+	ToolVersion      string `json:"tool_version,omitempty"`
+	Platform         string `json:"platform,omitempty"` // darwin | windows | linux | android
+	ExternalExported bool   `json:"external_exported,omitempty"`
+	AllowFreshBackup bool   `json:"allow_fresh_backup,omitempty"`
+}
+
+// AuthorizeStockTuningResult reports the signed attestation and verified gates.
+type AuthorizeStockTuningResult struct {
+	Attestation       StockTuningAttestation `json:"attestation"`
+	BackupDir         string                 `json:"backup_dir"`
+	BackupCreated     bool                   `json:"backup_created,omitempty"`
+	StockWebOK        bool                   `json:"stock_web_ok"`
+	JournalMirroredTo string                 `json:"journal_mirrored_to,omitempty"`
+	RemotePath        string                 `json:"remote_path"`
+}
+
+// RollbackStockTuningOptions configures SSH rescue rollback of Level-3 stock tuning.
+type RollbackStockTuningOptions struct {
+	DryRun           bool   `json:"dry_run,omitempty"`
+	LocalJournalPath string `json:"local_journal_path,omitempty"`
+}
+
+// RollbackStockTuningResult reports what SSH rescue rollback restored.
+type RollbackStockTuningResult struct {
+	DryRun          bool     `json:"dry_run,omitempty"`
+	JournalSource   string   `json:"journal_source"` // router | local_mirror | none
+	RestoredCount   int      `json:"restored_count"`
+	RestoredKeys    []string `json:"restored_keys,omitempty"`
+	ReloadedRadios  []int    `json:"reloaded_radios,omitempty"`
+	DBSaved         bool     `json:"db_saved"`
+	LocalMirrorPath string   `json:"local_mirror_path,omitempty"`
+	Warnings        []string `json:"warnings,omitempty"`
+	Summary         string   `json:"summary"`
+}
+
+var allowedRescueCSPTables = map[string]bool{
+	"WLANBase":         true,
+	"DHCP4sStaticAddr": true,
+	"FWPM":             true,
+	"UPnPCfg":          true,
+	"LEDCfg":           true,
+	"dynQoS":           true,
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func safeIdentifier(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+var allowedRescueSysctlPaths = map[string]bool{
+	"/proc/sys/net/netfilter/nf_conntrack_max":                     true,
+	"/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established": true,
+	"/proc/sys/net/netfilter/nf_conntrack_udp_timeout":             true,
+}
+
+func safeRescueIfaceName(iface string) bool {
+	if iface == "" || len(iface) > 32 || iface == "." || iface == ".." {
+		return false
+	}
+	for _, r := range iface {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func safeRescueSysPath(kind, p string) bool {
+	p = strings.TrimSpace(p)
+	if strings.Contains(p, "..") || strings.ContainsAny(p, " \t\r\n;|$`\"'") {
+		return false
+	}
+	switch kind {
+	case "sysctl":
+		return allowedRescueSysctlPaths[p]
+	case "sysfs":
+		const prefix = "/sys/class/net/"
+		const suffix = "/queues/rx-0/rps_cpus"
+		if !strings.HasPrefix(p, prefix) || !strings.HasSuffix(p, suffix) || len(p) <= len(prefix)+len(suffix) {
+			return false
+		}
+		iface := p[len(prefix) : len(p)-len(suffix)]
+		return safeRescueIfaceName(iface)
+	default:
+		return false
+	}
+}
+
+func safeRescueSysValue(kind, v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 16 {
+		return false
+	}
+	switch kind {
+	case "sysctl":
+		if len(v) > 10 {
+			return false
+		}
+		for _, r := range v {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+		return true
+	case "sysfs":
+		for _, r := range v {
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') || r == ',') {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func localJournalMirrorPath(workDir, host string) string {
+	safeHost := strings.NewReplacer(":", "_", "/", "_", "\\", "_", " ", "_").Replace(strings.TrimSpace(host))
+	if safeHost == "" {
+		safeHost = "router"
+	}
+	return filepath.Join(workDir, "stock-tuning-journals", safeHost+"-journal.json")
+}
+
+type verifiedBackupCandidate struct {
+	Dir        string
+	ConfigPath string
+	SHA256     string
+	ProfileID  string
+	Firmware   string
+	CleanStock bool
+	CreatedAt  time.Time
+}
+
+func findVerifiedBackupForStockTuning(workDir, host, profileID, liveFW string) (*verifiedBackupCandidate, error) {
+	backupsRoot := filepath.Join(workDir, "backups")
+	entries, err := os.ReadDir(backupsRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var candidates []verifiedBackupCandidate
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		dir := filepath.Join(backupsRoot, ent.Name())
+		if err := VerifyManifest(dir); err != nil {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+		if err != nil {
+			continue
+		}
+		var m Manifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			continue
+		}
+		// Match firmware strictly (never fail-open on empty firmware when liveFW is known).
+		candFW := strings.TrimSpace(m.Firmware)
+		if candFW == "" {
+			if devRaw, devErr := os.ReadFile(filepath.Join(dir, "device.json")); devErr == nil {
+				var dev struct {
+					Firmware string `json:"firmware"`
+				}
+				if json.Unmarshal(devRaw, &dev) == nil {
+					candFW = strings.TrimSpace(dev.Firmware)
+				}
+			}
+		}
+		if liveFW != "" {
+			if candFW == "" || !strings.EqualFold(candFW, strings.TrimSpace(liveFW)) {
+				continue
+			}
+		}
+		if host != "" && m.Host != "" && !strings.EqualFold(strings.TrimSpace(m.Host), strings.TrimSpace(host)) {
+			continue
+		}
+		cfgPath := filepath.Join(dir, "config.bin")
+		blob, err := os.ReadFile(cfgPath)
+		if err != nil || len(blob) == 0 {
+			continue
+		}
+		container, err := ztecfg.DecodeAuto(blob)
+		if err != nil {
+			continue
+		}
+		if err := ztecfg.RoundTripVerify(blob, ztecfg.KeyPair{Key: container.Key, IV: container.IV}); err != nil {
+			continue
+		}
+		candProfileID := strings.TrimSpace(m.ProfileID)
+		if matched, ok := ztecfg.ProfileByKey(container.Key); ok {
+			// Primary/key identification wins over legacy manifest labels (e.g. old
+			// Stage 1/2 SR7410 manifests that were labelled be5100).
+			candProfileID = matched.ID
+		} else if isAutoProfileID(candProfileID) {
+			candProfileID = ""
+		}
+		if !isAutoProfileID(profileID) && candProfileID != "" && !strings.EqualFold(candProfileID, strings.TrimSpace(profileID)) {
+			continue
+		}
+		var sha string
+		for _, f := range m.Files {
+			if f.Path == "config.bin" {
+				sha = f.SHA256
+				break
+			}
+		}
+		if sha == "" {
+			sha, _, err = FileDigest(cfgPath)
+			if err != nil {
+				continue
+			}
+		}
+		clean := false
+		if m.CleanStock != nil {
+			clean = *m.CleanStock
+		} else if strings.HasSuffix(ent.Name(), "-stock") {
+			clean = true
+		}
+		candidates = append(candidates, verifiedBackupCandidate{
+			Dir:        dir,
+			ConfigPath: cfgPath,
+			SHA256:     sha,
+			ProfileID:  candProfileID,
+			Firmware:   candFW,
+			CleanStock: clean,
+			CreatedAt:  m.CreatedAt,
+		})
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	// Prefer: 1) CleanStock, 2) explicit firmware match, 3) newest CreatedAt.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].CleanStock != candidates[j].CleanStock {
+			return candidates[i].CleanStock
+		}
+		iFW := candidates[i].Firmware != "" && strings.EqualFold(candidates[i].Firmware, liveFW)
+		jFW := candidates[j].Firmware != "" && strings.EqualFold(candidates[j].Firmware, liveFW)
+		if iFW != jFW {
+			return iFW
+		}
+		return candidates[i].CreatedAt.After(candidates[j].CreatedAt)
+	})
+	best := candidates[0]
+	return &best, nil
+}
+
+// AuthorizeStockTuning verifies all recovery prerequisites (live SSH, stock Web
+// reachability, matching verified config.bin cold backup, Android SAF export
+// gate, and /Plugin >= 2.5 MiB floor) and writes the firmware-bound
+// stock-tuning-attestation.json to the router over SSH.
+func AuthorizeStockTuning(ctx context.Context, req Request, deps Deps, opts AuthorizeStockTuningOptions, emit ProgressFunc) (*AuthorizeStockTuningResult, error) {
+	host := req.HostOrDefault()
+	workDir := req.WorkDirOrDefault()
+	autoProfile := isAutoProfileID(req.ProfileID)
+	profile, err := resolveProfile(req.ProfileID)
+	if err != nil {
+		return nil, err
+	}
+
+	isAndroid := strings.EqualFold(strings.TrimSpace(opts.Platform), "android")
+	externalExported := opts.ExternalExported
+	if !isAndroid {
+		// Desktop / CLI stores backups in the user's filesystem outside the router.
+		externalExported = true
+	}
+	if isAndroid && !externalExported {
+		return nil, errors.New("workflow: Android 端解锁原厂底层联合调优前，请先将原厂冷备 config.bin 导出至外部存储或云盘，避免卸载应用后丢失冷备")
+	}
+
+	Emit(emit, StepSSH, TotalSteps, "核验 SSH 救援通道", host, LevelInfo, 15)
+	tr, err := deps.openSSH(ctx, req)
+	if err != nil || tr == nil {
+		return nil, fmt.Errorf("workflow: 解锁原厂底层调优前必须具备可用 SSH 救援通道: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	// Verify ZTEPlus config dir exists and read live firmware version.
+	out, _, code, err := tr.Run(ctx, "test -d "+ConfigDir+" && echo yes || echo no")
+	if err != nil || code != 0 || strings.TrimSpace(out) != "yes" {
+		return nil, fmt.Errorf("workflow: 未检测到 %s，请先在路由器安装 ZTEPlus", ConfigDir)
+	}
+	fwOut, _, fwCode, err := tr.Run(ctx, "cat /proc/zte/verinfo/softVersion 2>/dev/null")
+	if err != nil || fwCode != 0 || strings.TrimSpace(fwOut) == "" {
+		return nil, errors.New("workflow: 无法读取路由器当前固件版本 (/proc/zte/verinfo/softVersion)")
+	}
+	liveFW := strings.TrimSpace(fwOut)
+
+	detectedProfile := ""
+	if btOut, _, btCode, btErr := tr.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null"); btErr == nil && btCode == 0 {
+		bt := strings.TrimSpace(btOut)
+		if matched, ok := ztecfg.ProfileByBoardOrModel("", bt); ok {
+			if !autoProfile && !strings.EqualFold(matched.ID, profile.ID) {
+				return nil, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器 boardtype=%s 属于机型档案 %s，拒绝签发解锁凭证", profile.ID, bt, matched.ID)
+			}
+			profile = matched
+			detectedProfile = matched.ID
+		}
+	}
+
+	// Enforce /Plugin >= 2.5 MiB floor before writing attestation.
+	free, err := dfBytes(ctx, tr, PluginRoot)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, err)
+	}
+	if free < FlashFloorBytes+64*1024 {
+		return nil, fmt.Errorf("%w: /Plugin 剩余 %s，不足 2.5 MiB 安全底线，拒绝写入解锁凭证", ErrFlashFloor, humanBytes(free))
+	}
+
+	Emit(emit, StepPreflight, TotalSteps, "核验原厂 Web 恢复通道", fmt.Sprintf("%s:%d", host, WebPort), LevelInfo, 30)
+	stockWebOK := deps.probe(ctx, host, WebPort, 1500*time.Millisecond)
+	if !stockWebOK {
+		return nil, fmt.Errorf("workflow: 路由器原厂 Web 管理页 (%s:%d) 当前不可达，为确保兜底恢复通道可用已中止签发", host, WebPort)
+	}
+
+	Emit(emit, StepBackup, TotalSteps, "校验本机原厂 config.bin 冷备", liveFW, LevelInfo, 45)
+	filterProfileID := ""
+	if !autoProfile {
+		filterProfileID = profile.ID
+	} else if detectedProfile != "" {
+		filterProfileID = detectedProfile
+	}
+	cand, err := findVerifiedBackupForStockTuning(workDir, host, filterProfileID, liveFW)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: 扫描本机冷备目录失败: %w", err)
+	}
+	backupCreated := false
+	if cand == nil {
+		if opts.AllowFreshBackup && strings.TrimSpace(req.WebPassword) != "" {
+			Emit(emit, StepBackup, TotalSteps, "未找到匹配当前固件的冷备，立即执行原厂冷备", liveFW, LevelInfo, 55)
+			backupReq := req
+			if filterProfileID != "" {
+				backupReq.ProfileID = filterProfileID
+			}
+			bk, bkErr := BackupStock(ctx, backupReq, deps, emit)
+			if bkErr != nil {
+				return nil, fmt.Errorf("%w: 解锁原厂底层调优前冷备失败: %w", ErrBackupRequired, bkErr)
+			}
+			cand = &verifiedBackupCandidate{
+				Dir:        bk.Dir,
+				ConfigPath: bk.ConfigPath,
+				SHA256:     bk.SHA256,
+				ProfileID:  bk.ProfileID,
+				Firmware:   firstNonEmpty(bk.Firmware, liveFW),
+				CleanStock: bk.CleanStock,
+			}
+			backupCreated = true
+		} else {
+			return nil, fmt.Errorf("%w: 未在 %s 找到与固件 %s 匹配的已校验原厂 config.bin 冷备；请先执行一次原厂冷备（或提供原厂 Web 密码自动冷备）", ErrBackupRequired, filepath.Join(workDir, "backups"), liveFW)
+		}
+	}
+	if autoProfile && detectedProfile == "" && cand != nil && cand.ProfileID != "" {
+		if matched, ok := ztecfg.ProfileByID(cand.ProfileID); ok {
+			profile = matched
+		}
+	}
+
+	toolVer := strings.TrimSpace(opts.ToolVersion)
+	if toolVer == "" {
+		toolVer = "ZTEPlus-Tool"
+	}
+	if isAndroid && !strings.Contains(strings.ToLower(toolVer), "android") {
+		toolVer += " Android"
+	}
+
+	att := StockTuningAttestation{
+		SchemaVersion:    1,
+		AttestedBy:       toolVer,
+		AttestedAt:       time.Now().UTC().Format(time.RFC3339),
+		Host:             host,
+		ProfileID:        profile.ID,
+		Firmware:         liveFW,
+		BackupSHA256:     cand.SHA256,
+		CleanStock:       cand.CleanStock,
+		ExternalExported: externalExported,
+		SSHVerified:      true,
+	}
+	payload, err := json.MarshalIndent(att, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	payload = append(payload, '\n')
+
+	Emit(emit, StepUpload, TotalSteps, "签发固件绑定解锁凭证", StockTuningAttestationPath, LevelInfo, 75)
+	tmpPath := StockTuningAttestationPath + ".tmp"
+	if err := tr.UploadBytes(ctx, tmpPath, payload, 0o600); err != nil {
+		return nil, fmt.Errorf("workflow: 上传解锁凭证失败: %w", err)
+	}
+	moveCmd := fmt.Sprintf("chmod 600 %s && mv -f %s %s && sync",
+		shellSingleQuote(tmpPath), shellSingleQuote(tmpPath), shellSingleQuote(StockTuningAttestationPath))
+	if _, errOut, rc, err := tr.Run(ctx, moveCmd); err != nil || rc != 0 {
+		return nil, fmt.Errorf("workflow: 写入解锁凭证失败 (rc=%d): %s %v", rc, strings.TrimSpace(errOut), err)
+	}
+
+	// Opportunistically mirror existing stock-tuning-journal.json locally for offline rescue.
+	mirrored := ""
+	if jOut, _, jCode, jErr := tr.Run(ctx, "test -f "+shellSingleQuote(StockTuningJournalPath)+" && cat "+shellSingleQuote(StockTuningJournalPath)); jErr == nil && jCode == 0 && strings.TrimSpace(jOut) != "" {
+		mirrorPath := localJournalMirrorPath(workDir, host)
+		if mkErr := os.MkdirAll(filepath.Dir(mirrorPath), 0o700); mkErr == nil {
+			if wrErr := os.WriteFile(mirrorPath, []byte(jOut), 0o600); wrErr == nil {
+				mirrored = mirrorPath
+			}
+		}
+	}
+
+	Emit(emit, StepDone, TotalSteps, "原厂底层联合调优解锁凭证已签发", fmt.Sprintf("固件 %s · 请前往 ZTEPlus 面板手动开启", liveFW), LevelDone, 100)
+	return &AuthorizeStockTuningResult{
+		Attestation:       att,
+		BackupDir:         cand.Dir,
+		BackupCreated:     backupCreated,
+		StockWebOK:        stockWebOK,
+		JournalMirroredTo: mirrored,
+		RemotePath:        StockTuningAttestationPath,
+	}, nil
+}
+
+// RollbackStockTuning connects over SSH (working even when ZTEPlus :9099 is
+// unreachable), reads stock-tuning-journal.json from the router or local
+// mirror, and restores every recorded pre-tuning factory baseline entry.
+func RollbackStockTuning(ctx context.Context, req Request, deps Deps, opts RollbackStockTuningOptions, emit ProgressFunc) (*RollbackStockTuningResult, error) {
+	host := req.HostOrDefault()
+	workDir := req.WorkDirOrDefault()
+	mirrorPath := opts.LocalJournalPath
+	if strings.TrimSpace(mirrorPath) == "" {
+		mirrorPath = localJournalMirrorPath(workDir, host)
+	}
+
+	Emit(emit, StepSSH, TotalSteps, "连接路由器 SSH 救援通道", host, LevelInfo, 15)
+	tr, err := deps.openSSH(ctx, req)
+	if err != nil || tr == nil {
+		return nil, fmt.Errorf("workflow: SSH 救援回滚无法连接路由器: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	// 1. Load journal from router first, falling back to local mirror.
+	Emit(emit, StepPreflight, TotalSteps, "读取底层调优基线账本", StockTuningJournalPath, LevelInfo, 30)
+	var (
+		journal       StockTuningJournal
+		journalSource = "none"
+		rawJournal    []byte
+	)
+	jOut, _, jCode, jErr := tr.Run(ctx, "test -f "+shellSingleQuote(StockTuningJournalPath)+" && cat "+shellSingleQuote(StockTuningJournalPath))
+	if jErr == nil && jCode == 0 && strings.TrimSpace(jOut) != "" {
+		if err := json.Unmarshal([]byte(jOut), &journal); err == nil {
+			journalSource = "router"
+			rawJournal = []byte(jOut)
+		}
+	}
+	if journalSource == "none" {
+		if localRaw, readErr := os.ReadFile(mirrorPath); readErr == nil && len(localRaw) > 0 {
+			if err := json.Unmarshal(localRaw, &journal); err == nil {
+				journalSource = "local_mirror"
+				rawJournal = localRaw
+			}
+		}
+	}
+	if journalSource == "none" || len(journal.Baseline) == 0 {
+		Emit(emit, StepDone, TotalSteps, "无需回滚", "未发现待还原的原厂底层调优基线记录", LevelDone, 100)
+		return &RollbackStockTuningResult{
+			DryRun:        opts.DryRun,
+			JournalSource: journalSource,
+			RestoredCount: 0,
+			Summary:       "未发现需要回滚的原厂底层调优基线记录",
+		}, nil
+	}
+
+	// Save a fresh local mirror copy before mutating anything on router.
+	savedMirror := ""
+	if len(rawJournal) > 0 && !opts.DryRun {
+		if err := os.MkdirAll(filepath.Dir(mirrorPath), 0o700); err == nil {
+			if err := os.WriteFile(mirrorPath, rawJournal, 0o600); err == nil {
+				savedMirror = mirrorPath
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(journal.Baseline))
+	for k := range journal.Baseline {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	if opts.DryRun {
+		Emit(emit, StepDone, TotalSteps, "救援回滚预演完成", fmt.Sprintf("将还原 %d 项基线参数", len(keys)), LevelDone, 100)
+		return &RollbackStockTuningResult{
+			DryRun:        true,
+			JournalSource: journalSource,
+			RestoredCount: len(keys),
+			RestoredKeys:  keys,
+			Summary:       fmt.Sprintf("预演：将通过 SSH 还原 %d 项原厂基线参数", len(keys)),
+		}, nil
+	}
+
+	Emit(emit, StepPatch, TotalSteps, "正在按基线逆向还原原厂参数", fmt.Sprintf("%d 项", len(keys)), LevelInfo, 55)
+	res := &RollbackStockTuningResult{
+		JournalSource:   journalSource,
+		LocalMirrorPath: savedMirror,
+	}
+	reloadedSet := map[int]bool{}
+	needDBSave := false
+
+	// Partition entries so csp_set / csp_row_updated run BEFORE csp_row_added deletions
+	// (preventing row-index shifts on untouched tables), followed by csp_row_deleted
+	// restorations (removing any conflicting primary-key row first) and sysctl/sysfs.
+	addedByTable := map[string][]struct {
+		key   string
+		entry StockTuningBaselineEntry
+	}{}
+	var setKeys []string
+	var deletedKeys []string
+	var sysKeys []string
+	for _, k := range keys {
+		b := journal.Baseline[k]
+		switch b.Kind {
+		case "csp_row_added":
+			addedByTable[b.Table] = append(addedByTable[b.Table], struct {
+				key   string
+				entry StockTuningBaselineEntry
+			}{key: k, entry: b})
+		case "csp_set", "csp_row_updated":
+			setKeys = append(setKeys, k)
+		case "csp_row_deleted":
+			deletedKeys = append(deletedKeys, k)
+		case "sysctl", "sysfs":
+			sysKeys = append(sysKeys, k)
+		}
+	}
+
+	// 2. Restore csp_set / csp_row_updated entries before deleting added rows.
+	for _, k := range setKeys {
+		b := journal.Baseline[k]
+		if !allowedRescueCSPTables[b.Table] {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过非白名单 CSP 表 %s", k))
+			continue
+		}
+		if b.Kind == "csp_row_updated" {
+			if len(b.OrigRow) == 0 {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("跳过空 CSP 行恢复项 %s", k))
+				continue
+			}
+			out, _, rc, err := tr.Run(ctx, "sendcmd 1 DB p "+shellSingleQuote(b.Table)+" 2>/dev/null")
+			if err != nil || rc != 0 {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("读取表 %s 失败: %v", b.Table, err))
+				continue
+			}
+			targetRow := findMatchingCSPRow(parseGenericCSPRows(out), b.Table, b.OrigRow)
+			if targetRow < 0 && b.Table != "DHCP4sStaticAddr" && b.Table != "FWPM" {
+				targetRow = b.Row
+			}
+			if targetRow < 0 {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("未找到待还原的行 %s（已跳过避免误改其他行）", k))
+				continue
+			}
+			fKeys := make([]string, 0, len(b.OrigRow))
+			for fk := range b.OrigRow {
+				fKeys = append(fKeys, fk)
+			}
+			sort.Strings(fKeys)
+			rowOK := true
+			for _, fk := range fKeys {
+				val := strings.TrimSpace(b.OrigRow[fk])
+				if !safeIdentifier(fk) || fk == "ViewName" || val == "" {
+					continue
+				}
+				cmd := fmt.Sprintf("sendcmd 1 DB set %s %d %s %s",
+					shellSingleQuote(b.Table), targetRow, shellSingleQuote(fk), shellSingleQuote(val))
+				if _, errOut, rc, err := tr.Run(ctx, cmd); err != nil || rc != 0 {
+					rowOK = false
+					res.Warnings = append(res.Warnings, fmt.Sprintf("还原 %s 字段 %s 失败: %s %v", k, fk, strings.TrimSpace(errOut), err))
+				}
+			}
+			needDBSave = true
+			if rowOK {
+				res.RestoredCount++
+				res.RestoredKeys = append(res.RestoredKeys, k)
+			}
+			continue
+		}
+
+		if !safeIdentifier(b.Field) || b.Row < 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过非法 CSP 项 %s", k))
+			continue
+		}
+		targetRow := b.Row
+		if (b.Table == "DHCP4sStaticAddr" || b.Table == "FWPM") && len(b.OrigRow) > 0 {
+			if out, _, rc, err := tr.Run(ctx, "sendcmd 1 DB p "+shellSingleQuote(b.Table)+" 2>/dev/null"); err == nil && rc == 0 {
+				if matched := findMatchingCSPRow(parseGenericCSPRows(out), b.Table, b.OrigRow); matched >= 0 {
+					targetRow = matched
+				}
+			}
+		}
+		cmd := fmt.Sprintf("sendcmd 1 DB set %s %d %s %s",
+			shellSingleQuote(b.Table), targetRow, shellSingleQuote(b.Field), shellSingleQuote(b.OrigValue))
+		if _, errOut, rc, err := tr.Run(ctx, cmd); err != nil || rc != 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("还原 %s 失败: %s %v", k, strings.TrimSpace(errOut), err))
+			continue
+		}
+		needDBSave = true
+		if b.Table == "WLANBase" {
+			reloadedSet[targetRow] = true
+		}
+		res.RestoredCount++
+		res.RestoredKeys = append(res.RestoredKeys, k)
+	}
+
+	// 3. Delete added rows (DHCP4sStaticAddr / FWPM) from highest row index downward.
+	addedTables := make([]string, 0, len(addedByTable))
+	for tbl := range addedByTable {
+		addedTables = append(addedTables, tbl)
+	}
+	sort.Strings(addedTables)
+	for _, tbl := range addedTables {
+		items := addedByTable[tbl]
+		if !allowedRescueCSPTables[tbl] {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过非白名单表 %s", tbl))
+			continue
+		}
+		out, _, rc, err := tr.Run(ctx, "sendcmd 1 DB p "+shellSingleQuote(tbl)+" 2>/dev/null")
+		if err != nil || rc != 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("读取表 %s 失败: %v", tbl, err))
+			continue
+		}
+		rows := parseGenericCSPRows(out)
+		var delRows []int
+		for _, item := range items {
+			matched := findMatchingCSPRowLast(rows, tbl, item.entry.OrigRow)
+			if matched >= 0 {
+				delRows = append(delRows, matched)
+			} else {
+				// Row is already absent (e.g. removed manually); treat as restored so
+				// journal cleanup is not permanently blocked by stale warnings.
+				res.RestoredCount++
+				res.RestoredKeys = append(res.RestoredKeys, item.key)
+			}
+		}
+		sort.Sort(sort.Reverse(sort.IntSlice(delRows)))
+		seenRow := map[int]bool{}
+		for _, rIdx := range delRows {
+			if seenRow[rIdx] {
+				continue
+			}
+			seenRow[rIdx] = true
+			cmd := fmt.Sprintf("sendcmd 1 DB delr %s %d", shellSingleQuote(tbl), rIdx)
+			if _, errOut, rc, err := tr.Run(ctx, cmd); err != nil || rc != 0 {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("删除 %s 行 %d 失败: %s %v", tbl, rIdx, strings.TrimSpace(errOut), err))
+				continue
+			}
+			needDBSave = true
+			res.RestoredCount++
+			res.RestoredKeys = append(res.RestoredKeys, fmt.Sprintf("del:%s:%d", tbl, rIdx))
+		}
+	}
+
+	// 4. Restore deleted rows (removing any duplicate primary-key row first).
+	for _, k := range deletedKeys {
+		b := journal.Baseline[k]
+		if !allowedRescueCSPTables[b.Table] || len(b.OrigRow) == 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过非法 CSP 行恢复项 %s", k))
+			continue
+		}
+		beforeOut, beforeErrOut, beforeRC, beforeErr := tr.Run(ctx, "sendcmd 1 DB p "+shellSingleQuote(b.Table)+" 2>/dev/null")
+		if beforeErr != nil || beforeRC != 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("恢复 %s 前读取表 %s 失败: %s %v", k, b.Table, strings.TrimSpace(beforeErrOut), beforeErr))
+			continue
+		}
+		beforeRows := parseGenericCSPRows(beforeOut)
+		if existing := findMatchingCSPRow(beforeRows, b.Table, b.OrigRow); existing >= 0 {
+			if _, delErrOut, delRC, delErr := tr.Run(ctx, fmt.Sprintf("sendcmd 1 DB delr %s %d", shellSingleQuote(b.Table), existing)); delErr != nil || delRC != 0 {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("恢复 %s 前清理冲突行 %s[%d] 失败: %s %v", k, b.Table, existing, strings.TrimSpace(delErrOut), delErr))
+				continue
+			}
+			beforeOut, beforeErrOut, beforeRC, beforeErr = tr.Run(ctx, "sendcmd 1 DB p "+shellSingleQuote(b.Table)+" 2>/dev/null")
+			if beforeErr != nil || beforeRC != 0 {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("恢复 %s 清理冲突行后重读表 %s 失败: %s %v", k, b.Table, strings.TrimSpace(beforeErrOut), beforeErr))
+				continue
+			}
+			beforeRows = parseGenericCSPRows(beforeOut)
+		}
+		beforeSet := make(map[int]bool, len(beforeRows))
+		for _, r := range beforeRows {
+			beforeSet[r.Row] = true
+		}
+		if _, errOut, rc, err := tr.Run(ctx, "sendcmd 1 DB addr "+shellSingleQuote(b.Table)); err != nil || rc != 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("恢复 %s 失败: %s %v", k, strings.TrimSpace(errOut), err))
+			continue
+		}
+		afterOut, afterErrOut, afterRC, afterErr := tr.Run(ctx, "sendcmd 1 DB p "+shellSingleQuote(b.Table)+" 2>/dev/null")
+		if afterErr != nil || afterRC != 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("恢复 %s 后读取表 %s 确认新行号失败: %s %v", k, b.Table, strings.TrimSpace(afterErrOut), afterErr))
+			continue
+		}
+		newIdx := -1
+		for _, r := range parseGenericCSPRows(afterOut) {
+			if !beforeSet[r.Row] {
+				newIdx = r.Row
+				break
+			}
+		}
+		if newIdx < 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("恢复 %s 时未能确认新分配的行号，已跳过写入避免覆盖现有行", k))
+			continue
+		}
+		fKeys := make([]string, 0, len(b.OrigRow))
+		for fk := range b.OrigRow {
+			fKeys = append(fKeys, fk)
+		}
+		sort.Strings(fKeys)
+		rowOK := true
+		for _, fk := range fKeys {
+			val := strings.TrimSpace(b.OrigRow[fk])
+			if !safeIdentifier(fk) || fk == "ViewName" || val == "" {
+				continue
+			}
+			cmd := fmt.Sprintf("sendcmd 1 DB set %s %d %s %s",
+				shellSingleQuote(b.Table), newIdx, shellSingleQuote(fk), shellSingleQuote(val))
+			if _, errOut, rc, err := tr.Run(ctx, cmd); err != nil || rc != 0 {
+				rowOK = false
+				res.Warnings = append(res.Warnings, fmt.Sprintf("恢复 %s 字段 %s 失败: %s %v", k, fk, strings.TrimSpace(errOut), err))
+			}
+		}
+		needDBSave = true
+		if rowOK {
+			res.RestoredCount++
+			res.RestoredKeys = append(res.RestoredKeys, k)
+		}
+	}
+
+	// 5. Restore sysctl / sysfs runtime parameters with strict path & value checks.
+	for _, k := range sysKeys {
+		b := journal.Baseline[k]
+		sysPath := strings.TrimSpace(b.Path)
+		val := strings.TrimSpace(b.OrigValue)
+		if !safeRescueSysPath(b.Kind, sysPath) {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过非白名单系统路径 %s", sysPath))
+			continue
+		}
+		if !safeRescueSysValue(b.Kind, val) {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过非法系统参数值 %s=%q", sysPath, val))
+			continue
+		}
+		cmd := fmt.Sprintf("printf '%%s\\n' %s > %s", shellSingleQuote(val), shellSingleQuote(sysPath))
+		if _, errOut, rc, err := tr.Run(ctx, cmd); err != nil || rc != 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("还原 %s 失败: %s %v", sysPath, strings.TrimSpace(errOut), err))
+			continue
+		}
+		res.RestoredCount++
+		res.RestoredKeys = append(res.RestoredKeys, k)
+	}
+
+	// 4. Reload touched Wi-Fi radios and persist CSP DB.
+	Emit(emit, StepVerify, TotalSteps, "刷新射频并固化还原后的原厂配置", "", LevelInfo, 80)
+	for cardIdx := range reloadedSet {
+		res.ReloadedRadios = append(res.ReloadedRadios, cardIdx)
+	}
+	sort.Ints(res.ReloadedRadios)
+	for _, cardIdx := range res.ReloadedRadios {
+		_, _, _, _ = tr.Run(ctx, fmt.Sprintf("sendcmd 1 wlan_mgr wlansetall %d", cardIdx))
+	}
+	if needDBSave {
+		if _, errOut, rc, err := tr.Run(ctx, "sendcmd 1 DB save && sync"); err != nil || rc != 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("sendcmd 1 DB save 失败: %s %v", strings.TrimSpace(errOut), err))
+		} else {
+			res.DBSaved = true
+		}
+	}
+
+	// 5. Update remote & local journal only when rollback had no warnings so partial failures remain retryable.
+	if len(res.Warnings) == 0 {
+		journal.Baseline = map[string]StockTuningBaselineEntry{}
+		journal.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		journal.Entries = append(journal.Entries, StockTuningJournalEntry{
+			Time:    journal.UpdatedAt,
+			TxID:    fmt.Sprintf("rescue-%d", time.Now().Unix()),
+			Tool:    "zteplus-tool-rescue",
+			Domain:  "rollback",
+			Summary: fmt.Sprintf("ZTEPlus-Tool SSH 救援回滚全部基线（%d 项）", res.RestoredCount),
+			Status:  "rolled_back",
+		})
+		if len(journal.Entries) > 20 {
+			journal.Entries = journal.Entries[len(journal.Entries)-20:]
+		}
+		if updatedRaw, mErr := json.MarshalIndent(journal, "", "  "); mErr == nil {
+			updatedRaw = append(updatedRaw, '\n')
+			if free, dfErr := dfBytes(ctx, tr, PluginRoot); dfErr == nil && free >= FlashFloorBytes+64*1024 {
+				tmp := StockTuningJournalPath + ".tmp"
+				if tr.UploadBytes(ctx, tmp, updatedRaw, 0o600) == nil {
+					_, _, _, _ = tr.Run(ctx, fmt.Sprintf("chmod 600 %s && mv -f %s %s && sync",
+						shellSingleQuote(tmp), shellSingleQuote(tmp), shellSingleQuote(StockTuningJournalPath)))
+				}
+			}
+			if os.MkdirAll(filepath.Dir(mirrorPath), 0o700) == nil {
+				_ = os.WriteFile(mirrorPath, updatedRaw, 0o600)
+			}
+		}
+	}
+
+	res.Summary = fmt.Sprintf("已通过 SSH 救援还原 %d 项原厂底层调优参数", res.RestoredCount)
+	Emit(emit, StepDone, TotalSteps, "SSH 救援回滚完成", res.Summary, LevelDone, 100)
+	return res, nil
+}
+
+type genericCSPRow struct {
+	Row    int
+	Fields map[string]string
+}
+
+func parseGenericCSPRows(out string) []genericCSPRow {
+	var rows []genericCSPRow
+	var current *genericCSPRow
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		for _, segment := range strings.Split(line, "<Row") {
+			if segment == "" {
+				continue
+			}
+			if m := rowNoRE.FindStringSubmatch("<Row" + segment); m != nil {
+				no, _ := strconv.Atoi(m[1])
+				rows = append(rows, genericCSPRow{Row: no, Fields: map[string]string{}})
+				current = &rows[len(rows)-1]
+			}
+			if current == nil {
+				continue
+			}
+			for _, dm := range dmPairRE.FindAllStringSubmatch(segment, -1) {
+				current.Fields[dm[1]] = dm[2]
+			}
+		}
+	}
+	return rows
+}
+
+func cspRowMatches(r genericCSPRow, table string, want map[string]string) bool {
+	switch table {
+	case "DHCP4sStaticAddr":
+		return want["Chaddr"] != "" && strings.EqualFold(r.Fields["Chaddr"], want["Chaddr"])
+	case "FWPM":
+		if want["Name"] == "" || !strings.EqualFold(r.Fields["Name"], want["Name"]) {
+			return false
+		}
+		if wantPort := strings.TrimSpace(want["MinExtPort"]); wantPort != "" {
+			return strings.TrimSpace(r.Fields["MinExtPort"]) == wantPort
+		}
+		return true
+	default:
+		for k, v := range want {
+			if r.Fields[k] != v {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+func findMatchingCSPRow(rows []genericCSPRow, table string, want map[string]string) int {
+	if len(want) == 0 {
+		return -1
+	}
+	for _, r := range rows {
+		if cspRowMatches(r, table, want) {
+			return r.Row
+		}
+	}
+	return -1
+}
+
+// findMatchingCSPRowLast returns the highest-indexed matching row so deleting
+// an added entry never removes an earlier pre-existing user rule.
+func findMatchingCSPRowLast(rows []genericCSPRow, table string, want map[string]string) int {
+	if len(want) == 0 {
+		return -1
+	}
+	best := -1
+	for _, r := range rows {
+		if cspRowMatches(r, table, want) && r.Row > best {
+			best = r.Row
+		}
+	}
+	return best
+}

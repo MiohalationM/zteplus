@@ -186,6 +186,8 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 		webClient         WebAPI
 		preflightWarnings []string
 		configHasSSH32Row bool
+		backupProfileID   string
+		targetProfileID   string
 	)
 	if opts.Tier == RestoreFull && opts.RestoreConfigBin {
 		if strings.TrimSpace(opts.ConfigBinPath) == "" {
@@ -202,6 +204,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 				return nil, fmt.Errorf("workflow: 无法检查备份校验清单 %s: %w", p, statErr)
 			}
 		}
+		var manifestProfileID string
 		if hasManifest {
 			if err := VerifyManifest(cfgDir); err != nil {
 				return nil, fmt.Errorf("workflow: 备份目录校验清单验证失败，已取消导入配置备份: %w", err)
@@ -218,6 +221,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 						}
 					}
 					if listedInManifest {
+						manifestProfileID = strings.TrimSpace(m.ProfileID)
 						if mh := strings.TrimSpace(m.Host); mh != "" && !strings.EqualFold(mh, req.HostOrDefault()) {
 							return nil, fmt.Errorf("workflow: 备份清单记录的主机为 %s，与当前目标路由器 %s 不一致，已取消导入配置备份", mh, req.HostOrDefault())
 						}
@@ -240,10 +244,24 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 		if decErr != nil {
 			return nil, fmt.Errorf("workflow: %s 不是可解码的 config.bin: %w", opts.ConfigBinPath, decErr)
 		}
+		if matched, ok := ztecfg.ProfileByKey(container.Key); ok {
+			backupProfileID = matched.ID
+		} else if !isAutoProfileID(manifestProfileID) {
+			backupProfileID = manifestProfileID
+		}
+		backupProfile := profile
+		if backupProfileID != "" {
+			if matched, ok := ztecfg.ProfileByID(backupProfileID); ok {
+				backupProfile = matched
+				if isAutoProfileID(req.ProfileID) {
+					profile = matched
+				}
+			}
+		}
 		if xmlErr := ztecfg.ValidateWellFormed(container.XML); xmlErr != nil {
 			return nil, fmt.Errorf("workflow: %s 解码后的 XML 无效: %w", opts.ConfigBinPath, xmlErr)
 		}
-		if telErr := checkConfigBinTelnetClosed(container.XML, profile); telErr != nil {
+		if telErr := checkConfigBinTelnetClosed(container.XML, backupProfile); telErr != nil {
 			return nil, fmt.Errorf("workflow: %s 为开启 Telnet 后导出的备份（%v），非纯净原厂备份；如需保留当前网络设置，请留空不选文件直接执行彻底恢复原厂", opts.ConfigBinPath, telErr)
 		}
 		hasZTEPlus, hasSSH32, plugErr := inspectConfigBinPlugins(container.XML)
@@ -268,6 +286,22 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 		if err := web.Login(ctx, req.WebPassword); err != nil {
 			return nil, fmt.Errorf("workflow: 原厂 Web 登录失败（已中止，未改动路由器）: %w", err)
 		}
+		if !isAutoProfileID(req.ProfileID) {
+			targetProfileID = profile.ID
+		}
+		if info, infoErr := web.DeviceInfo(ctx); infoErr == nil {
+			if matched, ok := ztecfg.ProfileByBoardOrModel(info.Model, ""); ok {
+				if isAutoProfileID(req.ProfileID) {
+					profile = matched
+					targetProfileID = matched.ID
+				} else if !strings.EqualFold(matched.ID, targetProfileID) {
+					return nil, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器原厂页面报告机型为 %s（档案 %s），已中止导入配置备份（未改动路由器）", targetProfileID, info.Model, matched.ID)
+				}
+			}
+		}
+		if targetProfileID != "" && backupProfileID != "" && !strings.EqualFold(targetProfileID, backupProfileID) {
+			return nil, fmt.Errorf("workflow: 所选 config.bin 属于机型档案 %s，与当前目标路由器档案 %s 不一致，已中止导入配置备份（未改动路由器）", backupProfileID, targetProfileID)
+		}
 		configBlob = blob
 		webClient = web
 	}
@@ -277,6 +311,24 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 		telnetBootstrapped bool
 	)
 	tr, err = deps.openSSH(ctx, req)
+	if err == nil && tr != nil && opts.Tier == RestoreFull && opts.RestoreConfigBin && backupProfileID != "" {
+		if btOut, _, btCode, btErr := tr.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null"); btErr == nil && btCode == 0 {
+			bt := strings.TrimSpace(btOut)
+			if matched, ok := ztecfg.ProfileByBoardOrModel("", bt); ok {
+				if targetProfileID != "" && !strings.EqualFold(matched.ID, targetProfileID) {
+					_ = tr.Close()
+					return nil, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器 boardtype=%s 属于机型档案 %s，已中止导入配置备份（未改动路由器）", targetProfileID, bt, matched.ID)
+				}
+				if !strings.EqualFold(matched.ID, backupProfileID) {
+					_ = tr.Close()
+					return nil, fmt.Errorf("workflow: 所选 config.bin 属于机型档案 %s，但路由器 boardtype=%s 属于机型档案 %s，已中止导入配置备份（未改动路由器）", backupProfileID, bt, matched.ID)
+				}
+				if isAutoProfileID(req.ProfileID) {
+					profile = matched
+				}
+			}
+		}
+	}
 	if err != nil || tr == nil {
 		if errors.Is(err, sshclient.ErrHostKeyChanged) {
 			return nil, fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝自动回退到明文 Telnet: %w", err)
@@ -578,15 +630,17 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 
 			// 7) Close Telnet while the transport is still alive (matching telnet.go).
 			// Only mark TelnetClosed=true when every sendcmd + DB save succeeds with rc=0.
+			telnetTbl := profile.TelnetTableName()
+			pcTbl := profile.PortControlTableName()
 			telnetSteps := []struct{ label, cmd string }{
-				{"关闭 Telnet", "sendcmd 1 DB set TelnetCfg 0 TS_Enable 0"},
-				{"关闭 WAN Telnet", "sendcmd 1 DB set TelnetCfg 0 Wan_Enable 0"},
-				{"关闭 LAN Telnet", "sendcmd 1 DB set TelnetCfg 0 Lan_Enable 0"},
+				{"关闭 Telnet", fmt.Sprintf("sendcmd 1 DB set %s 0 TS_Enable 0", telnetTbl)},
+				{"关闭 WAN Telnet", fmt.Sprintf("sendcmd 1 DB set %s 0 Wan_Enable 0", telnetTbl)},
+				{"关闭 LAN Telnet", fmt.Sprintf("sendcmd 1 DB set %s 0 Lan_Enable 0", telnetTbl)},
 			}
-			if rowIdx, ok := findPortControlTelnetRow(ctx, tr); ok {
+			if rowIdx, ok := findPortControlTelnetRowProfile(ctx, tr, profile); ok {
 				telnetSteps = append(telnetSteps, struct{ label, cmd string }{
 					"关闭 PortControl Telnet",
-					fmt.Sprintf("sendcmd 1 DB set PortControl %d ServIPMode 0", rowIdx),
+					fmt.Sprintf("sendcmd 1 DB set %s %d ServIPMode 0", pcTbl, rowIdx),
 				})
 			}
 			telnetSteps = append(telnetSteps, struct{ label, cmd string }{
@@ -689,15 +743,17 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 		// Standard uninstall triggered temporary LAN Telnet because this machine
 		// lacked an SSH key; always close the temporary Telnet before returning.
 		Emit(emit, StepTelnet, TotalSteps, "关闭临时 Telnet 通道", "", LevelInfo, 90)
+		telnetTbl := profile.TelnetTableName()
+		pcTbl := profile.PortControlTableName()
 		telnetSteps := []struct{ label, cmd string }{
-			{"关闭 Telnet", "sendcmd 1 DB set TelnetCfg 0 TS_Enable 0"},
-			{"关闭 WAN Telnet", "sendcmd 1 DB set TelnetCfg 0 Wan_Enable 0"},
-			{"关闭 LAN Telnet", "sendcmd 1 DB set TelnetCfg 0 Lan_Enable 0"},
+			{"关闭 Telnet", fmt.Sprintf("sendcmd 1 DB set %s 0 TS_Enable 0", telnetTbl)},
+			{"关闭 WAN Telnet", fmt.Sprintf("sendcmd 1 DB set %s 0 Wan_Enable 0", telnetTbl)},
+			{"关闭 LAN Telnet", fmt.Sprintf("sendcmd 1 DB set %s 0 Lan_Enable 0", telnetTbl)},
 		}
-		if rowIdx, ok := findPortControlTelnetRow(ctx, tr); ok {
+		if rowIdx, ok := findPortControlTelnetRowProfile(ctx, tr, profile); ok {
 			telnetSteps = append(telnetSteps, struct{ label, cmd string }{
 				"关闭 PortControl Telnet",
-				fmt.Sprintf("sendcmd 1 DB set PortControl %d ServIPMode 0", rowIdx),
+				fmt.Sprintf("sendcmd 1 DB set %s %d ServIPMode 0", pcTbl, rowIdx),
 			})
 		}
 		telnetSteps = append(telnetSteps, struct{ label, cmd string }{
@@ -792,6 +848,11 @@ func preflightStockCleanOverWeb(ctx context.Context, req Request, deps Deps, pro
 	container, err := ztecfg.DecodeAuto(blob)
 	if err != nil || len(container.XML) == 0 {
 		return false
+	}
+	if isAutoProfileID(req.ProfileID) {
+		if matched, ok := ztecfg.ProfileByKey(container.Key); ok {
+			profile = matched
+		}
 	}
 	if ztecfg.ValidateWellFormed(container.XML) != nil {
 		return false

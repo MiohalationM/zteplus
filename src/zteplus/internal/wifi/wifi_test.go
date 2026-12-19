@@ -135,3 +135,34 @@ phy#0
 		}
 	}
 }
+
+func TestParseIwStationsExtractsWiFiMode(t *testing.T) {
+	raw := `Station aa:bb:cc:dd:ee:01 (on wlan4)
+	signal:  	-51 dBm
+	tx bitrate:	2402.0 MBit/s 160MHz EHT-MCS 11 EHT-NSS 2
+	rx bytes:	123456
+	tx bytes:	654321
+Station aa:bb:cc:dd:ee:02 (on wlan4)
+	signal:  	-60 dBm
+	tx bitrate:	1201.0 MBit/s 80MHz HE-MCS 11 HE-NSS 2
+Station aa:bb:cc:dd:ee:03 (on wlan0)
+	signal:  	-55 dBm
+	tx bitrate:	866.7 MBit/s 80MHz VHT-MCS 9 VHT-NSS 2
+Station aa:bb:cc:dd:ee:04 (on wlan0)
+	signal:  	-65 dBm
+	tx bitrate:	144.4 MBit/s 40MHz MCS 15
+`
+	got := ParseIwStations([]byte(raw), "wlan4")
+	wantModes := map[string]string{
+		"aa:bb:cc:dd:ee:01": "Wi-Fi 7 · 160MHz",
+		"aa:bb:cc:dd:ee:02": "Wi-Fi 6 · 80MHz",
+		"aa:bb:cc:dd:ee:03": "Wi-Fi 5 · 80MHz",
+		"aa:bb:cc:dd:ee:04": "Wi-Fi 4 · 40MHz",
+	}
+	for mac, want := range wantModes {
+		st := got[mac]
+		if st == nil || st.Mode != want {
+			t.Fatalf("station %s Mode = %+v, want %q", mac, st, want)
+		}
+	}
+}

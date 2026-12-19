@@ -401,7 +401,7 @@ export const t = {
   silent: '原厂静默升级开关（只读）',
   locked: '全部锁定',
   unlocked: '存在开启项',
-  unknownUpgrade: '暂无法读取（仅支持 4B8+ 原厂固件）',
+  unknownUpgrade: '暂无法读取（当前固件版本不受支持）',
   system: '系统信息',
   model: '设备型号',
   baseline: '固件基线',

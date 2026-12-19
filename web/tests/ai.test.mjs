@@ -349,20 +349,26 @@ test('AICard lives in its own AI & MCP tab before Notifications in system.tsx, r
   assert.ok(t.errors.ai_write_disabled)
 })
 
-test('ai.tsx defaults to 29 MCP tools (18 read + 11 write) and registers snapshot tool metadata', async () => {
+test('ai.tsx defaults to 38 MCP tools (21 read + 17 write, 6 stock_tuning) and supports Level-3 stock tuning helpers', async () => {
   const {
+    AI_TOOL_CATEGORIES,
     AI_TOOL_META,
     DEFAULT_AI_READ_TOOLS,
+    DEFAULT_AI_STOCK_TOOLS,
     DEFAULT_AI_TOOL_COUNT,
     DEFAULT_AI_WRITE_TOOLS,
     buildCategoryTogglePatch,
+    buildToolTogglePatch,
     groupAITools,
     resolveAIStatusBadge,
+    resolveStockTuningBadge,
   } = await aiModPromise
 
-  assert.equal(DEFAULT_AI_READ_TOOLS, 18)
-  assert.equal(DEFAULT_AI_WRITE_TOOLS, 11)
-  assert.equal(DEFAULT_AI_TOOL_COUNT, 29)
+  assert.equal(DEFAULT_AI_READ_TOOLS, 21)
+  assert.equal(DEFAULT_AI_WRITE_TOOLS, 17)
+  assert.equal(DEFAULT_AI_STOCK_TOOLS, 6)
+  assert.equal(DEFAULT_AI_TOOL_COUNT, 38)
+  assert.ok(AI_TOOL_CATEGORIES.some((c) => c.id === 'stock_tuning'))
 
   assert.deepEqual(AI_TOOL_META.config_backups_list, {
     category: 'devices_config',
@@ -377,23 +383,24 @@ test('ai.tsx defaults to 29 MCP tools (18 read + 11 write) and registers snapsho
     write: true,
   })
 
-  // Default badge denominators use 29 total / 18 read when backend omits explicit counts.
+  // Default badge denominators use 38 total / 21 read / 6 stock_tuning when backend omits explicit counts.
   assert.deepEqual(
     resolveAIStatusBadge({
       enabled: true,
       allow_write: false,
-      enabled_tool_count: 17,
-      enabled_read_tools: 17,
+      enabled_tool_count: 20,
+      enabled_read_tools: 20,
       enabled_write_tools: 0,
     }),
-    { tone: 'blue', label: '已启用 · 只读 (17/18)' },
+    { tone: 'blue', label: '已启用 · 只读 (20/21)' },
   )
   assert.deepEqual(
     resolveAIStatusBadge({
       enabled: true,
       allow_write: true,
-      enabled_tool_count: 29,
-      enabled_read_tools: 18,
+      allow_stock_tuning: false,
+      enabled_tool_count: 32,
+      enabled_read_tools: 21,
       enabled_write_tools: 11,
     }),
     { tone: 'green', label: '已启用 · 完整调优' },
@@ -402,12 +409,58 @@ test('ai.tsx defaults to 29 MCP tools (18 read + 11 write) and registers snapsho
     resolveAIStatusBadge({
       enabled: true,
       allow_write: true,
-      enabled_tool_count: 28,
-      enabled_read_tools: 18,
+      allow_stock_tuning: true,
+      enabled_tool_count: 38,
+      enabled_read_tools: 21,
+      enabled_write_tools: 17,
+    }),
+    { tone: 'amber', label: '已启用 · 含底层调优' },
+  )
+  assert.deepEqual(
+    resolveAIStatusBadge({
+      enabled: true,
+      allow_write: true,
+      allow_stock_tuning: false,
+      enabled_tool_count: 30,
+      enabled_read_tools: 20,
       enabled_write_tools: 10,
     }),
-    { tone: 'green', label: '已启用 · 自定义 (28/29)' },
+    { tone: 'green', label: '已启用 · 自定义 (30/38)' },
   )
+
+  // Stock tuning badge states.
+  assert.deepEqual(resolveStockTuningBadge(undefined), { tone: 'muted', label: '需工具箱解锁' })
+  assert.deepEqual(
+    resolveStockTuningBadge({
+      allow_stock_tuning: false,
+      stock_tuning: {
+        attestation: { present: true, valid: false, firmware_match: false, attested_firmware: 'V1.0.0.7B4.8000', clean_stock: true, external_exported: true, ssh_verified: true },
+        baseline_count: 0,
+      },
+    }),
+    { tone: 'red', label: '固件变更 · 已锁定' },
+  )
+  assert.deepEqual(
+    resolveStockTuningBadge({
+      allow_stock_tuning: true,
+      stock_tuning: {
+        attestation: { present: true, valid: true, firmware_match: true, attested_firmware: 'V1.0.0.7B4.8000', clean_stock: true, external_exported: true, ssh_verified: true },
+        baseline_count: 2,
+      },
+    }),
+    { tone: 'amber', label: '已开启' },
+  )
+
+  // Toggling standard tools when allow_stock_tuning=false MUST NOT pollute disabled_tools with locked Level-3 tools.
+  const mixedTools = [
+    { name: 'router_status', category: 'system', label: '状态', description: '', write: false, enabled: true },
+    { name: 'stock_wifi_status', category: 'stock_tuning', label: 'Wi-Fi遥测', description: '', write: false, enabled: true },
+    { name: 'stock_wifi_tune', category: 'stock_tuning', label: 'Wi-Fi调优', description: '', write: true, stock_tuning: true, enabled: false },
+  ]
+  assert.deepEqual(buildToolTogglePatch(mixedTools, 'router_status', false, false), {
+    allow_write: false,
+    disabled_tools: ['router_status'],
+  })
 
   // Grouping resolves snapshot tools into devices_config even if label/desc are blank or category alias is 'config'.
   const snapshotTools = [
@@ -429,7 +482,197 @@ test('ai.tsx defaults to 29 MCP tools (18 read + 11 write) and registers snapsho
   const aiSrc = readFileSync(new URL('../src/ai.tsx', import.meta.url), 'utf8')
   assert.equal(aiSrc.includes('config_backups_list'), true)
   assert.equal(aiSrc.includes('config_backup'), true)
+  assert.equal(aiSrc.includes('ai-stock-advanced'), true)
+  assert.equal(aiSrc.includes('/ai/stock-tuning/confirm'), true)
+  assert.equal(aiSrc.includes('/ai/stock-tuning/cancel'), true)
+  assert.equal(aiSrc.includes('/ai/stock-tuning/rollback-all'), true)
+  // Zero user timeout configuration inputs!
+  assert.equal(aiSrc.includes('type="range"'), false)
   assert.equal(aiSrc.includes('?? 27'), false)
   assert.equal(aiSrc.includes('?? 17'), false)
   assert.equal(aiSrc.includes('?? 10'), false)
+  assert.equal(aiSrc.includes('伴侣'), false)
+})
+
+test('stock_tuning group switch works cleanly when Level-3 is locked (can turn 3 read-only telemetry tools off & on)', async () => {
+  const { groupAITools, buildCategoryTogglePatch, buildToolPresetPatch } = await aiModPromise
+
+  const stockGroupTools = [
+    { name: 'router_status', category: 'system', label: '状态', description: '', write: false, enabled: true },
+    { name: 'stock_wifi_status', category: 'stock_tuning', label: 'Wi-Fi 遥测', description: '', write: false, enabled: true },
+    { name: 'stock_hardware_perf', category: 'stock_tuning', label: '硬件性能', description: '', write: false, enabled: true },
+    { name: 'stock_csp_inspect', category: 'stock_tuning', label: 'CSP 检查', description: '', write: false, enabled: true },
+    { name: 'stock_wifi_tune', category: 'stock_tuning', label: 'Wi-Fi 调优', description: '', write: true, stock_tuning: true, enabled: false },
+    { name: 'stock_dhcp_leases', category: 'stock_tuning', label: '静态 DHCP', description: '', write: true, stock_tuning: true, enabled: false },
+    { name: 'stock_port_forward', category: 'stock_tuning', label: '端口转发', description: '', write: true, stock_tuning: true, enabled: false },
+    { name: 'stock_system_prefs', category: 'stock_tuning', label: '系统偏好', description: '', write: true, stock_tuning: true, enabled: false },
+    { name: 'stock_runtime_tune', category: 'stock_tuning', label: '内核调优', description: '', write: true, stock_tuning: true, enabled: false },
+    { name: 'stock_tuning_control', category: 'stock_tuning', label: '事务控制', description: '', write: true, stock_tuning: true, enabled: false },
+  ]
+
+  // Locked: 3 unlockable read-only tools are all ON -> group switch MUST render ON (allEnabled=true) so user can toggle them OFF!
+  const lockedGroups = groupAITools(stockGroupTools, false)
+  const lockedStock = lockedGroups.find((g) => g.id === 'stock_tuning')
+  assert.equal(lockedStock.totalCount, 9)
+  assert.equal(lockedStock.unlockableCount, 3)
+  assert.equal(lockedStock.enabledCount, 3)
+  assert.equal(lockedStock.enabledUnlockableCount, 3)
+  assert.equal(lockedStock.allEnabled, true)
+  assert.equal(lockedStock.partial, false)
+
+  // Clicking group switch OFF disables the 3 read-only telemetry tools without polluting disabled_tools with the 6 locked Level-3 tools.
+  assert.deepEqual(buildCategoryTogglePatch(stockGroupTools, 'stock_tuning', false, false), {
+    allow_write: false,
+    disabled_tools: ['stock_csp_inspect', 'stock_hardware_perf', 'stock_wifi_status'],
+  })
+
+  // Partial state when 1 of 3 unlockable telemetry tools is OFF while locked.
+  const partialTools = stockGroupTools.map((x) => (x.name === 'stock_csp_inspect' ? { ...x, enabled: false } : x))
+  const partialStock = groupAITools(partialTools, false).find((g) => g.id === 'stock_tuning')
+  assert.equal(partialStock.allEnabled, false)
+  assert.equal(partialStock.partial, true)
+  assert.deepEqual(buildCategoryTogglePatch(partialTools, 'stock_tuning', true, false), {
+    allow_write: false,
+    disabled_tools: [],
+  })
+
+  // Unlocked: all 9 tools are controllable -> 3/9 enabled is partial & NOT allEnabled.
+  const unlockedStock = groupAITools(stockGroupTools, true).find((g) => g.id === 'stock_tuning')
+  assert.equal(unlockedStock.unlockableCount, 9)
+  assert.equal(unlockedStock.allEnabled, false)
+  assert.equal(unlockedStock.partial, true)
+
+  // All 9 enabled while unlocked -> allEnabled=true.
+  const allOnTools = stockGroupTools.map((x) => ({ ...x, enabled: true }))
+  const allOnStock = groupAITools(allOnTools, true).find((g) => g.id === 'stock_tuning')
+  assert.equal(allOnStock.allEnabled, true)
+  assert.equal(allOnStock.partial, false)
+
+  // Category with only locked tools has unlockableCount=0 and allEnabled=false.
+  const onlyLocked = stockGroupTools.filter((x) => x.stock_tuning)
+  const onlyLockedStock = groupAITools(onlyLocked, false).find((g) => g.id === 'stock_tuning')
+  assert.equal(onlyLockedStock.unlockableCount, 0)
+  assert.equal(onlyLockedStock.allEnabled, false)
+  assert.equal(onlyLockedStock.partial, false)
+
+  // Preset 'none' while locked excludes locked Level-3 tools from disabled_tools.
+  assert.deepEqual(buildToolPresetPatch(stockGroupTools, 'none', false), {
+    allow_write: false,
+    disabled_tools: ['router_status', 'stock_csp_inspect', 'stock_hardware_perf', 'stock_wifi_status'],
+  })
+})
+
+test('resolveUnlockableToolCount keeps "全部开放" preset disabled when all unlockable tools are enabled', async () => {
+  const { resolveUnlockableToolCount } = await aiModPromise
+
+  const tools = [
+    ...Array.from({ length: 21 }, (_, i) => ({
+      name: `r_${i}`,
+      category: 'system',
+      label: `R${i}`,
+      description: '',
+      write: false,
+      enabled: true,
+    })),
+    ...Array.from({ length: 11 }, (_, i) => ({
+      name: `w_${i}`,
+      category: 'proxy',
+      label: `W${i}`,
+      description: '',
+      write: true,
+      enabled: true,
+    })),
+    ...Array.from({ length: 6 }, (_, i) => ({
+      name: `s_${i}`,
+      category: 'stock_tuning',
+      label: `S${i}`,
+      description: '',
+      write: true,
+      stock_tuning: true,
+      enabled: false,
+    })),
+  ]
+
+  assert.equal(resolveUnlockableToolCount({ allow_stock_tuning: false, tools }), 32)
+  assert.equal(resolveUnlockableToolCount({ allow_stock_tuning: true, tools }), 38)
+  assert.equal(resolveUnlockableToolCount({ allow_stock_tuning: false, tool_count: 38, stock_tools: 6 }), 32)
+  assert.equal(resolveUnlockableToolCount({ allow_stock_tuning: true, tool_count: 38, stock_tools: 6 }), 38)
+  assert.equal(resolveUnlockableToolCount({ allow_stock_tuning: false, tool_count: 25 }), 25)
+  assert.equal(resolveUnlockableToolCount(undefined), 32)
+
+  const aiSrc = readFileSync(new URL('../src/ai.tsx', import.meta.url), 'utf8')
+  assert.equal(aiSrc.includes('enabledToolCount >= unlockableToolCount'), true)
+  assert.equal(aiSrc.includes('enabledToolCount === toolCount'), false)
+})
+
+test('selectRecentStockEntries shows newest-5 without double-reversing backend newest-first payloads', async () => {
+  const { selectRecentStockEntries } = await aiModPromise
+
+  const chronological = [1, 2, 3, 4, 5, 6, 7].map((n) => ({
+    time: `2026-12-18T10:00:0${n}Z`,
+    tx_id: `tx-${n}`,
+    tool: 'stock_runtime_tune',
+    domain: 'runtime',
+    summary: `entry-${n}`,
+    status: 'committed',
+  }))
+  const newestFirst = [...chronological].reverse()
+
+  // Backend already newest-first -> must NOT double-reverse!
+  assert.deepEqual(
+    selectRecentStockEntries(newestFirst, 5).map((e) => e.tx_id),
+    ['tx-7', 'tx-6', 'tx-5', 'tx-4', 'tx-3'],
+  )
+
+  // Legacy chronological oldest-first -> reverses cleanly to newest-5 newest-first!
+  assert.deepEqual(
+    selectRecentStockEntries(chronological, 5).map((e) => e.tx_id),
+    ['tx-7', 'tx-6', 'tx-5', 'tx-4', 'tx-3'],
+  )
+
+  // Equal timestamps in newest-first order stay in backend order (no spurious flip).
+  const sameSecond = [
+    { time: '2026-12-18T10:00:00Z', tx_id: 'tx-c', tool: 'stock_wifi_tune', domain: 'wifi', summary: 'c', status: 'committed' },
+    { time: '2026-12-18T10:00:00Z', tx_id: 'tx-b', tool: 'stock_wifi_tune', domain: 'wifi', summary: 'b', status: 'committed' },
+    { time: '2026-12-18T10:00:00Z', tx_id: 'tx-a', tool: 'stock_wifi_tune', domain: 'wifi', summary: 'a', status: 'committed' },
+  ]
+  assert.deepEqual(
+    selectRecentStockEntries(sameSecond, 5).map((e) => e.tx_id),
+    ['tx-c', 'tx-b', 'tx-a'],
+  )
+
+  assert.deepEqual(selectRecentStockEntries(null), [])
+  assert.deepEqual(selectRecentStockEntries([]), [])
+})
+
+test('dynamic useRemote polling replaces raw setInterval and runStockAction avoids double GET /ai while surfacing warnings', async () => {
+  const { AI_IDLE_POLL_MS, AI_PENDING_POLL_MS, resolveAIPollMs, formatStockActionToast } = await aiModPromise
+
+  assert.equal(AI_IDLE_POLL_MS, 15000)
+  assert.equal(AI_PENDING_POLL_MS, 2000)
+  assert.equal(resolveAIPollMs(false), 15000)
+  assert.equal(resolveAIPollMs(true), 2000)
+
+  assert.equal(
+    formatStockActionToast({ summary: '已确认保留并落盘：Wi-Fi 信道' }, 'fallback'),
+    '已确认保留并落盘：Wi-Fi 信道',
+  )
+  assert.equal(
+    formatStockActionToast({ summary: '已还原 2 项基线', warnings: ['DB save 失败: timeout', '  '] }, 'fallback'),
+    '已还原 2 项基线（警告：DB save 失败: timeout）',
+  )
+  assert.equal(
+    formatStockActionToast({ summary: '', warnings: ['w1', 'w2'] }, '已撤回改动'),
+    '已撤回改动（警告：w1；w2）',
+  )
+
+  const aiSrc = readFileSync(new URL('../src/ai.tsx', import.meta.url), 'utf8')
+  assert.equal(aiSrc.includes('setInterval('), false, 'ai.tsx must use useRemote dynamic polling instead of raw setInterval')
+  assert.equal(aiSrc.includes("useRemote<AIStatus>('/ai', resolveAIPollMs("), true)
+  assert.equal(aiSrc.includes("await api<AIStatus>('/ai')"), false, 'runStockAction must not double-fetch GET /ai')
+  assert.equal(aiSrc.includes('notify(formatStockActionToast(res, fallbackMsg))'), true)
+
+  const apiSrc = readFileSync(new URL('../src/api.ts', import.meta.url), 'utf8')
+  assert.equal(apiSrc.includes('!document.hidden && !loading.current'), true)
+  assert.equal(apiSrc.includes('[path, pollMs, reload, reuseWithinPoll]'), true)
 })

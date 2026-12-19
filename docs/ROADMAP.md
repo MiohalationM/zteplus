@@ -53,7 +53,7 @@ ZTEPlus `v1.0.0` 已在 **中兴巡天 BE5100（ZXSLC SR7100，`V1.0.0.4B8.8000`
 
 | 优先级 | 计划事项 | 目标与验收口径 |
 |---:|---|---|
-| 1 | **高级 MCP 原厂底层联合调优与工具箱兜底恢复** | 在现有 29 工具基础上引入三层 MCP 权限与受控原厂能力：M1 上线原厂深度只读遥测（Wi-Fi 射频/终端、FFE/中断、白名单脱敏 CSP）；M2 先落地安全气囊——开启高危原厂调优**强制经 `ZTEPlus-Tool` 核验同固件 `config.bin` 冷备与 SSH/Web 救援通道**（Android 须已导出外部备份），配合字段级变更日志 `stock-tuning-journal.json`、面向多机型的**两阶段状态感知自动回滚**（系统实时探测射频/服务真正就绪后再起算回连确认窗，附防卡死硬护栏，无需用户手填秒数；随时可提前确认、未落盘前断电即回退）与工具箱「一键撤销底层调优」+ 冷备终极恢复；M3 上线白名单联合调优写工具（Wi-Fi 信道/频宽/功率、DHCP 静态绑定、端口转发/UPnP、Conntrack/中断内存态调优），永久禁止裸 Shell、WAN 凭据、管理密码与闪存分区操作。完整设计见 [`docs/MCP-STOCK-TUNING-DESIGN.md`](MCP-STOCK-TUNING-DESIGN.md) |
+| 1 | **高级 MCP 原厂底层联合调优与工具箱兜底恢复（`v1.1` 已实现）** | ✅ 已完成 M1 / M2 / M3 全链路实现：在原 29 工具基础上扩展至 **38 路由器工具 + 6 工具箱本地工具**（三层权限隔离）：M1 上线 3 项零风险原厂只读遥测（`stock_wifi_status` / `stock_hardware_perf` / `stock_csp_inspect` 严格白名单与字段级脱敏）；M2 落地安全气囊——`ZTEPlus-Tool` 强制核验同固件 `config.bin` 冷备与 SSH/Web 通道后签发固件绑定 `stock-tuning-attestation.json`（Android 须导出外部备份、固件变更自动锁定、Web 端随时一键熔断关闭），内置 `stock-tuning-journal.json` 首次基线账本、零用户参数配置的**两阶段就绪感知自动回滚**，以及 `ZTEPlus-Tool` 断网 SSH 救援回滚（`rollback-stock-tuning` / `companion_rollback_stock_tuning`）；M3 上线 6 项受控 Level-3 调优工具（`stock_runtime_tune` / `stock_wifi_tune` / `stock_dhcp_leases` / `stock_port_forward` / `stock_system_prefs` / `stock_tuning_control`），永久禁止裸 Shell、密码、WAN 凭据、管理口映射与闪存分区操作。完整设计见 [`docs/MCP-STOCK-TUNING-DESIGN.md`](MCP-STOCK-TUNING-DESIGN.md) |
 | 2 | **单设备分流诊断视图** | 在设备详情中按需查看近期连接、设备策略、DNS 拦截、命中规则与实际出口，仅查看时读取、按设备限量驻留内存，零闪存写入 |
 | 3 | **节点稳定性评分与选路** | 复用现有探活记录成功率、延迟中位数与连续失败次数，优先选择稳定节点，限制并发探测，避免后台大流量测速与闪存磨损 |
 | 4 | **规则更新差异预览与版本回退** | 规则集与去广告列表更新前后展示域名增删差异，下载异常/空列表/超限时自动保持旧规则并支持一键恢复上一版 |

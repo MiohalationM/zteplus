@@ -1622,20 +1622,25 @@ es.onmessage = (e) => console.log(JSON.parse(e.data)); // {up, down}
 
 | 端点 | 方法 | 说明 |
 |---|---|---|
-| `/api/v1/ai` | `GET` | 返回 `AIStatus`：`enabled`、`allow_write`、`configured`、`masked_token`、`endpoint_path`（固定 `"/api/v1/mcp"`）、工具计数（`tool_count: 29`、`read_tools: 18`、`write_tools: 11`、`enabled_tool_count`/`enabled_read_tools`/`enabled_write_tools`）、`disabled_tools`、有序 29 工具完整目录 `tools`（每项含 `name`/`category`/`label`/`description`/`write`/`enabled`），以及内存调用统计与审计环（`last_used_at`/`last_client_ip`/`total_calls`/`write_calls`/`recent_calls`）。 |
-| `/api/v1/ai` | `PATCH` | 部分更新 `{"enabled": true, "allow_write": false, "disabled_tools": ["net_capture"]}`；`disabled_tools` 按 29 工具白名单校验、去重与排序，未知工具名返回 `400 ai_update_failed`。成功返回最新 `AIStatus`。 |
+| `/api/v1/ai` | `GET` | 返回 `AIStatus`：`enabled`、`allow_write`、`allow_stock_tuning`（固件凭证失效时自动为 `false`）、`configured`、`masked_token`、`endpoint_path`（固定 `"/api/v1/mcp"`）、工具计数（`tool_count: 38`、`read_tools: 21`、`write_tools: 17`、`stock_tools: 6`、`enabled_tool_count`/`enabled_read_tools`/`enabled_write_tools`）、`disabled_tools`、有序 38 工具完整目录 `tools`（每项含 `name`/`category`/`label`/`description`/`write`/`stock_tuning`/`enabled`）、`stock_tuning`（解锁凭证状态、运行时能力探测、待确认事务 `pending`、基线计数与最近日志），以及内存调用统计与审计环。 |
+| `/api/v1/ai` | `PATCH` | 部分更新 `{"enabled": true, "allow_write": false, "allow_stock_tuning": false, "disabled_tools": ["net_capture"]}`；开启 `allow_stock_tuning: true` 时必须满足 `allow_write == true` 且 `/Plugin/zteplus/config/stock-tuning-attestation.json` 与当前固件版本匹配，否则返回 `400 ai_update_failed`；关闭 `allow_stock_tuning: false` 永远立即生效（一键紧急熔断）。`disabled_tools` 按 38 工具白名单校验、去重与排序。 |
 | `/api/v1/ai/token` | `POST` | 生成或轮换独立 AI Bearer 令牌；明文 `token` 字段**仅本次响应返回一次**，随后所有 `GET` 仅返回 `masked_token`。 |
-| `/api/v1/ai/token` | `DELETE` | 吊销令牌并同步关闭 AI / MCP 入口，返回最新 `AIStatus`。 |
+| `/api/v1/ai/token` | `DELETE` | 吊销令牌并同步关闭 AI / MCP 入口（同时重置 `allow_stock_tuning: false`），返回最新 `AIStatus`。 |
+| `/api/v1/ai/stock-tuning` | `GET` | 返回 `stocktune.Status`（当前固件解锁凭证校验结果、能力探测、待确认自动回滚事务 `pending`、已记录基线数与变更日志）。 |
+| `/api/v1/ai/stock-tuning/confirm` | `POST` | 确认保留当前待确认的 Level-3 原厂底层调优事务（可选 `{"transaction_id": "..."}`），取消回滚定时器并将内存态 CSP 变更 `sendcmd 1 DB save` 落盘、写入首次出厂基线至 `stock-tuning-journal.json`。 |
+| `/api/v1/ai/stock-tuning/cancel` | `POST` | 立即撤回当前待确认的 Level-3 事务并还原至操作前原厂状态（零闪存持久化）。 |
+| `/api/v1/ai/stock-tuning/rollback-all` | `POST` | 按 `stock-tuning-journal.json` 记录的首次出厂基线一键还原全部底层调优参数（涉及 Wi-Fi 时自动触发对应射频重载与 `DB save`）。 |
 
 ### 15.2 Streamable HTTP MCP 端点（`/api/v1/mcp`）
 
 * **鉴权与安全**：必须携带 `Authorization: Bearer <AI token>`（禁止 query string `?token=`，否则 `401`）；未启用或未配置令牌返回 `403 ai_disabled`；若携带 `Origin` 头则强制同源校验（防浏览器 DNS rebinding，CLI/IDE 客户端省略 `Origin` 直接通过）。
 * **与升级只读试用联动**：在 `update_pending == true` 期间，允许初始化、只读工具与 `DELETE /api/v1/mcp` 会话清理；所有写工具由 `PreWriteCheck` 拦截并返回 **`HTTP 423 update_pending_readonly`**。
-* **29 个路由器工具目录**（`category`: `system` | `network` | `dns_adblock` | `proxy` | `devices_config`）：
-  * **18 个只读诊断工具**：`router_status`、`router_doctor`、`router_logs`、`router_iptables_stats`、`traffic_stats`、`net_capture`（单飞行有界 AF_PACKET 抓包，默认 5s / 上限 30s / 500 包）、`net_probe`（多解析器 + 直连/代理 TCP/TLS/HTTP 双路径探测）、`dns_status`、`dns_probe`、`dns_logs`、`adblock_status`、`adblock_lookup`、`proxy_status`、`proxy_connections`、`proxy_core_config`（脱敏 YAML）、`devices_list`、`config_export`（脱敏可移植快照）、`config_backups_list`（列出路由器内置 5 槽位配置快照）。
-  * **11 个可控写工具**（仅 `allow_write == true` 且未在 `disabled_tools` 中时启用）：`dns_update`、`adblock_control`、`proxy_mode_set`、`proxy_outlet_set`、`proxy_sites_update`、`proxy_rulesets_manage`、`proxy_feeds_manage`、`device_update`、`utilities_manage`、`config_backup`（创建/预览/热恢复/锁定/删除路由器配置快照，热恢复前自动写入滚动保护快照 `auto-before-restore`）、`config_push`（默认 `dry_run: true` 输出差异与校验警告；`dry_run: false` 时默认 `auto_backup: true` 写入前自动创建滚动保护快照 `auto-before-push`，若保护快照创建失败则 **fail-closed 立即中止**（`failed_step: "auto_backup"`，零配置修改），且多段写入中途失败时自动依据 `backup_snapshot_id` 热回滚并返回 `rolled_back` / `rollback_error` 状态）。
-* **5 个工具箱本地 MCP 工具**（经 `zteplus-tool mcp` Stdio 桥接提供，不暴露在路由器 HTTP 端口）：`companion_backups_list`、`companion_inspect`、`companion_backup_stock`、`companion_install`、`companion_restore_stock`。
-* **3 个只读资源（Resources）**：`zteplus://status`（实时状态快照）、`zteplus://config`（脱敏配置快照）、`zteplus://guide`（BE5100 硬件红线与排障手册）。
+* **38 个路由器工具目录（三级权限）**（`category`: `system` | `network` | `dns_adblock` | `proxy` | `devices_config` | `stock_tuning`）：
+  * **Level 1 · 21 个只读诊断与遥测工具**：原 18 个只读诊断工具（`router_status`、`router_doctor`、`router_logs`、`router_iptables_stats`、`traffic_stats`、`net_capture`、`net_probe`、`dns_status`、`dns_probe`、`dns_logs`、`adblock_status`、`adblock_lookup`、`proxy_status`、`proxy_connections`、`proxy_core_config`、`devices_list`、`config_export`、`config_backups_list`）+ **3 个零风险原厂只读遥测工具**：`stock_wifi_status`（2.4G/5G 信道、频宽、功率、合法信道集、MLO 与终端速率/RSSI）、`stock_hardware_perf`（conntrack、FFE 硬件转发统计、`NET_RX` 软中断分布、SoC/Wi-Fi 三热敏温度与 MTD 坏块）、`stock_csp_inspect`（严格白名单原厂表只读检查与字段级自动脱敏）。
+  * **Level 2 · 11 个标准控制面写工具**（仅 `allow_write == true` 且未禁用时启用）：`dns_update`、`adblock_control`、`proxy_mode_set`、`proxy_outlet_set`、`proxy_sites_update`、`proxy_rulesets_manage`、`proxy_feeds_manage`、`device_update`、`utilities_manage`、`config_backup`、`config_push`（默认 `dry_run: true` + `auto_backup: true` fail-closed + 失败自动热回滚）。
+  * **Level 3 · 6 个受控原厂底层调优工具**（默认锁定；须 `allow_write == true && allow_stock_tuning == true && attestation.valid == true` 方出现在 `tools/list` 并允许调用；全部默认 `dry_run: true`，写操作走单事务两阶段就绪感知自动回滚）：`stock_runtime_tune`、`stock_wifi_tune`、`stock_dhcp_leases`、`stock_port_forward`、`stock_system_prefs`、`stock_tuning_control`（`status`/`confirm`/`cancel`/`rollback_all`）。
+* **6 个工具箱本地 MCP 工具**（经 `zteplus-tool mcp` Stdio 桥接提供，不暴露在路由器 HTTP 端口）：`companion_backups_list`、`companion_inspect`、`companion_backup_stock`、`companion_install`、`companion_restore_stock`、`companion_rollback_stock_tuning`（即使 `:9099` 失联也可通过 SSH 救援还原全部底层调优）。
+* **3 个只读资源（Resources）**：`zteplus://status`（实时状态快照）、`zteplus://config`（脱敏配置快照）、`zteplus://guide`（多机型硬件红线、排障与 Level-3 底层调优安全指南）。
 * **3 个提示词模板（Prompts）**：`diagnose-site`（单站故障定位）、`optimize-network`（全局/延迟/去广告/游戏/流媒体调优）、`migrate-rules`（Loon / Clash / Surge / Shadowrocket 规则迁移）。
 
 ---
@@ -1689,6 +1694,6 @@ es.onmessage = (e) => console.log(JSON.parse(e.data)); // {up, down}
 | `/api/v1/system/update*` | `GET` / `PATCH` / `POST` / `DELETE` | 单文件内嵌 **80B `ZTEPSIG1` Ed25519 签名尾标**验证、**1× 零拷贝硬链接**备份/回退、**35 秒** `HTTP 423` 只读试用与自动确认（`init.sh` 30 秒早退自动回退），`PATCH` 支持 `online_enabled`/`auto_check`/`manifest_url`。 |
 | `/api/v1/rules/{china-ip,china-domain,gfw}` & `/api/v1/rules/custom{,/{id}}` | `GET` / `POST` / `PATCH` / `DELETE` | 核心 3 套 `.mrs`（4 MiB 上限、三镜像一键热更新与定时自动更新）+ 最多 16 套自定义/场景 `.mrs`（8 套精选预设与独立出口路由）。 |
 | `/api/v1/dns` & `/api/v1/dns/probe` | `GET` / `PATCH` / `POST` | 扩展至 `MaxDNSUpstreams=12`、`MaxDNSHosts=256`、`CacheSize [256..8192]`、**39 实测预设**、`auto_probe_hours`/`auto_apply` 定时巡检优选与迟滞自动切换；测速并发 10、预热+复测、国内支持 `:53` UDP、海外严格 DoH/DoT（`?proxy=PROXY` + `+.` 通配）。 |
-| `/api/v1/ai{,/token}` & `/api/v1/mcp` | `GET` / `PATCH` / `POST` / `DELETE` | AI / Streamable HTTP MCP 管控（29 路由器工具目录、`disabled_tools`、审计环、独立 Bearer 令牌）与标准 MCP 协议端点（18 只读含 `config_backups_list` + 11 写工具含 `config_backup` 与 fail-closed `config_push` `auto_backup=true` + 中途失败自动热回滚、3 资源、3 提示词；工具箱 `zteplus-tool mcp` 另附 5 个本地工具）。 |
+| `/api/v1/ai{,/token,/stock-tuning*}` & `/api/v1/mcp` | `GET` / `PATCH` / `POST` / `DELETE` | AI / Streamable HTTP MCP 三级权限管控（38 路由器工具：21 只读含原厂 Wi-Fi/FFE/CSP 遥测 + 11 标准写 + 6 默认锁定的 Level-3 原厂底层调优工具，含固件绑定凭证门禁、两阶段就绪感知自动回滚与一键全量还原；工具箱 `zteplus-tool mcp` 另附 6 个本地工具含 SSH 救援回滚）。 |
 
 > 本文件与 `src/zteplus/internal/server/*.go` 中的路由表一一对应；新增端点必须同步更新本文件。

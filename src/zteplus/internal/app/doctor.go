@@ -426,16 +426,33 @@ func (a *App) diagnosticDocument(ctx context.Context, includeDoctor bool) map[st
 	if clockCopy != nil && clockCopy.Error != "" {
 		clockCopy.Error = scrubText(clockCopy.Error)
 	}
+	hw := a.Hardware()
+	curFW := ""
+	if a.stock != nil {
+		curFW = a.stock.Attestation().CurrentFirmware
+	}
 	doc := map[string]any{
 		"meta": map[string]any{
 			"version":           model.Version,
 			"api_version":       model.APIVersion,
 			"build":             buildStamp,
-			"model":             cfg.ModelName,
+			"model":             a.displayModelName(cfg),
 			"kernel":            kernelVersion(),
+			"firmware":          curFW,
 			"firmware_baseline": model.FirmwareBaseline,
 			"uptime_seconds":    int64(now.Sub(a.started).Seconds()),
 			"generated_at":      now.UTC().Format(time.RFC3339),
+		},
+		"hardware": map[string]any{
+			"board_type":   hw.BoardType,
+			"cpu_name":     hw.CPUName,
+			"cpu_cores":    hw.CPUCores,
+			"ram_mb":       hw.RAMMB,
+			"flash_mb":     hw.FlashMB,
+			"tier":         hw.Tier,
+			"wifi_vendor":  hw.WiFiVendor,
+			"has_mlo":      hw.HasMLO,
+			"capabilities": hw.Capabilities,
 		},
 		"clock":           clockCopy,
 		"status":          a.diagnosticStatus(st, cfg),

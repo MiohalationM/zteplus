@@ -312,6 +312,7 @@ func runInstallPreflight(
 	opts *InstallOptions,
 	tr Transport,
 	backupDir string,
+	backupProfileID string,
 	configMode string,
 	reservedBytes int64,
 	preStaged *stagedInstallArtifacts,
@@ -327,10 +328,20 @@ func runInstallPreflight(
 	if firmware == "" {
 		return nil, fmt.Errorf("workflow: 无法读取固件版本，拒绝安装")
 	}
-	profile, _ := resolveProfile(req.ProfileID)
-	if strings.TrimSpace(req.ProfileID) == "" {
+	profile, err := resolveProfile(req.ProfileID)
+	if err != nil {
+		return nil, err
+	}
+	if isAutoProfileID(req.ProfileID) {
+		matchedBoard := false
 		if out, _, code, err := tr.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null"); err == nil && code == 0 {
 			if matched, ok := ztecfg.ProfileByBoardOrModel("", strings.TrimSpace(out)); ok {
+				profile = matched
+				matchedBoard = true
+			}
+		}
+		if !matchedBoard && backupProfileID != "" {
+			if matched, ok := ztecfg.ProfileByID(backupProfileID); ok {
 				profile = matched
 			}
 		}
@@ -630,7 +641,7 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		var preflightErr error
 		sshRes, setupErr := setupSSH(ctx, req, deps, opts.SSHOptions, backup, func(ctx context.Context, write Transport, sshPeak int64) error {
 			var err error
-			pf, err = runInstallPreflight(ctx, req, deps, &opts, write, backup.Dir, configMode, sshPeak, preStaged, emit)
+			pf, err = runInstallPreflight(ctx, req, deps, &opts, write, backup.Dir, backup.ProfileID, configMode, sshPeak, preStaged, emit)
 			if err != nil {
 				preflightErr = err
 				return err
@@ -716,7 +727,7 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 	// 3-7) Run read-only preflight on the existing-SSH path, or re-check live
 	// /Plugin free space after ssh32 landed on the auto-SSH path.
 	if pf == nil {
-		pf, err = runInstallPreflight(ctx, req, deps, &opts, tr, backup.Dir, configMode, 0, nil, emit)
+		pf, err = runInstallPreflight(ctx, req, deps, &opts, tr, backup.Dir, backup.ProfileID, configMode, 0, nil, emit)
 		if err != nil {
 			return nil, err
 		}
@@ -737,7 +748,7 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 	res.FreeBefore = pf.freeBefore
 	res.BudgetBytes = pf.budgetBytes
 	res.ConfigPreserved = pf.preserveConfig
-	if strings.TrimSpace(req.ProfileID) == "" && pf.profile.ID != "" {
+	if isAutoProfileID(req.ProfileID) && pf.profile.ID != "" {
 		req.ProfileID = pf.profile.ID
 	}
 
@@ -1546,13 +1557,17 @@ type installRecord struct {
 }
 
 func buildInstallRecord(req Request, res *InstallResult, opts InstallOptions, version string, preExistingSSH, preExistingSSHDir, preExistingSSHRow bool) installRecord {
+	profileID := req.ProfileID
+	if isAutoProfileID(profileID) {
+		profileID = "be5100"
+	}
 	return installRecord{
 		SchemaVersion:     1,
 		Product:           "zteplus",
 		Version:           firstNonEmpty(res.Version, version),
 		CreatedAt:         timestamp(),
 		Host:              req.HostOrDefault(),
-		ProfileID:         firstNonEmpty(req.ProfileID, "be5100"),
+		ProfileID:         profileID,
 		Firmware:          res.Firmware,
 		Core:              opts.CoreName,
 		Mode:              opts.Mode,

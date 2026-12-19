@@ -326,14 +326,17 @@ class RouterTransport:
 
     def df_bytes(self, path: str = "/Plugin") -> int:
         out = self.must("df -k %s 2>/dev/null" % shell_quote(path))
-        # BusyBox `df -k` prints a header line then one data line; be tolerant of
-        # both forms and of wrapped/CRLF output.
+        # BusyBox `df -k` prints a header line then one data line; long device
+        # names (e.g. /dev/ubi0_0 on SR7410) wrap onto two lines leaving a
+        # 5-field data line `[total, used, avail, use%, mount]`. Index available
+        # KiB from the right whenever `use%` is at fields[-2].
         for raw in reversed(out.strip().splitlines()):
             fields = raw.split()
             if len(fields) < 4:
                 continue
+            avail_field = fields[-3] if (len(fields) >= 5 and fields[-2].endswith("%")) else fields[3]
             try:
-                return int(fields[3]) * 1024
+                return int(avail_field) * 1024
             except ValueError:
                 continue
         raise SetupError("cannot parse df output for %s: %r" % (path, out.strip()[:200]))
@@ -670,9 +673,15 @@ def collect_preflight(transport, *, core=DEFAULT_CORE, health=None) -> dict:
     firmware = read_remote_text(transport, "/proc/zte/verinfo/softVersion").strip()
     if not firmware:
         firmware = read_remote_text(transport, "/proc/zte/verinfo/othersoftVersion").strip()
+    boardtype = read_remote_text(transport, "/proc/capability/boardtype").strip()
+    profile = zte_cfg.profile_by_board_or_model("", boardtype) if boardtype else None
+    fw_min = profile["firmware_min"] if profile else FIRMWARE_MIN
     facts["firmware"] = firmware
-    ok = bool(firmware) and compare_firmware(firmware, FIRMWARE_MIN) >= 0
-    check("firmware", ok, "%s (require >= %s)" % (firmware or "unknown", FIRMWARE_MIN))
+    if profile:
+        facts["profile_id"] = profile["id"]
+        facts["boardtype"] = boardtype
+    ok = bool(firmware) and compare_firmware(firmware, fw_min) >= 0
+    check("firmware", ok, "%s (require >= %s)" % (firmware or "unknown", fw_min))
 
     try:
         free = transport.df_bytes("/Plugin")
@@ -1137,15 +1146,18 @@ def remove_plugininfo(transport, plugin_id: str, *, dry_run: bool = False) -> di
 # Config generation
 # ---------------------------------------------------------------------------
 def build_config(*, core=DEFAULT_CORE, mode="hybrid", trusted_keys=None,
-                 firmware=FIRMWARE_BASELINE, allow_unsigned=False) -> dict:
+                 firmware=FIRMWARE_BASELINE, allow_unsigned=False,
+                 model_name=None, memory_limit_mb=None) -> dict:
     """Generate the initial /Plugin/zteplus/config/config.json."""
     spec = core_spec(core)
+    eff_model = (model_name or "").strip() or "BE5100 / ZXSLC SR7100"
+    eff_mem_limit = int(memory_limit_mb) if memory_limit_mb is not None else 128
     config = {
         "schema_version": 1,
         "listen": "0.0.0.0:9099",
         "runtime_dir": "/var/run/zteplus",
         "panel_dir": PANEL_DIR,
-        "model_name": "BE5100 / ZXSLC SR7100",
+        "model_name": eff_model,
         "core": {
             "driver": core,
             "xz_path": CORE_DIR + "/" + spec["xz"],
@@ -1154,7 +1166,7 @@ def build_config(*, core=DEFAULT_CORE, mode="hybrid", trusted_keys=None,
             "subscription_interval_hours": 12,
             "subscription_max_bytes": 2 * MIB,
             "log_level": "warning",
-            "memory_limit_mb": 128,
+            "memory_limit_mb": eff_mem_limit,
             "pin_cpu": 1,
         },
         "proxy": {
@@ -2286,10 +2298,17 @@ def cmd_install(args, console, transport=None) -> int:
             % (APP_DIR, APP_DIR, APP_DIR, APP_DIR)
         )
 
-        # Step 3: config.json
+        # Step 3: config.json (auto-adapt model_name / memory_limit_mb=0 auto
+        # scaling when boardtype identifies SR7410 / BE7200 Pro+, matching Go).
+        boardtype = read_remote_text(transport, "/proc/capability/boardtype").strip()
+        detected_profile = zte_cfg.profile_by_board_or_model("", boardtype) if boardtype else None
+        model_name = detected_profile["model"] if detected_profile else None
+        mem_limit_mb = 0 if (detected_profile and detected_profile["id"] == "sr7410") else None
         config = build_config(core=args.core, mode=args.mode,
                               trusted_keys=args.trusted_cpk_key or [],
-                              allow_unsigned=args.allow_unsigned_plugins)
+                              allow_unsigned=args.allow_unsigned_plugins,
+                              model_name=model_name,
+                              memory_limit_mb=mem_limit_mb)
         validate_config(config)
         if args.allow_unsigned_plugins:
             console.warn("--allow-unsigned-plugins is set: .cpk signature enforcement is OFF "

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"zteplus-companion/core/ztecfg"
@@ -106,10 +107,16 @@ func (d Deps) sleep(ctx context.Context, dur time.Duration) error {
 	}
 }
 
+// isAutoProfileID reports whether id requests automatic device profile detection.
+func isAutoProfileID(id string) bool {
+	trimmed := strings.TrimSpace(id)
+	return trimmed == "" || strings.EqualFold(trimmed, "auto")
+}
+
 // resolveProfile looks a device profile up by id, defaulting to the reference
-// device.
+// device when id is empty or "auto".
 func resolveProfile(id string) (ztecfg.DeviceProfile, error) {
-	if id == "" {
+	if isAutoProfileID(id) {
 		return ztecfg.DefaultProfiles()[0], nil
 	}
 	profile, ok := ztecfg.ProfileByID(id)

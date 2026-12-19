@@ -85,6 +85,8 @@ func (f *fakeTransport) Close() error { return nil }
 type fakeWeb struct {
 	password string
 	blob     []byte
+	model    string
+	firmware string
 }
 
 func (w *fakeWeb) Login(ctx context.Context, password string) error {
@@ -95,7 +97,15 @@ func (w *fakeWeb) Login(ctx context.Context, password string) error {
 }
 
 func (w *fakeWeb) DeviceInfo(ctx context.Context) (workflow.WebDeviceInfo, error) {
-	return workflow.WebDeviceInfo{Model: "ZXSLC SR7100", Firmware: "V1.0.0.4B8.8000"}, nil
+	model := w.model
+	if model == "" {
+		model = "ZXSLC SR7100"
+	}
+	fw := w.firmware
+	if fw == "" {
+		fw = "V1.0.0.4B8.8000"
+	}
+	return workflow.WebDeviceInfo{Model: model, Firmware: fw}, nil
 }
 
 func (w *fakeWeb) DownloadConfig(ctx context.Context) ([]byte, error) {
@@ -199,16 +209,27 @@ func TestProfilesJSON(t *testing.T) {
 		Data []struct {
 			ID          string `json:"id"`
 			DisplayName string `json:"display_name"`
+			BoardType   string `json:"board_type"`
+			FirmwareMin string `json:"firmware_min"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal([]byte(out), &env); err != nil {
 		t.Fatalf("ProfilesJSON output is not valid JSON: %v (%s)", err, out)
 	}
-	if !env.OK || len(env.Data) == 0 {
+	if !env.OK || len(env.Data) < 2 {
 		t.Fatalf("envelope = %s", out)
 	}
-	if env.Data[0].ID != "be5100" {
+	if env.Data[0].ID != "be5100" || env.Data[0].BoardType != "SR7100" {
 		t.Fatalf("first profile = %+v", env.Data[0])
+	}
+	foundSR7410 := false
+	for _, p := range env.Data {
+		if p.ID == "sr7410" && p.BoardType == "SR7410" && p.FirmwareMin == "V1.0.0.7B4.8000" {
+			foundSR7410 = true
+		}
+	}
+	if !foundSR7410 {
+		t.Fatalf("sr7410 profile missing or incomplete in %s", out)
 	}
 }
 
@@ -423,5 +444,118 @@ func TestLockUpgradeSwitchesJSON(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("AutoUpgrade lock command did not run: %v", tr.seen)
+	}
+}
+
+type stockTuningMobileTransport struct {
+	*fakeTransport
+	boardType string
+	firmware  string
+	journal   string
+}
+
+func (s *stockTuningMobileTransport) Run(ctx context.Context, command string) (string, string, int, error) {
+	s.seen = append(s.seen, command)
+	switch {
+	case strings.Contains(command, "test -d "+workflow.ConfigDir):
+		return "yes\n", "", 0, nil
+	case strings.Contains(command, "softVersion"):
+		return s.firmware + "\n", "", 0, nil
+	case strings.Contains(command, "boardtype"):
+		return s.boardType + "\n", "", 0, nil
+	case strings.Contains(command, "stock-tuning-journal.json"):
+		if s.journal != "" {
+			return s.journal + "\n", "", 0, nil
+		}
+		return "", "", 1, nil
+	default:
+		return s.fakeTransport.Run(ctx, command)
+	}
+}
+
+func TestAuthorizeAndRollbackStockTuningJSON(t *testing.T) {
+	sr7410, ok := ztecfg.ProfileByID("sr7410")
+	if !ok {
+		t.Fatal("sr7410 profile missing")
+	}
+	xml := []byte(`<DB><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/></Row></Tbl></DB>`)
+	srBlob, err := ztecfg.Encode(xml, sr7410.Keys[0], sr7410.ChunkSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{Host: "192.168.5.1", WebPassword: "admin-pw", WorkDir: t.TempDir()}
+	rawCfg, _ := json.Marshal(cfg)
+	m, err := NewManager(string(rawCfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	journalJSON := `{"schema_version":1,"firmware":"V1.0.0.7B4.8000","baseline":{"sysctl:/proc/sys/net/netfilter/nf_conntrack_max":{"kind":"sysctl","path":"/proc/sys/net/netfilter/nf_conntrack_max","orig_value":"65536","recorded_at":"2026-12-18T00:00:00Z"}},"entries":[]}`
+	tr := &stockTuningMobileTransport{
+		fakeTransport: newFakeTransport(),
+		boardType:     "SR7410",
+		firmware:      "V1.0.0.7B4.8000",
+		journal:       journalJSON,
+	}
+	web := &fakeWeb{
+		password: cfg.WebPassword,
+		blob:     srBlob,
+		model:    "ZXSLC SR7410",
+		firmware: "V1.0.0.7B4.8000",
+	}
+	m.setDeps(workflow.Deps{
+		NewWeb: func(req workflow.Request) workflow.WebAPI { return web },
+		OpenSSH: func(ctx context.Context, req workflow.Request) (workflow.Transport, error) {
+			return tr, nil
+		},
+		Probe: func(ctx context.Context, host string, port int, timeout time.Duration) bool {
+			return port == workflow.WebPort
+		},
+	})
+
+	// 1) Invalid JSON options rejected cleanly.
+	if _, err := m.AuthorizeStockTuningJSON("{bad", nil); err == nil {
+		t.Fatal("AuthorizeStockTuningJSON accepted invalid JSON")
+	}
+	if _, err := m.RollbackStockTuningJSON("{bad", nil); err == nil {
+		t.Fatal("RollbackStockTuningJSON accepted invalid JSON")
+	}
+
+	// 2) Android gate rejects when external_exported=false.
+	out, err := m.AuthorizeStockTuningJSON(`{"platform":"android","external_exported":false}`, nil)
+	if err == nil || !strings.Contains(out, `"ok":false`) {
+		t.Fatalf("expected android external-export rejection, got out=%s err=%v", out, err)
+	}
+
+	// 3) Android authorize succeeds when external_exported=true, auto-detects sr7410, and emits events.
+	listener := &recordingListener{}
+	out, err = m.AuthorizeStockTuningJSON(`{"platform":"android","external_exported":true}`, listener)
+	if err != nil {
+		t.Fatalf("AuthorizeStockTuningJSON: %v (out=%s)", err, out)
+	}
+	if !strings.Contains(out, `"ok":true`) || !strings.Contains(out, `"profile_id":"sr7410"`) || !strings.Contains(out, `"external_exported":true`) {
+		t.Fatalf("unexpected AuthorizeStockTuningJSON output: %s", out)
+	}
+	if listener.count() == 0 {
+		t.Fatal("expected progress events from AuthorizeStockTuningJSON")
+	}
+
+	// 4) Rollback dry-run previews baseline key without mutating sysctl.
+	out, err = m.RollbackStockTuningJSON(`{"dry_run":true}`, nil)
+	if err != nil {
+		t.Fatalf("RollbackStockTuningJSON(dry_run): %v (out=%s)", err, out)
+	}
+	if !strings.Contains(out, `"dry_run":true`) || !strings.Contains(out, `nf_conntrack_max`) {
+		t.Fatalf("unexpected RollbackStockTuningJSON(dry_run) output: %s", out)
+	}
+
+	// 5) Live rollback executes restore cleanly.
+	out, err = m.RollbackStockTuningJSON(`{"dry_run":false}`, nil)
+	if err != nil {
+		t.Fatalf("RollbackStockTuningJSON(live): %v (out=%s)", err, out)
+	}
+	if !strings.Contains(out, `"ok":true`) || !strings.Contains(out, `"restored_count":1`) {
+		t.Fatalf("unexpected RollbackStockTuningJSON(live) output: %s", out)
 	}
 }

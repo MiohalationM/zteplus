@@ -453,6 +453,9 @@ func (s *Server) listTools(opts CallContext) ListToolsResult {
 		if !opts.AllowWrite && !entry.def.ReadOnly {
 			continue
 		}
+		if entry.def.StockTuning && !opts.AllowStockTuning {
+			continue
+		}
 		if opts.IsToolDisabled(entry.def.Name) {
 			continue
 		}
@@ -564,6 +567,31 @@ func (s *Server) callTool(ctx context.Context, id json.RawMessage, rawParams jso
 			OK:         false,
 			Summary:    "blocked (read-only)",
 			Error:      "read-only mode: write tool blocked",
+			Duration:   dur,
+			DurationMS: dur.Milliseconds(),
+		})
+		resp := NewRPCResult(id, CallToolResult{
+			Content: []ContentItem{{Type: "text", Text: msg}},
+			IsError: true,
+		})
+		return &resp, nil
+	}
+
+	// Enforce Level-3 stock tuning gate even if a client ignores tools/list filtering.
+	if tool.def.StockTuning && !opts.AllowStockTuning {
+		dur := time.Since(start)
+		msg := fmt.Sprintf("原厂底层联合调优未解锁，禁止执行高权限工具「%s」。", tool.def.Name)
+		if reason := strings.TrimSpace(opts.StockTuningLockedReason); reason != "" {
+			msg += "原因：" + reason + "。"
+		}
+		msg += "请先使用 ZTEPlus 工具箱（zteplus-tool --cli unlock-stock-tuning）核验原厂冷备与 SSH 救援通道，再在管理后台「AI 调试与 MCP → 高级：原厂底层联合调优」中手动开启。"
+		emitToolAudit(opts.OnToolCall, ToolAudit{
+			Tool:       tool.def.Name,
+			Write:      true,
+			ClientIP:   opts.ClientIP,
+			OK:         false,
+			Summary:    "blocked (stock tuning locked)",
+			Error:      "stock tuning level-3 locked",
 			Duration:   dur,
 			DurationMS: dur.Milliseconds(),
 		})

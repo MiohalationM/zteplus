@@ -28,7 +28,7 @@ export type AIAuditEvent = {
   duration_ms?: number
 }
 
-export type AIToolCategory = 'system' | 'network' | 'dns_adblock' | 'proxy' | 'devices_config'
+export type AIToolCategory = 'system' | 'network' | 'dns_adblock' | 'proxy' | 'devices_config' | 'stock_tuning'
 
 export type AIToolItem = {
   name: string
@@ -36,12 +36,67 @@ export type AIToolItem = {
   label: string
   description: string
   write: boolean
+  stock_tuning?: boolean
   enabled: boolean
+}
+
+export type StockTuningAttestation = {
+  present: boolean
+  valid: boolean
+  reason?: string
+  attested_by?: string
+  attested_at?: string
+  profile_id?: string
+  attested_firmware?: string
+  current_firmware?: string
+  firmware_match: boolean
+  backup_sha256_short?: string
+  clean_stock: boolean
+  external_exported: boolean
+  ssh_verified: boolean
+}
+
+export type StockTuningPendingTx = {
+  transaction_id: string
+  tool: string
+  domain: string
+  summary: string
+  stage: 'waiting_ready' | 'waiting_confirm' | string
+  started_at: string
+  ready_at?: string
+  confirm_deadline?: string
+  remaining_seconds: number
+  needs_db_save: boolean
+}
+
+export type StockTuningJournalEntry = {
+  time: string
+  tx_id: string
+  tool: string
+  domain: string
+  summary: string
+  status: string
+}
+
+export type StockTuningStatus = {
+  attestation: StockTuningAttestation
+  pending?: StockTuningPendingTx | null
+  baseline_count: number
+  recent_entries?: StockTuningJournalEntry[] | null
+}
+
+export type StockTuningActionResult = {
+  ok: boolean
+  committed?: boolean
+  rolled_back?: boolean
+  summary: string
+  warnings?: string[]
 }
 
 export type AIStatus = {
   enabled: boolean
   allow_write: boolean
+  allow_stock_tuning?: boolean
   configured: boolean
   token?: string
   masked_token?: string
@@ -49,11 +104,13 @@ export type AIStatus = {
   tool_count: number
   read_tools: number
   write_tools: number
+  stock_tools?: number
   enabled_tool_count?: number
   enabled_read_tools?: number
   enabled_write_tools?: number
   disabled_tools?: string[]
   tools?: AIToolItem[]
+  stock_tuning?: StockTuningStatus
   last_used_at?: string
   last_client_ip?: string
   total_calls: number
@@ -64,6 +121,7 @@ export type AIStatus = {
 export type AIPatch = {
   enabled?: boolean
   allow_write?: boolean
+  allow_stock_tuning?: boolean
   disabled_tools?: string[]
 }
 
@@ -86,9 +144,57 @@ export type AIClientGuide = {
 export const AI_TOKEN_PLACEHOLDER = '<YOUR_AI_TOKEN>'
 export const DEFAULT_AI_ENDPOINT_PATH = '/api/v1/mcp'
 export const DEFAULT_AI_ORIGIN = 'http://192.168.5.1:9099'
-export const DEFAULT_AI_READ_TOOLS = 18
-export const DEFAULT_AI_WRITE_TOOLS = 11
+export const DEFAULT_AI_READ_TOOLS = 21
+export const DEFAULT_AI_WRITE_TOOLS = 17
+export const DEFAULT_AI_STOCK_TOOLS = 6
 export const DEFAULT_AI_TOOL_COUNT = DEFAULT_AI_READ_TOOLS + DEFAULT_AI_WRITE_TOOLS
+export const AI_IDLE_POLL_MS = 15000
+export const AI_PENDING_POLL_MS = 2000
+
+export function resolveAIPollMs(hasPending: boolean): number {
+  return hasPending ? AI_PENDING_POLL_MS : AI_IDLE_POLL_MS
+}
+
+export function resolveUnlockableToolCount(
+  status?: Pick<AIStatus, 'allow_stock_tuning' | 'tool_count' | 'read_tools' | 'write_tools' | 'stock_tools' | 'tools'>,
+): number {
+  const allowStock = !!status?.allow_stock_tuning
+  if (status?.tools && status.tools.length > 0) {
+    return status.tools.filter((item) => !item.stock_tuning || allowStock).length
+  }
+  const readTools = status?.read_tools ?? DEFAULT_AI_READ_TOOLS
+  const writeTools = status?.write_tools ?? DEFAULT_AI_WRITE_TOOLS
+  const total = status?.tool_count ?? readTools + writeTools
+  if (allowStock) return total
+  const stockTools = status?.stock_tools ?? (status?.tool_count == null ? DEFAULT_AI_STOCK_TOOLS : 0)
+  return Math.max(0, total - stockTools)
+}
+
+export function selectRecentStockEntries(
+  entries?: readonly StockTuningJournalEntry[] | null,
+  limit = 5,
+): StockTuningJournalEntry[] {
+  if (!entries || entries.length === 0 || limit <= 0) return []
+  const list = entries.slice()
+  if (list.length > 1) {
+    const first = Date.parse(list[0].time)
+    const last = Date.parse(list[list.length - 1].time)
+    if (Number.isFinite(first) && Number.isFinite(last) && first < last) {
+      list.reverse()
+    }
+  }
+  return list.slice(0, limit)
+}
+
+export function formatStockActionToast(
+  res: Pick<StockTuningActionResult, 'summary' | 'warnings'> | undefined,
+  fallbackMsg: string,
+): string {
+  const base = res?.summary?.trim() || fallbackMsg
+  const warnings = (res?.warnings ?? []).map((w) => w.trim()).filter(Boolean)
+  if (warnings.length === 0) return base
+  return `${base}（警告：${warnings.join('；')}）`
+}
 
 export const AI_TOOL_CATEGORIES: readonly {
   id: AIToolCategory
@@ -100,6 +206,7 @@ export const AI_TOOL_CATEGORIES: readonly {
   { id: 'dns_adblock', label: 'DNS 与去广告', hint: '解析日志、测速、上游优选、内网 Hosts 与去广告规则' },
   { id: 'proxy', label: '代理分流与订阅', hint: '活动连接、规则命中、出口节点、规则集与订阅源' },
   { id: 'devices_config', label: '设备、快照与批量配置', hint: '单设备分流策略、实用工具、配置快照备份与 dry_run 批量下发' },
+  { id: 'stock_tuning', label: '原厂底层遥测与调优', hint: '3 项零风险只读遥测 + 6 项需解锁的原厂底层联合调优（带自动回滚）' },
 ]
 
 export const AI_TOOL_META: Record<
@@ -166,7 +273,15 @@ export function maskAIToken(token?: string, maskedFromServer?: string): string {
 export function resolveAIStatusBadge(
   status?: Pick<
     AIStatus,
-    'enabled' | 'allow_write' | 'tool_count' | 'read_tools' | 'enabled_tool_count' | 'enabled_read_tools' | 'enabled_write_tools'
+    | 'enabled'
+    | 'allow_write'
+    | 'allow_stock_tuning'
+    | 'tool_count'
+    | 'read_tools'
+    | 'stock_tools'
+    | 'enabled_tool_count'
+    | 'enabled_read_tools'
+    | 'enabled_write_tools'
   >,
 ): {
   tone: 'muted' | 'blue' | 'green' | 'amber'
@@ -175,6 +290,7 @@ export function resolveAIStatusBadge(
   if (!status?.enabled) return { tone: 'muted', label: t.aiStatusOff }
   const total = status.tool_count ?? DEFAULT_AI_TOOL_COUNT
   const readTotal = status.read_tools ?? DEFAULT_AI_READ_TOOLS
+  const stockTotal = status.stock_tools ?? (status.tool_count == null ? DEFAULT_AI_STOCK_TOOLS : 0)
   if (typeof status.enabled_tool_count === 'number') {
     const enabledTotal = status.enabled_tool_count
     const enabledRead = status.enabled_read_tools ?? 0
@@ -186,18 +302,47 @@ export function resolveAIStatusBadge(
         label: enabledRead === readTotal ? t.aiStatusReadOnly : `已启用 · 只读 (${enabledRead}/${readTotal})`,
       }
     }
-    if (enabledTotal === total) return { tone: 'green', label: t.aiStatusFull }
+    if (status.allow_stock_tuning && enabledTotal === total) {
+      return { tone: 'amber', label: '已启用 · 含底层调优' }
+    }
+    if (enabledTotal === total || (!status.allow_stock_tuning && stockTotal > 0 && enabledTotal === total - stockTotal)) {
+      return { tone: 'green', label: t.aiStatusFull }
+    }
     return { tone: 'green', label: `已启用 · 自定义 (${enabledTotal}/${total})` }
   }
+  if (status.allow_stock_tuning) return { tone: 'amber', label: '已启用 · 含底层调优' }
   if (status.allow_write) return { tone: 'green', label: t.aiStatusFull }
   return { tone: 'blue', label: t.aiStatusReadOnly }
 }
 
-export function groupAITools(tools: readonly AIToolItem[]) {
+export function resolveStockTuningBadge(status?: Pick<AIStatus, 'allow_stock_tuning' | 'stock_tuning'>): {
+  tone: 'muted' | 'blue' | 'green' | 'amber' | 'red'
+  label: string
+} {
+  const att = status?.stock_tuning?.attestation
+  if (status?.allow_stock_tuning && att?.valid) {
+    return { tone: 'amber', label: '已开启' }
+  }
+  if (!att?.present) {
+    return { tone: 'muted', label: '需工具箱解锁' }
+  }
+  if (!att.firmware_match && att.attested_firmware) {
+    return { tone: 'red', label: '固件变更 · 已锁定' }
+  }
+  if (!att.valid) {
+    return { tone: 'amber', label: '凭证未通过' }
+  }
+  return { tone: 'blue', label: '已就绪 · 未开启' }
+}
+
+export function groupAITools(tools: readonly AIToolItem[], allowStockTuning = true) {
   const normalized = tools.map(resolveAIToolItem)
   return AI_TOOL_CATEGORIES.map((cat) => {
     const items = normalized.filter((item) => item.category === cat.id)
+    const unlockableItems = items.filter((item) => !item.stock_tuning || allowStockTuning)
     const enabledCount = items.filter((item) => item.enabled).length
+    const enabledUnlockableCount = unlockableItems.filter((item) => item.enabled).length
+    const unlockableCount = unlockableItems.length
     const readCount = items.filter((item) => !item.write).length
     const writeCount = items.filter((item) => item.write).length
     return {
@@ -205,18 +350,28 @@ export function groupAITools(tools: readonly AIToolItem[]) {
       items,
       enabledCount,
       totalCount: items.length,
+      unlockableCount,
+      enabledUnlockableCount,
       readCount,
       writeCount,
-      allEnabled: items.length > 0 && enabledCount === items.length,
-      partial: enabledCount > 0 && enabledCount < items.length,
+      allEnabled: unlockableCount > 0 && enabledUnlockableCount === unlockableCount,
+      partial: enabledUnlockableCount > 0 && enabledUnlockableCount < unlockableCount,
     }
   }).filter((group) => group.totalCount > 0)
 }
 
-function buildPatchFromDesiredMap(tools: readonly AIToolItem[], desired: Map<string, boolean>): AIPatch {
+function buildPatchFromDesiredMap(
+  tools: readonly AIToolItem[],
+  desired: Map<string, boolean>,
+  allowStockTuning = true,
+): AIPatch {
   let anyWriteEnabled = false
   const disabled: string[] = []
   for (const item of tools) {
+    if (item.stock_tuning && !allowStockTuning) {
+      // Do not pollute disabled_tools with locked Level-3 tools when Level-3 is disabled.
+      continue
+    }
     const on = desired.get(item.name) ?? item.enabled
     if (on) {
       if (item.write) anyWriteEnabled = true
@@ -231,24 +386,30 @@ function buildPatchFromDesiredMap(tools: readonly AIToolItem[], desired: Map<str
   }
 }
 
-export function buildToolTogglePatch(tools: readonly AIToolItem[], targetName: string, nextEnabled: boolean): AIPatch {
+export function buildToolTogglePatch(
+  tools: readonly AIToolItem[],
+  targetName: string,
+  nextEnabled: boolean,
+  allowStockTuning = true,
+): AIPatch {
   const desired = new Map<string, boolean>()
   for (const item of tools) {
     desired.set(item.name, item.name === targetName ? nextEnabled : item.enabled)
   }
-  return buildPatchFromDesiredMap(tools, desired)
+  return buildPatchFromDesiredMap(tools, desired, allowStockTuning)
 }
 
 export function buildCategoryTogglePatch(
   tools: readonly AIToolItem[],
   category: AIToolCategory,
   nextEnabled: boolean,
+  allowStockTuning = true,
 ): AIPatch {
   const desired = new Map<string, boolean>()
   for (const item of tools) {
     desired.set(item.name, resolveAIToolCategory(item) === category ? nextEnabled : item.enabled)
   }
-  return buildPatchFromDesiredMap(tools, desired)
+  return buildPatchFromDesiredMap(tools, desired, allowStockTuning)
 }
 
 export function buildAllowWriteTogglePatch(tools: readonly AIToolItem[], nextAllowWrite: boolean): AIPatch {
@@ -276,6 +437,7 @@ export function buildAllowWriteTogglePatch(tools: readonly AIToolItem[], nextAll
 export function buildToolPresetPatch(
   tools: readonly AIToolItem[],
   preset: 'all' | 'readonly' | 'none',
+  allowStockTuning = true,
 ): AIPatch {
   if (preset === 'all') {
     return { allow_write: true, disabled_tools: [] }
@@ -285,7 +447,10 @@ export function buildToolPresetPatch(
   }
   return {
     allow_write: false,
-    disabled_tools: tools.map((item) => item.name).sort(),
+    disabled_tools: tools
+      .filter((item) => !item.stock_tuning || allowStockTuning)
+      .map((item) => item.name)
+      .sort(),
   }
 }
 
@@ -540,16 +705,18 @@ function SnippetCopyButton({ value, ariaLabel }: { value: string; ariaLabel: str
 }
 
 export function AICard({ updatePending }: { updatePending?: boolean }) {
-  const { status } = useConsole()
+  const { status, notify, reload: reloadConsole } = useConsole()
   const readonly = updatePending ?? !!status.update_pending
-  const remote = useRemote<AIStatus>('/ai', 15000)
+  const [hasStockPending, setHasStockPending] = useState(false)
+  const remote = useRemote<AIStatus>('/ai', resolveAIPollMs(hasStockPending))
   const action = useAction()
   const [latest, setLatest] = useState<AIStatus>()
   const [busyOp, setBusyOp] = useState('')
   const [revealed, setRevealed] = useState(false)
   const [clientTab, setClientTab] = useState<AIClientTab>('generic')
-  const [pendingConfirm, setPendingConfirm] = useState<'rotate' | 'revoke'>()
+  const [pendingConfirm, setPendingConfirm] = useState<'rotate' | 'revoke' | 'rollback_all'>()
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
+  const [stockWarnings, setStockWarnings] = useState<string[]>([])
 
   useEffect(() => {
     setLatest(undefined)
@@ -560,21 +727,39 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
   }, [readonly, pendingConfirm])
 
   const data = latest ?? remote.data
+  const stockStatus = data?.stock_tuning
+  const stockPending = stockStatus?.pending ?? null
+  const stockAtt = stockStatus?.attestation
+  const allowStockTuning = !!data?.allow_stock_tuning
+  const pendingActive = !!stockPending
+
+  // Dynamically speed up useRemote polling to 2s while a Level-3 auto-rollback transaction is live.
+  useEffect(() => {
+    setHasStockPending(pendingActive)
+  }, [pendingActive])
+
   const busy = action.busy
   const badge = resolveAIStatusBadge(data)
+  const stockBadge = resolveStockTuningBadge(data)
   const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : DEFAULT_AI_ORIGIN
   const endpointURL = buildEndpointURL(origin, data?.endpoint_path)
   const readTools = data?.read_tools ?? DEFAULT_AI_READ_TOOLS
   const writeTools = data?.write_tools ?? DEFAULT_AI_WRITE_TOOLS
+  const stockTools = data?.stock_tools ?? DEFAULT_AI_STOCK_TOOLS
   const toolCount = data?.tool_count ?? readTools + writeTools
   const tools = data?.tools ?? []
-  const toolGroups = groupAITools(tools)
+  const toolGroups = groupAITools(tools, allowStockTuning)
+  const unlockableToolCount = resolveUnlockableToolCount(data)
+  const recentStockEntries = selectRecentStockEntries(stockStatus?.recent_entries, 5)
   const enabledReadTools = data?.enabled_read_tools ?? readTools
-  const enabledWriteTools = data?.enabled_write_tools ?? (data?.allow_write ? writeTools : 0)
+  const enabledWriteTools =
+    data?.enabled_write_tools ?? (data?.allow_write ? (allowStockTuning ? writeTools : Math.max(0, writeTools - stockTools)) : 0)
   const enabledToolCount = data?.enabled_tool_count ?? enabledReadTools + enabledWriteTools
   const recentCalls = data?.recent_calls ?? []
   const hasRealToken = !!data?.configured && !!(data.token || '').trim()
   const allGroupsExpanded = toolGroups.length > 0 && toolGroups.every((g) => !!expandedGroups[g.id])
+  const unlockCmd = 'zteplus-tool --cli unlock-stock-tuning'
+  const rescueCmd = 'zteplus-tool --cli rollback-stock-tuning'
 
   const guide = buildAIClientGuide(clientTab, {
     origin,
@@ -619,7 +804,7 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
   }
 
   function toggleSingleTool(tool: AIToolItem, nextEnabled: boolean) {
-    const patch = buildToolTogglePatch(tools, tool.name, nextEnabled)
+    const patch = buildToolTogglePatch(tools, tool.name, nextEnabled, allowStockTuning)
     runOp(
       `tool:${tool.name}`,
       () => api<AIStatus>('/ai', 'PATCH', patch),
@@ -627,17 +812,45 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
     )
   }
 
-  function toggleCategory(category: AIToolCategory, label: string, nextEnabled: boolean) {
-    const patch = buildCategoryTogglePatch(tools, category, nextEnabled)
+  function toggleCategory(category: AIToolCategory, label: string, nextEnabled: boolean, hasLocked = false) {
+    const patch = buildCategoryTogglePatch(tools, category, nextEnabled, allowStockTuning)
     runOp(
       `cat:${category}`,
       () => api<AIStatus>('/ai', 'PATCH', patch),
-      `${nextEnabled ? '已开启' : '已关闭'}「${label}」全部工具`,
+      `${nextEnabled ? '已开启' : '已关闭'}「${label}」${hasLocked ? '可用工具' : '全部工具'}`,
     )
   }
 
+  function toggleStockTuning(nextEnabled: boolean) {
+    runOp(
+      'stock_tuning',
+      () => api<AIStatus>('/ai', 'PATCH', { allow_stock_tuning: nextEnabled } satisfies AIPatch),
+      nextEnabled ? '已开启原厂底层联合调优（高风险）' : '已紧急关闭原厂底层联合调优',
+    )
+  }
+
+  function runStockAction(op: string, path: string, body: unknown, fallbackMsg: string) {
+    if (readonly) return
+    setBusyOp(op)
+    setStockWarnings([])
+    void action.run(async () => {
+      try {
+        const res = await api<StockTuningActionResult>(path, 'POST', body)
+        setPendingConfirm(undefined)
+        setLatest(undefined)
+        const warnings = (res?.warnings ?? []).map((w) => w.trim()).filter(Boolean)
+        setStockWarnings(warnings)
+        await remote.reload()
+        notify(formatStockActionToast(res, fallbackMsg))
+        void reloadConsole()
+      } finally {
+        setBusyOp('')
+      }
+    })
+  }
+
   function applyPreset(preset: 'all' | 'readonly' | 'none') {
-    const patch = buildToolPresetPatch(tools, preset)
+    const patch = buildToolPresetPatch(tools, preset, allowStockTuning)
     const msg =
       preset === 'all'
         ? '已开放全部 MCP 工具'
@@ -775,7 +988,7 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
               </div>
             )}
 
-            {pendingConfirm && (
+            {pendingConfirm && pendingConfirm !== 'rollback_all' && (
               <div class={`ai-confirm ${pendingConfirm === 'revoke' ? 'danger' : ''}`} role="alert">
                 <div class="ai-confirm-copy">
                   <AlertTriangle />
@@ -803,6 +1016,59 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
             )}
           </div>
 
+          {stockPending && (
+            <div class="ai-confirm ai-stock-pending" role="alert">
+              <div class="ai-confirm-copy">
+                <AlertTriangle />
+                <div class="stack tight">
+                  <b>
+                    {stockPending.stage === 'waiting_ready'
+                      ? '原厂底层调优待确认 · 正在等待射频/硬件就绪'
+                      : `原厂底层调优待确认 · 剩余 ${stockPending.remaining_seconds} 秒自动回滚`}
+                  </b>
+                  <small>
+                    {stockPending.summary}
+                    {stockPending.stage === 'waiting_ready'
+                      ? '（Wi-Fi 重载与信道扫描期间暂不消耗确认时间，就绪后开始倒计时；未确认绝不写入闪存）'
+                      : '（请确认当前网络与 Wi-Fi 正常后点击「确认保留」，否则超时自动还原原厂参数）'}
+                  </small>
+                </div>
+              </div>
+              <div class="actions">
+                <Button
+                  kind="danger"
+                  busy={busyOp === 'stock_cancel'}
+                  disabled={busy || readonly}
+                  onClick={() =>
+                    runStockAction(
+                      'stock_cancel',
+                      '/ai/stock-tuning/cancel',
+                      { transaction_id: stockPending.transaction_id },
+                      '已立即撤回待确认的原厂底层改动',
+                    )
+                  }
+                >
+                  立即撤回
+                </Button>
+                <Button
+                  kind="primary"
+                  busy={busyOp === 'stock_confirm'}
+                  disabled={busy || readonly}
+                  onClick={() =>
+                    runStockAction(
+                      'stock_confirm',
+                      '/ai/stock-tuning/confirm',
+                      { transaction_id: stockPending.transaction_id },
+                      '已确认保留原厂底层调优改动',
+                    )
+                  }
+                >
+                  确认保留
+                </Button>
+              </div>
+            </div>
+          )}
+
           <div class="stack tight inset ai-perms">
             <div class="row wrap between ai-perms-head">
               <div class="row wrap ai-perms-title">
@@ -815,7 +1081,7 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
                 <Button
                   kind="ghost"
                   class="ai-preset-btn"
-                  disabled={busy || readonly || enabledToolCount === toolCount}
+                  disabled={busy || readonly || enabledToolCount >= unlockableToolCount}
                   onClick={() => applyPreset('all')}
                 >
                   全部开放
@@ -891,8 +1157,15 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
                             label=""
                             aria-label={`开关分组 ${group.label}`}
                             checked={group.allEnabled}
-                            disabled={busy || readonly}
-                            onChange={(e) => toggleCategory(group.id, group.label, e.currentTarget.checked)}
+                            disabled={busy || readonly || group.unlockableCount === 0}
+                            onChange={(e) =>
+                              toggleCategory(
+                                group.id,
+                                group.label,
+                                e.currentTarget.checked,
+                                group.unlockableCount < group.totalCount,
+                              )
+                            }
                           />
                         </div>
                       </div>
@@ -905,7 +1178,9 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
                                 <div class="row wrap ai-tool-item-top">
                                   <span class="ai-tool-label">{tool.label}</span>
                                   <code class="ai-tool-id">{tool.name}</code>
-                                  <Badge tone={tool.write ? 'amber' : 'blue'}>{tool.write ? '修改' : '只读'}</Badge>
+                                  <Badge tone={tool.stock_tuning ? 'red' : tool.write ? 'amber' : 'blue'}>
+                                    {tool.stock_tuning ? (allowStockTuning ? '底层调优' : '需解锁') : tool.write ? '修改' : '只读'}
+                                  </Badge>
                                 </div>
                                 <small class="muted">{tool.description}</small>
                               </div>
@@ -914,7 +1189,7 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
                                   label=""
                                   aria-label={`启用工具 ${tool.label}`}
                                   checked={tool.enabled}
-                                  disabled={busy || readonly}
+                                  disabled={busy || readonly || (!!tool.stock_tuning && !allowStockTuning)}
                                   onChange={(e) => toggleSingleTool(tool, e.currentTarget.checked)}
                                 />
                               </div>
@@ -999,6 +1274,138 @@ export function AICard({ updatePending }: { updatePending?: boolean }) {
               <small class="muted">{data.last_client_ip ? `来源 ${data.last_client_ip}` : '尚无客户端调用'}</small>
             </div>
           </div>
+
+          <details class="disclosure ai-stock-advanced">
+            <summary>
+              <span class="row wrap ai-stock-summary">
+                <span>高级：原厂底层联合调优（高风险）</span>
+                <Badge tone={stockBadge.tone}>{stockBadge.label}</Badge>
+              </span>
+            </summary>
+            <div class="stack tight ai-stock-body">
+              <small class="muted">
+                允许 AI 在安全护栏内联合调优原厂 Wi-Fi 信道/频宽/功率、静态 DHCP、端口转发与内核网络参数（永远禁止修改 Wi-Fi 密码、宽带拨号、管理口映射与只读固件分区）。所有写操作自带两阶段就绪感知自动回滚，断连时自动还原原厂状态。
+              </small>
+
+              <div class="inset stack tight ai-stock-att">
+                <div class="row wrap between">
+                  <b>ZTEPlus 工具箱冷备与救援凭证</b>
+                  <Badge tone={stockAtt?.valid ? 'green' : stockAtt?.present ? 'red' : 'muted'}>
+                    {stockAtt?.valid ? '校验通过' : stockAtt?.present ? '已失效/锁定' : '未签发'}
+                  </Badge>
+                </div>
+                {stockAtt?.valid ? (
+                  <small class="muted">
+                    签发工具：{stockAtt.attested_by || 'ZTEPlus-Tool'} · 绑定固件：
+                    <code>{stockAtt.attested_firmware}</code> · 冷备摘要：<code>{stockAtt.backup_sha256_short || '—'}</code> · SSH 救援已验证
+                  </small>
+                ) : (
+                  <div class="stack tight">
+                    <small class="amber">
+                      {stockAtt?.reason || '开启前请先使用 ZTEPlus 工具箱核验原厂 config.bin 冷备与 SSH 救援通道。'}
+                    </small>
+                    <div class="ai-cred-value">
+                      <code class="ai-mono-val selectable">{unlockCmd}</code>
+                      <CopyButton value={unlockCmd} label="复制解锁命令" />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div class="row wrap between ai-stock-toggle-row">
+                <div class="stack tight">
+                  <Toggle
+                    label="允许 AI 执行原厂底层联合调优（6 项高权限工具）"
+                    checked={allowStockTuning}
+                    disabled={busy || readonly || (!allowStockTuning && (!stockAtt?.valid || !data.allow_write))}
+                    onChange={(e) => toggleStockTuning(e.currentTarget.checked)}
+                  />
+                  <small class="muted">
+                    {allowStockTuning
+                      ? '可随时一键关闭；固件升级后系统将自动锁定，需通过工具箱重新冷备校验。'
+                      : !data.allow_write
+                        ? '请先在上方开启「允许 AI 修改配置」。'
+                        : !stockAtt?.valid
+                          ? '请先通过 ZTEPlus 工具箱签发当前固件的冷备解锁凭证。'
+                          : '默认关闭；仅建议在明确需要联合排查/调优原厂射频与网络参数时临时开启。'}
+                  </small>
+                </div>
+              </div>
+
+              <div class="inset stack tight ai-stock-journal">
+                <div class="row wrap between">
+                  <div class="stack tight">
+                    <b>出厂基线账本与一键还原</b>
+                    <small class="muted">
+                      {stockStatus && stockStatus.baseline_count > 0
+                        ? `已记录 ${stockStatus.baseline_count} 项调优前的原厂基线值，可随时一键还原；若面板失联，可在电脑/手机使用「${rescueCmd}」通过 SSH 救援回滚。`
+                        : `尚未写入任何原厂底层修改。SSH 救援兜底命令：${rescueCmd}`}
+                    </small>
+                  </div>
+                  <Button
+                    kind="ghost"
+                    class="inline-btn red"
+                    disabled={busy || readonly || !stockStatus || stockStatus.baseline_count === 0}
+                    onClick={() => setPendingConfirm(pendingConfirm === 'rollback_all' ? undefined : 'rollback_all')}
+                  >
+                    一键还原全部底层调优
+                  </Button>
+                </div>
+
+                {pendingConfirm === 'rollback_all' && (
+                  <div class="ai-confirm danger" role="alert">
+                    <div class="ai-confirm-copy">
+                      <AlertTriangle />
+                      <small>确认将全部 {stockStatus?.baseline_count ?? 0} 项原厂底层调优参数还原至首次修改前的出厂基线？涉及 Wi-Fi 时射频会短暂重载。</small>
+                    </div>
+                    <div class="actions">
+                      <Button disabled={busy} onClick={() => setPendingConfirm(undefined)}>
+                        {t.cancel}
+                      </Button>
+                      <Button
+                        kind="danger"
+                        busy={busyOp === 'stock_rollback_all'}
+                        disabled={busy || readonly}
+                        onClick={() =>
+                          runStockAction(
+                            'stock_rollback_all',
+                            '/ai/stock-tuning/rollback-all',
+                            {},
+                            '已一键还原全部原厂底层调优至出厂基线',
+                          )
+                        }
+                      >
+                        确认全部还原
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {stockWarnings.length > 0 && (
+                  <div class="hint amber" role="status">
+                    操作已完成，但存在警告：{stockWarnings.join('；')}
+                  </div>
+                )}
+
+                {recentStockEntries.length > 0 && (
+                  <div class="ai-audit-list">
+                    {recentStockEntries.map((ev, idx) => (
+                      <div class="ai-audit-row" key={`${ev.time}-${ev.tx_id}-${idx}`}>
+                        <div class="ai-audit-top">
+                          <div class="row wrap ai-audit-tags">
+                            <code class="ai-audit-tool">{ev.tool}</code>
+                            <Badge tone={ev.status === 'committed' ? 'green' : 'amber'}>{ev.status}</Badge>
+                          </div>
+                          <small class="muted">{time(ev.time, false)}</small>
+                        </div>
+                        <small class="muted ai-audit-summary">{ev.summary}</small>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </details>
 
           <details class="disclosure ai-audit">
             <summary>

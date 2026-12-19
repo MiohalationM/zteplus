@@ -654,3 +654,90 @@ func TestCompanionRestoreStockDeletePreExistingSSH(t *testing.T) {
 		})
 	}
 }
+
+type fakeSR7410MCPWeb struct {
+	password string
+	blob     []byte
+}
+
+func (w *fakeSR7410MCPWeb) Login(_ context.Context, pw string) error {
+	if pw != w.password {
+		return errors.New("wrong password")
+	}
+	return nil
+}
+func (w *fakeSR7410MCPWeb) DeviceInfo(context.Context) (workflow.WebDeviceInfo, error) {
+	return workflow.WebDeviceInfo{Model: "ZXSLC SR7410", Firmware: "V1.0.0.7B4.8000"}, nil
+}
+func (w *fakeSR7410MCPWeb) DownloadConfig(context.Context) ([]byte, error) {
+	return append([]byte(nil), w.blob...), nil
+}
+func (w *fakeSR7410MCPWeb) UploadConfig(context.Context, []byte) error             { return nil }
+func (w *fakeSR7410MCPWeb) WaitForReboot(context.Context, int, func(string)) error { return nil }
+func (w *fakeSR7410MCPWeb) CloseIdleConnections()                                  {}
+
+type fakeSR7410MCPShell struct{ fakeMCPShell }
+
+func (s fakeSR7410MCPShell) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	switch {
+	case strings.Contains(cmd, "softVersion"):
+		return "V1.0.0.7B4.8000\n", "", 0, nil
+	case strings.Contains(cmd, "boardtype"):
+		return "SR7410\n", "", 0, nil
+	default:
+		return s.fakeMCPShell.Run(ctx, cmd)
+	}
+}
+
+func TestCompanionToolsSR7410AutoDetectProfile(t *testing.T) {
+	sr7410, ok := ztecfg.ProfileByID("sr7410")
+	if !ok {
+		t.Fatal("sr7410 profile missing")
+	}
+	xml := []byte(`<DB><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/></Row></Tbl></DB>`)
+	blob, err := ztecfg.Encode(xml, sr7410.Keys[0], sr7410.ChunkSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	tools := CompanionTools(CompanionToolConfig{
+		WorkDir:    workDir,
+		ProfileDir: t.TempDir(),
+		Deps: func(workflow.Request) workflow.Deps {
+			return workflow.Deps{
+				NewWeb: func(workflow.Request) workflow.WebAPI {
+					return &fakeSR7410MCPWeb{password: "secret-pw", blob: blob}
+				},
+				OpenSSH: func(context.Context, workflow.Request) (workflow.Transport, error) {
+					return fakeSR7410MCPShell{}, nil
+				},
+				Probe: func(context.Context, string, int, time.Duration) bool { return false },
+				Sleep: func(context.Context, time.Duration) error { return nil },
+			}
+		},
+	})
+	byName := map[string]LocalTool{}
+	for _, lt := range tools {
+		byName[lt.Definition.Name] = lt
+	}
+
+	// Calling companion_inspect without profile_id must auto-detect sr7410 (not force be5100).
+	inspVal, err := byName["companion_inspect"].Handler(context.Background(), json.RawMessage(`{"web_password":"secret-pw"}`))
+	if err != nil {
+		t.Fatalf("companion_inspect sr7410: %v", err)
+	}
+	inspRes := inspVal.(*workflow.InspectResult)
+	if inspRes.ProfileID != "sr7410" || inspRes.Firmware != "V1.0.0.7B4.8000" {
+		t.Fatalf("expected auto-detected sr7410 inspect result, got profile=%q fw=%q model=%q", inspRes.ProfileID, inspRes.Firmware, inspRes.Model)
+	}
+
+	// Calling companion_backup_stock without profile_id must also detect sr7410 and stamp it in the backup.
+	bkVal, err := byName["companion_backup_stock"].Handler(context.Background(), json.RawMessage(`{"web_password":"secret-pw"}`))
+	if err != nil {
+		t.Fatalf("companion_backup_stock sr7410: %v", err)
+	}
+	bkRes := bkVal.(*workflow.BackupResult)
+	if bkRes.ProfileID != "sr7410" || !bkRes.Verified {
+		t.Fatalf("expected sr7410 verified backup, got %+v", bkRes)
+	}
+}

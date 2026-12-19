@@ -20,6 +20,7 @@
     discovered: null,
     lastInspect: null,
     profile: null,
+    profiles: [],
     backups: [],
     gateway: null,
     about: null,
@@ -143,6 +144,56 @@
     });
   }
 
+  function isSandboxStorage() {
+    var caps = state.capabilities || {};
+    return caps.platform === "android" || caps.storage_mode === "app_internal" || caps.storage_mode === "sandbox";
+  }
+
+  function findProfileMeta(id) {
+    if (!id || !Array.isArray(state.profiles)) { return null; }
+    var want = String(id).toLowerCase();
+    for (var i = 0; i < state.profiles.length; i++) {
+      if (state.profiles[i] && String(state.profiles[i].id || "").toLowerCase() === want) {
+        return state.profiles[i];
+      }
+    }
+    return null;
+  }
+
+  function populateProfileSelect(sel, profiles, desired) {
+    if (!sel) { return; }
+    var current = desired || sel.value || "auto";
+    sel.textContent = "";
+    var autoOpt = document.createElement("option");
+    autoOpt.value = "auto";
+    autoOpt.textContent = "自动识别（推荐 · 支持 BE5100 / 问天 BE7200 Pro+）";
+    sel.appendChild(autoOpt);
+    (Array.isArray(profiles) ? profiles : []).forEach(function (p) {
+      if (!p || !p.id) { return; }
+      var opt = document.createElement("option");
+      opt.value = p.id;
+      var label = p.display_name || p.model || p.id;
+      if (p.firmware_min) {
+        label += " · " + p.firmware_min + "+";
+      }
+      opt.textContent = label;
+      sel.appendChild(opt);
+    });
+    sel.value = current;
+    if (sel.value !== current) {
+      sel.value = "auto";
+    }
+  }
+
+  function renderProfileOptions(profiles) {
+    var desired = (state.profile && state.profile.profile_id) ||
+      ($("profileId") && $("profileId").value) ||
+      ($("gateProfile") && $("gateProfile").value) ||
+      "auto";
+    populateProfileSelect($("gateProfile"), profiles, desired);
+    populateProfileSelect($("profileId"), profiles, desired);
+  }
+
   function applyCapabilities() {
     var caps = state.capabilities;
     var openDirBtns = document.querySelectorAll("[data-open-dir]");
@@ -161,7 +212,7 @@
         }
       }
     }
-    var isAndroid = caps.platform === "android" || caps.storage_mode === "app_internal";
+    var isAndroid = isSandboxStorage();
     var writeSshCfgBtn = $("btn-write-ssh-cfg");
     if (writeSshCfgBtn) {
       writeSshCfgBtn.hidden = isAndroid;
@@ -169,6 +220,10 @@
     var exportMigBtn = $("btn-export-migration");
     if (exportMigBtn) {
       exportMigBtn.hidden = !caps.download_supported;
+    }
+    var stockAndroidWrap = $("stock-tuning-android-wrap");
+    if (stockAndroidWrap) {
+      stockAndroidWrap.hidden = !isAndroid;
     }
     var vaultNotice = $("vault-storage-notice");
     if (vaultNotice) {
@@ -292,6 +347,9 @@
         defaultHost = state.gateway.detected;
       }
       $("gateHost").value = defaultHost;
+      if ($("gateProfile") && state.profile.profile_id) {
+        $("gateProfile").value = state.profile.profile_id;
+      }
       $("rememberPassword").checked = state.profile.remember_password !== false;
       $("autoBackup").checked = state.profile.auto_backup !== false;
       $("btn-forget-saved").hidden = !state.profile.has_saved_password;
@@ -328,15 +386,22 @@
     if (fromGate) {
       $("sshKey").value = $("gateSshKey").value.trim();
       $("workDir").value = $("gateWorkDir").value.trim();
+      if ($("gateProfile") && $("profileId")) {
+        $("profileId").value = $("gateProfile").value || "auto";
+      }
     } else {
       $("gateSshKey").value = $("sshKey").value.trim();
       $("gateWorkDir").value = $("workDir").value.trim();
+      if ($("gateProfile") && $("profileId")) {
+        $("gateProfile").value = $("profileId").value || "auto";
+      }
     }
   }
 
   function configPayload() {
     return {
       host: $("gateHost").value.trim() || "192.168.5.1",
+      profile_id: ($("profileId") && $("profileId").value) || "auto",
       ssh_key_path: $("sshKey").value.trim(),
       work_dir: $("workDir").value.trim(),
       dropbear: $("dropbear").value.trim(),
@@ -481,6 +546,34 @@
     var hostKeyChanged = !!(data.ssh && data.ssh.host_key_changed);
     var zteRunning = !!(data.zteplus && data.zteplus.console_open);
     var zteInstalled = !!(data.zteplus && data.zteplus.installed);
+
+    var profilePill = $("profile-pill");
+    var profMeta = findProfileMeta(data.profile_id);
+    if (profilePill) {
+      if (data.profile_id) {
+        var pinned = !!(state.profile && state.profile.profile_pinned);
+        var profLabel = (profMeta && profMeta.display_name) ? profMeta.display_name : data.profile_id;
+        profilePill.textContent = profLabel + " · " + (pinned ? "手动" : "自动识别");
+        profilePill.title = "当前机型档案：" + data.profile_id + (profMeta && profMeta.firmware_min ? ("（最低支持固件 " + profMeta.firmware_min + "）") : "");
+        profilePill.hidden = false;
+      } else {
+        profilePill.hidden = true;
+      }
+    }
+
+    var stockTuningTag = $("stock-tuning-tag");
+    if (stockTuningTag) {
+      if (sshAuthed && (zteRunning || zteInstalled)) {
+        stockTuningTag.textContent = "SSH 与面板就绪";
+        stockTuningTag.className = "tag ok";
+      } else if (sshAuthed) {
+        stockTuningTag.textContent = "SSH 就绪（可救援回滚）";
+        stockTuningTag.className = "tag info";
+      } else {
+        stockTuningTag.textContent = "需先开启 SSH";
+        stockTuningTag.className = "tag neutral";
+      }
+    }
 
     var telnetPill = $("telnet-pill");
     if (telnetPill) {
@@ -891,6 +984,7 @@
 
     return post("/api/connect", {
       host: host,
+      profile_id: ($("gateProfile") && $("gateProfile").value) || "auto",
       web_password: pw,
       use_saved_password: !!useSaved,
       remember_password: $("rememberPassword").checked,
@@ -979,11 +1073,25 @@
     }).catch(function () { /* ignore post-action refresh error */ });
   }
 
+  function renderStockTuningResult(tone, text) {
+    var box = $("stock-tuning-result");
+    if (!box) { return; }
+    if (!text) {
+      box.hidden = true;
+      box.textContent = "";
+      box.className = "stock-tuning-result";
+      return;
+    }
+    box.className = "stock-tuning-result " + (tone || "");
+    box.textContent = text;
+    box.hidden = false;
+  }
+
   function runAction(kind) {
     resetRun();
     setBusy(true);
     var start = saveConfig(true);
-    var shouldRefreshInspect = kind !== "backup";
+    var shouldRefreshInspect = kind !== "backup" && kind !== "stock-tuning-rollback-dry";
     var refreshDelay = (kind === "restore-full" || kind === "telnet-off") ? 2200 : 500;
 
     function isZTEPresent() {
@@ -1137,6 +1245,62 @@
         case "backup":
           appendLog("开始备份原厂 config.bin…");
           return post("/api/backup", {});
+        case "stock-tuning-authorize":
+          var sandboxMode = isSandboxStorage();
+          var extChecked = !!($("stockTuningExternalExported") && $("stockTuningExternalExported").checked);
+          if (sandboxMode && !extChecked) {
+            return confirmDialog(
+              "请先将原厂冷备导出到外部存储",
+              "Android 端冷备保存在应用内部存储中，卸载应用会一并清除。请先前往「本机已保存的配置备份」点击「导出」将原厂 config.bin 另存至手机下载目录或云盘，再勾选确认后重新签发解锁凭证。",
+              false,
+              null,
+              true
+            ).then(function () {
+              appendLog("签发解锁凭证：已提示先导出 Android 外部冷备");
+              return null;
+            });
+          }
+          var authDesc = "ZTEPlus 工具箱将依次核验 SSH 救援通道、原厂 Web 管理页可达性、/Plugin ≥ 2.5 MiB 安全底线与匹配当前固件的 config.bin 冷备（如本机暂无匹配冷备则自动执行一次冷备），随后向路由器写入固件绑定的解锁凭证（/Plugin/zteplus/config/stock-tuning-attestation.json）。签发完成后，仍需你前往 ZTEPlus 控制台（:9099）的 AI 页面手动开启高权限原厂底层调优开关。";
+          if (sandboxMode) {
+            authDesc += "（已确认原厂 config.bin 冷备已导出至手机外部存储或云盘。）";
+          }
+          return confirmDialog(
+            "确认签发原厂底层联合调优解锁凭证",
+            authDesc,
+            false,
+            null,
+            false,
+            "确认并签发解锁凭证"
+          ).then(function (confirmed) {
+            if (!confirmed) {
+              appendLog("签发原厂底层调优解锁凭证：已取消");
+              return null;
+            }
+            appendLog("开始核验冷备并签发原厂底层调优解锁凭证…");
+            return post("/api/stock-tuning/authorize", {
+              external_exported: sandboxMode ? extChecked : true,
+              allow_fresh_backup: true,
+            });
+          });
+        case "stock-tuning-rollback-dry":
+          appendLog("开始通过 SSH 预演原厂底层调优救援回滚（只读，不修改路由器）…");
+          return post("/api/stock-tuning/rollback", { dry_run: true });
+        case "stock-tuning-rollback":
+          return confirmDialog(
+            "确认执行 SSH 原厂底层救援回滚",
+            "将通过 SSH 直接连接路由器（即使 ZTEPlus 控制台 :9099 失联也可用），读取路由器或本机镜像的调优基线账本，将全部已修改的 Wi-Fi 射频、静态 DHCP、端口转发、LED/QoS 与内核参数逆向还原为原厂基线并固化保存。如涉及 Wi-Fi 射频重载，无线可能短暂断开数秒。",
+            true,
+            null,
+            false,
+            "确认执行 SSH 救援回滚"
+          ).then(function (confirmed) {
+            if (!confirmed) {
+              appendLog("SSH 救援回滚：已取消");
+              return null;
+            }
+            appendLog("开始通过 SSH 救援回滚原厂底层调优基线…");
+            return post("/api/stock-tuning/rollback", { dry_run: false });
+          });
         case "restore-standard":
           return planAndConfirmRestore(
             "仅卸载 ZTEPlus",
@@ -1202,6 +1366,30 @@
         }
         if (kind === "restore-full" && $("deletePreExistingSSH")) {
           $("deletePreExistingSSH").checked = false;
+        }
+        if (kind === "stock-tuning-authorize" && res.data && res.data.attestation) {
+          var att = res.data.attestation;
+          var authSummary = "已签发原厂底层联合调优解锁凭证（档案 " + (att.profile_id || "未知") +
+            " · 固件 " + (att.firmware || "未知") +
+            "），已写入 " + (res.data.remote_path || "/Plugin/zteplus/config/stock-tuning-attestation.json") +
+            "。请打开 ZTEPlus 控制台（:9099）→ AI 页面手动开启高权限原厂底层调优。";
+          renderStockTuningResult("ok", authSummary);
+          appendLog(authSummary);
+        } else if ((kind === "stock-tuning-rollback-dry" || kind === "stock-tuning-rollback") && res.data) {
+          var rb = res.data;
+          var rbParts = [rb.summary || (kind === "stock-tuning-rollback-dry" ? "预演完成" : "SSH 救援回滚完成")];
+          if (rb.journal_source && rb.journal_source !== "none") {
+            rbParts.push("账本来源：" + (rb.journal_source === "router" ? "路由器" : "本机镜像"));
+          }
+          if (Array.isArray(rb.restored_keys) && rb.restored_keys.length) {
+            rbParts.push("涉及项：" + rb.restored_keys.join(", "));
+          }
+          var hasRbWarn = Array.isArray(rb.warnings) && rb.warnings.length > 0;
+          if (hasRbWarn) {
+            rbParts.push("告警：" + rb.warnings.join("；"));
+          }
+          renderStockTuningResult(hasRbWarn ? "warn" : "ok", rbParts.join(" · "));
+          appendLog(rbParts.join(" · "));
         }
         setPercent(100);
         if (res.data && res.data.partial) {
@@ -1775,6 +1963,8 @@
         var p = res.data;
         state.profile = p;
         $("gateHost").value = p.host || "192.168.5.1";
+        if ($("gateProfile")) { $("gateProfile").value = p.profile_id || "auto"; }
+        if ($("profileId")) { $("profileId").value = p.profile_id || "auto"; }
         if (p.effective_work_dir) {
           $("gateWorkDir").placeholder = "默认 " + p.effective_work_dir;
           $("workDir").placeholder = "默认 " + p.effective_work_dir;
@@ -2260,6 +2450,10 @@
       .then(function (res) {
         if (res.ok && res.version) { $("version").textContent = "v" + res.version; }
         if (res.ok && res.gateway) { state.gateway = res.gateway; }
+        if (res.ok && Array.isArray(res.profiles)) {
+          state.profiles = res.profiles;
+          renderProfileOptions(state.profiles);
+        }
         if (res.ok && res.running) { serverRunning = true; }
         if (res.ok && res.about) { renderAboutMeta(res.about); }
       })
@@ -2330,6 +2524,22 @@
     }
     if ($("btn-status-vault")) {
       $("btn-status-vault").addEventListener("click", jumpToBackupVault);
+    }
+    if ($("btn-stock-tuning-goto-vault")) {
+      $("btn-stock-tuning-goto-vault").addEventListener("click", jumpToBackupVault);
+    }
+    if ($("gateProfile")) {
+      $("gateProfile").addEventListener("change", function () {
+        if ($("profileId")) { $("profileId").value = $("gateProfile").value || "auto"; }
+      });
+    }
+    if ($("profileId")) {
+      $("profileId").addEventListener("change", function () {
+        if ($("gateProfile")) { $("gateProfile").value = $("profileId").value || "auto"; }
+        if (state.connected && !state.busy) {
+          saveConfig(true).then(function () { return runInspect(); });
+        }
+      });
     }
     if ($("btn-refresh-vault")) {
       $("btn-refresh-vault").addEventListener("click", function () {

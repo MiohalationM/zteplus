@@ -181,3 +181,46 @@ test('buildPlanFacts and formatSnapshotSummary format rich v1.0.0 backup and sna
   )
   assert.equal(formatSnapshotSummary(undefined), '')
 })
+
+test('multi-model firmware display and unknownUpgrade copy do not hardcode BE5100 / 4B8', async () => {
+  const { resolveSystemFirmware } = await systemModPromise
+  const i18nSrc = readFileSync(new URL('../src/i18n.ts', import.meta.url), 'utf8')
+  assert.equal(i18nSrc.includes('4B8'), false, 'i18n.ts must not hardcode BE5100 4B8+ firmware copy')
+  assert.equal(i18nSrc.includes('伴侣'), false, 'i18n.ts must not contain forbidden terminology')
+
+  // SR7410 with updated firmware_baseline renders its exact firmware cleanly.
+  assert.deepEqual(
+    resolveSystemFirmware(
+      { firmware_baseline: 'V1.0.0.7B4.8000', hardware: { board_type: 'SR7410' } },
+      'BE7200 Pro+ / ZXSLC SR7410',
+    ),
+    { label: '固件基线', value: 'V1.0.0.7B4.8000' },
+  )
+
+  // SR7410 with explicit live firmware field prefers it over firmware_baseline.
+  assert.deepEqual(
+    resolveSystemFirmware(
+      { firmware: 'V1.0.0.7B4.8000', firmware_baseline: 'V1.0.0.4B8.8000', hardware: { board_type: 'SR7410' } },
+      'BE7200 Pro+ / ZXSLC SR7410',
+    ),
+    { label: '原厂固件', value: 'V1.0.0.7B4.8000' },
+  )
+
+  // SR7410 against an older backend returning BE5100 baseline avoids showing wrong 4B8 string.
+  assert.deepEqual(
+    resolveSystemFirmware(
+      { firmware_baseline: 'V1.0.0.4B8.8000', hardware: { board_type: 'SR7410' } },
+      'BE7200 Pro+ / ZXSLC SR7410',
+    ),
+    { label: '固件基线', value: '—' },
+  )
+
+  // BE5100 baseline behavior remains intact.
+  assert.deepEqual(
+    resolveSystemFirmware(
+      { firmware_baseline: 'V1.0.0.4B8.8000', hardware: { board_type: 'SR7100' } },
+      'BE5100 / ZXSLC SR7100',
+    ),
+    { label: '固件基线', value: 'V1.0.0.4B8.8000' },
+  )
+})

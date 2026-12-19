@@ -363,7 +363,10 @@ type ToolDef struct {
 	// ReadOnly marks the tool safe in read-only mode and update_pending windows.
 	// When ReadOnly is false, the tool is filtered from tools/list if !AllowWrite,
 	// guarded by PreWriteCheck before execution, and rejected if !AllowWrite.
-	ReadOnly    bool
+	ReadOnly bool
+	// StockTuning marks a Level-3 stock router system tuning tool that requires
+	// both AllowWrite and AllowStockTuning (ZTEPlus-Tool attestation + admin toggle).
+	StockTuning bool
 	Destructive bool
 	Idempotent  bool
 	Handler     ToolHandler
@@ -411,6 +414,12 @@ type ToolAudit struct {
 type CallContext struct {
 	// AllowWrite controls whether write tools (ReadOnly == false) are exposed and executable.
 	AllowWrite bool
+	// AllowStockTuning controls whether Level-3 stock system tuning tools (StockTuning == true)
+	// are exposed and executable (requires AllowWrite as well).
+	AllowStockTuning bool
+	// StockTuningLockedReason optionally carries the live attestation/lock reason
+	// (e.g. firmware version mismatch) so blocked MCP calls report actionable diagnostics.
+	StockTuningLockedReason string
 	// DisabledTools optionally lists individual tool names disabled by the admin.
 	// Disabled tools are hidden from tools/list and rejected by tools/call.
 	DisabledTools map[string]bool

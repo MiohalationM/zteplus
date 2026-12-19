@@ -138,7 +138,7 @@ cat >"${BUNDLE_DIR}/${README_NAME}" <<EOF
 ZTEPlus 工具箱 ${CLEAN_VERSION}（macOS — ${ARCH_LABEL}）
 ============================================================
 系统要求：macOS 12 (Monterey) 及以上（含 macOS 13–15 / 26 / 27）
-适用路由器：中兴巡天 BE5100（ZXSLC SR7100，固件 V1.0.0.4B8.8000+）等
+适用路由器：中兴巡天 BE5100（ZXSLC SR7100，固件 V1.0.0.4B8.8000+）、问天 BE7200 Pro+（ZXSLC SR7410，固件 V1.0.0.7B4.8000+）等
 项目主页：https://github.com/MiohalationM/zteplus
 
 一、如何启动（两种方式任选）

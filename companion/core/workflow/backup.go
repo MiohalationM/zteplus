@@ -38,9 +38,10 @@ type BackupResult struct {
 	// ConfigFlags lists non-clean markers found in the exported config.bin
 	// (e.g. "zteplus", "ssh32", "telnet_open").
 	ConfigFlags []string `json:"config_flags,omitempty"`
-	// Firmware / Model are the identity recorded in the manifest.
-	Firmware string `json:"firmware,omitempty"`
-	Model    string `json:"model,omitempty"`
+	// Firmware / Model / ProfileID are the identity recorded in the manifest.
+	ProfileID string `json:"profile_id,omitempty"`
+	Firmware  string `json:"firmware,omitempty"`
+	Model     string `json:"model,omitempty"`
 }
 
 // BackupStock downloads config.bin, verifies that it decodes with the profile
@@ -49,6 +50,7 @@ type BackupResult struct {
 // This is red line 1: it is the mandatory first step of every write workflow.
 func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*BackupResult, error) {
 	host := req.HostOrDefault()
+	autoProfile := isAutoProfileID(req.ProfileID)
 	profile, err := resolveProfile(req.ProfileID)
 	if err != nil {
 		return nil, err
@@ -71,6 +73,20 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 	}
 	Emit(emit, StepBackup, TotalSteps, "登录成功", "", LevelInfo, 20)
 
+	webFirmware := ""
+	profileMatchedByWeb := false
+	if info, infoErr := web.DeviceInfo(ctx); infoErr == nil {
+		webFirmware = strings.TrimSpace(info.Firmware)
+		if matched, ok := ztecfg.ProfileByBoardOrModel(info.Model, ""); ok {
+			if autoProfile {
+				profile = matched
+				profileMatchedByWeb = true
+			} else if !strings.EqualFold(matched.ID, profile.ID) {
+				return nil, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器原厂页面报告机型为 %s（档案 %s），已中止备份", profile.ID, info.Model, matched.ID)
+			}
+		}
+	}
+
 	blob, err := web.DownloadConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("workflow: 下载 config.bin 失败: %w", err)
@@ -84,6 +100,15 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 	}
 	if err := ztecfg.RoundTripVerify(blob, ztecfg.KeyPair{Key: container.Key, IV: container.IV}); err != nil {
 		return nil, fmt.Errorf("workflow: config.bin 往返校验失败: %w", err)
+	}
+	if matched, ok := ztecfg.ProfileByKey(container.Key); ok {
+		if autoProfile {
+			if !profileMatchedByWeb {
+				profile = matched
+			}
+		} else if !strings.EqualFold(matched.ID, profile.ID) {
+			return nil, fmt.Errorf("workflow: 已固定机型档案 %s，但 config.bin 密钥 %s 属于机型档案 %s，已中止备份", profile.ID, container.Key, matched.ID)
+		}
 	}
 	Emit(emit, StepBackup, TotalSteps, "往返校验通过",
 		fmt.Sprintf("%s 分块 %d 字节", container.Key, container.ChunkSize), LevelInfo, 65)
@@ -110,8 +135,9 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 				Verified:    true,
 				CleanStock:  false,
 				ConfigFlags: configFlags,
-				Firmware:    reusedManifest.Firmware,
-				Model:       firstNonEmpty(reusedManifest.Model, profile.DisplayName),
+				ProfileID:   firstNonEmpty(profile.ID, reusedManifest.ProfileID),
+				Firmware:    firstNonEmpty(reusedManifest.Firmware, webFirmware),
+				Model:       firstNonEmpty(profile.DisplayName, reusedManifest.Model),
 			}, nil
 		}
 	}
@@ -152,6 +178,7 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 		SchemaVersion: 1,
 		Host:          host,
 		ProfileID:     profile.ID,
+		Firmware:      webFirmware,
 		Model:         profile.DisplayName,
 		CleanStock:    &cleanCopy,
 		ConfigFlags:   configFlags,
@@ -187,7 +214,19 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 			}
 		}
 		if out, _, code, err := tr.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null"); err == nil && code == 0 {
-			device["boardtype"] = strings.TrimSpace(out)
+			boardType := strings.TrimSpace(out)
+			device["boardtype"] = boardType
+			if matched, ok := ztecfg.ProfileByBoardOrModel("", boardType); ok {
+				if autoProfile {
+					profile = matched
+					device["profile_id"] = profile.ID
+					manifest.ProfileID = profile.ID
+					manifest.Model = profile.DisplayName
+				} else if !strings.EqualFold(matched.ID, profile.ID) {
+					_ = os.RemoveAll(dir)
+					return nil, fmt.Errorf("workflow: 已固定机型档案 %s，但路由器 boardtype=%s 属于机型档案 %s，已中止备份", profile.ID, boardType, matched.ID)
+				}
+			}
 		}
 		if free, err := dfBytes(ctx, tr, PluginRoot); err == nil {
 			device["plugin_free_bytes"] = free
@@ -239,6 +278,7 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 		Verified:    true,
 		CleanStock:  cleanStock,
 		ConfigFlags: configFlags,
+		ProfileID:   profile.ID,
 		Firmware:    manifest.Firmware,
 		Model:       profile.DisplayName,
 	}, nil

@@ -144,7 +144,7 @@ func (a *App) DNS() server.DNSStatus {
 			Hosts:          dnsHostViews(cfg.DNS.Hosts),
 			StockFallback:  cfg.DNS.StockFallback,
 			CacheEnabled:   cfg.DNS.CacheEnabled,
-			CacheSize:      cfg.DNS.CacheSize,
+			CacheSize:      a.clampDNSCacheSize(cfg.DNS.CacheSize),
 			MinTTL:         cfg.DNS.MinTTL,
 			MaxTTL:         cfg.DNS.MaxTTL,
 			AntiPollution:  cfg.DNS.AntiPollution,
@@ -714,7 +714,7 @@ func (a *App) UpdateDNS(ctx context.Context, patch server.DNSPatch) error {
 		return err
 	}
 	if ceiling := a.hwLimits.DNSCacheCeiling; ceiling > 0 && next.DNS.CacheSize > ceiling {
-		if patch.CacheSize != nil {
+		if patch.CacheSize != nil && *patch.CacheSize != before.DNS.CacheSize {
 			return fmt.Errorf("当前设备 DNS 缓存条数上限为 %d", ceiling)
 		}
 		next.DNS.CacheSize = ceiling

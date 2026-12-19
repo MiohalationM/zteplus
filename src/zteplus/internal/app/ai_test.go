@@ -24,7 +24,7 @@ func TestAppAIConfigAndTokenLifecycle(t *testing.T) {
 	if st.Enabled || st.Configured || st.Token != "" || !st.AllowWrite {
 		t.Fatalf("initial AIStatus unexpected: %+v", st)
 	}
-	if st.EndpointPath != "/api/v1/mcp" || st.ToolCount != 29 || st.ReadTools != 18 || st.WriteTools != 11 {
+	if st.EndpointPath != "/api/v1/mcp" || st.ToolCount != 38 || st.ReadTools != 21 || st.WriteTools != 17 || st.StockTools != 6 {
 		t.Fatalf("unexpected AIStatus metadata: %+v", st)
 	}
 	if st.RecentCalls == nil || len(st.RecentCalls) != 0 {

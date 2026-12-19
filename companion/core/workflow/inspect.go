@@ -106,7 +106,7 @@ type SwitchFact struct {
 // PluginInfo and the running processes are collected too.
 func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*InspectResult, error) {
 	host := req.HostOrDefault()
-	autoProfile := strings.TrimSpace(req.ProfileID) == ""
+	autoProfile := isAutoProfileID(req.ProfileID)
 	profile, err := resolveProfile(req.ProfileID)
 	if err != nil {
 		return nil, err
@@ -316,8 +316,37 @@ func PopulateInspectFromConfigBin(res *InspectResult, configBinPath, profileID s
 	if err != nil {
 		profile = ztecfg.DefaultProfiles()[0]
 	}
+	if isAutoProfileID(profileID) {
+		if matched, ok := ztecfg.ProfileByKey(container.Key); ok {
+			profile = matched
+			res.ProfileID = matched.ID
+			defaultDisplay := ztecfg.DefaultProfiles()[0].DisplayName
+			if res.Model == "" || res.Model == defaultDisplay {
+				res.Model = matched.DisplayName
+			}
+			reconcileFirmwareWarning(res, matched)
+		}
+	}
 	collectConfigBinFacts(container.XML, profile, res)
 	return true
+}
+
+func reconcileFirmwareWarning(res *InspectResult, profile ztecfg.DeviceProfile) {
+	if res == nil || strings.TrimSpace(res.Firmware) == "" {
+		return
+	}
+	filtered := make([]string, 0, len(res.Warnings))
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "低于支持基线") {
+			continue
+		}
+		filtered = append(filtered, w)
+	}
+	res.Warnings = filtered
+	if !ztecfg.FirmwareSupported(res.Firmware, profile.FirmwareMin) {
+		res.Warnings = append(res.Warnings,
+			fmt.Sprintf("固件 %s 低于支持基线 %s", res.Firmware, firstNonEmpty(profile.FirmwareMin, ztecfg.FirmwareMin)))
+	}
 }
 
 // collectConfigBinFacts populates silent-upgrade switches, TelnetCfg, and

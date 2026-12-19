@@ -58,7 +58,7 @@ func setTelnet(ctx context.Context, req Request, deps Deps, enable bool, preBack
 
 	// Try the instant path first.
 	if tr, sshErr := deps.openSSH(ctx, req); sshErr == nil && tr != nil {
-		path, cmdErr := setTelnetOverSSH(ctx, tr, enable, emit)
+		path, cmdErr := setTelnetOverSSHProfile(ctx, tr, enable, profile, emit)
 		_ = tr.Close()
 		if cmdErr == nil {
 			res.Path = "sendcmd"
@@ -77,7 +77,7 @@ func setTelnet(ctx context.Context, req Request, deps Deps, enable bool, preBack
 	// session itself (zero reboot) before falling back to config.bin rewrite.
 	if !enable {
 		if tr, ok := tryReuseOpenTelnet(ctx, req, deps, preBackup, emit); ok {
-			changes, cmdErr := disableTelnetOverTelnet(ctx, tr, emit)
+			changes, cmdErr := disableTelnetOverTelnetProfile(ctx, tr, profile, emit)
 			_ = tr.Close()
 			if cmdErr == nil {
 				_ = deps.sleep(ctx, 1500*time.Millisecond)
@@ -274,16 +274,27 @@ func tryReuseOpenTelnetWithInfo(ctx context.Context, req Request, deps Deps, pre
 
 // setTelnetOverSSH applies the same field set the config.bin path would.
 func setTelnetOverSSH(ctx context.Context, tr Transport, enable bool, emit ProgressFunc) ([]string, error) {
-	return applyTelnetSendcmd(ctx, tr, enable, false, emit)
+	return setTelnetOverSSHProfile(ctx, tr, enable, ztecfg.DefaultProfiles()[0], emit)
+}
+
+func setTelnetOverSSHProfile(ctx context.Context, tr Transport, enable bool, profile ztecfg.DeviceProfile, emit ProgressFunc) ([]string, error) {
+	return applyTelnetSendcmd(ctx, tr, enable, false, profile, emit)
 }
 
 // disableTelnetOverTelnet disables LAN/WAN Telnet over an active Telnet
 // session and detaches killall telnetd so the final command reply returns cleanly.
 func disableTelnetOverTelnet(ctx context.Context, tr Transport, emit ProgressFunc) ([]string, error) {
-	return applyTelnetSendcmd(ctx, tr, false, true, emit)
+	return disableTelnetOverTelnetProfile(ctx, tr, ztecfg.DefaultProfiles()[0], emit)
 }
 
-func applyTelnetSendcmd(ctx context.Context, tr Transport, enable bool, detachedKill bool, emit ProgressFunc) ([]string, error) {
+func disableTelnetOverTelnetProfile(ctx context.Context, tr Transport, profile ztecfg.DeviceProfile, emit ProgressFunc) ([]string, error) {
+	return applyTelnetSendcmd(ctx, tr, false, true, profile, emit)
+}
+
+func applyTelnetSendcmd(ctx context.Context, tr Transport, enable bool, detachedKill bool, profile ztecfg.DeviceProfile, emit ProgressFunc) ([]string, error) {
+	telnetTbl := profile.TelnetTableName()
+	pcTbl := profile.PortControlTableName()
+	telnetSrv := profile.TelnetServerName()
 	rows := []struct {
 		field string
 		on    string
@@ -300,28 +311,28 @@ func applyTelnetSendcmd(ctx context.Context, tr Transport, enable bool, detached
 		if enable {
 			value = row.on
 		}
-		cmd := fmt.Sprintf("sendcmd 1 DB set TelnetCfg 0 %s %s", row.field, value)
+		cmd := fmt.Sprintf("sendcmd 1 DB set %s 0 %s %s", telnetTbl, row.field, value)
 		if _, errOut, code, err := tr.Run(ctx, cmd); err != nil {
 			return applied, err
 		} else if code != 0 {
 			return applied, fmt.Errorf("sendcmd %s failed (rc=%d): %s", row.field, code, truncate(strings.TrimSpace(errOut), 160))
 		}
-		applied = append(applied, fmt.Sprintf("TelnetCfg.%s=%s", row.field, value))
+		applied = append(applied, fmt.Sprintf("%s.%s=%s", telnetTbl, row.field, value))
 	}
 	servMode := "0"
 	if enable {
 		servMode = "1"
 	}
-	// Discover the exact PortControl row whose ServName is TELNET (varies by
-	// firmware build; e.g. row 3 on BE5100 4B8). Never hardcode a row index.
-	if rowIdx, ok := findPortControlTelnetRow(ctx, tr); ok {
-		cmd := fmt.Sprintf("sendcmd 1 DB set PortControl %d ServIPMode %s", rowIdx, servMode)
+	// Discover the exact PortControl row whose ServName matches the profile
+	// (varies by firmware build; e.g. row 3 on BE5100 4B8). Never hardcode a row index.
+	if rowIdx, ok := findPortControlTelnetRowProfile(ctx, tr, profile); ok {
+		cmd := fmt.Sprintf("sendcmd 1 DB set %s %d ServIPMode %s", pcTbl, rowIdx, servMode)
 		if _, _, code, err := tr.Run(ctx, cmd); err != nil {
 			return applied, err
 		} else if code != 0 {
-			Emit(emit, StepTelnet, TotalSteps, "PortControl 行未更新", "已尝试，继续", LevelWarn, 45)
+			Emit(emit, StepTelnet, TotalSteps, pcTbl+" 行未更新", "已尝试，继续", LevelWarn, 45)
 		} else {
-			applied = append(applied, fmt.Sprintf("PortControl[TELNET].ServIPMode=%s", servMode))
+			applied = append(applied, fmt.Sprintf("%s[%s].ServIPMode=%s", pcTbl, telnetSrv, servMode))
 		}
 	}
 	if _, _, code, err := tr.Run(ctx, "sendcmd 1 DB save && sync"); err != nil {
@@ -353,7 +364,13 @@ func stopTelnetdCmd(detached bool) string {
 
 // findPortControlTelnetRow locates the PortControl row whose ServName is TELNET.
 func findPortControlTelnetRow(ctx context.Context, tr Transport) (int, bool) {
-	out, _, code, err := tr.Run(ctx, "sendcmd 1 DB p PortControl 2>/dev/null")
+	return findPortControlTelnetRowProfile(ctx, tr, ztecfg.DefaultProfiles()[0])
+}
+
+func findPortControlTelnetRowProfile(ctx context.Context, tr Transport, profile ztecfg.DeviceProfile) (int, bool) {
+	pcTbl := profile.PortControlTableName()
+	wantSrv := `val="` + profile.TelnetServerName() + `"`
+	out, _, code, err := tr.Run(ctx, "sendcmd 1 DB p "+pcTbl+" 2>/dev/null")
 	if err != nil || code != 0 || out == "" {
 		return -1, false
 	}
@@ -368,7 +385,7 @@ func findPortControlTelnetRow(ctx context.Context, tr Transport) (int, bool) {
 				}
 			}
 		}
-		if curRow >= 0 && strings.Contains(line, `name="ServName"`) && strings.Contains(line, `val="TELNET"`) {
+		if curRow >= 0 && strings.Contains(line, `name="ServName"`) && strings.Contains(line, wantSrv) {
 			return curRow, true
 		}
 	}

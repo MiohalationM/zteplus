@@ -338,12 +338,61 @@ func (m *Manager) LockUpgradeSwitchesJSON(listener ProgressListener) (string, er
 	return wrapValue(res)
 }
 
+// AuthorizeStockTuningJSON verifies a matching factory cold backup and SSH
+// channel, then writes the stock-tuning unlock attestation onto the router.
+func (m *Manager) AuthorizeStockTuningJSON(optionsJSON string, listener ProgressListener) (string, error) {
+	opts := workflow.AuthorizeStockTuningOptions{
+		ToolVersion:      "ZTEPlus-Tool " + Version,
+		AllowFreshBackup: true,
+	}
+	if optionsJSON != "" {
+		if err := json.Unmarshal([]byte(optionsJSON), &opts); err != nil {
+			return wrapError(fmt.Errorf("mobile: 原厂调优授权选项不是合法 JSON: %w", err))
+		}
+	}
+	if opts.ToolVersion == "" {
+		opts.ToolVersion = "ZTEPlus-Tool " + Version
+	}
+	ctx, done := m.begin(context.Background())
+	defer done()
+	m.mu.Lock()
+	req, deps := m.request(), m.deps
+	m.mu.Unlock()
+	res, err := workflow.AuthorizeStockTuning(ctx, req, deps, opts, emitter(listener))
+	if err != nil {
+		return wrapError(err)
+	}
+	return wrapValue(res)
+}
+
+// RollbackStockTuningJSON runs SSH rescue rollback for Level-3 stock tuning
+// settings back to their pre-tuning baseline.
+func (m *Manager) RollbackStockTuningJSON(optionsJSON string, listener ProgressListener) (string, error) {
+	opts := workflow.RollbackStockTuningOptions{}
+	if optionsJSON != "" {
+		if err := json.Unmarshal([]byte(optionsJSON), &opts); err != nil {
+			return wrapError(fmt.Errorf("mobile: 原厂调优回滚选项不是合法 JSON: %w", err))
+		}
+	}
+	ctx, done := m.begin(context.Background())
+	defer done()
+	m.mu.Lock()
+	req, deps := m.request(), m.deps
+	m.mu.Unlock()
+	res, err := workflow.RollbackStockTuning(ctx, req, deps, opts, emitter(listener))
+	if err != nil {
+		return wrapError(err)
+	}
+	return wrapValue(res)
+}
+
 // ProfilesJSON lists the supported device profiles.
 func (m *Manager) ProfilesJSON() (string, error) {
 	type profileView struct {
 		ID          string `json:"id"`
 		DisplayName string `json:"display_name"`
 		Model       string `json:"model"`
+		BoardType   string `json:"board_type,omitempty"`
 		FirmwareMin string `json:"firmware_min"`
 	}
 	profiles := workflow.Profiles()
@@ -353,6 +402,7 @@ func (m *Manager) ProfilesJSON() (string, error) {
 			ID:          p.ID,
 			DisplayName: p.DisplayName,
 			Model:       p.Model,
+			BoardType:   p.BoardType,
 			FirmwareMin: p.FirmwareMin,
 		})
 	}

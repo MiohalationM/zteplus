@@ -18,6 +18,7 @@ import (
 	"zteplus/internal/mcp"
 	"zteplus/internal/server"
 	"zteplus/internal/stewards"
+	"zteplus/internal/stocktune"
 )
 
 func enableAI(t *testing.T, c *client) string {
@@ -147,8 +148,9 @@ func TestAIAdminEndpointsAndAuthBoundaries(t *testing.T) {
 		t.Fatalf("GET /api/v1/ai=%d %s", resp.StatusCode, raw)
 	}
 	if out["enabled"] != false || out["configured"] != false || out["allow_write"] != true ||
-		out["endpoint_path"] != "/api/v1/mcp" || out["tool_count"] != float64(29) ||
-		out["read_tools"] != float64(18) || out["write_tools"] != float64(11) {
+		out["allow_stock_tuning"] != false ||
+		out["endpoint_path"] != "/api/v1/mcp" || out["tool_count"] != float64(38) ||
+		out["read_tools"] != float64(21) || out["write_tools"] != float64(17) {
 		t.Fatalf("unexpected initial AIStatus: %s", raw)
 	}
 
@@ -280,8 +282,8 @@ func TestMCPAuthOriginAndHTTPMethods(t *testing.T) {
 func TestMCPCatalogReadOnlyModeResourcesAndPrompts(t *testing.T) {
 	srv, be, ts := testServer(t, false)
 	total, readOnly, write := srv.MCPServer().ToolCounts()
-	if total != 29 || readOnly != 18 || write != 11 {
-		t.Fatalf("ToolCounts()=(%d,%d,%d) want (29,18,11)", total, readOnly, write)
+	if total != 38 || readOnly != 21 || write != 17 {
+		t.Fatalf("ToolCounts()=(%d,%d,%d) want (38,21,17)", total, readOnly, write)
 	}
 
 	c := newClient(t, ts)
@@ -305,8 +307,8 @@ func TestMCPCatalogReadOnlyModeResourcesAndPrompts(t *testing.T) {
 			} `json:"tools"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(raw, &listRes); err != nil || len(listRes.Result.Tools) != 29 {
-		t.Fatalf("full tools/list count=%d want 29 (err=%v raw=%s)", len(listRes.Result.Tools), err, raw)
+	if err := json.Unmarshal(raw, &listRes); err != nil || len(listRes.Result.Tools) != 32 {
+		t.Fatalf("default tools/list count=%d want 32 (21 read + 11 std write; 6 stock tuning locked) (err=%v raw=%s)", len(listRes.Result.Tools), err, raw)
 	}
 
 	// Resources: list (3) and read all 3; verify zteplus://config contains zero secrets.
@@ -374,12 +376,12 @@ func TestMCPCatalogReadOnlyModeResourcesAndPrompts(t *testing.T) {
 		}
 	}
 
-	// Switch to Read-Only mode: tools/list drops to 18, write tool call rejected.
+	// Switch to Read-Only mode: tools/list drops to 21, write tool call rejected.
 	c.do(http.MethodPatch, "/api/v1/ai", map[string]any{"allow_write": false}, true)
 	resp, raw = mcpHTTPDo(t, ts, http.MethodPost, "/api/v1/mcp", tok, "", map[string]any{"jsonrpc": "2.0", "id": 7, "method": "tools/list"})
 	listRes.Result.Tools = nil
-	if err := json.Unmarshal(raw, &listRes); err != nil || len(listRes.Result.Tools) != 18 {
-		t.Fatalf("read-only tools/list count=%d want 18 (%s)", len(listRes.Result.Tools), raw)
+	if err := json.Unmarshal(raw, &listRes); err != nil || len(listRes.Result.Tools) != 21 {
+		t.Fatalf("read-only tools/list count=%d want 21 (%s)", len(listRes.Result.Tools), raw)
 	}
 	code, _, isErr, raw := mcpCallTool(t, ts, tok, "adblock_control", map[string]any{"action": "whitelist_add", "domain": "blocked-in-ro.example"})
 	if code != http.StatusOK || !isErr {
@@ -422,6 +424,9 @@ func TestMCPReadWriteToolsAndConfigPush(t *testing.T) {
 		{"traffic_stats", map[string]any{"live_samples": 10, "include_history": true, "history_limit": 20}},
 		{"adblock_status", map[string]any{"include_presets": true, "include_manual": true}},
 		{"config_backups_list", nil},
+		{"stock_wifi_status", nil},
+		{"stock_hardware_perf", nil},
+		{"stock_csp_inspect", map[string]any{"table": "WLANAD"}},
 	}
 	for _, tc := range readCalls {
 		code, payload, isErr, raw := mcpCallTool(t, ts, tok, tc.name, tc.args)
@@ -615,7 +620,7 @@ func TestMCPPerToolSelectionAndCatalogParity(t *testing.T) {
 	tok := enableAI(t, c)
 
 	// 1. Assert 1:1 parity between AIToolCatalog() and tools registered on MCPServer().
-	_, body, err := srv.MCPServer().Dispatch(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), mcp.CallContext{AllowWrite: true})
+	_, body, err := srv.MCPServer().Dispatch(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), mcp.CallContext{AllowWrite: true, AllowStockTuning: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -659,11 +664,11 @@ func TestMCPPerToolSelectionAndCatalogParity(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PATCH disabled_tools = %d %s", resp.StatusCode, raw)
 	}
-	if out["enabled_tool_count"] != float64(27) || out["enabled_read_tools"] != float64(17) || out["enabled_write_tools"] != float64(10) {
+	if out["enabled_tool_count"] != float64(30) || out["enabled_read_tools"] != float64(20) || out["enabled_write_tools"] != float64(10) {
 		t.Fatalf("unexpected enabled tool counts: %s", raw)
 	}
 
-	// 4. Live tools/list exposes exactly 27 tools and omits net_capture & config_push.
+	// 4. Live tools/list exposes exactly 30 tools and omits net_capture & config_push (6 stock tools still locked).
 	listResp, listRaw := mcpHTTPDo(t, ts, http.MethodPost, "/api/v1/mcp", tok, "", map[string]any{
 		"jsonrpc": "2.0", "id": 10, "method": "tools/list",
 	})
@@ -676,8 +681,8 @@ func TestMCPPerToolSelectionAndCatalogParity(t *testing.T) {
 	if err := json.Unmarshal(listRaw, &liveList); err != nil {
 		t.Fatal(err)
 	}
-	if len(liveList.Result.Tools) != 27 {
-		t.Fatalf("live tools/list len=%d want 27", len(liveList.Result.Tools))
+	if len(liveList.Result.Tools) != 30 {
+		t.Fatalf("live tools/list len=%d want 30", len(liveList.Result.Tools))
 	}
 	for _, tl := range liveList.Result.Tools {
 		if tl.Name == "net_capture" || tl.Name == "config_push" {
@@ -703,7 +708,7 @@ func TestMCPPerToolSelectionAndCatalogParity(t *testing.T) {
 	resp, out, raw = c.do(http.MethodPatch, "/api/v1/ai", map[string]any{
 		"disabled_tools": []string{},
 	}, true)
-	if resp.StatusCode != http.StatusOK || out["enabled_tool_count"] != float64(29) {
+	if resp.StatusCode != http.StatusOK || out["enabled_tool_count"] != float64(32) {
 		t.Fatalf("re-enable all failed: %d %s", resp.StatusCode, raw)
 	}
 
@@ -1345,4 +1350,178 @@ func TestMCPConfigPushFailClosedAndAutoRollback(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestMCPStockTuningThreeTierGateAndLifecycle(t *testing.T) {
+	_, be, ts := testServer(t, false)
+	c := newClient(t, ts)
+	c.login()
+	tok := enableAI(t, c)
+
+	// 1. Level-1 read-only stock telemetry works without attestation and redacts LastPMKId.
+	code, payload, isErr, raw := mcpCallTool(t, ts, tok, "stock_csp_inspect", map[string]any{"table": "WLANAD"})
+	if code != http.StatusOK || isErr || payload == nil || strings.Contains(string(raw), "MOCKPMKSECRET0000") {
+		t.Fatalf("stock_csp_inspect(WLANAD) failed or leaked PMK: code=%d isErr=%v raw=%s", code, isErr, raw)
+	}
+	code, _, isErr, raw = mcpCallTool(t, ts, tok, "stock_csp_inspect", map[string]any{"table": "WLANPSK"})
+	if code != http.StatusOK || !isErr {
+		t.Fatalf("forbidden CSP table WLANPSK must fail: code=%d isErr=%v raw=%s", code, isErr, raw)
+	}
+
+	// 2. Enabling allow_stock_tuning without valid ZTEPlus-Tool attestation MUST fail.
+	resp, _, raw := c.do(http.MethodPatch, "/api/v1/ai", map[string]any{"allow_stock_tuning": true}, true)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("enabling stock tuning without attestation = %d %s want 400", resp.StatusCode, raw)
+	}
+	// Direct MCP call to Level-3 tool while locked MUST be rejected cleanly.
+	code, _, isErr, raw = mcpCallTool(t, ts, tok, "stock_runtime_tune", map[string]any{"dry_run": true, "rps_cpus": map[string]any{"br0": "3"}})
+	if code != http.StatusOK || !isErr {
+		t.Fatalf("locked Level-3 tool call must fail: code=%d isErr=%v raw=%s", code, isErr, raw)
+	}
+
+	// 3. Install matching firmware-bound attestation and enable Level-3 via Web UI PATCH.
+	be.SetStockAttestation(&stocktune.Attestation{
+		SchemaVersion:    1,
+		AttestedBy:       "ZTEPlus-Tool v1.1.0",
+		AttestedAt:       "2026-12-18T12:00:00Z",
+		Host:             "192.168.5.1",
+		ProfileID:        "be5100",
+		Firmware:         "V1.0.0.4B8.8000",
+		BackupSHA256:     strings.Repeat("a", 64),
+		CleanStock:       true,
+		ExternalExported: true,
+		SSHVerified:      true,
+	})
+	resp, out, raw := c.do(http.MethodPatch, "/api/v1/ai", map[string]any{"allow_stock_tuning": true}, true)
+	if resp.StatusCode != http.StatusOK || out["allow_stock_tuning"] != true || out["enabled_tool_count"] != float64(38) {
+		t.Fatalf("enabling stock tuning with valid attestation failed: %d %s", resp.StatusCode, raw)
+	}
+
+	// tools/list now exposes all 38 tools.
+	_, listRaw := mcpHTTPDo(t, ts, http.MethodPost, "/api/v1/mcp", tok, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	var listRes struct {
+		Result mcp.ListToolsResult `json:"result"`
+	}
+	if err := json.Unmarshal(listRaw, &listRes); err != nil || len(listRes.Result.Tools) != 38 {
+		t.Fatalf("unlocked tools/list count=%d want 38 (%s)", len(listRes.Result.Tools), listRaw)
+	}
+
+	// 4. stock_runtime_tune defaults to dry_run=true; applying enters pending tx; admin confirm persists!
+	code, payload, isErr, raw = mcpCallTool(t, ts, tok, "stock_runtime_tune", map[string]any{"rps_cpus": map[string]any{"br0": "3"}})
+	if code != http.StatusOK || isErr || payload["dry_run"] != true {
+		t.Fatalf("stock_runtime_tune default dry_run failed: %s", raw)
+	}
+	code, payload, isErr, raw = mcpCallTool(t, ts, tok, "stock_runtime_tune", map[string]any{"dry_run": false, "rps_cpus": map[string]any{"br0": "3"}})
+	if code != http.StatusOK || isErr || payload["applied"] != true {
+		t.Fatalf("stock_runtime_tune apply failed: %s", raw)
+	}
+	txID, _ := payload["transaction_id"].(string)
+	if txID == "" {
+		t.Fatalf("missing transaction_id: %s", raw)
+	}
+	// Admin GET /api/v1/ai/stock-tuning sees pending tx, POST /confirm commits it.
+	resp, stOut, raw := c.do(http.MethodGet, "/api/v1/ai/stock-tuning", nil, false)
+	if resp.StatusCode != http.StatusOK || stOut["pending"] == nil {
+		t.Fatalf("GET /api/v1/ai/stock-tuning missing pending tx: %d %s", resp.StatusCode, raw)
+	}
+	resp, confOut, raw := c.do(http.MethodPost, "/api/v1/ai/stock-tuning/confirm", map[string]any{"transaction_id": txID}, true)
+	if resp.StatusCode != http.StatusOK || confOut["committed"] != true {
+		t.Fatalf("POST /confirm failed: %d %s", resp.StatusCode, raw)
+	}
+
+	// 5. stock_wifi_tune apply + admin cancel reverts cleanly; redline management port forward rejected.
+	code, payload, isErr, raw = mcpCallTool(t, ts, tok, "stock_wifi_tune", map[string]any{"dry_run": false, "band": "5g", "channel": 149})
+	if code != http.StatusOK || isErr || payload["applied"] != true {
+		t.Fatalf("stock_wifi_tune apply failed: %s", raw)
+	}
+	resp, canOut, raw := c.do(http.MethodPost, "/api/v1/ai/stock-tuning/cancel", nil, true)
+	if resp.StatusCode != http.StatusOK || canOut["rolled_back"] != true {
+		t.Fatalf("POST /cancel failed: %d %s", resp.StatusCode, raw)
+	}
+	code, _, isErr, raw = mcpCallTool(t, ts, tok, "stock_port_forward", map[string]any{
+		"dry_run": true, "action": "upsert", "name": "ssh", "protocol": "TCP", "external_port": 22, "internal_ip": "192.168.5.10",
+	})
+	if code != http.StatusOK || !isErr {
+		t.Fatalf("management port 22 forward must be rejected: %s", raw)
+	}
+
+	// 6. Rollback all restores committed baseline.
+	resp, rbOut, raw := c.do(http.MethodPost, "/api/v1/ai/stock-tuning/rollback-all", nil, true)
+	if resp.StatusCode != http.StatusOK || rbOut["rolled_back"] != true {
+		t.Fatalf("POST /rollback-all failed: %d %s", resp.StatusCode, raw)
+	}
+
+	// 7. Firmware upgrade immediately auto-locks Level-3, and emergency disable ALWAYS succeeds!
+	be.SetStockFirmware("V1.0.0.8B4.8000")
+	resp, out, raw = c.do(http.MethodGet, "/api/v1/ai", nil, false)
+	if resp.StatusCode != http.StatusOK || out["allow_stock_tuning"] != false {
+		t.Fatalf("firmware upgrade did not auto-lock allow_stock_tuning: %d %s", resp.StatusCode, raw)
+	}
+	code, _, isErr, raw = mcpCallTool(t, ts, tok, "stock_tuning_control", map[string]any{"action": "status"})
+	if code != http.StatusOK || !isErr {
+		t.Fatalf("Level-3 tool should be blocked after firmware change: %s", raw)
+	}
+	// Blocked MCP error must include --cli hint AND surface the live firmware mismatch reason.
+	if !strings.Contains(string(raw), "zteplus-tool --cli unlock-stock-tuning") || !strings.Contains(string(raw), "固件版本已变更") {
+		t.Fatalf("blocked Level-3 error missing --cli hint or attestation reason: %s", raw)
+	}
+	resp, out, raw = c.do(http.MethodPatch, "/api/v1/ai", map[string]any{"allow_stock_tuning": false}, true)
+	if resp.StatusCode != http.StatusOK || out["allow_stock_tuning"] != false {
+		t.Fatalf("emergency disable should always succeed: %d %s", resp.StatusCode, raw)
+	}
+
+	// 8. Chunked POST (ContentLength == -1) to confirm/cancel MUST decode JSON transaction_id.
+	be.SetStockFirmware("V1.0.0.4B8.8000")
+	resp, _, raw = c.do(http.MethodPatch, "/api/v1/ai", map[string]any{"allow_stock_tuning": true}, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-enable stock tuning failed: %d %s", resp.StatusCode, raw)
+	}
+	code, payload, isErr, raw = mcpCallTool(t, ts, tok, "stock_runtime_tune", map[string]any{"dry_run": false, "rps_cpus": map[string]any{"br0": "3"}})
+	if code != http.StatusOK || isErr || payload["applied"] != true {
+		t.Fatalf("stock_runtime_tune apply for chunked test failed: %s", raw)
+	}
+	chunkedReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ai/stock-tuning/confirm", io.NopCloser(strings.NewReader(`{"transaction_id":"wrong-tx-id"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunkedReq.ContentLength = -1
+	chunkedReq.Header.Set("Content-Type", "application/json")
+	chunkedReq.Header.Set("X-CSRF-Token", c.csrf)
+	for _, ck := range c.jar {
+		chunkedReq.AddCookie(ck)
+	}
+	chunkedResp, err := c.hc.Do(chunkedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunkedBody, _ := io.ReadAll(chunkedResp.Body)
+	_ = chunkedResp.Body.Close()
+	if chunkedResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(chunkedBody), "事务 ID 不匹配") {
+		t.Fatalf("chunked POST /confirm ignored transaction_id: status=%d body=%s", chunkedResp.StatusCode, chunkedBody)
+	}
+	// Cancel cleanly via chunked empty body (io.EOF tolerated).
+	cancelReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ai/stock-tuning/cancel", io.NopCloser(strings.NewReader("")))
+	cancelReq.ContentLength = -1
+	cancelReq.Header.Set("X-CSRF-Token", c.csrf)
+	for _, ck := range c.jar {
+		cancelReq.AddCookie(ck)
+	}
+	cancelResp, err := c.hc.Do(cancelReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cancelResp.Body.Close()
+	if cancelResp.StatusCode != http.StatusOK {
+		t.Fatalf("chunked empty POST /cancel failed: status=%d", cancelResp.StatusCode)
+	}
+
+	// 9. Disabling allow_write clears persisted allow_stock_tuning in devmock as well.
+	resp, out, raw = c.do(http.MethodPatch, "/api/v1/ai", map[string]any{"allow_write": false}, true)
+	if resp.StatusCode != http.StatusOK || out["allow_stock_tuning"] != false {
+		t.Fatalf("allow_write=false failed: %d %s", resp.StatusCode, raw)
+	}
+	resp, out, raw = c.do(http.MethodPatch, "/api/v1/ai", map[string]any{"allow_write": true}, true)
+	if resp.StatusCode != http.StatusOK || out["allow_stock_tuning"] != false {
+		t.Fatalf("re-enabling allow_write silently reactivated allow_stock_tuning: %d %s", resp.StatusCode, raw)
+	}
 }

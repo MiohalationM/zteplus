@@ -51,7 +51,7 @@
 基于中兴原厂 `/Plugin` 插件机制运行，不改动系统分区，完整保留原厂 **Wi-Fi 7 驱动、硬件转发加速（FFE / NPU）、官方 Web 与 App**；日常缓存与日志驻留内存、零闪存磨损，任何异常自动回退原厂直连。
 
 - **📱 新手零门槛，一部手机免网线开箱**：不刷机、不用电脑、纯 Wi-Fi 即可安装；写入前自动冷备原厂 `config.bin`，随时一键卸载或还原，不怕折腾坏。附独立四端工具箱 **`ZTEPlus-Tool`**（约 8 MiB，支持 Android / Windows / macOS / Linux），**不装控制台也能单独冷备配置、开关 Telnet、一键固化永久公钥 SSH 与关闭静默升级**。
-- **🤖 原生 AI（MCP），对话快速配网与排障**：内置局域网 MCP 服务端与运维手册，接入支持 MCP 的 AI 助手（Claude Code / Codex / Cursor 等）后，不懂网络术语也能直接对话完成配网、迁移现有客户端规则（Loon / Clash / Surge / Shadowrocket）或排查打不开与误杀；支持只读模式、29 项逐项权限开关与改前自动快照回滚。
+- **🤖 原生 AI（MCP），对话快速配网与排障**：内置局域网 MCP 服务端与运维手册，接入支持 MCP 的 AI 助手（Claude Code / Codex / Cursor 等）后，不懂网络术语也能直接对话完成配网、迁移现有客户端规则（Loon / Clash / Surge / Shadowrocket）或排查打不开与误杀；支持只读模式、38 项路由端逐项权限开关 + 6 项工具箱本机工具与改前自动快照回滚，并支持经冷备核验后按需开启原厂底层联合调优与断联自动回滚。
 - **🛡️ 开箱即用，去广告与加密 DNS**：内置实测零误杀过滤规则组合与公共加密 DNS 测速优选，一键启用、自动更新，支持内网自定义域名（如 `nas.lan`），**无需开启代理即可独立生效**。
 - **🏠 全屋管控与家庭实用工具**：按设备限速、定时暂停上网、游戏主机纯净直连，附可选 `meow-rs` 分流、网络唤醒（WOL）、SideStore 无线续签、IPv6 动态前缀放行、Home Assistant 桥接与 `.cpk` 插件；纯 Go 标准库零依赖控制面，支持配置快照与验签更新。
 
@@ -277,8 +277,8 @@ cd .. && python -m unittest discover -s tools
 | 分类 | 文档入口 |
 | :--- | :--- |
 | **安装与工具箱** | [`安装与恢复指南`](docs/INSTALL-AND-RESTORE.md) · [`ZTEPlus 工具箱说明`](companion/README.md) · [`工具箱架构设计`](docs/COMPANION-ARCHITECTURE.md) |
-| **机型适配与贡献** | [`机型适配 PR 规范`](docs/DEVICE-ADAPTATION.md) · [`AI 适配规范 (AGENTS.md)`](AGENTS.md) · [`贡献指南`](CONTRIBUTING.md) · [`兼容性矩阵`](docs/COMPATIBILITY.md) |
-| **架构与接口** | [`总体架构设计`](docs/ARCHITECTURE-DESIGN.md) · [`API 与 MCP 契约`](docs/API-CONTRACT.md) · [`插件开发规范`](docs/PLUGIN-DESIGN.md) |
+| **机型适配与贡献** | [`机型适配 PR 规范`](docs/DEVICE-ADAPTATION.md) · [`BE7200 Pro+ 适配案例`](docs/CASE-STUDY-SR7410.md) · [`AI 适配规范 (AGENTS.md)`](AGENTS.md) · [`贡献指南`](CONTRIBUTING.md) · [`兼容性矩阵`](docs/COMPATIBILITY.md) |
+| **架构与接口** | [`总体架构设计`](docs/ARCHITECTURE-DESIGN.md) · [`API 与 MCP 契约`](docs/API-CONTRACT.md) · [`原厂底层调优设计`](docs/MCP-STOCK-TUNING-DESIGN.md) · [`插件开发规范`](docs/PLUGIN-DESIGN.md) |
 | **版本与合规** | [`v1.0.0 发布说明`](docs/versions/v1.0.0.md) · [`路线图`](docs/ROADMAP.md) · [`可复现构建`](SOURCE-OFFER.md) · [`第三方声明`](THIRD_PARTY_NOTICES.md) · [`GPL-3.0`](LICENSE) |
 
 ### 致谢

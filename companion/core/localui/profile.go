@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"zteplus-companion/core/workflow"
+	"zteplus-companion/core/ztecfg"
 )
 
 // savedProfile is persisted on disk as <profileDir>/profile.json (0600).
@@ -16,6 +17,7 @@ import (
 // plaintext.
 type savedProfile struct {
 	Host              string            `json:"host"`
+	ProfileID         string            `json:"profile_id,omitempty"`
 	WorkDir           string            `json:"work_dir,omitempty"`
 	SSHKeyPath        string            `json:"ssh_key_path,omitempty"`
 	SSHHostKey        string            `json:"ssh_host_key,omitempty"`
@@ -100,6 +102,9 @@ func (p *savedProfile) clearHostKey(host string) {
 // Red line 6: plaintext passwords never leave the local Go process.
 type profileView struct {
 	Host             string `json:"host"`
+	ProfileID        string `json:"profile_id"`
+	ActiveProfileID  string `json:"active_profile_id,omitempty"`
+	ProfilePinned    bool   `json:"profile_pinned"`
 	WorkDir          string `json:"work_dir"`
 	EffectiveWorkDir string `json:"effective_work_dir"`
 	ProfileDir       string `json:"profile_dir"`
@@ -125,6 +130,7 @@ type profileView struct {
 // log or return WebPassword.
 type SavedCredentials struct {
 	Host        string
+	ProfileID   string
 	WebPassword string
 	WorkDir     string
 	SSHKeyPath  string
@@ -145,6 +151,7 @@ func LoadSavedCredentials(profileDir string) SavedCredentials {
 	p, pw, _ := loadSavedProfileWithLegacy(dir, legacyDir)
 	return SavedCredentials{
 		Host:        p.Host,
+		ProfileID:   p.ProfileID,
 		WebPassword: pw,
 		WorkDir:     p.WorkDir,
 		SSHKeyPath:  p.SSHKeyPath,
@@ -299,6 +306,13 @@ func saveProfileToDisk(dir string, p savedProfile, plaintextPassword string) err
 // at least one verified cold backup for host so auto-backup on connect saves
 // a fresh backup on first connection without spamming duplicates on every launch.
 func findExistingVerifiedBackup(workDir, host string) (dir string, createdAt string, ok bool) {
+	return findExistingVerifiedBackupForProfile(workDir, host, "")
+}
+
+// findExistingVerifiedBackupForProfile is findExistingVerifiedBackup filtered by
+// device profile ID when wantProfile is known (non-empty and not "auto"), preventing
+// cross-model backup collisions when two router models share the default 192.168.5.1 IP.
+func findExistingVerifiedBackupForProfile(workDir, host, wantProfile string) (dir string, createdAt string, ok bool) {
 	wd := DefaultWorkDir(workDir)
 	bdir := filepath.Join(wd, "backups")
 	entries, err := os.ReadDir(bdir)
@@ -306,6 +320,10 @@ func findExistingVerifiedBackup(workDir, host string) (dir string, createdAt str
 		return "", "", false
 	}
 	wantHost := strings.TrimSpace(host)
+	filterProfile := strings.TrimSpace(wantProfile)
+	if strings.EqualFold(filterProfile, "auto") {
+		filterProfile = ""
+	}
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
 		if !e.IsDir() {
@@ -322,6 +340,24 @@ func findExistingVerifiedBackup(workDir, host string) (dir string, createdAt str
 		}
 		if wantHost != "" && m.Host != "" && m.Host != wantHost {
 			continue
+		}
+		if filterProfile != "" {
+			candProf := strings.TrimSpace(m.ProfileID)
+			if strings.EqualFold(candProf, "auto") {
+				candProf = ""
+			}
+			// Always verify against the container key when readable so legacy
+			// manifests mislabelled as be5100 cannot collide with SR7410 backups.
+			if blob, rErr := os.ReadFile(filepath.Join(cand, "config.bin")); rErr == nil && len(blob) > 72 && len(blob) <= 2*1024*1024 {
+				if c, decErr := ztecfg.DecodeAuto(blob); decErr == nil {
+					if matched, ok := ztecfg.ProfileByKey(c.Key); ok {
+						candProf = matched.ID
+					}
+				}
+			}
+			if candProf != "" && !strings.EqualFold(candProf, filterProfile) {
+				continue
+			}
 		}
 		if err := workflow.VerifyManifest(cand); err != nil {
 			continue

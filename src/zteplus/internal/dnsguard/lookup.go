@@ -71,9 +71,20 @@ func (r *Import) WriteRules(dst io.Writer) error {
 }
 
 // ReadRules merges one normalized list (either new "# zteplus-rev-v1" or legacy
-// v1 format) into r while enforcing MaxImportDomains.
+// v1 format) into r while enforcing MaxImportDomains. The second argument is a
+// legacy slot index kept for backward compatibility; use ReadRulesLimit for an
+// explicit hardware-tier rule cap.
 func (r *Import) ReadRules(src io.Reader, _ int) error {
-	b := NewImportBuilder(MaxImportDomains)
+	return r.ReadRulesLimit(src, MaxImportDomains)
+}
+
+// ReadRulesLimit merges one normalized list into r while enforcing maxDomains
+// (defaulting to MaxImportDomains when <= 0).
+func (r *Import) ReadRulesLimit(src io.Reader, maxDomains int) error {
+	if maxDomains <= 0 {
+		maxDomains = MaxImportDomains
+	}
+	b := NewImportBuilder(maxDomains)
 	if err := b.AddImport(r); err != nil {
 		return err
 	}

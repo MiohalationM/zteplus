@@ -83,6 +83,9 @@ func (d *mediatekDriver) Stations(ctx context.Context, ifaces []string, targetMA
 		if !IsWiFiIface(name) {
 			continue
 		}
+		if ctx.Err() != nil {
+			break
+		}
 		if raw, _, err := d.cmd.Run(ctx, "/sbin/iw", "dev", name, "station", "dump"); err == nil {
 			out[name] = ParseIwStations(raw, name)
 		} else {
@@ -217,11 +220,16 @@ func (d *autoDriver) Stations(ctx context.Context, ifaces []string, targetMACs m
 	}
 	var fallbackIfaces []string
 	var iwIfaces []string
+	iwDumpOK := map[string]bool{}
 	for _, name := range ifaces {
 		if !IsWiFiIface(name) {
 			continue
 		}
+		if ctx.Err() != nil {
+			break
+		}
 		if raw, _, err := d.cmd.Run(ctx, "/sbin/iw", "dev", name, "station", "dump"); err == nil {
+			iwDumpOK[name] = true
 			parsed := ParseIwStations(raw, name)
 			if len(parsed) > 0 {
 				out[name] = parsed
@@ -231,14 +239,15 @@ func (d *autoDriver) Stations(ctx context.Context, ifaces []string, targetMACs m
 		}
 		fallbackIfaces = append(fallbackIfaces, name)
 	}
-	if len(fallbackIfaces) > 0 {
+	if len(fallbackIfaces) > 0 && ctx.Err() == nil {
 		q := (&qualcommDriver{cmd: d.cmd}).Stations(ctx, fallbackIfaces, targetMACs)
+		qualcommDetected := len(q) > 0
 		for _, name := range fallbackIfaces {
 			if v := q[name]; len(v) > 0 {
 				out[name] = v
-			} else {
-				// Neither iw dump nor Qualcomm tools returned stations: still
-				// allow iw station get fallback on MediaTek hosts.
+			} else if !qualcommDetected && iwDumpOK[name] {
+				// Neither iw dump nor Qualcomm tools returned stations: only
+				// run iw station get fallback on non-Qualcomm hosts where iw succeeded.
 				out[name] = map[string]*Station{}
 				iwIfaces = append(iwIfaces, name)
 			}
@@ -311,6 +320,15 @@ func ParseIwStations(raw []byte, iface string) map[string]*Station {
 		switch f[0] + " " + f[1] {
 		case "tx bitrate:":
 			cur.LinkMbps, _ = strconv.ParseFloat(f[2], 64)
+			if mode := formatIwBitrateMode(f[2:]); mode != "" {
+				cur.Mode = mode
+			}
+		case "rx bitrate:":
+			if cur.Mode == "" {
+				if mode := formatIwBitrateMode(f[2:]); mode != "" {
+					cur.Mode = mode
+				}
+			}
 		case "rx bytes:", "tx bytes:":
 			n, err := strconv.ParseUint(f[2], 10, 64)
 			if f[0] == "rx" {
@@ -321,6 +339,42 @@ func ParseIwStations(raw []byte, iface string) map[string]*Station {
 		}
 	}
 	return out
+}
+
+// formatIwBitrateMode extracts a concise Wi-Fi generation + channel width label
+// (e.g. "Wi-Fi 7 · 160MHz") from `iw station dump` tx/rx bitrate tokens.
+func formatIwBitrateMode(tokens []string) string {
+	std := ""
+	width := ""
+	for _, tok := range tokens {
+		u := strings.ToUpper(strings.TrimSpace(tok))
+		switch {
+		case strings.HasPrefix(u, "EHT-MCS") || strings.HasPrefix(u, "EHT-NSS"):
+			std = "Wi-Fi 7"
+		case strings.HasPrefix(u, "HE-MCS") || strings.HasPrefix(u, "HE-NSS"):
+			if std == "" {
+				std = "Wi-Fi 6"
+			}
+		case strings.HasPrefix(u, "VHT-MCS") || strings.HasPrefix(u, "VHT-NSS"):
+			if std == "" {
+				std = "Wi-Fi 5"
+			}
+		case u == "MCS":
+			if std == "" {
+				std = "Wi-Fi 4"
+			}
+		case u == "320MHZ" || u == "160MHZ" || u == "80+80MHZ" || u == "80MHZ" || u == "40MHZ" || u == "20MHZ":
+			width = strings.Replace(u, "MHZ", "MHz", 1)
+		}
+	}
+	switch {
+	case std != "" && width != "":
+		return std + " · " + width
+	case std != "":
+		return std
+	default:
+		return ""
+	}
 }
 
 // ParseApstats parses Qualcomm `apstats -v -i <iface> -R` per-node stats.

@@ -118,7 +118,7 @@ func ProfileByID(id string) (DeviceProfile, bool) {
 }
 
 // ProfileByBoardOrModel matches a registered profile from /proc/capability/boardtype
-// output or the stock Web UI model string (for example "ZXSLC SR7410").
+// output or the stock Web UI model string (for example "ZXSLC SR7410" or "BE7200 Pro+").
 // BoardType is checked first so exact board identifiers win over loose text.
 func ProfileByBoardOrModel(model, boardType string) (DeviceProfile, bool) {
 	boardUpper := strings.ToUpper(strings.TrimSpace(boardType))
@@ -138,6 +138,64 @@ func ProfileByBoardOrModel(model, boardType string) (DeviceProfile, bool) {
 			if bt != "" && strings.Contains(modelUpper, bt) {
 				return p, true
 			}
+		}
+		for _, p := range profiles {
+			for _, tok := range strings.Split(p.Model, "/") {
+				tokUpper := strings.ToUpper(strings.TrimSpace(tok))
+				if tokUpper != "" && strings.Contains(modelUpper, tokUpper) {
+					return p, true
+				}
+			}
+		}
+	}
+	return DeviceProfile{}, false
+}
+
+// ProfileByKey maps a discovered Type-4 container key string (for example
+// "SR7410Key80748010" or "SR7110Key80718010") back to the owning DeviceProfile.
+//
+// Primary keys (Keys[0]) and exact BoardType prefixes are checked before
+// secondary fallback keys so legacy compatibility keys listed on the reference
+// profile (such as SR7410Key80748010 inside be5100.Keys) never shadow the
+// dedicated sr7410 profile.
+func ProfileByKey(keyStr string) (DeviceProfile, bool) {
+	want := strings.TrimSpace(keyStr)
+	if want == "" {
+		return DeviceProfile{}, false
+	}
+	wantUpper := strings.ToUpper(want)
+	profiles := DefaultProfiles()
+
+	// 1) Primary key match (Keys[0] is authoritative for each profile).
+	for _, p := range profiles {
+		if len(p.Keys) > 0 && strings.EqualFold(strings.TrimSpace(p.Keys[0].Key), want) {
+			return p, true
+		}
+	}
+	// 2) Exact BoardType prefix match (e.g. SR7100Key* -> be5100, SR7410Key* -> sr7410).
+	for _, p := range profiles {
+		bt := strings.ToUpper(strings.TrimSpace(p.BoardType))
+		if bt != "" && strings.HasPrefix(wantUpper, bt) {
+			return p, true
+		}
+	}
+	// 3) Secondary key match, ignoring cross-family legacy fallback entries on
+	// the reference profile (e.g. SR7420Key* must not masquerade as be5100).
+	for _, p := range profiles {
+		if len(p.Keys) <= 1 {
+			continue
+		}
+		for _, kp := range p.Keys[1:] {
+			if !strings.EqualFold(strings.TrimSpace(kp.Key), want) {
+				continue
+			}
+			bt := strings.ToUpper(strings.TrimSpace(p.BoardType))
+			if len(bt) >= 4 && len(wantUpper) >= 4 && strings.HasPrefix(bt, "SR") && strings.HasPrefix(wantUpper, "SR") {
+				if bt[:4] != wantUpper[:4] {
+					continue
+				}
+			}
+			return p, true
 		}
 	}
 	return DeviceProfile{}, false

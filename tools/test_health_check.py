@@ -451,6 +451,20 @@ class ParserTests(SecretAssertions):
         self.assertEqual(info["used_kib"], 6304)
         self.assertEqual(info["available_kib"], 24416)
 
+    def test_parse_df_wrapped_ubi_sr7410(self):
+        wrapped = (
+            "Filesystem           1K-blocks      Used Available Use% Mounted on\n"
+            "/dev/ubi0_0\n"
+            "                        119716     16732    102984  14% /Plugin\n"
+        )
+        info = health_check.parse_df(wrapped)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["filesystem"], "/dev/ubi0_0")
+        self.assertEqual(info["total_kib"], 119716)
+        self.assertEqual(info["used_kib"], 16732)
+        self.assertEqual(info["available_kib"], 102984)
+        self.assertEqual(info["mount"], "/Plugin")
+
     def test_parse_netstat(self):
         listeners = health_check.parse_netstat(BASE_NETSTAT)
         ports = {item["port"] for item in listeners}

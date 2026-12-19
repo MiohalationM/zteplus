@@ -1578,6 +1578,13 @@ dd { text-align: right; }
 .ai-audit-row { display: flex; flex-direction: column; gap: 5px; padding: 10px 0; min-width: 0; }
 .ai-audit-row + .ai-audit-row { border-top: 1px solid var(--line); }
 .ai-audit-row:last-child { padding-bottom: 0; }
+.ai-stock-pending { align-items: center; }
+.ai-stock-pending b { font-size: 13.5px; color: inherit; }
+.ai-stock-summary { display: inline-flex; align-items: center; gap: 8px; }
+.ai-stock-body { margin-top: 10px; gap: 10px; }
+.ai-stock-att, .ai-stock-journal { border: 1px solid var(--line); }
+.ai-stock-toggle-row { padding: 4px 2px; }
+.ai-stock-toggle-row .toggle { font-weight: 540; }
 .ai-audit-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
 .ai-audit-tags { gap: 6px; }
 .ai-audit-tags .badge { font-size: 11px; padding: 1px 7px; }

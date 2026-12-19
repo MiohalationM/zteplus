@@ -306,11 +306,21 @@ func (m *Monitor) detectWANLocked(nets map[string]netCounters) string {
 			return k
 		}
 	}
+	// Check active logical WAN interfaces (e.g. nbif0 under ZTE table-90 IPoE
+	// policy routing) before eth0 so physical port carrier does not shadow nbif*.
+	for _, k := range names {
+		if strings.HasPrefix(k, "nbif") {
+			nc := nets[k]
+			if m.hasCarrierLocked(k) || nc.Rx+nc.Tx > 0 {
+				return k
+			}
+		}
+	}
 	if nc, ok := nets["eth0"]; ok && (m.hasCarrierLocked("eth0") || nc.Rx+nc.Tx > 0) {
 		return "eth0"
 	}
 	for _, k := range names {
-		if strings.HasPrefix(k, "nbif") || strings.HasPrefix(k, "nas") || strings.HasPrefix(k, "wwan") || strings.HasPrefix(k, "rmnet") {
+		if strings.HasPrefix(k, "nas") || strings.HasPrefix(k, "wwan") || strings.HasPrefix(k, "rmnet") {
 			nc := nets[k]
 			if m.hasCarrierLocked(k) || nc.Rx+nc.Tx > 0 {
 				return k

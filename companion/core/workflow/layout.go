@@ -19,6 +19,10 @@ const (
 	ConfigDir = PkgDir + "/config"
 	// ConfigPath is the daemon configuration file.
 	ConfigPath = ConfigDir + "/config.json"
+	// StockTuningAttestationPath is the firmware-bound Level-3 unlock attestation.
+	StockTuningAttestationPath = ConfigDir + "/stock-tuning-attestation.json"
+	// StockTuningJournalPath is the on-flash Level-3 baseline & rollback journal.
+	StockTuningJournalPath = ConfigDir + "/stock-tuning-journal.json"
 	// RulesDir holds the rule sets.
 	RulesDir = PkgDir + "/rules"
 	// AppDir holds the PluginInfo wrappers and lifecycle scripts.

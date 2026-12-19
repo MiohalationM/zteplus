@@ -64,6 +64,8 @@ type Security = {
 }
 type Info = {
   api_version: string
+  firmware?: string
+  firmware_version?: string
   firmware_baseline: string
   dev_mock: boolean
   hardware?: HardwareProfile
@@ -95,6 +97,21 @@ const wifiVendorLabel: Record<string, string> = {
 
 function formatPortSpeed(mbps: number): string {
   return mbps >= 2500 ? `${mbps / 1000}G` : mbps >= 1000 ? '1G' : `${mbps}M`
+}
+
+export function resolveSystemFirmware(
+  info?: Pick<Info, 'firmware' | 'firmware_version' | 'firmware_baseline' | 'hardware'> | null,
+  model?: string,
+): { label: string; value: string } {
+  const live = (info?.firmware || info?.firmware_version || '').trim()
+  if (live) return { label: '原厂固件', value: live }
+  const baseline = (info?.firmware_baseline || '').trim()
+  const ident = `${info?.hardware?.board_type || ''} ${model || ''}`.trim().toUpperCase()
+  // Avoid displaying BE5100's hardcoded legacy baseline verbatim on other router models.
+  if (baseline === 'V1.0.0.4B8.8000' && ident && !ident.includes('7100') && !ident.includes('5100')) {
+    return { label: t.baseline, value: '—' }
+  }
+  return { label: t.baseline, value: baseline || '—' }
 }
 export type RestorePlan = {
   created: string
@@ -841,6 +858,7 @@ export default function System() {
   const u = sec?.silent_upgrade
   const hw = info.data?.hardware
   const hwTier = hw?.tier ? tierMeta[hw.tier] : undefined
+  const fw = resolveSystemFirmware(info.data, status.model)
   const clockSuspect = !!status.clock?.suspect
   function select(next: Tab) {
     setLocal(next)
@@ -913,7 +931,7 @@ export default function System() {
                 [t.model, status.model],
                 ...(hwTier ? [['资源档位', <Badge tone={hwTier.tone}>{hwTier.label}</Badge>] as [Child, Child]] : []),
                 [t.build, status.build || status.version],
-                [t.baseline, info.data?.firmware_baseline || '—'],
+                [fw.label, fw.value],
                 [t.kernel, status.kernel],
                 [t.uptime, uptime(status.uptime_seconds)],
                 [

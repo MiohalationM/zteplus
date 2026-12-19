@@ -410,3 +410,20 @@ func TestLastActiveModeValidationAndPreferredMode(t *testing.T) {
 		t.Fatalf("persisted proxy mode state wrong: %+v", got)
 	}
 }
+
+func TestCoreMemoryLimitValidation(t *testing.T) {
+	for _, okMB := range []int{0, 128, 256, 1024} {
+		c := Default()
+		c.Core.MemoryLimitMB = okMB
+		if err := c.Validate(); err != nil {
+			t.Fatalf("MemoryLimitMB=%d should be valid: %v", okMB, err)
+		}
+	}
+	for _, badMB := range []int{-1, 1025} {
+		c := Default()
+		c.Core.MemoryLimitMB = badMB
+		if err := c.Validate(); err == nil {
+			t.Fatalf("MemoryLimitMB=%d should be rejected", badMB)
+		}
+	}
+}
