@@ -208,7 +208,9 @@ Web 控制台原生适配**手机端与桌面端**，装好后局域网浏览器
 | 其他中兴原厂插件系机型 | 如 BE5100 Pro+ / BE7200 MAX 等 | `4B8+` 等 | 🤝 欢迎适配 PR | 🤝 欢迎适配 PR |
 
 > [!TIP]
-> **欢迎人工或使用 AI 辅助适配更多中兴机型**：机型密钥与差异已抽象为 `DeviceProfile`，支持先做轻量 **Tier 1（工具箱 / SSH）** 再补 **Tier 2（完整面板）**。请参考 [`AGENTS.md`](AGENTS.md) 与 [`docs/DEVICE-ADAPTATION.md`](docs/DEVICE-ADAPTATION.md)，或直接提交 [机型适配申请](https://github.com/MiohalationM/zteplus/issues/new?template=device_adaptation.yml)。
+> **欢迎一起适配更多中兴路由器（同家族新机改动通常很小）**：现已通过联发科与高通双平台验证三层多机型架构（`DeviceProfile` + `hwprofile` 运行期探测 + 无线/底层适配器），支持先做轻量 **Tier 1（工具箱 / SSH）** 再补 **Tier 2（完整面板）**。
+> - **不懂代码但有真机**：直接提交 [新机型适配申请](https://github.com/MiohalationM/zteplus/issues/new?template=device_adaptation.yml) 报备型号与固件版本，标注愿意协助测试即可。
+> - **懂开发或用 AI 助手**：克隆仓库后对照 [`AGENTS.md`](AGENTS.md)、[`skills/zteplus-device-adapt/SKILL.md`](skills/zteplus-device-adapt/SKILL.md) 与 [`docs/DEVICE-ADAPTATION.md`](docs/DEVICE-ADAPTATION.md) 即可快速完成适配 PR。
 
 > [!NOTE]
 > **平台验证进度**：路由器本体、Windows (`amd64`) 与 macOS (Apple Silicon `arm64`) 端 `ZTEPlus-Tool` 已真机验证；macOS (`amd64`) / Linux / Android 端已通过自动化构建与核心单元测试，欢迎实机体验并反馈。
@@ -278,7 +280,7 @@ cd .. && python -m unittest discover -s tools
 | 分类 | 文档入口 |
 | :--- | :--- |
 | **安装与工具箱** | [`安装与恢复指南`](docs/INSTALL-AND-RESTORE.md) · [`ZTEPlus 工具箱说明`](companion/README.md) · [`工具箱架构设计`](docs/COMPANION-ARCHITECTURE.md) |
-| **机型适配与贡献** | [`机型适配 PR 规范`](docs/DEVICE-ADAPTATION.md) · [`BE7200 Pro+ 适配案例`](docs/CASE-STUDY-SR7410.md) · [`AI 适配规范 (AGENTS.md)`](AGENTS.md) · [`贡献指南`](CONTRIBUTING.md) · [`兼容性矩阵`](docs/COMPATIBILITY.md) |
+| **机型适配与贡献** | [`机型适配 PR 规范`](docs/DEVICE-ADAPTATION.md) · [`AI 新机型适配工作流`](skills/zteplus-device-adapt/SKILL.md) · [`BE7200 Pro+ 适配案例`](docs/CASE-STUDY-SR7410.md) · [`AI 适配规范 (AGENTS.md)`](AGENTS.md) · [`贡献指南`](CONTRIBUTING.md) · [`兼容性矩阵`](docs/COMPATIBILITY.md) |
 | **架构与接口** | [`总体架构设计`](docs/ARCHITECTURE-DESIGN.md) · [`API 与 MCP 契约`](docs/API-CONTRACT.md) · [`原厂底层调优设计`](docs/MCP-STOCK-TUNING-DESIGN.md) · [`插件开发规范`](docs/PLUGIN-DESIGN.md) |
 | **版本与合规** | [`v1.1.0 发布说明`](docs/versions/v1.1.0.md) · [`v1.0.0 发布说明`](docs/versions/v1.0.0.md) · [`路线图`](docs/ROADMAP.md) · [`可复现构建`](SOURCE-OFFER.md) · [`第三方声明`](THIRD_PARTY_NOTICES.md) · [`GPL-3.0`](LICENSE) |
 

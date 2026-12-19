@@ -1,30 +1,32 @@
 name: 新机型适配申请 / 真机信息反馈
-description: 提交其他中兴路由器的脱敏真机信息，协助社区推进 ZTEPlus 工具箱（ZTEPlus-Tool）与 ZTEPlus 适配
+description: 报备其他中兴路由器型号与固件版本，或提交脱敏真机信息，协助社区推进 ZTEPlus-Tool 与 ZTEPlus 适配
 title: "[适配] 机型名称 / 后台型号（固件版本）"
 labels: ["device-adaptation"]
 body:
   - type: markdown
     attributes:
       value: |
-        感谢提供其他中兴路由器的真机信息！如果你熟悉 Go，也欢迎直接参考 [`docs/DEVICE-ADAPTATION.md`](../../blob/main/docs/DEVICE-ADAPTATION.md) 提交适配 PR。
+        欢迎提交其他中兴路由器的适配需求或真机信息！
+        - **不懂开发 / 还没开 SSH**：只需填完下方「基础信息」即可，我们会汇总高需求机型并协助推进。
+        - **熟悉开发 / 想用 AI 辅助提 PR**：已完成联发科与高通双平台三层多机型架构，同家族新机往往改动很小，可直接参考 [`docs/DEVICE-ADAPTATION.md`](../../blob/main/docs/DEVICE-ADAPTATION.md) 与 [`skills/zteplus-device-adapt/SKILL.md`](../../blob/main/skills/zteplus-device-adapt/SKILL.md)。
 
-        > **隐私提醒**：提交前请务必删除或打码真实 MAC、设备 SN、公网 IP、宽带账号以及 Wi-Fi 密码，**请勿直接上传真实 `config.bin` 文件**。
+        > **隐私提醒**：提交前请务必删除或打码真实 MAC、设备 SN、公网 IP、宽带账号以及 Wi-Fi 密码，**切勿直接上传真实 `config.bin` 文件**。
 
   - type: input
     id: model
     attributes:
-      label: 路由器型号与后台标识
-      description: 商品名及管理页显示的型号 / boardtype
-      placeholder: 例如：中兴问天 BE7200 Pro+（ZXSLC SR7410）
+      label: 路由器型号与后台标识（必填）
+      description: 商品名及原厂管理页显示的型号（如不确定后台代号，只填商品名即可）
+      placeholder: 例如：中兴巡天 BE5100 Pro+（ZXSLC SR7110）
     validations:
       required: true
 
   - type: input
     id: firmware
     attributes:
-      label: 实测固件版本
-      description: 在原厂管理页「系统信息」中查看
-      placeholder: 例如：V1.0.0.7B4.8000
+      label: 当前固件版本（必填）
+      description: 在原厂管理页「系统信息 / 版本信息」中查看
+      placeholder: 例如：V1.0.0.4B8.8000
     validations:
       required: true
 
@@ -33,23 +35,34 @@ body:
     attributes:
       label: 期望适配目标
       options:
-        - "Tier 1：ZTEPlus 工具箱（冷备 / Telnet / 持久公钥 SSH / 还原原厂）"
+        - "Tier 1：ZTEPlus 工具箱（备份配置 / 开关 Telnet / 持久 SSH / 还原原厂）"
         - "Tier 2：完整 ZTEPlus 控制台（含 DNS / 去广告 / 实用工具 / 分流）"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: test_willingness
+    attributes:
+      label: 能否协助实机测试？
+      description: 有真机配合验证能极大加快适配速度（测试过程零刷机且随时可还原）
+      options:
+        - "可以，愿意配合导出脱敏信息或测试构建包"
+        - "暂时只报备型号，等待适配完成再体验"
     validations:
       required: true
 
   - type: textarea
     id: env_snapshot
     attributes:
-      label: 脱敏后的系统信息（可选，如已获取 Telnet/SSH）
-      description: 可粘贴脱敏后的 `uname -a`、`cat /proc/capability/boardtype`、`df -h`、`free -m`、`iptables -V` 与 `sendcmd 1 DB p PluginInfo` 输出
+      label: 脱敏后的真机系统信息（可选，仅在已开 Telnet/SSH 时填写）
+      description: 可参考 docs/DEVICE-ADAPTATION.md §2 的只读命令（避免使用 BusyBox 可能缺失的 head）粘贴脱敏后的 `uname -a`、`boardtype`、`df -h`、`free -m`、`iptables -V` 与 `PluginInfo` 输出
       render: text
 
   - type: textarea
     id: notes
     attributes:
-      label: 补充说明或已知线索
-      description: 例如是否已知社区公开的 config.bin Key/IV、能否协助测试构建包等
+      label: 补充说明或已知线索（可选）
+      description: 例如原厂后台是否支持导出 config.bin、是否已知社区公开的 Key/IV、或使用 ZTEPlus-Tool 体检时的现象
 
   - type: checkboxes
     id: privacy

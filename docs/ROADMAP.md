@@ -68,7 +68,7 @@ ZTEPlus `v1.0.0` 已在 **中兴巡天 BE5100（ZXSLC SR7100，`V1.0.0.4B8.8000`
 | 3 | **`.cpk` 标准化事件钩子与小闪存精简档（按需）** | 为 `.cpk` 插件提供标准轻量生命周期/事件钩子（如 `on_wan_up` / `on_device_online` / `on_firewall_reload`），降低社区开发门槛；待社区接入 `/Plugin` 极小（8–12 MiB）机型 PR 时按需提供纯 DNS/去广告无代理精简安装档 |
 | 4 | **节点稳定性评分与选路** | 复用现有探活记录成功率、延迟中位数与连续失败次数，优先选择稳定节点，限制并发探测，避免后台大流量测速与闪存磨损 |
 | 5 | **规则更新差异预览与版本回退** | 规则集与去广告列表更新前后展示域名增删差异，下载异常/空列表/超限时自动保持旧规则并支持一键恢复上一版 |
-| 6 | **扩大 `ZTEPlus-Tool` Tier 1 机型矩阵与固件新特性吸收** | 发挥独立工具箱的通用冷备/SSH 入口优势持续接收更多中兴机型适配 PR；按能力探测吸收 `8B4+` 新增的 `xtables-multi`（`iptables-save/restore`）、IPv6 `fwsvc` 共存、双 WAN `NatPtMapping` 与 `ZlinkUpgradeCfg` 巡检，并持续收集 macOS/Linux/Android 实机反馈 |
+| 6 | **多机型适配提效与固件新特性吸收** | 在 `ZTEPlus-Tool` 新增「一键导出脱敏机型体检包（`zteplus-tool probe`）」（自动只读采集并抹掉 SN/MAC/密码/公网 IP，一键贴进 Issue 或喂给 AI），并增加 `profile.go` 与 `tools/zte_cfg.py` 密钥一致性离线校验，持续扩大 Tier 1/2 机型矩阵；按能力探测吸收 `8B4+` 新增的 `xtables-multi`（`iptables-save/restore`）、IPv6 `fwsvc` 共存、双 WAN `NatPtMapping` 与 `ZlinkUpgradeCfg` 巡检，并持续收集 macOS/Linux/Android 实机反馈 |
 | 7 | **IPv6 双栈分流探索** | 先在独立测试设备验证 IPv6 DNS、TCP/UDP、故障回退与原厂 FFE 共存表现，再决定是否开放按设备启用（当前混合模式 IPv6 保持原厂直连） |
 
 ### 3.3 远期 Phase 2 探索（独立安全门禁）

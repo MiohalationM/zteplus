@@ -14,7 +14,7 @@ web/              # Preact + Vite 离线 Web 控制台（构建输出至 src/zte
 companion/        # 可独立使用的四端工具箱 ZTEPlus-Tool（独立 go.mod：zteplus-companion）
 tools/            # 零 pip 依赖 Python 3.10+ 维护恢复脚本与 meow-rs 构建脚本
 plugins/          # .cpk 扩展插件模板
-skills/           # 运行期路由器 AI 运维技能手册（skills/zteplus-router/SKILL.md）
+skills/           # AI 技能手册（路由运维 zteplus-router / 新机型适配 zteplus-device-adapt）
 docs/             # 安装恢复、机型适配规范、架构设计、API 契约与兼容矩阵
 ```
 
@@ -38,6 +38,7 @@ docs/             # 安装恢复、机型适配规范、架构设计、API 契�
 
 ### 第 1 步：先读关键源码与规范
 修改任何文件前，先阅读：
+- `skills/zteplus-device-adapt/SKILL.md`（AI 新机型适配标准工作流与三层架构分诊清单）
 - `docs/DEVICE-ADAPTATION.md`（完整 Tier 1 / Tier 2 适配规范与采集命令）
 - `docs/CASE-STUDY-SR7410.md`（BE7200 Pro+ 真机双阶段适配与三层多机型架构实战案例）
 - `docs/COMPATIBILITY.md`（现有兼容性矩阵）

@@ -4,9 +4,21 @@
 
 **ZTEPlus 工具箱（`ZTEPlus-Tool`）**在核心层已通过 [`companion/core/ztecfg/profile.go`](../companion/core/ztecfg/profile.go) 的 `DeviceProfile` 抽象机型差异；为新机型提交适配 PR 时，不必一口气做完全部功能，可按 **Tier 1 / Tier 2 分级适配** 逐步合并。
 
-> **欢迎使用 AI 辅助适配**：如果你不熟悉 Go 语言但手头有其他中兴路由器真机，可以直接克隆仓库后用 Claude Code、Codex、Cursor 等 AI 助手读取仓库根目录的 **[`AGENTS.md`](../AGENTS.md)** 与本指南，按第 2 节采集脱敏信息交由 AI 生成 `DeviceProfile` 与脱敏单测，再由你在真机按第 4 节跑通验收并提交 PR。
+> **欢迎使用 AI 辅助适配**：如果你手头有其他中兴路由器真机，可以直接克隆仓库后让支持读取仓库文件的 AI 编程助手加载 **[`skills/zteplus-device-adapt/SKILL.md`](../skills/zteplus-device-adapt/SKILL.md)** 与 **[`AGENTS.md`](../AGENTS.md)**，按第 2 节采集脱敏信息交由 AI 自动分诊并生成 `DeviceProfile` 与脱敏单测，再由你在真机按第 4 节跑通验收并提交 PR。
 >
 > **实战范本**：可以参考 **[`docs/CASE-STUDY-SR7410.md`](CASE-STUDY-SR7410.md)**（问天 BE7200 Pro+ 从零适配到三层多机型统一架构的完整排坑记录）。
+>
+> **没有开发经验？** 也可以直接提交 [新机型适配申请 Issue](../.github/ISSUE_TEMPLATE/device_adaptation.yml)，填上型号、固件版本和是否方便协助测试即可。
+
+---
+
+## 0. 现有三层多机型架构（为什么大多数新机型改动很小）
+
+经过 **联发科（巡天 BE5100 / SR7100）** 与 **高通（问天 BE7200 Pro+ / SR7410）** 双芯片平台、双内核与多固件版本实测验证，ZTEPlus 已收敛为三层多机型统一架构，**无需按机型拆多套安装包**：
+
+1. **引导与容器层（`companion/core/ztecfg/profile.go`）**：以 `DeviceProfile` 隔离机型 Key/IV、表名与最低固件版本；同属中兴 CSP `ARM64` 家族的新机型，往往只需追加几十行 `DeviceProfile` + 脱敏单测即可跑通 Tier 1（甚至直接复用 Tier 2）。
+2. **运行期硬件层（`src/zteplus/internal/hwprofile/`）**：路由器端按 `/proc/capability/boardtype`、内存、`/Plugin` 空间与防火墙版本自动定档（`standard` / `pro` / `ultra`），自动分配 `tmpfs`、规则与缓存配额。
+3. **差异适配器层（`src/zteplus/internal/wifi/`、`stocktune/` 等）**：已内置 `iw` 与高通 `wlanconfig`/`apstats` 双 Wi-Fi 适配及 `NatPtMapping`/`FWPM` 自动识别；仅当遇到全新无线命令集或不同架构时，才需要按需新增隔离适配器。
 
 ---
 
@@ -23,27 +35,29 @@
 
 ## 2. 第一步：在真机采集脱敏信息
 
-在动代码之前，先通过只读命令确认目标路由器的硬件与系统基线（**输出贴到 PR 前务必删除或打码 SN、MAC、公网 IP、宽带账号与 Wi-Fi 密码**）：
+在动代码之前，先通过只读命令确认目标路由器的硬件与系统基线（**输出贴到 Issue 或 PR 前务必删除或打码 SN、MAC、公网 IP、宽带账号与 Wi-Fi 密码**）：
+
+> **兼容性提示**：部分中兴高通机型的精简 BusyBox（如 v1.17.2）没有 `head`、`tail` 与 `sed -E`，以下命令已统一改用 `sed -n` 保证可直接执行。
 
 ```sh
 # 1. 架构、内核与型号标识
 uname -a
 cat /proc/capability/boardtype 2>/dev/null || true
-cat /proc/cpuinfo | head -n 20
+sed -n '1,20p' /proc/cpuinfo
 
 # 2. 内存与插件分区可用空间
 free -m
 df -h
 
 # 3. 原厂配置数据库与插件自启表（只读查看，勿把含密码行贴到公开页面）
-sendcmd 1 DB p DevInfo 2>/dev/null | head -n 20
+sendcmd 1 DB p DevInfo 2>/dev/null | sed -n '1,20p'
 sendcmd 1 DB p PluginInfo 2>/dev/null || true
 sendcmd 1 DB p TelnetCfg 2>/dev/null | grep -viE 'pass|pwd|key' || true
 
 # 4. 防火墙、BusyBox 与多机型能力探测节点（Tier 2 必查）
 iptables -V
 ip6tables -V 2>/dev/null || true
-busybox | head -n 2
+busybox 2>&1 | sed -n '1,2p'
 cat /proc/capability/ethernetmac /proc/capability/portinfo 2>/dev/null || true
 ls /sbin/iw /sbin/apstats /sbin/wlanconfig /kmodule/lib 2>/dev/null || true
 ```
@@ -84,7 +98,8 @@ ls /sbin/iw /sbin/apstats /sbin/wlanconfig /kmodule/lib 2>/dev/null || true
 ### 3.2 差异化逻辑隔离原则
 
 - 优先通过 `DeviceProfile` 字段声明差异；如需扩展 `workflow`（例如不同持久化目录、不同 `sendcmd` 升级开关字段或不同 SSH 用户名），**必须通过 Profile 字段或运行时探测控制**。
-- **严禁**修改或破坏现有 `be5100`（SR7100）的默认行为与既有单元测试。
+- **路由器端优先走自动能力探测**：如为标准 ARM64 CSP 机型，通常只需按需在 `src/zteplus/internal/hwprofile/hwprofile.go` 核对档位映射即可，无需新增分支；确有全新无线命令或防火墙表结构时，再在 `src/zteplus/internal/wifi/` 或 `stocktune/` 下做隔离适配器。
+- **严禁**修改或破坏现有 `be5100`（SR7100）与 `sr7410`（BE7200 Pro+）的默认行为与既有单元测试。
 - 如果 `tools/zte_cfg.py`（Python 命令行工具）也需要同步支持新密钥，请一并补充到 `tools/zte_cfg.py` 并添加对应单元测试。
 
 ### 3.3 编写脱敏单元测试
@@ -99,6 +114,18 @@ ls /sbin/iw /sbin/apstats /sbin/wlanconfig /kmodule/lib 2>/dev/null || true
 在同一个 PR 中同步更新：
 - [`docs/COMPATIBILITY.md`](COMPATIBILITY.md)：添加机型行，写明后台型号、实测固件版本、验证级别（Tier 1 或 Tier 2）与注意事项。
 - [`README.md`](../README.md)：如已通过真机实测验收，同步加入「支持设备」表。
+
+### 3.5 一分钟开箱：让 AI 编程助手辅助适配
+
+克隆仓库后，可直接把以下提示词发给支持读写仓库文件的 AI 编程助手：
+
+```text
+请先阅读仓库里的 AGENTS.md、skills/zteplus-device-adapt/SKILL.md 和 docs/DEVICE-ADAPTATION.md。
+我想为一台新的中兴路由器适配 ZTEPlus（目标：先做 Tier 1 / 完整 Tier 2）。
+这是我脱敏后的型号、固件版本与真机信息：
+<粘贴脱敏后的型号、固件版本及采集输出，切勿包含 config.bin / 密码 / MAC / SN>
+请按工作流先判断改动范围（仅加 DeviceProfile 还是需要补 hwprofile/适配器），不要猜测未知密钥或表名；改动后跑通全部离线测试，并给我一份真机验收清单。
+```
 
 ---
 
