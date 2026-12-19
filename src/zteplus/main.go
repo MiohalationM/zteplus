@@ -35,7 +35,7 @@ const devMockPassword = "zteplus-dev-mock"
 //
 //	-ldflags "-X main.buildVersion=... -X zteplus/internal/model.Version=... -X main.buildCommit=... -X zteplus/internal/clock.BuildEpochUnix=..."
 var (
-	buildVersion = "1.0.0"
+	buildVersion = "1.1.0"
 	buildCommit  = "unknown"
 )
 

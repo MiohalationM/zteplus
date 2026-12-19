@@ -7,7 +7,7 @@ package model
 import "time"
 
 // Version is the zteplus product version.
-var Version = "1.0.0"
+var Version = "1.1.0"
 
 // APIVersion is the stable HTTP API version prefix.
 const APIVersion = "v1"

@@ -15,7 +15,7 @@
     <img src="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml/badge.svg" alt="CI" />
   </a>
   <a href="https://github.com/MiohalationM/zteplus/releases">
-    <img src="https://img.shields.io/badge/release-v1.0.0-0c8f6c" alt="Release v1.0.0" />
+    <img src="https://img.shields.io/badge/release-v1.1.0-0c8f6c" alt="Release v1.1.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/license-GPL--3.0-2563eb" alt="License GPL-3.0" />
@@ -280,7 +280,7 @@ cd .. && python -m unittest discover -s tools
 | **安装与工具箱** | [`安装与恢复指南`](docs/INSTALL-AND-RESTORE.md) · [`ZTEPlus 工具箱说明`](companion/README.md) · [`工具箱架构设计`](docs/COMPANION-ARCHITECTURE.md) |
 | **机型适配与贡献** | [`机型适配 PR 规范`](docs/DEVICE-ADAPTATION.md) · [`BE7200 Pro+ 适配案例`](docs/CASE-STUDY-SR7410.md) · [`AI 适配规范 (AGENTS.md)`](AGENTS.md) · [`贡献指南`](CONTRIBUTING.md) · [`兼容性矩阵`](docs/COMPATIBILITY.md) |
 | **架构与接口** | [`总体架构设计`](docs/ARCHITECTURE-DESIGN.md) · [`API 与 MCP 契约`](docs/API-CONTRACT.md) · [`原厂底层调优设计`](docs/MCP-STOCK-TUNING-DESIGN.md) · [`插件开发规范`](docs/PLUGIN-DESIGN.md) |
-| **版本与合规** | [`v1.0.0 发布说明`](docs/versions/v1.0.0.md) · [`路线图`](docs/ROADMAP.md) · [`可复现构建`](SOURCE-OFFER.md) · [`第三方声明`](THIRD_PARTY_NOTICES.md) · [`GPL-3.0`](LICENSE) |
+| **版本与合规** | [`v1.1.0 发布说明`](docs/versions/v1.1.0.md) · [`v1.0.0 发布说明`](docs/versions/v1.0.0.md) · [`路线图`](docs/ROADMAP.md) · [`可复现构建`](SOURCE-OFFER.md) · [`第三方声明`](THIRD_PARTY_NOTICES.md) · [`GPL-3.0`](LICENSE) |
 
 ### 致谢
 

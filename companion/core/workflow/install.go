@@ -752,7 +752,7 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		req.ProfileID = pf.profile.ID
 	}
 
-	version := "1.0.0"
+	version := "1.1.0"
 	if pf.manifestVersion != "" {
 		version = pf.manifestVersion
 	}

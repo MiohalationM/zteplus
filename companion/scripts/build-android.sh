@@ -256,11 +256,15 @@ mkdir -p "${ANDROID_DIR}/app/libs"
 
 (
   cd "$COMPANION_DIR" || exit 1
+  MOBILE_LDFLAGS="-s -w"
+  if [ -n "${CLEAN_VERSION:-}" ]; then
+    MOBILE_LDFLAGS="-s -w -X zteplus-companion/core/mobile.Version=${CLEAN_VERSION}"
+  fi
   gomobile bind \
     -target="${GOMOBILE_TARGET}" \
     -androidapi "${ANDROID_API}" \
     -javapkg=io.zteplus.core \
-    -ldflags "-s -w" \
+    -ldflags "${MOBILE_LDFLAGS}" \
     -o "${AAR_OUT}" \
     ./core/mobile
 )

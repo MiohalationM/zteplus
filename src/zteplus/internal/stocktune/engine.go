@@ -1686,9 +1686,16 @@ var forbiddenForwardPorts = map[int]bool{
 	7890: true, 7892: true, 8085: true, 8086: true, 9090: true, 9099: true,
 }
 
-func (e *Engine) portForwardTable() string {
+func (e *Engine) portForwardTable(ctx context.Context) string {
 	if e.caps.CSPTables["NatPtMapping"] {
 		return "NatPtMapping"
+	}
+	// If startup capability probe timed out/returned empty, live-probe NatPtMapping
+	// on demand before falling back to legacy FWPM.
+	if len(e.caps.CSPTables) == 0 && e.cmd != nil {
+		if raw, _, err := e.cmd.Run(ctx, "sendcmd", "1", "DB", "p", "NatPtMapping"); err == nil && strings.Contains(string(raw), `name="NatPtMapping"`) {
+			return "NatPtMapping"
+		}
 	}
 	return "FWPM"
 }
@@ -1718,7 +1725,7 @@ func (e *Engine) PortForward(ctx context.Context, req PortForwardRequest) (Actio
 		action = "list"
 	}
 
-	table := e.portForwardTable()
+	table := e.portForwardTable(ctx)
 	useNatPt := table == "NatPtMapping"
 	nameField, hostField, portField := "Name", "InternalHost", "MinExtPort"
 	if useNatPt {

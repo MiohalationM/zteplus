@@ -14,13 +14,13 @@ val configuredAbis: List<String> = providers.gradleProperty("zteplusAbis")
 
 val resolvedVersionName: String = providers.gradleProperty("zteplusVersion")
     .orElse(providers.environmentVariable("ANDROID_VERSION_NAME"))
-    .map { it.trim().ifEmpty { "1.0.0" } }
-    .getOrElse("1.0.0")
+    .map { it.trim().ifEmpty { "1.1.0" } }
+    .getOrElse("1.1.0")
 
 val resolvedVersionCode: Int = providers.gradleProperty("zteplusVersionCode")
     .orElse(providers.environmentVariable("ANDROID_VERSION_CODE"))
-    .map { raw -> raw.trim().toIntOrNull()?.takeIf { it > 0 } ?: 10000 }
-    .getOrElse(10000)
+    .map { raw -> raw.trim().toIntOrNull()?.takeIf { it > 0 } ?: 10100 }
+    .getOrElse(10100)
 
 val releaseKeystorePath: String = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
 val hasReleaseSigning: Boolean = releaseKeystorePath.isNotEmpty()

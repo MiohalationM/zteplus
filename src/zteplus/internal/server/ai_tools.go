@@ -2408,7 +2408,7 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 	srv.RegisterTool(mcp.ToolDef{
 		Name:        "stock_port_forward",
 		Title:       "Manage Stock Port Forwarding & UPnP",
-		Description: "Level-3 stock tuning: list, upsert, or delete FWPM port-forwarding rules or toggle UPnP (UPnPCfg). Permanently blocks forwarding management/proxy ports (22, 23, 53, 80, 443, 7890, 7892, 8085, 8086, 9090, 9099) or targeting the router gateway IP. For mutations, dry_run defaults to true.",
+		Description: "Level-3 stock tuning: list, upsert, or delete NatPtMapping/FWPM port-forwarding rules or toggle UPnP (UPnPCfg). Permanently blocks forwarding management/proxy ports (22, 23, 53, 80, 443, 7890, 7892, 8085, 8086, 9090, 9099) or targeting the router gateway IP. For mutations, dry_run defaults to true.",
 		InputSchema: map[string]any{
 			"type":     "object",
 			"required": []string{"action"},

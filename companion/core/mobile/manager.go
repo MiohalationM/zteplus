@@ -414,5 +414,5 @@ func (m *Manager) VersionJSON() (string, error) {
 	return wrapValue(map[string]string{"version": Version, "module": "zteplus-companion"})
 }
 
-// Version is the companion core version.
-const Version = "1.0.0"
+// Version is the companion core version (overridable via -ldflags "-X zteplus-companion/core/mobile.Version=...").
+var Version = "1.1.0"

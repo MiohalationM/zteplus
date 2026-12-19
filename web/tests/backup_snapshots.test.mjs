@@ -50,12 +50,12 @@ async function loadSystemHelpers() {
 
 const systemModPromise = loadSystemHelpers()
 
-test('web package manifests are bumped to v1.0.0', () => {
+test('web package manifests are bumped to v1.1.0', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   const lock = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '1.0.0')
-  assert.equal(lock.version, '1.0.0')
-  assert.equal(lock.packages[''].version, '1.0.0')
+  assert.equal(pkg.version, '1.1.0')
+  assert.equal(lock.version, '1.1.0')
+  assert.equal(lock.packages[''].version, '1.1.0')
 })
 
 test('BackupDialog allows optional backup passwords without minLength={10} and BackupCard wires snapshot endpoints', () => {

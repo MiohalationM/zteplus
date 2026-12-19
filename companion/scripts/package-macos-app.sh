@@ -56,7 +56,7 @@ done
 
 CLEAN_VERSION="${RAW_VERSION#v}"
 if [ -z "$CLEAN_VERSION" ]; then
-  CLEAN_VERSION="1.0.0"
+  CLEAN_VERSION="1.1.0"
 fi
 
 case "$ARCH" in

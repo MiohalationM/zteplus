@@ -1,6 +1,6 @@
 # ZTEPlus 路线图
 
-> **当前里程碑：ZTEPlus `v1.0.0` 正式版已发布**（完整发布说明见 [`docs/versions/v1.0.0.md`](versions/v1.0.0.md)）。
+> **当前里程碑：ZTEPlus `v1.1.0` 正式版已发布**（完整发布说明见 [`docs/versions/v1.1.0.md`](versions/v1.1.0.md)，历史基线见 [`v1.0.0`](versions/v1.0.0.md)）。
 >
 > ZTEPlus 聚焦中兴原厂 `V1.0.0.4B8.8000+` 路由器的零刷机开源增强（GPL-3.0）。完整架构见 [`docs/ARCHITECTURE-DESIGN.md`](ARCHITECTURE-DESIGN.md)、[`docs/PLUGIN-DESIGN.md`](PLUGIN-DESIGN.md) 与 [`docs/COMPANION-ARCHITECTURE.md`](COMPANION-ARCHITECTURE.md)。
 
@@ -42,6 +42,7 @@ ZTEPlus `v1.0.0` 已在 **中兴巡天 BE5100（ZXSLC SR7100，`V1.0.0.4B8.8000`
 | **v0.3** | 五大家庭管家与按设备精细控制（MAC 4 角色可视化管理、实时流量与 PCDN 预警、防蹭网多渠道推送、Home Assistant 桥接、原厂 UU/玩辰共存） | ✅ 已完成 |
 | **v0.4** | `.cpk` 插件平台与扩展模板（`manifest.json` + `ui-schema.json` + 五道自动门禁、WireGuard / Socat / HTTP 网关 / iPerf3 插件模板、IPv6 后缀墙与 WOL） | ✅ 已完成 |
 | **v1.0.0** | 消费级公开正式版（代理与 DNS/去广告解耦、80 万级零指针去广告、39 上游自动巡检、3+16 `.mrs` 规则库与热重载、本机快照与可选口令备份、SideStore、内嵌验签与 35 秒只读试用自升级、四端 `ZTEPlus-Tool` 与 29+5 MCP 生态） | ✅ **已发布** |
+| **v1.1.0** | 多机型三层能力架构 + **问天 BE7200 Pro+（`ZXSLC SR7410`，`7B4`/`8B4`）**完整双阶段适配 + **38+6 MCP 原厂底层联合调优**（真实备份门禁、双端免责确认、两阶段射频就绪自动回滚、`:9099` 失联急救卡与异地 SSH 救援） | ✅ **已发布** |
 
 > 家庭分流与去广告日常配置步骤见 [`docs/INSTALL-AND-RESTORE.md#家庭分流与去广告`](INSTALL-AND-RESTORE.md#家庭分流与去广告)。
 
@@ -51,7 +52,7 @@ ZTEPlus `v1.0.0` 已在 **中兴巡天 BE5100（ZXSLC SR7100，`V1.0.0.4B8.8000`
 
 > **产品克制原则**：坚持零刷机、轻量、零日常闪存磨损与家庭主路由绝对稳定。主控制面只吸收能解决真实高频痛点、且不增加心智与资源负担的能力；离线下载、容器、复杂多拨等重型需求不塞入主程序，留给可选 `.cpk` 插件生态按需扩展。
 
-### 3.1 `v1.1` 已完成验收项（待切正式 Tag）
+### 3.1 `v1.1.0` 已发布能力（双版本真机验收通过）
 
 | 模块 | 核心交付与真机验收状态 |
 |---|---|

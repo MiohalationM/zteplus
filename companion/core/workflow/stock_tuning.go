@@ -281,7 +281,7 @@ func findVerifiedBackupForStockTuning(workDir, host, profileID, liveFW string) (
 		} else if isAutoProfileID(candProfileID) {
 			candProfileID = ""
 		}
-		if !isAutoProfileID(profileID) && candProfileID != "" && !strings.EqualFold(candProfileID, strings.TrimSpace(profileID)) {
+		if !isAutoProfileID(profileID) && (candProfileID == "" || !strings.EqualFold(candProfileID, strings.TrimSpace(profileID))) {
 			continue
 		}
 		var sha string
@@ -855,7 +855,20 @@ func RollbackStockTuning(ctx context.Context, req Request, deps Deps, opts Rollb
 	}
 	sort.Ints(res.ReloadedRadios)
 	for _, cardIdx := range res.ReloadedRadios {
-		_, _, _, _ = tr.Run(ctx, fmt.Sprintf("sendcmd 1 wlan_mgr wlansetall %d", cardIdx))
+		// Wait briefly if stock wlan_mgr is mid-reload so wlansetall isn't dropped.
+		for wait := 0; wait < 7; wait++ {
+			if stOut, _, stRC, stErr := tr.Run(ctx, "sendcmd 1 wlan_mgr status 2>/dev/null"); stErr != nil || stRC != 0 || !isWlanMgrBusyOutput(stOut) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				break
+			case <-time.After(2 * time.Second):
+			}
+		}
+		if _, errOut, rc, err := tr.Run(ctx, fmt.Sprintf("sendcmd 1 wlan_mgr wlansetall %d", cardIdx)); err != nil || rc != 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("重载射频 %d 失败: %s %v", cardIdx, strings.TrimSpace(errOut), err))
+		}
 	}
 	if needDBSave {
 		if _, errOut, rc, err := tr.Run(ctx, "sendcmd 1 DB save && sync"); err != nil || rc != 0 {
@@ -1288,4 +1301,17 @@ func findMatchingCSPRowLast(rows []genericCSPRow, table string, want map[string]
 		}
 	}
 	return best
+}
+
+func isWlanMgrBusyOutput(raw string) bool {
+	for _, line := range strings.Split(raw, "\n") {
+		low := strings.ToLower(strings.TrimSpace(line))
+		if !strings.Contains(low, "g_bconfigpididle") {
+			continue
+		}
+		if _, rhs, ok := strings.Cut(low, "="); ok {
+			return strings.TrimSpace(rhs) == "0"
+		}
+	}
+	return false
 }

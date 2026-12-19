@@ -29,7 +29,7 @@ import (
 )
 
 // DefaultVersion is reported when Options.Version is empty.
-const DefaultVersion = "1.0.0"
+const DefaultVersion = "1.1.0"
 
 // tokenCookie is the HttpOnly cookie carrying the per-session token.
 const tokenCookie = "zteplus_session"

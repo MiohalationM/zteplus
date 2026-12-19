@@ -990,7 +990,7 @@ func TestInstallZTEPlusOptionalCoreLocalDaemonOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InstallZTEPlus local daemon only: %v", err)
 	}
-	if res.Version != "1.0.0" || env.shell.has(CoreDir+"/meow-rs.xz") {
+	if res.Version != "1.1.0" || env.shell.has(CoreDir+"/meow-rs.xz") {
 		t.Fatalf("unexpected result: %+v hasCore=%v", res, env.shell.has(CoreDir+"/meow-rs.xz"))
 	}
 }

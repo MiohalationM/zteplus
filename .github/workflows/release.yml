@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing Git release tag to build and publish (e.g. v1.0.0)'
+        description: 'Existing Git release tag to build and publish (e.g. v1.1.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
       rebuild_core:
         description: 'Force fresh Rust build of meow-rs.xz instead of reusing pinned verified release artifact'
         required: false
@@ -1210,12 +1210,12 @@ jobs:
           > **平台实机验证说明**：路由器本体、Windows (\`amd64\`) 与 macOS (Apple Silicon \`arm64\`) 端 \`ZTEPlus-Tool\` 已实机验证；macOS (\`amd64\`) / Linux / Android 已通过 CI 自动构建与核心单测，欢迎实机测试反馈。
           > **发布提交锁定**：本发行版全部产物均由全套 CI 门禁通过后的锁定提交 \`${TARGET_SHA}\` 构建生成。
 
-          ### 开箱即用发布亮点
-          - **可独立使用的轻量四端工具箱 \`ZTEPlus-Tool\`（内嵌 Dropbear 2026.94 / MIT）**：不安装 ZTEPlus 面板也可单独使用——支持自动探测默认网关、原厂 \`config.bin\` 冷备校验与纯净/快照分类、开关 Telnet、一键固化永久公钥 SSH（多设备自动极速追加公钥、支持管理已授权公钥与一键复制 SSH 命令）、迁移包导入导出、脱敏排障报告、关闭 4 项原厂静默升级与一键还原原厂。
-          - **一键在线安装与国内镜像回退（强制 Ed25519 + SHA-256 验签）**：本 Release 自动附带静态 ARM64 控制面 \`zteplus.xz\` 与静态 ARM64 代理核心 \`meow-rs.xz\`（\`0.31.1\` / MIT，锁定提交 \`8795f507d2785c03573b8b45e3d9910d2634c0c1\`），正式发布 \`manifest.json\` 同时包含向后兼容的 \`signature\` 与覆盖完整 \`ZTEPLUS-MANIFEST-V1\` 规范载荷的 \`manifest_signature\`（另附 \`manifest.json.sig\`）；工具箱内置 GitHub 加速镜像自动回退并全程强制验签。
-          - **首次启动提示与免重复授权原地升级**：Windows 未签名绿色版首次双击如弹出蓝色 SmartScreen（"Windows 已保护你的电脑"），点「更多信息 → 仍要运行」即可；macOS 解压 \`ZTEPlus-Tool-darwin-*.zip\` 后双击 \`启动 ZTEPlus 工具箱.command\`（内附 \`使用说明.txt\`）按提示在「隐私与安全性」点「仍要打开」即可，无需手工输入终端命令。此后发现新版时，桌面端支持在工具箱内点击「一键更新工具箱」，经 Ed25519 + SHA-256 强验签后原地原子替换并重启，不再重复触发 macOS 隔离属性 / Windows 首次弹窗。
-          - **完整许可证合规打包**：本 Release 随附 \`ZTEPlus-LICENSES-${TAG}.tar.gz\`（含 \`LICENSE\`、\`THIRD_PARTY_NOTICES.md\`、\`SOURCE-OFFER.md\`、前端 \`web-licenses.txt\` / \`geist-license.txt\`、上游 \`meow-rs-LICENSE\`、\`dropbear-LICENSE.txt\`、\`mozilla-ca-MPL-2.0.txt\`、\`golang-x-BSD-3-Clause.txt\` 与 \`china-ip-mrs-NOTICE.txt\`）。
-          - **更多详情**：完整变更清单见 \`docs/versions/v1.0.0.md\`，安装与复原步骤见 \`docs/INSTALL-AND-RESTORE.md\`，第三方许可证与可复现构建说明见 \`THIRD_PARTY_NOTICES.md\` 与 \`SOURCE-OFFER.md\`。
+          ### 本版亮点
+          - **新增支持中兴问天 BE7200 Pro+（\`ZXSLC SR7410\`，\`V1.0.0.7B4.8000+\` 实测 \`7B4\` / \`8B4\`）与三层多机型能力架构**：自动探测硬件规格（\`standard\` / \`pro\` / \`ultra\`）动态释放 \`256 MiB\` 代理核心 / \`128 MiB\` Go 软上限 / \`96 MiB\` tmpfs / \`150 万条\` 去广告 / \`24,576\` DNS 缓存 / \`10\` 份快照，完整兼容高通 QCN6224 Wi-Fi 7 规格识别与 FFE/NPU 硬件加速，同时保持 BE5100 基线零回退。
+          - **原生 AI（MCP）升级至 38 项路由端 + 6 项工具箱本机工具与原厂底层联合调优**：新增 3 项零风险原厂只读遥测与 6 项受控原厂底层调优（支持 Wi-Fi 射频、TR-181 \`NatPtMapping\`/旧 \`FWPM\` 端口转发、静态 DHCP、指示灯/QoS 与内核网络参数；永久禁碰密码/宽带/管理口/只读分区）；内置 \`ZTEPlus-Tool\` 真实冷备核验与双端免责确认、两阶段射频就绪等待自动回滚，以及 \`:9099\` 失联时工具箱首页自动浮出急救卡与 \`companion_rollback_stock_tuning\` 异地 SSH 救援兜底。
+          - **可独立使用的轻量四端工具箱 \`ZTEPlus-Tool\`（内嵌 Dropbear 2026.94 / MIT）**：自动识别 BE5100 与 BE7200 Pro+ 机型，支持免网线纯 Wi-Fi 开箱、原厂 \`config.bin\` 冷备校验、开关 Telnet、一键固化永久公钥 SSH、关闭 4 项原厂静默升级、一键在线安装与国内镜像回退（强制 Ed25519 + SHA-256 验签）、免重复授权原地升级与两档可逆还原原厂。
+          - **完整许可证合规打包**：本 Release 附带静态 ARM64 控制面 \`zteplus.xz\`、静态 ARM64 代理核心 \`meow-rs.xz\`（\`0.31.1\` / MIT，锁定提交 \`8795f507d2785c03573b8b45e3d9910d2634c0c1\`）、\`manifest.json\`（含 \`ZTEPLUS-MANIFEST-V1\` 签名）与完整许可证合规包 \`ZTEPlus-LICENSES-${TAG}.tar.gz\`。
+          - **更多详情**：完整变更清单见 \`docs/versions/${TAG}.md\`，安装与复原步骤见 \`docs/INSTALL-AND-RESTORE.md\`，兼容性矩阵见 \`docs/COMPATIBILITY.md\`，第三方许可证与可复现构建说明见 \`THIRD_PARTY_NOTICES.md\` 与 \`SOURCE-OFFER.md\`。
           EOF
           cat /tmp/release-notes.md
 
