@@ -50,7 +50,7 @@ An open-source router control suite, standalone SSH toolbox, hot-reloadable plug
 - **📱 Phone-Only Setup**: No PC or Ethernet cable needed. Connect an Android phone to router Wi-Fi to cold-backup `config.bin`, unlock persistent SSH, and install the dashboard — the web console is also natively mobile-friendly.
 - **🧰 Standalone Cross-Platform Toolbox**: `ZTEPlus-Tool` works completely independently from the dashboard. Even without installing ZTEPlus, you can use it on phone or desktop to backup/verify `config.bin`, toggle Telnet, persist key-based SSH, disable silent firmware updates, and restore stock.
 - **🤖 Full-Chain AI Ecosystem**: Connects everyday router management, stock hardware tuning, plugin integration, and new-device adaptation through a built-in LAN MCP server and AI Skills — third-party plugins plug into router MCP automatically.
-- **⚡ Zero-Flash, Full Hardware Offload**: Never touches read-only stock firmware partitions. Stock Wi-Fi 7 drivers, FFE/NPU hardware offload, stock admin panel, and official app remain intact. Caches and logs live strictly in RAM (`tmpfs`), with automatic direct fallback on faults.
+- **⚡ Zero-Flash, Multi-Core Scheduling & Full Hardware Offload**: Never touches read-only stock firmware partitions. Stock Wi-Fi 7 drivers, FFE/NPU hardware offload, stock admin panel, and official app remain intact. Automatically lifts the stock launcher's CPU0-only affinity pin so the console, DNS engine, and plugins use all online cores (avoiding contention with CPU0 network IRQs). Caches and logs live strictly in RAM (`tmpfs`), with automatic direct fallback on faults.
 - **🧩 Hot-Reload Plugins & Smart Market**: Install, configure, upload custom icons, start/stop, and uninstall `.rpkg` plugins without rebooting. The built-in market auto-dispatches variants by CPU architecture and flash headroom with Ed25519 signature verification.
 - **🛡️ Ready-to-Use Home Network Suite**: Built-in encrypted DNS (DoT/DoH), local privacy/ad/tracker domain filtering, per-device QoS & game-console direct bypass, Wake-on-LAN, IPv6 suffix firewalling, and Home Assistant integration.
 
@@ -171,6 +171,21 @@ See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and [`docs/devices/README.m
 | **Other ZTE / ZXHN Models** | Retail & Carrier `ZXHN` | — | 🤝 PRs Welcome | 🤝 AI-Assisted |
 
 > <sub>Own another ZTE / `ZXHN` router (domestic or international ISP model)? Open a [Device Adaptation Request](https://github.com/MiohalationM/zteplus/issues/new?template=device_adaptation.yml) or follow [`AGENTS.md`](AGENTS.md) & [`docs/DEVICE-ADAPTATION.md`](docs/DEVICE-ADAPTATION.md) to submit a sanitized adaptation PR.</sub>
+
+<details>
+<summary><b>Runtime Optimization &amp; Real-Hardware Benchmarks (Multi-Core / DNS QPS / 256 MiB Footprint)</b></summary>
+
+<br />
+
+ZTE's stock plugin launcher pins child processes to CPU0 — the same core handling Wi-Fi/NIC interrupts. Both full ZTEPlus and Lite automatically clear the inherited CPU0 affinity mask at startup so the console, DNS engine, and `.rpkg` plugins schedule across all online cores — **with zero overclocking and zero changes to stock IRQs or FFE/NPU offload**:
+
+- **Lifting the CPU0 launcher pin**: On `SR7310` (BE6800 Pro+), local 4-stream wired TCP slow-path throughput measured **`541.8 Mbps`** pinned to CPU0 vs. **`728.4 Mbps`** on idle CPU1. On `E2631` (AX3000 Lite) loaded with 35k filter rules, DNS throughput moved from **`1,893.6 QPS`** (single-core phase) to **`3,923.0 QPS`** (dual-core scheduling phase).
+- **Zero-pointer DNS & filter engine**: On `SR7110` (BE5100 Pro+) at 32-way wired concurrency, local filter hits reached **`7,369.3 QPS`** and upstream resolution **`3,256.8 QPS`**.
+- **256 MiB compact-tier headroom**: On `SR7011` (BE3600 Pro, compact profile), 8-way DNS measured **`1,154.7 QPS`** (P99 **`11.15 ms`**) while leaving **`60.5–72.5 MiB`** RAM available.
+
+<sub>Figures reflect historical hardware baseline runs (measuring router-local DNS/slow-path compute rather than stock FFE hardware-offloaded WAN throughput). Full methodology and re-test criteria live in [`docs/design/DEVICE-VALIDATION.md`](docs/design/DEVICE-VALIDATION.md).</sub>
+
+</details>
 
 ---
 
