@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "id": "ddns-go",
+  "name": "DDNS-Go 动态域名",
+  "version": "1.0.0",
+  "revision": 1,
+  "description": "零胶水静态二进制打包示范：通过 Go 模板生成原生配置、直接使用系统 CA 证书访问 HTTPS API，并反代自带 Web 后台。",
+  "author": "ZTEPlus Community",
+  "homepage": "https://github.com/jeessy2/ddns-go",
+  "arch": "arm64",
+  "kind": "service",
+  "entry": "bin/ddns-go",
+  "args": [
+    "-l", "127.0.0.1:9876",
+    "-f", "300",
+    "-c", "${RPKG_CONFIG_DIR}/config.yaml",
+    "-noweb=false"
+  ],
+  "restart": "on_failure",
+  "memory_mb": 24,
+  "web_ui": {
+    "port": 9876,
+    "path": "/",
+    "mount": "panel",
+    "title": "DDNS-Go 控制台"
+  },
+  "mcp": {
+    "expose_status": true
+  }
+}

@@ -1,0 +1,25 @@
+:root{--bg:#f4f6f9;--card:#fff;--fg:#18202c;--m:#64748b;--ln:#e2e8f0;--ac:#2563eb;--ok:#059669;--ob:#d1fae5;--wn:#b45309;--wb:#fef3c7;--bd:#dc2626;--bb:#fee2e2;--ch:#eff6ff}
+@media(prefers-color-scheme:dark){:root{--bg:#0f172a;--card:#1e293b;--fg:#f1f5f9;--m:#94a3b8;--ln:#334155;--ac:#3b82f6;--ok:#34d399;--ob:#064e3b;--wn:#fbbf24;--wb:#451a03;--bd:#f87171;--bb:#450a0a;--ch:#172554}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+.w{max-width:960px;margin:0 auto;padding:14px}header,.br,.rw{display:flex;gap:8px;align-items:center;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:12px}
+h1{font-size:18px;margin:0}h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.bg,.pl{font-size:12px;font-weight:600;padding:2px 9px;border-radius:99px}.bg{background:var(--ch);color:var(--ac);border:1px solid var(--ln)}
+.pl.ok{background:var(--ob);color:var(--ok)}.pl.wn{background:var(--wb);color:var(--wn)}.pl.bd{background:var(--bb);color:var(--bd)}
+.nt{background:var(--wb);color:var(--wn);border-radius:10px;padding:9px 12px;font-size:12.5px;margin-bottom:12px}
+.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}.c{background:var(--card);border:1px solid var(--ln);border-radius:12px;padding:14px;margin-bottom:12px}
+.kv{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;font-size:13px}.k,.mt{color:var(--m)}.mt{font-size:12px}.v{text-align:right;font-weight:600;word-break:break-all}
+.bar{height:6px;background:var(--ln);border-radius:9px;overflow:hidden;margin:9px 0 4px}.bar i{display:block;height:100%;background:var(--ac)}
+.ms{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-bottom:10px}@media(max-width:640px){.ms{grid-template-columns:repeat(2,1fr)}}
+.m{background:var(--bg);border:1px solid var(--ln);border-radius:9px;padding:8px;text-align:center}.m b{display:block;font-size:17px}.m span{font-size:11.5px;color:var(--m)}
+label{display:block;font-size:12px;color:var(--m);margin:8px 0 3px}input:not([type=checkbox]),select,textarea{width:100%;padding:7px 9px;border:1px solid var(--ln);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
+textarea{min-height:64px;font:12.5px ui-monospace,Menlo,monospace;resize:vertical}.rw>*{flex:1 1 auto}.rw>.fx,.fx{flex:0 0 auto}.mt6{margin-top:6px}.mt9{margin-top:9px}.mt10{margin-top:10px}.mt12{margin-top:12px}.mb8{margin-bottom:8px}.mb10{margin:0 0 10px}.jb{justify-content:space-between;font-size:12px}.full{width:100%}.err{color:var(--bd)}.tc{text-align:center}.fp{padding:4px 0 8px}.w64{width:64px}.w128{width:128px}
+.sw{display:flex;align-items:center;justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--ln);font-size:13.5px}.sw:last-of-type{border:0}
+button{border:1px solid var(--ln);background:var(--card);color:var(--fg);padding:6px 12px;border-radius:8px;font:inherit;font-weight:600;cursor:pointer}
+button.p{background:var(--ac);border-color:var(--ac);color:#fff}button.d{background:var(--bb);border-color:transparent;color:var(--bd)}button:disabled{opacity:.55}
+td button{padding:2px 7px;margin-right:4px}.ch button{padding:2px 6px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{padding:5px 4px;border-bottom:1px solid var(--ln);text-align:left;word-break:break-all}th{color:var(--m)}
+.sc{max-height:190px;overflow:auto;border:1px solid var(--ln);border-radius:8px;padding:0 7px}.au{max-width:350px;margin:64px auto}.hd{display:none!important}
+.ts{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#111827;color:#fff;padding:8px 14px;border-radius:99px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .2s}.ts.on{opacity:1}.ts.er{background:#b91c1c}
+.cs{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.ch{display:inline-flex;align-items:center;gap:6px;background:var(--bg);border:1px solid var(--ln);border-radius:8px;padding:4px 8px;font-size:12px}
+#slot{overflow-wrap:anywhere}#slot .mt{white-space:pre-line}#slot summary{padding:9px 0;cursor:pointer}#slot button{min-height:38px}#slot form{padding:10px 0}#slot input{max-width:100%}#slot label{font-size:13px}
+#mv>[hidden]{display:none}#slot a{display:block;color:var(--ac);padding:7px 0}

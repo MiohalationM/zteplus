@@ -1,0 +1,593 @@
+package io.zteplus.companion
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.DownloadListener
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.updatePadding
+import androidx.lifecycle.lifecycleScope
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLDecoder
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+class MainActivity : AppCompatActivity() {
+
+    private data class PendingDownload(val url: String)
+
+    private lateinit var rootContainer: View
+    private lateinit var webView: WebView
+    private lateinit var loadingContainer: View
+    private lateinit var errorContainer: View
+    private lateinit var errorText: TextView
+    private lateinit var retryButton: Button
+
+    private var companionService: CompanionService? = null
+    private var serviceBound = false
+    private var serviceStateJob: Job? = null
+
+    private var loadedUrl: String = ""
+    private var lastWifiState = WifiNetworkBinder.State.Idle
+    private var allowedLocalPort: Int = -1
+    private var sessionToken: String = ""
+
+    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingDownload: PendingDownload? = null
+
+    // Persist only the unfinished stage. A recreated Activity cannot reuse
+    // callbacks, destination URIs, session tokens or previous requests.
+    private val transfers by lazy { getSharedPreferences(TRANSFER_PREFS, MODE_PRIVATE) }
+
+    private fun beginTransfer(stage: String): Boolean {
+        if (transfers.contains(FILE_STAGE)) {
+            Toast.makeText(this, R.string.toast_transfer_busy, Toast.LENGTH_SHORT).show()
+            return false
+        }
+        if (!transfers.edit().putString(FILE_STAGE, stage).commit()) {
+            transfers.edit().remove(FILE_STAGE).apply()
+            Toast.makeText(this, R.string.toast_transfer_interrupted, Toast.LENGTH_LONG).show()
+            return false
+        }
+        return true
+    }
+
+    private fun endTransfer() {
+        transfers.edit().remove(FILE_STAGE).apply()
+    }
+
+    private fun cancelTransfer() {
+        endTransfer()
+        Toast.makeText(this, R.string.toast_transfer_cancelled, Toast.LENGTH_SHORT).show()
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* Non-blocking: foreground service operates even if notification permission is declined. */ }
+
+    private val openSingleDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        deliverFileChooserResult(if (uri != null) arrayOf(uri) else null)
+    }
+
+    private val openMultipleDocumentsLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris: List<Uri> ->
+        deliverFileChooserResult(uris.takeIf { it.isNotEmpty() }?.toTypedArray())
+    }
+
+    private val createDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { destUri: Uri? ->
+        val download = pendingDownload
+        pendingDownload = null
+        if (download != null) {
+            when {
+                destUri == null -> cancelTransfer()
+                destUri.scheme != "content" || !isAllowedLocalUri(Uri.parse(download.url)) -> {
+                    endTransfer()
+                    Toast.makeText(this, R.string.toast_transfer_interrupted, Toast.LENGTH_LONG).show()
+                }
+                else -> streamBackupToUri(download, destUri)
+            }
+        }
+    }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val localBinder = service as? CompanionService.LocalBinder ?: return
+            val boundService = localBinder.service
+            companionService = boundService
+            serviceStateJob?.cancel()
+            serviceStateJob = lifecycleScope.launch {
+                boundService.state.collect { state ->
+                    renderServiceState(state)
+                }
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            serviceStateJob?.cancel()
+            serviceStateJob = null
+            companionService = null
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        setContentView(R.layout.activity_main)
+        applySystemBarAppearance()
+
+        rootContainer = findViewById(R.id.root_container)
+        webView = findViewById(R.id.web_view)
+        loadingContainer = findViewById(R.id.loading_container)
+        errorContainer = findViewById(R.id.error_container)
+        errorText = findViewById(R.id.error_text)
+        retryButton = findViewById(R.id.btn_retry)
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime(),
+            )
+            view.updatePadding(
+                left = insets.left,
+                top = insets.top,
+                right = insets.right,
+                bottom = insets.bottom,
+            )
+            windowInsets
+        }
+
+        retryButton.setOnClickListener {
+            companionService?.retryStart()
+        }
+
+        if (transfers.contains(FILE_STAGE)) {
+            endTransfer()
+            Toast.makeText(this, R.string.toast_transfer_interrupted, Toast.LENGTH_LONG).show()
+        }
+        configureWebView()
+        registerBackNavigation()
+        requestNotificationPermissionIfNeeded()
+        startAndBindCompanionService()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (transfers.contains(INSTALL_VERSION)) {
+            val before = transfers.getInt(INSTALL_VERSION, -1)
+            transfers.edit().remove(INSTALL_VERSION).apply()
+            if (BuildConfig.VERSION_CODE <= before) {
+                Toast.makeText(this, R.string.toast_install_unconfirmed, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applySystemBarAppearance()
+        val bgColor = ContextCompat.getColor(this, R.color.brand_background)
+        rootContainer.setBackgroundColor(bgColor)
+        webView.setBackgroundColor(bgColor)
+    }
+
+    override fun onDestroy() {
+        pendingFileCallback?.onReceiveValue(null)
+        pendingFileCallback = null
+        pendingDownload = null
+        serviceStateJob?.cancel()
+        serviceStateJob = null
+
+        if (serviceBound) {
+            serviceBound = false
+            try {
+                unbindService(serviceConnection)
+            } catch (e: IllegalArgumentException) {
+                Log.d(TAG, "Service was already unbound", e)
+            }
+        }
+        companionService = null
+
+        webView.stopLoading()
+        webView.webChromeClient = null
+        webView.setDownloadListener(null)
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.destroy()
+
+        super.onDestroy()
+    }
+
+    private fun applySystemBarAppearance() {
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !isNight
+        controller.isAppearanceLightNavigationBars = !isNight
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun startAndBindCompanionService() {
+        val startIntent = CompanionService.startIntent(this)
+        ContextCompat.startForegroundService(this, startIntent)
+        serviceBound = bindService(
+            Intent(this, CompanionService::class.java),
+            serviceConnection,
+            Context.BIND_AUTO_CREATE,
+        )
+    }
+
+    private fun registerBackNavigation() {
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (webView.visibility == View.VISIBLE && webView.canGoBack()) {
+                        webView.goBack()
+                    } else {
+                        moveTaskToBack(true)
+                    }
+                }
+            },
+        )
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView() {
+        CookieManager.getInstance().setAcceptCookie(true)
+        webView.setBackgroundColor(ContextCompat.getColor(this, R.color.brand_background))
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            cacheMode = WebSettings.LOAD_NO_CACHE
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            setSupportMultipleWindows(false)
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest,
+            ): Boolean {
+                val uri = request.url ?: return true
+                if (isAllowedLocalUri(uri)) {
+                    return false
+                }
+                val scheme = uri.scheme?.lowercase(Locale.ROOT)
+                if (scheme == "https" || scheme == "http") {
+                    openExternalBrowser(uri)
+                }
+                return true
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?,
+            ): Boolean {
+                if (filePathCallback == null) {
+                    return false
+                }
+                if (!beginTransfer("choose")) {
+                    filePathCallback.onReceiveValue(null)
+                    return true
+                }
+                pendingFileCallback = filePathCallback
+
+                val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                return try {
+                    if (allowMultiple) {
+                        openMultipleDocumentsLauncher.launch(arrayOf("*/*"))
+                    } else {
+                        openSingleDocumentLauncher.launch(arrayOf("*/*"))
+                    }
+                    true
+                } catch (_: RuntimeException) {
+                    pendingFileCallback = null
+                    endTransfer()
+                    filePathCallback.onReceiveValue(null)
+                    Toast.makeText(
+                        this@MainActivity,
+                        R.string.toast_no_file_picker,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    true
+                }
+            }
+        }
+
+        webView.setDownloadListener(
+            DownloadListener { url, _, contentDisposition, mimeType, _ ->
+                handleLocalDownload(url, contentDisposition, mimeType)
+            },
+        )
+    }
+
+    private fun renderServiceState(state: CompanionService.ServiceState) {
+        // Mobile data can keep WebView online after the router Wi-Fi drops.
+        // Never reload the tool or resend a request on a network transition.
+        if (state.status == CompanionService.Status.Running &&
+            lastWifiState == WifiNetworkBinder.State.Bound &&
+            state.wifiState == WifiNetworkBinder.State.Searching
+        ) {
+            Toast.makeText(this, R.string.toast_wifi_lost, Toast.LENGTH_LONG).show()
+        }
+        lastWifiState = state.wifiState
+        when (state.status) {
+            CompanionService.Status.Starting -> {
+                if (loadedUrl.isEmpty()) {
+                    loadingContainer.visibility = View.VISIBLE
+                    errorContainer.visibility = View.GONE
+                    webView.visibility = View.GONE
+                }
+            }
+
+            CompanionService.Status.Running -> {
+                val parsedBase = runCatching { Uri.parse(state.baseUrl) }.getOrNull()
+                allowedLocalPort = parsedBase?.port ?: -1
+                sessionToken = state.token
+
+                loadingContainer.visibility = View.GONE
+                errorContainer.visibility = View.GONE
+                webView.visibility = View.VISIBLE
+
+                if (state.url.isNotEmpty() && state.url != loadedUrl) {
+                    loadedUrl = state.url
+                    webView.loadUrl(state.url)
+                }
+            }
+
+            CompanionService.Status.Error -> {
+                loadingContainer.visibility = View.GONE
+                webView.visibility = View.GONE
+                errorContainer.visibility = View.VISIBLE
+                errorText.text = state.errorMessage?.takeIf { it.isNotBlank() }
+                    ?: getString(R.string.error_unknown)
+            }
+
+            CompanionService.Status.Stopped -> {
+                finish()
+            }
+        }
+    }
+
+    private fun isAllowedLocalUri(uri: Uri): Boolean {
+        val port = allowedLocalPort
+        if (port <= 0) {
+            return false
+        }
+        return uri.scheme.equals("http", ignoreCase = true) &&
+            uri.host == LOOPBACK_HOST &&
+            uri.port == port
+    }
+
+    private fun openExternalBrowser(uri: Uri) {
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "No external browser found")
+            Toast.makeText(this, R.string.toast_no_browser, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun deliverFileChooserResult(uris: Array<Uri>?) {
+        val callback = pendingFileCallback ?: return
+        pendingFileCallback = null
+        if (uris == null) cancelTransfer() else endTransfer()
+        callback.onReceiveValue(uris)
+    }
+
+    private fun handleLocalDownload(
+        url: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+    ) {
+        val rawUrl = url?.trim().orEmpty()
+        if (rawUrl.isEmpty()) {
+            return
+        }
+        val resolvedUrl = if (rawUrl.startsWith("/") && allowedLocalPort > 0) {
+            "http://$LOOPBACK_HOST:$allowedLocalPort$rawUrl"
+        } else {
+            rawUrl
+        }
+        val uri = runCatching { Uri.parse(resolvedUrl) }.getOrNull()
+        if (uri == null || !isAllowedLocalUri(uri)) {
+            Toast.makeText(this, R.string.toast_download_blocked, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val suggestedName = resolveDownloadFilename(resolvedUrl, uri, contentDisposition, mimeType)
+        if (!beginTransfer("save")) return
+        pendingDownload = PendingDownload(url = resolvedUrl)
+        try {
+            createDocumentLauncher.launch(suggestedName)
+        } catch (_: RuntimeException) {
+            pendingDownload = null
+            endTransfer()
+            Toast.makeText(this, R.string.toast_no_file_picker, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun streamBackupToUri(download: PendingDownload, destUri: Uri) {
+        val tokenSnapshot = sessionToken
+        val cookieSnapshot = CookieManager.getInstance().getCookie(download.url).orEmpty()
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val connection = (URL(download.url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                    setRequestProperty("Accept-Encoding", "identity")
+                    connectTimeout = 10_000
+                    readTimeout = 60_000
+                    if (cookieSnapshot.isNotEmpty()) {
+                        setRequestProperty("Cookie", cookieSnapshot)
+                    }
+                    if (tokenSnapshot.isNotEmpty()) {
+                        setRequestProperty("Authorization", "Bearer $tokenSnapshot")
+                    }
+                }
+                try {
+                    if (connection.responseCode != HttpURLConnection.HTTP_OK ||
+                        !connection.getHeaderField("Content-Disposition").orEmpty().startsWith("attachment", true)
+                    ) {
+                        throw IOException("Expected a complete download")
+                    }
+                    connection.inputStream.use { input ->
+                        exportVerified(
+                            connection.contentLengthLong,
+                            input,
+                            { contentResolver.openOutputStream(destUri, "wt") },
+                            { contentResolver.openInputStream(destUri) },
+                            { ensureActive() },
+                        )
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                endTransfer()
+                val message = if (result.isSuccess) {
+                    R.string.toast_download_saved
+                } else {
+                    R.string.toast_download_failed
+                }
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun resolveDownloadFilename(
+        url: String,
+        uri: Uri,
+        contentDisposition: String?,
+        mimeType: String?,
+    ): String {
+        val fromHeader = extractDispositionFilename(contentDisposition)
+        val fromQuery = uri.getQueryParameter("path")
+            ?.replace('\\', '/')
+            ?.trim('/')
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { rel ->
+                val flat = rel.replace('/', '-')
+                if (flat.endsWith(".bin", ignoreCase = true)) flat else "$flat-config.bin"
+            }
+        val guessed = runCatching {
+            URLUtil.guessFileName(url, contentDisposition, mimeType)
+        }.getOrNull()?.takeIf { it.isNotBlank() && !it.equals("download", ignoreCase = true) }
+
+        val raw = fromHeader ?: fromQuery ?: guessed ?: DEFAULT_BACKUP_FILENAME
+        val safe = sanitizeFilename(raw)
+        return if (uri.path == "/api/backups/download" && !safe.contains('.')) {
+            "$safe.bin"
+        } else {
+            safe
+        }
+    }
+
+    private fun extractDispositionFilename(contentDisposition: String?): String? {
+        if (contentDisposition.isNullOrBlank()) {
+            return null
+        }
+        val rfc5987 = FILENAME_STAR_REGEX.find(contentDisposition)?.groupValues?.getOrNull(1)
+        if (!rfc5987.isNullOrBlank()) {
+            val decoded = runCatching { URLDecoder.decode(rfc5987.trim(), "UTF-8") }.getOrNull()
+            if (!decoded.isNullOrBlank()) {
+                return decoded
+            }
+        }
+        val quoted = FILENAME_QUOTED_REGEX.find(contentDisposition)?.groupValues?.getOrNull(1)
+        if (!quoted.isNullOrBlank()) {
+            return quoted.trim()
+        }
+        val plain = FILENAME_PLAIN_REGEX.find(contentDisposition)?.groupValues?.getOrNull(1)
+        return plain?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun sanitizeFilename(name: String): String {
+        val cleaned = name
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace("\u0000", "")
+            .trim()
+            .trimStart('.')
+        return cleaned.ifEmpty { DEFAULT_BACKUP_FILENAME }
+    }
+
+    companion object {
+        internal const val TRANSFER_PREFS = "transfer_status"
+        internal const val INSTALL_VERSION = "installer_previous_version"
+        private const val FILE_STAGE = "file_stage"
+        private const val TAG = "MainActivity"
+        private const val LOOPBACK_HOST = "127.0.0.1"
+        private const val DEFAULT_BACKUP_FILENAME = "config.bin"
+
+        private val FILENAME_STAR_REGEX = Regex(
+            """filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)""",
+        )
+        private val FILENAME_QUOTED_REGEX = Regex(
+            """filename\s*=\s*"([^"\r\n]+)"""",
+        )
+        private val FILENAME_PLAIN_REGEX = Regex(
+            """filename\s*=\s*([^;\s"\r\n]+)""",
+        )
+    }
+}

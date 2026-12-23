@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZTEPlus-Lite (Beta)</title>
+<link rel="stylesheet" href="/app.css">
+</head><body>
+<div id="av" class="w hd"><div class="c au"><div class="br mb8"><h1>ZTEPlus-Lite</h1><span class="bg">Beta · 轻量增强版</span></div><p id="ad" class="mt mb10"></p><form id="af"><label for="ap">管理密码</label><input id="ap" type="password" minlength="8" required placeholder="至少 8 位字符"><div id="ae" class="mt err mt6"></div><button id="ab" type="submit" class="p full mt10">登录</button></form></div></div>
+<div id="mv" class="w hd"><header><div class="br"><h1>ZTEPlus-Lite</h1><span class="bg">Beta · 轻量增强版</span><span id="hv" class="mt"></span></div><div class="rw fx"><button id="rb" type="button">刷新</button><button id="lb" type="button">退出</button></div></header>
+<div class="nt">面向 32 位 ARM / 256 MiB 机型（如 ZXHN E2631），提供 DoT、去广告与分流 DNS；不影响原厂 Wi-Fi 与硬件转发，规则仅驻留 tmpfs。</div>
+<section class="c"><h2>系统与硬件状态<span class="rw fx"><span id="p4" class="pl wn">DNS 劫持</span><span id="p6" class="pl wn">IPv6 防护</span></span></h2>
+<div class="kv"><div class="k">设备型号</div><div class="v" id="sm">-</div><div class="k">固件版本</div><div class="v" id="sf">-</div><div class="k">CPU 核心</div><div class="v" id="sc">-</div><div class="k">运行时长</div><div class="v" id="su">-</div><div class="k">SoC 温度</div><div class="v" id="st">-</div><div class="k">/status 可用</div><div class="v" id="sx">-</div><div class="k">Lite 占用</div><div class="v" id="sg">-</div></div>
+<div class="bar"><i id="mb"></i></div><div class="rw jb"><span class="mt">系统内存</span><span id="sy">-</span></div></section>
+<section class="c"><h2>加密 DNS 与广告拦截<span id="pc" class="pl ok">TLS</span></h2>
+<div class="ms"><div class="m"><b id="mq">0</b><span>总查询</span></div><div class="m"><b id="mB">0</b><span>已拦截</span></div><div class="m"><b id="mr">0%</b><span>拦截率</span></div><div class="m"><b id="mc">0</b><span>缓存命中</span></div><div class="m"><b id="ml">0</b><span>已加载规则</span></div></div>
+<div class="mt mb8" id="dd"></div>
+<div class="sw"><span>接管局域网 DNS（:53 → :1055）</span><input id="ch" type="checkbox"></div>
+<div class="sw"><span>IPv6 DNS 防绕过（REJECT :53/:853）</span><input id="c6" type="checkbox"></div>
+<div class="sw"><span>启用广告拦截</span><input id="ca" type="checkbox"></div>
+<div class="sw"><span>DoT 不可用时回落明文 UDP</span><input id="cf" type="checkbox"></div>
+<div class="g"><div><label for="cp">上游预设</label><select id="cp"></select></div><div><label for="cm">拦截应答</label><select id="cm"><option value="zero">0.0.0.0 / ::（推荐）</option><option value="nxdomain">NXDOMAIN</option></select></div><div><label for="cr">自动内存刷新周期</label><select id="cr"><option value="0">关闭</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每 24 小时</option><option value="72">每 72 小时</option></select></div></div>
+<div id="cw" class="hd"><label for="cu">自定义上游（逗号分隔，ip:853#sni 或 ip:53）</label><input id="cu"></div>
+<label for="cl">规则订阅 URL（仅写内存 /tmp，上限 35,000 条）</label><div class="rw"><input id="cl" type="url" placeholder="https://example.com/ads.txt"><button id="ar" type="button" class="fx">立即内存刷新规则</button></div>
+<div class="g"><div><label for="wl">白名单（每行一个）</label><textarea id="wl"></textarea></div><div><label for="bl">黑名单（每行一个）</label><textarea id="bl"></textarea></div></div>
+<div class="mt9"><button id="sd" type="button" class="p">保存 DNS 与拦截设置</button></div>
+<label class="mt12">最近拦截记录（最新 50 条）</label><div class="sc"><table><thead><tr><th>时间</th><th>域名</th><th>类型</th><th>来源</th><th>原因</th></tr></thead><tbody id="bb"></tbody></table></div></section>
+<section class="c" id="slot"><h2>扩展插件 · 单槽 <span class="bg">Beta</span><button id="srefresh">刷新</button></h2>
+<div id="si"></div><div id="se"></div>
+<details id="simp" hidden><summary>导入或升级插件</summary>
+<label>单槽 .rpkg 包（最大 4 MiB）<input type="file" id="spkg" accept=".rpkg"></label>
+<label>发布者公钥 .pub（可选）<input type="file" id="spub" accept=".pub"></label>
+<button id="scheck" class="p">上传并安装</button><div id="spr"></div></details>
+<details id="sscr" hidden><summary>新建或编辑自定义脚本</summary>
+<div class="g"><div><label for="scn">名称</label><input id="scn" placeholder="我的脚本"></div><div><label for="scf">配置文件名</label><input id="scf" value="config.conf"></div></div>
+<label for="scr">启动脚本 run.sh</label><textarea id="scr" rows="6" placeholder="#!/bin/sh&#10;echo hello&#10;while true; do sleep 60; done"></textarea>
+<label for="scs">停止清理脚本 stop.sh（可选）</label><textarea id="scs" rows="3" placeholder="#!/bin/sh&#10;echo stopping"></textarea>
+<label for="scc">纯文本配置（可选）</label><textarea id="scc" rows="3"></textarea>
+<label><input id="sca" type="checkbox">开机自启</label>
+<div class="rw mt9"><button id="scb" type="button" class="p">保存脚本到单槽</button></div></details><div id="ser" class="err" role="alert"></div></section>
+<section class="c"><h2>旁路 DNS 分流（Split-DNS）</h2><div class="mt mb8">将指定域名交给局域网旁路由/NAS DNS 处理（ip:53 或 ip:853#sni）；建议在下方将旁路由加入“免劫持”防环路。</div>
+<div class="rw mb8"><input id="sfd" placeholder="lan.home"><input id="sfu" placeholder="192.168.6.2:53"><button id="sfa" class="fx">添加</button></div>
+<div class="sc"><table><thead><tr><th>域名后缀</th><th>上游 DNS</th><th class="w64">操作</th></tr></thead><tbody id="sfb"></tbody></table></div><div class="mt9"><button id="sfs" class="p">保存域名规则</button></div></section>
+<section class="c"><h2>局域网设备与绕过</h2><div class="mt mb8">零开销读取内核 ARP 与租约；旁路由设备建议开启绕过防回环。</div>
+<div class="sc"><table><thead><tr><th>IP</th><th>MAC</th><th>主机名</th><th class="w128">操作</th></tr></thead><tbody id="clb"></tbody></table></div>
+<div class="rw mt9"><input id="bm" placeholder="手动添加绕过 MAC（AA:BB:CC:DD:EE:FF）"><button id="ba" class="fx">添加绕过</button></div><div id="bms" class="cs"></div></section>
+<section class="c"><h2>自定义局域网 Hosts</h2><div class="rw mb8"><input id="hd" placeholder="nas.lan"><input id="hi" placeholder="192.168.5.100"><button id="ha" class="fx">添加</button></div>
+<div class="sc"><table><thead><tr><th>域名</th><th>IP</th><th class="w64">操作</th></tr></thead><tbody id="hb"></tbody></table></div><div class="mt9"><button id="sh" class="p">保存 Hosts</button></div></section>
+<div class="g"><section class="c"><h2>网络唤醒（WOL）</h2><label for="wn">备注</label><input id="wn" placeholder="书房主机"><label for="wm">MAC 地址</label><input id="wm" placeholder="AA:BB:CC:DD:EE:FF">
+<div class="rw mt9"><button id="ws" type="button" class="p">发送唤醒包</button><button id="wv" type="button">唤醒并保存预设</button></div><div id="wp" class="cs"></div></section>
+<section class="c"><h2>原厂组件与安全</h2><div class="sw"><div><div>原厂 UU 加速器插件</div><div id="uh" class="mt">检测中…</div></div><button id="ub" type="button">-</button></div>
+<label for="op" class="mt10">当前密码</label><input id="op" type="password"><label for="np">新密码（至少 8 位）</label><input id="np" type="password" minlength="8"><div class="rw mt9"><button id="pb" type="button">修改管理密码</button><button id="ex" type="button">导出配置备份</button></div></section></div><footer class="mt tc fp">版本升级与恢复请使用 ZTEPlus 工具箱</footer></div>
+<div id="ts" class="ts"></div>
+<script src="/app.js"></script></body></html>

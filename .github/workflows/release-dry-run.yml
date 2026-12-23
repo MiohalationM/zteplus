@@ -1,0 +1,56 @@
+name: Release dry run
+
+# Select the branch containing the candidate. Never push a v* tag to test CI.
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: 'Full commit SHA in the selected branch history (unsigned CI only)'
+        type: string
+        required: true
+      retain_debug_apk:
+        description: 'Retain the Android ARM64 debug APK and SHA-256 for 3 days when Android sources exist'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  pin:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the requested commit belongs to the selected branch
+        id: target
+        env:
+          CANDIDATE_SHA: ${{ inputs.commit_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" != branch || ! "$CANDIDATE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Select a branch and provide a full 40-character commit SHA."
+            exit 1
+          fi
+          sha="$(printf '%s' "$CANDIDATE_SHA" | tr 'A-F' 'a-f')"
+          if [[ "$(git cat-file -t "$sha")" != commit ]] || ! git merge-base --is-ancestor "$sha" "$GITHUB_SHA"; then
+            echo "::error::The requested commit is not in the selected branch history."
+            exit 1
+          fi
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf 'Unsigned CI for `%s`. Includes desktop packaging and, when supported, an Android debug build. No release will be published.\n' "$sha" >> "$GITHUB_STEP_SUMMARY"
+
+  checks:
+    needs: pin
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.pin.outputs.sha }}
+      release_mode: true
+      skip_packaging_checks: false
+      retain_debug_apk: ${{ inputs.retain_debug_apk }}

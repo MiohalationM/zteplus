@@ -1,0 +1,90 @@
+---
+name: zteplus-plugin-adapt
+description: 将已有静态二进制或自定义常驻服务、页面封装为 ZTEPlus RPKG v1 (.rpkg) 插件，配置表单/模板、原生 DNS 或 REDIRECT 网络接入、Web 后台反代与离线验证。适用于插件开发者与社区移植。
+---
+
+# ZTEPlus `.rpkg` 插件适配指南
+
+在 ZTEPlus 仓库根目录工作，遵守 [AGENTS.md](../../AGENTS.md)。公开仓库、示例与测试只放通用合规代码与合成数据，绝不提交真实凭据、私有配置或第三方闭源二进制。
+
+完整规范见 [RPKG v1 契约](../../docs/design/RPKG-V1.md) 与 [插件目录说明](../../plugins/README.md)。
+
+---
+
+## 1. 选型与快速分诊
+
+| 目标形态 | 参考示例 | 关键清单字段 |
+|---|---|---|
+| 官方纯 Go 零依赖完整插件（含原生界面） | [zteplus-plugin-lan-speed](https://github.com/MiohalationM/zteplus-plugin-lan-speed)、[zteplus-plugin-ddns](https://github.com/MiohalationM/zteplus-plugin-ddns) | `bin/<id>.xz` + `bin/run.sh`（`-format tar`、`xz --lzma2=dict=2MiB`）、`web_ui.port` + `ui-starter` SDK、`actions`、`mcp.expose_status` |
+| 特权 TUN 回家 / 异地组网插件 | [zteplus-plugin-wireguard](https://github.com/MiohalationM/zteplus-plugin-wireguard)、[zteplus-plugin-tailscale](https://github.com/MiohalationM/zteplus-plugin-tailscale) | `privileged: true` + `network.net_up`/`net_down`、独立仓库与 `go.mod`（不污染宿主 `src/zteplus/go.mod`）、接口级转发保护 FFE |
+| 纯静态页面（零进程） | [home-note](../../plugins/home-note/README.md) | `kind: "page"`, `arch: "any"`, `web_ui.static_dir` |
+| 原生风格无框架界面模板 | [ui-starter](../../plugins/ui-starter/README.md) | `/api/v1/rpkg-sdk/theme.css` + `bridge.js`（亮暗主题同步、无缝画布、自动高度） |
+| 现成静态二进制 + 原生配置文件 | [ddns-go](../../plugins/ddns-go/README.md) | `entry`, `ui-schema.json` + `templates/` 或 `config_files`, `web_ui.port` |
+| 按需局域网诊断服务 | [iperf3](../../plugins/iperf3/README.md) | `restart: "never"`, `network.lan_ports` |
+| 原生 DNS 接管插件（`dns_port`） | [zteplus-plugin-home-dns](https://github.com/MiohalationM/zteplus-plugin-home-dns) | `network.dns_port`（UDP+TCP）、防环路上游校验、分设备/全屋作用域与异常毫秒回落 |
+| 透明网络 / 高级转发服务 | 见第 2 节 | `network.dns_port`、`network.redirect_tcp_port`/`redirect_udp_port`，或 `privileged: true` + `net_up`/`net_down` |
+
+---
+
+## 2. 运行时与网络能力要点
+
+1. **零牢笼与热加载运行**：宿主不做空 `chroot`，插件安装、更新、启停、配置保存与卸载均**热加载生效、绝不重启路由器或 ZTEPlus 面板**；进程可直接读取 `/etc/ssl/certs`、`/etc/resolv.conf`，`stdout`/`stderr` 自动进 64 KiB（Lite 16 KiB）内存日志环。
+2. **配置机制与初始种子（可并用）**：
+   - `ui-schema.json` + `templates/<file>`：自动生成配置表单并写出 `${RPKG_CONFIG_DIR}/main.json`，启动前用宿主**零 `reflect` 轻量模板引擎**（`src/zteplus/internal/rpkg/template.go`，非完整 Go `text/template`）将 `templates/` 渲染到 `${RPKG_CONFIG_DIR}/`（自动剥离 `.tmpl` 后缀，内容无变化时跳过落盘）：
+     - 支持 `{{ .key }}`（仅顶层扁平键，缺失/`nil` 为空串）、`{{ if .key }}...{{ else }}...{{ end }}` 与 `{{ if not .key }}...{{ end }}`（可嵌套）、`{{ default "回退值" .key }}`、`json` / `yamlQuote`（前缀或管道如 `{{ .key | json }}`、`{{ .key | yamlQuote }}`）；
+     - **不支持** `{{- ... -}}` 去空白、`range`、`with`、`else if`、嵌套字段（`.a.b`）及自定义函数。
+   - `config_files` + `defaults/<file>`：允许用户在面板直接编辑原始 `YAML` / `JSON` / `TOML` 文件（存放在 `${RPKG_CONFIG_DIR}/`）；首次安装时若目标文件尚不存在，优先使用 `config_files[].default`，其次自动从包内 `defaults/<file>` 复制初始配置（升级时保留用户修改）。
+3. **生命周期钩子、`unless-stopped` 自启与双核调度**：
+   - **`unless-stopped` 开机自启**：启动插件自动开启 `autostart: true`，手动停止自动设为 `autostart: false`；在配置弹窗点击「保存并启动」时会保留用户显式关闭的 `autostart: false`，不强行覆盖。
+   - `stop` 清理钩子：声明可选 `stop` 脚本（如 `scripts/down.sh`）；在手动停止与进程崩溃清理两种场景下均会以 5 秒超时执行，输出记录至内存日志环。
+   - `cpu_affinity`：支持 `auto`（默认全核）、`non_cpu0` 或指定核编号 `0..15`；在中兴双核路由器（如 BE5100）上设为 `non_cpu0` 时，宿主会通过原子 `StartPinned` 将插件绑定到非 CPU0（CPU1），避开 CPU0 的 `NET_RX` 软中断竞争。
+4. **脚本服务接口（API）**：轻量 Shell 常驻服务除 `.rpkg` 打包外，也可通过宿主机 API 创建/维护（完整版 `POST /api/v1/rpkg/script`，Lite 单槽 `POST /api/slot/script`），支持维护 `run.sh`、可选 `stop.sh`、原始配置文件、`memory_mb` 与（完整版）`cpu_affinity`。
+5. **原生可组合网络层与紧闪存保护**：
+   - **零摩擦原子默认接入**：首次安装声明 `dns_port` / `redirect_*_port` 的网络插件时，若当前无其他活跃插件占用对应能力，宿主自动将其默认设为全屋局域网（`lan`，自动跳过豁免与 `direct_clean` 设备）；若任一能力已被其他活跃插件占用，双项均安全默认为 `off`。
+   - `network.dns_port`：插件监听 `127.0.0.1:<port>` 提供标准 UDP/TCP DNS；支持 `lan` / `devices` 范围，异常毫秒级自动回落 ZTEPlus DNS。
+   - `network.redirect_tcp_port` / `redirect_udp_port`：宿主自动在 `iptables -t nat` 建 `ZTEPLUS_PLUG_<ID>` 链直转插件端口（标准 `SO_ORIGINAL_DST`），支持与 `dns_port` **同时开启并随自启恢复**；缺 `ip6table_nat` 时自动优雅降级不影响 IPv4。
+   - `privileged: true` + `network.net_up` / `net_down`：需要 TUN 网卡、异地组网或自定义策略路由时显式声明；**严禁修改全局 `/proc/sys/net/ipv4/ip_forward`**（中兴路由器保持全局 `ip_forward=0` 以维持 FFE/NPU 硬件加速），仅按接口开启 `/proc/sys/net/ipv4/conf/<tun>/forwarding=1`、`rp_filter=0` 与 `conf/br0/forwarding=1`（并通过 `${RPKG_RUNTIME_DIR}/br0-fwd.owned` 标记在 `net_down` 还原）；防火墙链须以 `ZTEPLUS_PLUG_<ID>_*` 命名且兼容老内核 `iptables 1.4.13`（用 `-m state --state RELATED,ESTABLISHED`，勿用 `-m conntrack` / `-w` / `--comment`）；停止或卸载时宿主会执行 `net_down` 并扫清所有 `ZTEPLUS_PLUG_*` 链。
+   - **监听、闪存底线与紧闪存原地升级**：供局域网设备访问的监听请绑定 `${RPKG_LAN_IP}`（而非仅 `127.0.0.1`）；可再生缓存、规则包、临时工作目录与下载中间文件务必放 `${RPKG_RUNTIME_DIR}`（`tmpfs` 内存盘），持久化写入 `${RPKG_DATA_DIR}` 必须严守 `/Plugin ≥ 2.5 MiB` 余量底线。使用 `xz` 压缩内嵌二进制并在 `run.sh` 解压到 `${RPKG_RUNTIME_DIR}` 时，务必指定 `xz -9e --lzma2=dict=2MiB --check=crc32`（避免默认 64 MiB 字典在 24–32 MiB `cgroup` 中触发解压 OOM）。当 `/Plugin` 不足双槽空间时，宿主会自动在 `tmpfs` 完成 `pkg/` + `config/` + `values.json` 全量内存备份后再执行原地升级，新版本启动失败自动恢复旧版。
+6. **原生风格 Web UI SDK 与同源反代**：
+   - 声明 `web_ui.port`（HTTP 后台）或 `web_ui.static_dir`（静态页）即可经 `/api/v1/rpkg-ui/<id>/` 挂载进 ZTEPlus 面板（同源 `SAMEORIGIN` iframe，自动剔除 `Cookie`/`X-CSRF-Token`/`Set-Cookie` 并改写 `Origin`/`Location`；`mount` 支持 `panel`、`menu`、`standalone`）。
+   - **局域网直连门禁**：仅当 `network.lan_ports` 显式声明了 `web_ui.port` 时，宿主才会暴露 `direct_ui_url` 新窗口直连入口；未声明时仅允许通过宿主反代访问，避免出现无法直连的死按钮。
+   - **2 行接入官方界面 SDK**（详见 [plugins/ui-starter](../../plugins/ui-starter/README.md)）：在插件 `index.html` 引入 `<link rel="stylesheet" href="/api/v1/rpkg-sdk/theme.css">` 与 `<script src="/api/v1/rpkg-sdk/bridge.js" defer></script>`（脚本独立文件，满足 `script-src 'self'` CSP），即可零框架获得原生亮暗色同步、无双滚动条无缝 iframe 画布与 `window.ZTEPlusSDK.api()`。
+7. **只读 MCP 与自定义图标**：
+   - 声明 `mcp.expose_status: true` 的插件首次安装默认开启只读 MCP（仍受全局 AI 开关与单插件开关控制，升级保留用户选择）；开启后暴露只读工具 `plugin_status_<id>(include_logs)`（ID 中的 `-` 转为 `_`）与诊断提示模板 `diagnose-plugin`。
+   - 可选在 `manifest.json` 声明 `"icon": "assets/icon.svg"`（支持 `.png` / `.webp` / `.jpg` / `.jpeg` / `.svg`，≤ `64 KiB`）；未声明时使用默认图标，机主也可在面板插件配置页自行上传或恢复自定义图标。
+8. **Lite 单槽约束**：目标 `armv5` 必须为静态 EABI5 软浮点（无 VFP/NEON、无动态链接库），包体 ≤ 4 MiB、展开 ≤ 8 MiB、内存 ≤ 32 MiB，推荐打包参数 `-format tar -xz-entry`；纯脚本服务也支持 `arch: "any"` 或直接通过 `POST /api/slot/script` 在线创建。
+
+---
+
+## 3. 打包与双端离线校验
+
+```sh
+export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+out="$(mktemp -d)"
+(cd src/zteplus && go build -trimpath -o "$out/rpkg" ./cmd/rpkg)
+
+# 1. 本地快速打包（可不签名直接本地测试）
+"$out/rpkg" lint -dir "$plugin_dir" -main "$binary"
+"$out/rpkg" pack -dir "$plugin_dir" -main "$binary" -out "$out/plugin.rpkg"
+
+# 2. 公开发布前签名打包并做 Go + Python 双端交叉校验
+"$out/rpkg" keygen -key "$out/dev.key" -pub "$out/dev.pub"
+"$out/rpkg" pack -dir "$plugin_dir" -main "$binary" -key "$out/dev.key" -out "$out/plugin.rpkg"
+"$out/rpkg" verify -in "$out/plugin.rpkg" -pub "$out/dev.pub"
+python3 -I tools/verify_rpkg.py --in "$out/plugin.rpkg" --pub "$out/dev.pub"
+
+# 3. 验证版本升级兼容性（递增 revision）
+python3 -I tools/verify_rpkg.py --in "$out/plugin-v2.rpkg" --pub "$out/dev.pub" --current "$out/plugin.rpkg"
+```
+
+---
+
+## 4. 交付自检清单
+
+- [ ] `manifest.json` 的 `id`、`arch`、`kind`、`entry`、`memory_mb` 与目标二进制 ELF 架构一致；
+- [ ] `rpkg verify` 与 `tools/verify_rpkg.py` 均通过；
+- [ ] 进程响应 `SIGTERM` 干净退出，必要时声明 `stop` 清理钩子；不向闪存高频写日志或缓存（日志走 stdout/stderr，临时文件与缓存放 `${RPKG_RUNTIME_DIR}`，持久化状态才放 `${RPKG_DATA_DIR}`）；
+- [ ] 需要局域网访问的监听绑定 `${RPKG_LAN_IP}`；双核路由器上高开销服务已按需评估 `cpu_affinity: "non_cpu0"`；
+- [ ] 如使用网络钩子，已验证停用/卸载后无残留规则且豁免设备保持直连；
+- [ ] 如提供 Web 界面，已接入 `/api/v1/rpkg-sdk/theme.css` 与 `bridge.js`（或独立兼容 `SAMEORIGIN` + `script-src 'self'` CSP），且仅在端口监听局域网时于 `network.lan_ports` 声明 `web_ui.port`；
+- [ ] 若发布至 GitHub 社区市场，每个独立插件应使用**独立的 GitHub 仓库**（市场按 `topic:zteplus-plugin` 检索仓库并读取 `releases/latest`，单仓混放多插件会触发自动分发歧义保护），仓库打 `zteplus-plugin` Topic 并在 Release 上传 `.rpkg`（及可选 `.pub`）；如同时发布大闪存完整版与紧凑闪存精简版，请按 `<id>-arm64.rpkg` 与 `<id>-arm64-slim.rpkg` 命名并保持同一 `manifest.id`，供 ZTEPlus 按本机架构与 `/Plugin` 余量自动分发。

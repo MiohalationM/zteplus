@@ -1,0 +1,4561 @@
+// ZTEPlus 一键工具 — local UI controller.
+//
+// Zero dependencies: no framework, no CDN, no inline eval. The session token is
+// kept only in an HttpOnly cookie set by the server, and the client never sees
+// it, so an XSS in a log line cannot exfiltrate the token.
+(function () {
+  "use strict";
+
+  var MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+  function scrollBehavior() {
+    return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+  }
+
+  var autoConnectSeq = 0;
+  var initialGateLoaded = false;
+  var toastTimer = null;
+  var mobDockDismissTimer = null;
+
+  var state = {
+    busy: false,
+    recoveredBusy: false,
+    relaunchLock: false,
+    connected: false,
+    mode: "wizard", // "wizard" | "advanced"
+    mobTab: "home", // "home" | "progress" | "files"
+    mobMenuOpen: false,
+    lastRunText: "就绪",
+    lastRunTone: "neutral",
+    lastRunStage: "",
+    lastRunActive: false,
+    dockDismissed: false,
+    es: null,
+    lastPercent: 0,
+    timeline: Object.create(null),
+    discovered: null,
+    lastInspect: null,
+    reconnect: null,
+    lastPackageProduct: "",
+    lastKeyCount: 0,
+    profile: null,
+    profiles: [],
+    backups: [],
+    gateway: null,
+    about: null,
+    updateInfo: null,
+    updateStatus: "unchecked", // "unchecked" | "source_unreachable" | "up_to_date" | "update_available"
+    lastUpdateCheckAt: "",
+    checkingUpdates: false,
+    diagMarkdown: "",
+    capabilities: {
+      platform: "",
+      storage_mode: "user_dir",
+      native_picker: true,
+      native_dir_picker: true,
+      can_open_dir: true,
+      can_install_apk: false,
+      upload_supported: true,
+      download_supported: true,
+    },
+    pendingUpload: null,
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function clearMobDockTimer() {
+    if (mobDockDismissTimer && typeof clearTimeout === "function") {
+      clearTimeout(mobDockDismissTimer);
+      mobDockDismissTimer = null;
+    }
+  }
+
+  function showToast(msg, tone) {
+    var bar = $("toast-bar");
+    if (!bar || !msg) { return; }
+    if (toastTimer && typeof clearTimeout === "function") {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    var nextTone = tone || "neutral";
+    bar.textContent = String(msg);
+    bar.className = "toast-bar " + nextTone;
+    bar.hidden = false;
+    if (typeof setTimeout === "function") {
+      toastTimer = setTimeout(function () {
+        toastTimer = null;
+        var el = $("toast-bar");
+        if (el) { el.hidden = true; }
+      }, 3200);
+    }
+  }
+
+  function hideCloudFallback() {
+    var banner = $("cloud-fallback-banner");
+    if (banner) { banner.hidden = true; }
+  }
+
+  function syncForgetTopButton() {
+    var btn = $("btn-forget-top");
+    if (!btn) { return; }
+    btn.hidden = !(state.profile && state.profile.has_saved_password);
+  }
+
+  function setRunBadge(text, tone) {
+    var b = $("run-badge");
+    var nextTone = tone || "neutral";
+    state.lastRunText = text || "";
+    state.lastRunTone = nextTone;
+    if (nextTone === "neutral") {
+      clearMobDockTimer();
+      state.lastRunActive = false;
+      state.dockDismissed = false;
+    } else if (nextTone === "info" || nextTone === "warn") {
+      clearMobDockTimer();
+      state.lastRunActive = true;
+      state.dockDismissed = false;
+    } else if (nextTone === "ok") {
+      clearMobDockTimer();
+      if (state.lastRunActive && typeof setTimeout === "function") {
+        mobDockDismissTimer = setTimeout(function () {
+          mobDockDismissTimer = null;
+          if (!state.busy && !state.recoveredBusy && state.lastRunTone === "ok") {
+            state.lastRunActive = false;
+            state.dockDismissed = true;
+            syncMobileProgress();
+          }
+        }, 6000);
+      }
+    }
+    if (b) {
+      b.textContent = text;
+      b.className = "tag " + nextTone;
+    }
+    syncMobileProgress();
+  }
+
+  function setBusy(busy) {
+    state.busy = busy;
+    var buttons = document.querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      var id = buttons[i].id;
+      var keep = id === "btn-clear-log" || id === "btn-copy-log" || id === "btn-help" ||
+        id === "btn-about" || id === "btn-diag" || id === "btn-copy-ssh-cmd" ||
+        id === "tab-wizard" || id === "tab-advanced" ||
+        id === "btn-mob-menu" || id === "mob-tab-home" || id === "mob-tab-progress" ||
+        id === "mob-tab-files" || id === "btn-mob-progress-open" || id === "btn-mob-progress-close" ||
+        id === "btn-dismiss-net-change" || id === "btn-cancel-auto-connect" || id === "btn-cloud-fallback-close" ||
+        (buttons[i].closest && buttons[i].closest("dialog"));
+      buttons[i].disabled = busy && !keep;
+    }
+    if (busy) {
+      state.dockDismissed = false;
+      setRunBadge("执行中…", "info");
+    } else {
+      applyTier1ControlState();
+      syncMobileProgress();
+    }
+  }
+
+  function appendLog(line) {
+    var log = $("log");
+    if (!log) { return; }
+    var stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    log.textContent += "[" + stamp + "] " + line + "\n";
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function clearLog() { $("log").textContent = ""; }
+
+  function setPercent(p) {
+    if (typeof p !== "number" || isNaN(p)) { return; }
+    p = Math.max(0, Math.min(100, Math.round(p)));
+    state.lastPercent = p;
+    if ($("bar") && $("bar").style) { $("bar").style.width = p + "%"; }
+    if ($("percent")) { $("percent").textContent = p + "%"; }
+    syncMobileProgress();
+  }
+
+  function formatHeaderVersion(raw) {
+    var s = String(raw || "").replace(/^v/i, "");
+    if (!s) { return ""; }
+    var shortened = s.replace(/([+-]|[a-z]-)([0-9a-f]{12,40})$/i, function (_, sep, sha) {
+      return sep + sha.slice(0, 7);
+    });
+    return "v" + shortened;
+  }
+
+  function syncTopbarHeight() {
+    try {
+      if (typeof document === "undefined" || typeof document.querySelector !== "function") { return; }
+      var header = document.querySelector(".topbar");
+      if (!header || typeof header.getBoundingClientRect !== "function") { return; }
+      var h = Math.ceil(header.getBoundingClientRect().height);
+      if (h > 0 && document.documentElement && document.documentElement.style && typeof document.documentElement.style.setProperty === "function") {
+        document.documentElement.style.setProperty("--topbar-h", h + "px");
+      }
+    } catch (_) { /* ignore in non-browser harnesses */ }
+  }
+
+  function timelineEntry(step) {
+    var key = String(step);
+    if (state.timeline[key]) { return state.timeline[key]; }
+    var li = document.createElement("li");
+    var numStep = Number(step);
+    if (li.dataset) { li.dataset.step = key; }
+    var badge = document.createElement("span");
+    badge.className = "step";
+    badge.textContent = "步骤 " + key;
+    var text = document.createElement("span");
+    li.appendChild(badge);
+    li.appendChild(text);
+    var tl = $("timeline");
+    if (tl) {
+      var inserted = false;
+      if (!isNaN(numStep) && typeof tl.insertBefore === "function" && tl.children && tl.children.length) {
+        for (var i = 0; i < tl.children.length; i++) {
+          var child = tl.children[i];
+          var childStep = Number(child && child.dataset ? child.dataset.step : NaN);
+          if (!isNaN(childStep) && numStep < childStep) {
+            tl.insertBefore(li, child);
+            inserted = true;
+            break;
+          }
+        }
+      }
+      if (!inserted) { tl.appendChild(li); }
+    }
+    state.timeline[key] = { li: li, text: text };
+    return state.timeline[key];
+  }
+
+  function onEvent(evt) {
+    var entry = timelineEntry(evt.step);
+    entry.text.textContent = evt.title + (evt.detail ? " — " + evt.detail : "");
+    entry.li.className = evt.level === "done" ? "done" : (evt.level === "warn" ? "warn" : (evt.level === "error" ? "error" : ""));
+    state.lastRunActive = true;
+    state.lastRunStage = (evt.title || "") + (evt.detail ? " · " + evt.detail : "");
+    setPercent(evt.percent);
+    var stage = $("stage-caption");
+    if (stage) {
+      stage.hidden = false;
+      var isWait = evt.step === 5 ||
+        (evt.title && (evt.title.indexOf("重启") !== -1 || evt.title.indexOf("等待") !== -1)) ||
+        (evt.detail && evt.detail.indexOf("请勿断电") !== -1);
+      stage.className = isWait ? "stage-banner reassure" : "stage-banner";
+      stage.textContent = "当前阶段（" + evt.step + "/" + (evt.total || 10) + "）：" + evt.title + (evt.detail ? " · " + evt.detail : "");
+    }
+    var prefix = evt.level === "error" ? "错误: " : (evt.level === "warn" ? "提示: " : "");
+    appendLog(prefix + evt.title + (evt.detail ? " — " + evt.detail : ""));
+  }
+
+  function resetRun() {
+    clearMobDockTimer();
+    state.timeline = Object.create(null);
+    state.lastRunActive = false;
+    state.dockDismissed = false;
+    state.lastRunStage = "";
+    if ($("timeline")) { $("timeline").textContent = ""; }
+    if ($("stage-caption")) {
+      $("stage-caption").textContent = "";
+      $("stage-caption").hidden = true;
+    }
+    setPercent(0);
+  }
+
+  function connectEvents() {
+    if (state.es) { state.es.close(); }
+    var es = new EventSource("/api/events");
+    es.onmessage = function (msg) {
+      try { onEvent(JSON.parse(msg.data)); } catch (e) { /* ignore malformed frame */ }
+    };
+    es.onerror = function () { /* EventSource retries automatically */ };
+    state.es = es;
+  }
+
+  function post(path, body) {
+    return fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    }).then(function (resp) {
+      return resp.json().catch(function () { return { ok: false, error: "HTTP " + resp.status }; }).then(function (data) {
+        if (data && typeof data === "object" && !data.ok && resp && typeof resp.status === "number") {
+          data.httpStatus = resp.status;
+        }
+        return data;
+      });
+    }).then(function (result) {
+      // Only a delivered, complete result can close this particular marker.
+      // A dropped request or response must never replay a router operation.
+      if (path === "/api/reconnect/close" || !result || !result.ok || !result.reconnect_receipt || (result.data && result.data.partial)) {
+        return result;
+      }
+      return post("/api/reconnect/close", { receipt: result.reconnect_receipt }).then(function (ack) {
+        if (!ack || !ack.ok) { throw new Error("回执未确认"); }
+        return result;
+      }).catch(function () {
+        return { ok: false, unknownOutcome: true, error: "操作已返回成功，本机回执未确认。请重新检测，切勿重复执行。" };
+      });
+    });
+  }
+
+  function isSandboxStorage() {
+    var caps = state.capabilities || {};
+    return caps.platform === "android" || caps.storage_mode === "app_internal" || caps.storage_mode === "sandbox";
+  }
+
+  function findProfileMeta(id) {
+    if (!id || !Array.isArray(state.profiles)) { return null; }
+    var want = String(id).toLowerCase();
+    for (var i = 0; i < state.profiles.length; i++) {
+      if (state.profiles[i] && String(state.profiles[i].id || "").toLowerCase() === want) {
+        return state.profiles[i];
+      }
+    }
+    return null;
+  }
+
+  function shortModelLabel(p) {
+    if (!p) { return ""; }
+    if (p.model) {
+      return String(p.model).split("/")[0].trim();
+    }
+    var name = String(p.display_name || "").trim();
+    if (name) {
+      name = name.replace(/[（(].*$/, "").trim();
+      name = name.replace(/^中兴[^\s]+\s+/, "").trim();
+      if (name) { return name; }
+    }
+    return String(p.board_type || p.id || "").trim();
+  }
+
+  function populateProfileSelect(sel, profiles, desired) {
+    if (!sel) { return; }
+    var current = desired || sel.value || "auto";
+    sel.textContent = "";
+    var autoOpt = document.createElement("option");
+    autoOpt.value = "auto";
+    var autoModels = [];
+    (Array.isArray(profiles) ? profiles : []).forEach(function (p) {
+      var shortName = shortModelLabel(p);
+      if (shortName && autoModels.indexOf(shortName) === -1) {
+        autoModels.push(shortName);
+      }
+    });
+    autoOpt.textContent = autoModels.length
+      ? "自动识别（推荐 · 支持 " + autoModels.join(" / ") + "）"
+      : "自动识别（推荐 · 支持 BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / AX3000）";
+    sel.appendChild(autoOpt);
+    (Array.isArray(profiles) ? profiles : []).forEach(function (p) {
+      if (!p || !p.id) { return; }
+      var opt = document.createElement("option");
+      opt.value = p.id;
+      var label = p.display_name || p.model || p.id;
+      if (p.firmware_min) {
+        label += " · " + p.firmware_min + "+";
+      }
+      var tier = (p.capabilities && p.capabilities.tier) || p.support_tier || "";
+      if (tier === "lite_beta") {
+        label += " · Beta 轻量增强";
+      } else if (tier === "tier1_config") {
+        label += " · 仅基础工具箱";
+      }
+      opt.textContent = label;
+      sel.appendChild(opt);
+    });
+    sel.value = current;
+    if (sel.value !== current) {
+      sel.value = "auto";
+    }
+  }
+
+  function renderProfileOptions(profiles) {
+    var desired = (state.profile && state.profile.profile_id) ||
+      ($("gateProfile") && $("gateProfile").value) ||
+      "auto";
+    populateProfileSelect($("gateProfile"), profiles, desired);
+  }
+
+  function applyCapabilities() {
+    var caps = state.capabilities;
+    var openDirBtns = document.querySelectorAll("[data-open-dir]");
+    for (var i = 0; i < openDirBtns.length; i++) {
+      openDirBtns[i].hidden = !caps.can_open_dir;
+    }
+    var dirPickBtns = document.querySelectorAll('[data-pick="dir"]');
+    for (var j = 0; j < dirPickBtns.length; j++) {
+      dirPickBtns[j].hidden = !caps.native_dir_picker;
+    }
+    if (!caps.native_picker) {
+      var filePickBtns = document.querySelectorAll('[data-pick="file"]');
+      for (var k = 0; k < filePickBtns.length; k++) {
+        if (filePickBtns[k].textContent === "浏览") {
+          filePickBtns[k].textContent = "选择文件";
+        }
+      }
+    }
+    var isAndroid = isSandboxStorage();
+    var writeSshCfgBtn = $("btn-write-ssh-cfg");
+    if (writeSshCfgBtn) {
+      var effCaps = resolveEffectiveCapabilities(state.lastInspect);
+      writeSshCfgBtn.hidden = isAndroid || !effCaps.can_manage_ssh_keys;
+    }
+    var exportMigBtn = $("btn-export-migration");
+    if (exportMigBtn) {
+      exportMigBtn.hidden = !caps.download_supported;
+    }
+    var mobileStorage = "配置备份保存在软件内部存储中，无需额外权限；卸载或清除应用数据会删除备份和密钥，请提前导出另存。";
+    var vaultNotice = $("vault-storage-notice");
+    if (vaultNotice) {
+      vaultNotice.textContent = isAndroid
+        ? mobileStorage
+        : "备份保存在独立数据目录（软件升级/重装不丢失），可随时点「导出」另存。";
+    }
+    if ($("storage-note")) {
+      $("storage-note").textContent = "备份与私钥均保存在本机目录，重装工具箱不会删除。";
+    }
+  }
+
+  function loadCapabilities() {
+    return fetch("/api/capabilities", { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        if (!res || !res.ok) { return; }
+        state.capabilities = {
+          platform: res.platform || "",
+          storage_mode: res.storage_mode || (res.platform === "android" ? "app_internal" : "user_dir"),
+          native_picker: !!res.native_picker,
+          native_dir_picker: !!res.native_dir_picker,
+          can_open_dir: !!res.can_open_dir,
+          can_install_apk: !!res.can_install_apk,
+          upload_supported: res.upload_supported !== false,
+          download_supported: res.download_supported !== false,
+        };
+        applyCapabilities();
+      })
+      .catch(function () { /* keep defaults */ });
+  }
+
+  function switchMode(mode) {
+    state.mode = mode === "advanced" ? "advanced" : "wizard";
+    var isAdv = state.mode === "advanced";
+    $("panel-wizard").hidden = isAdv;
+    $("panel-advanced").hidden = !isAdv;
+    $("tab-wizard").classList.toggle("active", !isAdv);
+    $("tab-wizard").setAttribute("aria-selected", !isAdv ? "true" : "false");
+    $("tab-advanced").classList.toggle("active", isAdv);
+    $("tab-advanced").setAttribute("aria-selected", isAdv ? "true" : "false");
+    $("mode-summary").textContent = isAdv
+      ? "按模块单独控制，写入前均会自动备份"
+      : "按目标一键完成，写入前自动备份原厂配置";
+  }
+
+  function setMobileMenuOpen(open) {
+    var next = !!open;
+    state.mobMenuOpen = next;
+    var menu = $("topbar-menu");
+    var btn = $("btn-mob-menu");
+    if (menu && menu.classList && typeof menu.classList.toggle === "function") {
+      menu.classList.toggle("open", next);
+    }
+    if (btn && typeof btn.setAttribute === "function") {
+      btn.setAttribute("aria-expanded", next ? "true" : "false");
+    }
+  }
+
+  function closeMobileMenu() {
+    if (!state.mobMenuOpen) { return; }
+    setMobileMenuOpen(false);
+  }
+
+  function syncMobileProgress(opts) {
+    var o = opts || {};
+    var bar = $("mobile-progress-bar");
+    var closeBtn = $("btn-mob-progress-close");
+    var titleEl = $("mob-prog-title");
+    var pctEl = $("mob-prog-pct");
+    var fillEl = $("mob-prog-bar-fill");
+    var dotEl = $("mob-prog-dot");
+    var navDot = $("mob-nav-prog-dot");
+
+    var rechecking = typeof autoRecheckTimer !== "undefined" && !!autoRecheckTimer;
+    var recheckNum = typeof autoRecheckAttempts !== "undefined" ? autoRecheckAttempts : 0;
+    var recheckMax = typeof AUTO_RECHECK_MAX !== "undefined" ? AUTO_RECHECK_MAX : 28;
+    var tone = o.tone || (rechecking ? "warn" : (state.lastRunTone || "neutral"));
+    var pct = typeof o.percent === "number" ? Math.max(0, Math.min(100, Math.round(o.percent))) : (state.lastPercent || 0);
+    var recheckTitle = rechecking
+      ? (recheckNum > 0
+        ? ("等待设备重新上线并自动检测 (" + recheckNum + "/" + recheckMax + ")…")
+        : "等待设备重新上线，即将自动检测…")
+      : "";
+    var title = o.title || recheckTitle || state.lastRunStage || state.lastRunText || "空闲";
+    if (!state.busy && !rechecking && (tone === "warn" || tone === "ok") && state.lastRunText) {
+      title = o.title || state.lastRunText;
+    }
+
+    if (titleEl) { titleEl.textContent = title; }
+    if (pctEl) { pctEl.textContent = pct + "%"; }
+    if (fillEl && fillEl.style) { fillEl.style.width = pct + "%"; }
+    if (dotEl) { dotEl.className = "mob-prog-dot " + tone; }
+    if (closeBtn) {
+      closeBtn.hidden = !!(state.busy || state.recoveredBusy || rechecking);
+    }
+
+    var active = !!(state.busy || state.recoveredBusy || rechecking || tone === "warn" || tone === "info" || state.lastRunActive);
+    var showDot = !!(active || (pct > 0 && tone !== "neutral") || (tone !== "neutral" && state.lastRunText && state.lastRunText !== "空闲"));
+    if (navDot) {
+      navDot.hidden = !showDot;
+      navDot.className = "mob-nav-dot " + tone;
+    }
+    if (bar) {
+      var showBar = !!(state.connected && state.mobTab !== "progress" && !state.dockDismissed && (state.busy || state.recoveredBusy || rechecking || state.lastRunTone === "warn" || state.lastRunActive || tone === "warn"));
+      bar.hidden = !showBar;
+    }
+  }
+
+  function setMobileTab(tab, scrollTop) {
+    var next = (tab === "progress" || tab === "files") ? tab : "home";
+    var changed = state.mobTab !== next;
+    state.mobTab = next;
+    var wb = $("workbench");
+    if (wb && typeof wb.setAttribute === "function") {
+      wb.setAttribute("data-mob-tab", next);
+    }
+    var tabs = ["home", "progress", "files"];
+    for (var i = 0; i < tabs.length; i++) {
+      var btn = $("mob-tab-" + tabs[i]);
+      if (!btn) { continue; }
+      var active = tabs[i] === next;
+      if (btn.classList && typeof btn.classList.toggle === "function") {
+        btn.classList.toggle("active", active);
+      }
+      if (active) {
+        if (typeof btn.setAttribute === "function") { btn.setAttribute("aria-current", "page"); }
+      } else if (typeof btn.removeAttribute === "function") {
+        btn.removeAttribute("aria-current");
+      }
+    }
+    syncMobileProgress();
+    if (next === "files") {
+      syncVaultPlacement();
+    }
+    if (scrollTop !== false && changed && typeof window !== "undefined" && typeof window.scrollTo === "function") {
+      window.scrollTo({ top: 0, behavior: "auto" });
+    }
+  }
+
+  function isMobileViewport() {
+    return !!(typeof window !== "undefined" && window.matchMedia && window.matchMedia("(max-width: 1023px)").matches);
+  }
+
+  function syncVaultPlacement() {
+    var card = $("card-backup-vault");
+    var slot = isMobileViewport() ? $("vault-slot-mobile") : $("vault-slot-desktop");
+    if (!card || !slot || card.parentNode === slot || typeof slot.appendChild !== "function") {
+      return;
+    }
+    slot.appendChild(card);
+  }
+
+  function showGateError(msg, hints) {
+    var box = $("gate-error");
+    if (box) {
+      if (!msg) {
+        box.hidden = true;
+        box.textContent = "";
+      } else {
+        box.textContent = msg;
+        box.hidden = false;
+      }
+    }
+    var hintBox = $("gate-hints");
+    if (!hintBox) { return; }
+    var list = Array.isArray(hints) ? hints.slice() : [];
+    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
+    if (msg && isAndroid && list.length === 0) {
+      list.push("手机端请确认已连接路由器 Wi-Fi，并暂时关闭移动数据加速或 VPN 或网络加速工具后重试。");
+    }
+    if (msg && state.reconnect && state.reconnect.pending) {
+      list.push("操作中断时，请先查看顶部「离线恢复与说明」，无需重复操作。");
+    }
+    if (!msg || !list.length) {
+      hintBox.hidden = true;
+      hintBox.textContent = "";
+      return;
+    }
+    hintBox.textContent = "";
+    var title = document.createElement("strong");
+    title.textContent = "排查建议：";
+    hintBox.appendChild(title);
+    var ul = document.createElement("ul");
+    list.forEach(function (h) {
+      var li = document.createElement("li");
+      li.textContent = h;
+      ul.appendChild(li);
+    });
+    hintBox.appendChild(ul);
+    hintBox.hidden = false;
+  }
+
+  function renderGatewayChips() {
+    var box = $("gateway-chips");
+    if (!box) { return; }
+    var gw = state.gateway;
+    var cands = (gw && Array.isArray(gw.candidates)) ? gw.candidates : [];
+    if (!cands.length || (cands.length === 1 && cands[0] === "192.168.5.1" && (!gw || !gw.detected))) {
+      box.hidden = true;
+      box.textContent = "";
+      return;
+    }
+    box.textContent = "";
+    box.hidden = false;
+    var cur = $("gateHost").value.trim();
+    cands.forEach(function (ip) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip" + (cur === ip ? " active" : "");
+      btn.textContent = (gw && gw.detected === ip) ? ("当前网关 " + ip) : ip;
+      btn.addEventListener("click", function () {
+        $("gateHost").value = ip;
+        syncGatePasswordPlaceholder();
+        renderGatewayChips();
+      });
+      box.appendChild(btn);
+    });
+  }
+
+  function syncGatePasswordPlaceholder() {
+    var pw = $("gatePassword");
+    if (!pw) { return; }
+    var hostEl = $("gateHost");
+    var curHost = hostEl ? hostEl.value.trim() : "";
+    var savedHost = (state.profile && state.profile.host) ? String(state.profile.host).trim() : "";
+    var hasSaved = !!(state.profile && state.profile.has_saved_password && (!savedHost || !curHost || curHost === savedHost));
+    if (hasSaved) {
+      pw.placeholder = "已保存加密密码（留空直接连接，或输入新密码）";
+      pw.required = false;
+    } else {
+      pw.placeholder = "请输入路由器原厂后台密码";
+      pw.required = true;
+    }
+  }
+
+  function showGate(errorMsg, hints) {
+    stopAutoRecheck();
+    closeMobileMenu();
+    moveRescue("rescue-gate");
+    state.connected = false;
+    $("workbench").hidden = true;
+    $("connect-gate").hidden = false;
+    $("conn-pill").hidden = true;
+    $("btn-switch-conn").hidden = true;
+    if ($("mobile-nav")) { $("mobile-nav").hidden = true; }
+    if ($("mobile-progress-bar")) { $("mobile-progress-bar").hidden = true; }
+    $("gate-auto").hidden = true;
+    $("connect-form").hidden = false;
+    if (state.profile) {
+      var shouldPopulate = !errorMsg || !initialGateLoaded;
+      if (shouldPopulate) {
+        var defaultHost = state.profile.host || "192.168.5.1";
+        if (!state.profile.has_saved_profile && state.gateway && state.gateway.detected) {
+          defaultHost = state.gateway.detected;
+        }
+        $("gateHost").value = defaultHost;
+        if ($("gateProfile") && state.profile.profile_id) {
+          $("gateProfile").value = state.profile.profile_id;
+        }
+        $("rememberPassword").checked = state.profile.remember_password !== false;
+        $("autoBackup").checked = state.profile.auto_backup !== false;
+      }
+      initialGateLoaded = true;
+      $("btn-forget-saved").hidden = !state.profile.has_saved_password;
+      syncGatePasswordPlaceholder();
+      if (state.profile.effective_work_dir) {
+        if ($("gateWorkDir")) { $("gateWorkDir").placeholder = "默认 " + state.profile.effective_work_dir; }
+      }
+    }
+    renderGatewayChips();
+    showGateError(errorMsg || "", hints);
+    setTimeout(function () {
+      var pw = $("gatePassword");
+      if (pw && !pw.disabled) { pw.focus(); }
+    }, 30);
+  }
+
+  function showWorkbench(host) {
+    moveRescue("rescue-workbench");
+    state.connected = true;
+    $("connect-gate").hidden = true;
+    $("workbench").hidden = false;
+    $("conn-pill").hidden = false;
+    $("btn-switch-conn").hidden = false;
+    $("conn-host").textContent = host || $("gateHost").value.trim() || "192.168.5.1";
+    syncForgetTopButton();
+    if ($("mobile-nav")) { $("mobile-nav").hidden = false; }
+    setMobileTab(state.mobTab || "home", false);
+  }
+
+  function syncSharedInputs(fromGate) {
+    if (fromGate) {
+      if ($("sshKey") && $("gateSshKey")) { $("sshKey").value = $("gateSshKey").value.trim(); }
+    } else {
+      if ($("gateSshKey") && $("sshKey")) { $("gateSshKey").value = $("sshKey").value.trim(); }
+    }
+  }
+
+  function configPayload() {
+    return {
+      host: $("gateHost").value.trim() || "192.168.5.1",
+      profile_id: ($("gateProfile") && $("gateProfile").value) || "auto",
+      ssh_key_path: $("sshKey").value.trim(),
+      work_dir: $("gateWorkDir") ? $("gateWorkDir").value.trim() : "",
+      remember_password: $("rememberPassword").checked,
+      auto_backup: $("autoBackup").checked,
+      auto_check_update: $("aboutAutoCheckUpdate") ? $("aboutAutoCheckUpdate").checked : true,
+    };
+  }
+
+  function saveConfig(silent) {
+    syncSharedInputs(false);
+    return post("/api/config", configPayload()).then(function (res) {
+      if (!res.ok) { throw new Error(res.error || "保存失败"); }
+      if (res.profile) {
+        state.profile = res.profile;
+        syncForgetTopButton();
+      }
+      if (!silent) { appendLog("连接设置已保存"); }
+    });
+  }
+
+  function consoleURL(host) {
+    return location.protocol + "//" + (host || "192.168.5.1") + ":9099/";
+  }
+
+  function backupDownloadURL(relPath) {
+    return "/api/backups/download?path=" + encodeURIComponent(relPath);
+  }
+
+  function updatePresetHints(capsOverride) {
+    var d = state.discovered;
+    var caps = capsOverride || resolveEffectiveCapabilities(state.lastInspect);
+    var isLite = caps.install_product === "zteplus-lite";
+    var pkgNote = $("preset-pkg-note");
+    if (pkgNote) {
+      if (!caps.can_install) {
+        pkgNote.textContent = TIER1_BLOCKED_REASON;
+      } else if (isLite) {
+        var hasLite = !!(($("zteplusXz") && $("zteplusXz").value.trim()) || (d && d.default_zteplus_lite_xz));
+        pkgNote.textContent = hasLite
+          ? "已检测到本地轻量安装包 zteplus-lite-arm5.xz（离线快速安装）"
+          : "未发现本地 zteplus-lite-arm5.xz，将在线获取并验签（超时自动切国内加速源）";
+      } else {
+        var hasZte = !!(($("zteplusXz") && $("zteplusXz").value.trim()) || (d && d.default_zteplus_xz));
+        pkgNote.textContent = hasZte
+          ? "已检测到本地 zteplus.xz 安装包（离线快速安装）"
+          : "未发现本地安装包，将在线获取并验签（超时自动切国内加速源）";
+      }
+    }
+    var keyNote = $("preset-key-note");
+    if (keyNote) {
+      if (!caps.can_ssh) {
+        keyNote.textContent = TIER1_BLOCKED_REASON;
+        keyNote.title = "";
+      } else {
+        var activeKey = $("sshKey").value.trim() || (d && d.default_key) || "";
+        if (activeKey) {
+          var base = activeKey.replace(/^.*[\\/]/, "");
+          keyNote.textContent = "将沿用本机已有私钥（" + base + "）";
+          keyNote.title = activeKey;
+        } else {
+          keyNote.textContent = "首次开启将自动生成本机专属私钥";
+          keyNote.title = "";
+        }
+      }
+    }
+  }
+
+  var TIER1_BLOCKED_REASON = "该机型不支持扩展空间与自启平台，仅支持基础模式（配置备份校验、开关 Telnet 与导入备份还原）";
+  var LITE_BETA_BLOCKED_REASON = "轻量版不含 AI 原厂调优，面板密码请在 :9099 控制台内管理";
+
+  var ACTION_CAPABILITY = {
+    "quick-full": "can_install",
+    "install": "can_install",
+    "upgrade-router": "can_install",
+    "quick-ssh": "can_ssh",
+    "ssh": "can_ssh",
+    "lock-upgrade": "can_lock_upgrade",
+    "stock-tuning-rollback": "can_stock_tuning",
+    "plugins-status": "can_plugin_rescue",
+    "plugins-restart": "can_plugin_rescue",
+    "plugins-direct": "can_plugin_rescue",
+    "plugins-stop": "can_plugin_rescue",
+    "plugins-revoke": "can_plugin_rescue",
+    "plugins-rollback": "can_plugin_rescue",
+    "plugins-remove": "can_plugin_rescue",
+    "plugins-disable-all": "can_plugin_rescue",
+    "plugins-recover": "can_plugin_rescue",
+    "restore-standard": "can_restore_standard",
+  };
+
+  var CAPABILITY_CONTROLS = [
+    { sel: "#btn-quick-full", cap: "can_install" },
+    { sel: "#btn-install", cap: "can_install" },
+    { sel: "#btn-upgrade-router", cap: "can_install" },
+    { sel: "#btn-about-upgrade-router", cap: "can_install" },
+    { sel: "#autoSsh", cap: "can_install" },
+    { sel: "#resetConfig", cap: "can_install" },
+    { sel: "#quickResetConfig", cap: "can_install" },
+    { sel: "#zteplusXz", cap: "can_install" },
+    { sel: "#btn-wizard-pick-pkg", cap: "can_install" },
+    { sel: "#btn-quick-ssh", cap: "can_ssh" },
+    { sel: "#btn-ssh", cap: "can_ssh" },
+    { sel: '[data-action="ssh"]', cap: "can_ssh" },
+    { sel: "#keepTelnet", cap: "can_ssh" },
+    { sel: "#forceKey", cap: "can_ssh" },
+    { sel: "#btn-append-key-banner", cap: "can_ssh" },
+    { sel: "#btn-panel-pw-fix-ssh", cap: "can_ssh" },
+    { sel: "#btn-refresh-authkeys", cap: "can_manage_ssh_keys" },
+    { sel: "#btn-pick-key-banner", cap: "can_manage_ssh_keys" },
+    { sel: "#btn-import-mig-banner", cap: "can_manage_ssh_keys" },
+    { sel: "#btn-write-ssh-cfg", cap: "can_manage_ssh_keys" },
+    { sel: "#btn-lock-upgrade", cap: "can_lock_upgrade" },
+    { sel: "#lockUpgrade", cap: "can_lock_upgrade", alsoCap: "can_ssh" },
+    { sel: "#card-plugin-rescue button", cap: "can_plugin_rescue" },
+    { sel: "#btn-stock-tuning-rollback", cap: "can_stock_tuning" },
+    { sel: "#btn-rescue-rollback-stock", cap: "can_stock_tuning" },
+    { sel: '[data-action="restore-standard"]', cap: "can_restore_standard" },
+  ];
+
+  function defaultCapabilitiesForTier(tier) {
+    if (tier === "lite_beta") {
+      return {
+        tier: "lite_beta",
+        can_plugin_rescue: true,
+        can_ssh: true,
+        can_manage_ssh_keys: true,
+        ssh_authorized_keys_path: "/status/zteplus-lite/ssh/authorized_keys",
+        can_install: true,
+        install_product: "zteplus-lite",
+        can_reset_panel_password: false,
+        can_stock_tuning: false,
+        can_lock_upgrade: true,
+        can_restore_standard: true,
+      };
+    }
+    if (tier === "full") {
+      return {
+        tier: "full",
+        can_plugin_rescue: true,
+        can_ssh: true,
+        can_manage_ssh_keys: true,
+        ssh_authorized_keys_path: "/Plugin/ssh32/dbd/authorized_keys",
+        can_install: true,
+        install_product: "zteplus",
+        can_reset_panel_password: true,
+        can_stock_tuning: true,
+        can_lock_upgrade: true,
+        can_restore_standard: true,
+      };
+    }
+    // Fail closed for tier1_config and any unrecognized tier string.
+    return {
+      tier: "tier1_config",
+      can_ssh: false,
+      can_manage_ssh_keys: false,
+      ssh_authorized_keys_path: "",
+      can_install: false,
+      install_product: "",
+      can_reset_panel_password: false,
+      can_stock_tuning: false,
+      can_lock_upgrade: false,
+      can_restore_standard: false,
+    };
+  }
+
+  function normalizeCapabilities(raw) {
+    if (!raw || typeof raw !== "object") {
+      return defaultCapabilitiesForTier("tier1_config");
+    }
+    var tier = String(raw.tier || "tier1_config");
+    return {
+      tier: tier,
+      can_plugin_rescue: (tier === "full" || tier === "lite_beta") && !!raw.can_ssh,
+      can_ssh: !!raw.can_ssh,
+      can_manage_ssh_keys: !!raw.can_manage_ssh_keys,
+      ssh_authorized_keys_path: String(raw.ssh_authorized_keys_path || ""),
+      can_install: !!raw.can_install,
+      install_product: String(raw.install_product || ""),
+      can_reset_panel_password: !!raw.can_reset_panel_password,
+      can_stock_tuning: !!raw.can_stock_tuning,
+      can_lock_upgrade: !!raw.can_lock_upgrade,
+      can_restore_standard: !!raw.can_restore_standard,
+    };
+  }
+
+  function capabilityBlockedReason(caps) {
+    return (caps && caps.tier === "lite_beta") ? LITE_BETA_BLOCKED_REASON : TIER1_BLOCKED_REASON;
+  }
+
+  function isLitePackagePath(p) {
+    if (!p) { return false; }
+    var base = String(p).replace(/^.*[\\/]/, "").toLowerCase();
+    return base.indexOf("zteplus-lite") !== -1 || base.indexOf("zteplus_lite") !== -1;
+  }
+
+  function selectedDropdownProfileID() {
+    if ($("gateProfile") && $("gateProfile").value && $("gateProfile").value !== "auto") {
+      return $("gateProfile").value;
+    }
+    return "";
+  }
+
+  function resolveEffectiveProfileMeta(data) {
+    if (data && typeof data === "object" && data.profile_id) {
+      var meta = findProfileMeta(data.profile_id);
+      if (meta) { return meta; }
+    }
+    var selectedID = selectedDropdownProfileID();
+    if (!selectedID && state.profile && state.profile.active_profile_id) {
+      selectedID = state.profile.active_profile_id;
+    }
+    return selectedID ? findProfileMeta(selectedID) : null;
+  }
+
+  function resolveEffectiveCapabilities(data) {
+    if (data && typeof data === "object") {
+      if (data.capabilities && typeof data.capabilities === "object") {
+        return normalizeCapabilities(data.capabilities);
+      }
+      if (data.profile_id) {
+        var dataMeta = findProfileMeta(data.profile_id);
+        if (dataMeta && dataMeta.capabilities) {
+          if (!data.support_tier || dataMeta.capabilities.tier === data.support_tier) {
+            return normalizeCapabilities(dataMeta.capabilities);
+          }
+        }
+      }
+      if (data.support_tier) {
+        return defaultCapabilitiesForTier(String(data.support_tier));
+      }
+    }
+    var selMeta = resolveEffectiveProfileMeta(null);
+    if (selMeta && selMeta.capabilities) {
+      return normalizeCapabilities(selMeta.capabilities);
+    }
+    if (selMeta && selMeta.support_tier) {
+      return defaultCapabilitiesForTier(selMeta.support_tier);
+    }
+    var rawSel = selectedDropdownProfileID();
+    if (!rawSel && state.profile && state.profile.active_profile_id) {
+      rawSel = state.profile.active_profile_id;
+    }
+    if (rawSel) {
+      if (rawSel === "e2631") { return defaultCapabilitiesForTier("lite_beta"); }
+      if (rawSel === "be5100" || rawSel === "sr7011" || rawSel === "sr7110" || rawSel === "sr7310" || rawSel === "sr7410") {
+        return defaultCapabilitiesForTier("full");
+      }
+      // Unknown explicit profile ID fails closed conservatively.
+      return defaultCapabilitiesForTier("tier1_config");
+    }
+    // Pure initial "auto" state before any inspect keeps full defaults intact.
+    return defaultCapabilitiesForTier("full");
+  }
+
+  function isLiteBeta(data) {
+    return resolveEffectiveCapabilities(data).tier === "lite_beta";
+  }
+
+  function isTier1ConfigOnly(data) {
+    return resolveEffectiveCapabilities(data).tier === "tier1_config";
+  }
+
+  function syncWizardPkgUI() {
+    var input = $("zteplusXz");
+    var val = input ? input.value.trim() : "";
+    var nameEl = $("wizard-pkg-name");
+    var clearBtn = $("btn-wizard-clear-pkg");
+    var pickBtn = $("btn-wizard-pick-pkg");
+    var caps = resolveEffectiveCapabilities(state.lastInspect);
+    var isLite = caps.install_product === "zteplus-lite";
+    if (nameEl) {
+      if (val) {
+        var base = val.replace(/^.*[\\/]/, "");
+        nameEl.textContent = "本地包：" + base;
+        nameEl.title = val;
+      } else {
+        nameEl.textContent = "来源：在线官方签名源";
+        nameEl.title = "";
+      }
+    }
+    if (clearBtn) {
+      clearBtn.hidden = !val;
+    }
+    if (pickBtn) {
+      pickBtn.setAttribute("data-purpose", isLite ? "zteplus_lite_xz" : "zteplus_xz");
+    }
+  }
+
+  function syncPackageInputsForCapabilities(caps, forceAutoFill) {
+    var product = (caps && caps.can_install && caps.install_product) ? caps.install_product : "";
+    var isLite = product === "zteplus-lite";
+    var switchedProduct = state.lastPackageProduct !== product;
+    state.lastPackageProduct = product;
+
+    var descEl = $("install-card-desc");
+    if (descEl) {
+      descEl.textContent = isLite
+        ? "在 /status/zteplus-lite 隔离目录安装轻量增强控制台，不修改原厂系统分区。"
+        : (caps && !caps.can_install
+          ? TIER1_BLOCKED_REASON
+          : "在路由器扩展空间安装增强控制台，不修改原厂系统分区。");
+    }
+    var zteInput = $("zteplusXz");
+    if (zteInput) {
+      zteInput.placeholder = isLite
+        ? "留空则在线获取 zteplus-lite-arm5.xz（勿选 ARM64 的 zteplus.xz）"
+        : "留空则在线获取";
+    }
+
+    var d = state.discovered;
+
+    if (!caps || !caps.can_install) {
+      if (zteInput && zteInput.value.trim()) { zteInput.value = ""; }
+      syncWizardPkgUI();
+      return;
+    }
+
+    var clearedMismatch = false;
+    if (isLite) {
+      if (zteInput && zteInput.value.trim() && !isLitePackagePath(zteInput.value.trim())) {
+        zteInput.value = "";
+        clearedMismatch = true;
+      }
+      if (zteInput && !zteInput.value.trim() && d && d.default_zteplus_lite_xz && (forceAutoFill || switchedProduct || clearedMismatch)) {
+        zteInput.value = d.default_zteplus_lite_xz;
+      }
+    } else {
+      if (zteInput && zteInput.value.trim() && isLitePackagePath(zteInput.value.trim())) {
+        zteInput.value = "";
+        clearedMismatch = true;
+      }
+      if (zteInput && !zteInput.value.trim() && d && d.default_zteplus_xz && (forceAutoFill || switchedProduct || clearedMismatch)) {
+        zteInput.value = d.default_zteplus_xz;
+      }
+    }
+    syncWizardPkgUI();
+  }
+
+  function applyTier1ControlState(data) {
+    var effectiveData = data !== undefined ? data : state.lastInspect;
+    var caps = resolveEffectiveCapabilities(effectiveData);
+    var tier1ConfigOnly = caps.tier === "tier1_config";
+    var reason = capabilityBlockedReason(caps);
+
+    CAPABILITY_CONTROLS.forEach(function (entry) {
+      var allowed = !!caps[entry.cap] && (!entry.alsoCap || !!caps[entry.alsoCap]);
+      var els = document.querySelectorAll(entry.sel);
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (!allowed) {
+          el.disabled = true;
+          el.title = reason;
+        } else {
+          if (!state.busy) {
+            el.disabled = false;
+          }
+          el.title = "";
+        }
+      }
+    });
+
+    var authDetails = $("ssh-authkeys-details");
+    if (authDetails) {
+      authDetails.hidden = !caps.can_manage_ssh_keys;
+      if (!caps.can_manage_ssh_keys) {
+        authDetails.open = false;
+        authDetails.setAttribute("aria-disabled", "true");
+        var authList = $("authkeys-list");
+        if (authList) {
+          authList.textContent = "";
+          var disabledLi = document.createElement("li");
+          disabledLi.className = "muted";
+          disabledLi.textContent = reason;
+          authList.appendChild(disabledLi);
+        }
+      } else {
+        authDetails.removeAttribute("aria-disabled");
+      }
+    }
+    var writeSshCfgBtn = $("btn-write-ssh-cfg");
+    if (writeSshCfgBtn) {
+      writeSshCfgBtn.hidden = isSandboxStorage() || !caps.can_manage_ssh_keys;
+    }
+
+    var ztePresent = !!(effectiveData && effectiveData.zteplus && (effectiveData.zteplus.installed || effectiveData.zteplus.console_open));
+    var quickPwBtn = $("btn-quick-panel-pw");
+    if (quickPwBtn) {
+      quickPwBtn.hidden = !ztePresent || !caps.can_reset_panel_password;
+    }
+    var quickStockBtn = $("btn-quick-stock-tuning");
+    if (quickStockBtn) {
+      quickStockBtn.hidden = true;
+    }
+    var rescueBanner = $("stock-tuning-rescue-banner");
+    if (rescueBanner && !caps.can_stock_tuning) {
+      rescueBanner.hidden = true;
+    }
+    var cardStockTuning = $("card-stock-tuning");
+    if (cardStockTuning && !caps.can_stock_tuning) {
+      cardStockTuning.hidden = true;
+    }
+
+    syncPackageInputsForCapabilities(caps, false);
+    updatePresetHints(caps);
+
+    syncSmartDisabledStates(effectiveData, caps);
+
+    var hostKeyChanged = !!(effectiveData && effectiveData.ssh && effectiveData.ssh.host_key_changed);
+    if (hostKeyChanged) {
+      ["btn-quick-full", "btn-quick-ssh", "btn-install", "btn-ssh"].forEach(function (bid) {
+        var btn = $(bid);
+        if (btn) {
+          btn.disabled = true;
+          btn.title = "请先点击上方「信任新主机指纹」";
+        }
+      });
+    }
+
+    var restoreDetails = $("restore-config-details");
+    if (restoreDetails && tier1ConfigOnly) {
+      restoreDetails.open = true;
+    }
+    var delPreSSH = $("deletePreExistingSSH");
+    if (delPreSSH) {
+      var delWrap = delPreSSH.closest("label");
+      if (delWrap) {
+        delWrap.hidden = tier1ConfigOnly;
+      }
+      if (tier1ConfigOnly) {
+        delPreSSH.checked = false;
+      }
+    }
+    var restoreCfg = $("restoreConfig");
+    if (restoreCfg) {
+      if (restoreCfg.dataset.defaultPlaceholder === undefined) {
+        restoreCfg.dataset.defaultPlaceholder = restoreCfg.placeholder || "";
+      }
+      restoreCfg.placeholder = tier1ConfigOnly
+        ? "请选择纯净原厂 config.bin 备份（该机型必填）"
+        : restoreCfg.dataset.defaultPlaceholder;
+    }
+  }
+
+  function syncSmartDisabledStates(data, capsOverride) {
+    var d = data !== undefined ? data : state.lastInspect;
+    var caps = capsOverride || resolveEffectiveCapabilities(d);
+    var loggedIn = !!(d && (d.web_ok || (d.ssh && d.ssh.authenticated)));
+    var sshOpen = !!(d && d.ssh && d.ssh.open);
+    var sshAuthed = !!(d && d.ssh && d.ssh.authenticated);
+    var zteInstalled = !!(d && d.zteplus && d.zteplus.installed);
+    var zteRunning = !!(d && d.zteplus && d.zteplus.console_open);
+    var telnetKnown = loggedIn && !!(
+      (d && d.telnet && typeof d.telnet.enabled === "boolean") ||
+      (d && Array.isArray(d.ports) && d.ports.some(function (p) { return p.port === 23; }))
+    );
+    var telnetOpen = !!(d && d.telnet && d.telnet.enabled);
+    var restoreCfgVal = $("restoreConfig") ? $("restoreConfig").value.trim() : "";
+    var switches = (d && Array.isArray(d.upgrade_switches)) ? d.upgrade_switches : [];
+    var upgradeAllLocked = upgradeSwitchesComplete(switches) && switches.every(function (sw) { return sw.value === "0"; });
+
+    var stdBtns = document.querySelectorAll('button[data-action="restore-standard"]');
+    var panelDefAbsent = loggedIn && !zteInstalled && !zteRunning && (sshAuthed || !sshOpen);
+    for (var s = 0; s < stdBtns.length; s++) {
+      var sb = stdBtns[s];
+      if (!caps.can_restore_standard) {
+        sb.disabled = true;
+      } else if (panelDefAbsent) {
+        sb.disabled = true;
+        sb.textContent = "仅卸载面板（未安装）";
+        sb.title = "当前未检测到已安装的 ZTEPlus 面板";
+      } else {
+        sb.textContent = "仅卸载面板（免重启）";
+        sb.disabled = !!state.busy;
+        sb.title = "";
+      }
+    }
+
+    var fullBtns = document.querySelectorAll('button[data-action="restore-full"]');
+    var cleanStock = loggedIn && !zteInstalled && !zteRunning && !sshOpen && !sshAuthed && !telnetOpen;
+    for (var f = 0; f < fullBtns.length; f++) {
+      var fb = fullBtns[f];
+      if (cleanStock && !restoreCfgVal) {
+        fb.disabled = true;
+        fb.textContent = "彻底恢复原厂（当前已是原厂）";
+        fb.title = "当前已是原厂状态；如需导入旧备份，请展开上方选择文件";
+      } else {
+        fb.textContent = "彻底恢复原厂（会重启）";
+        fb.disabled = !!state.busy;
+        fb.title = "";
+      }
+    }
+
+    var telnetOnBtn = $("btn-telnet-on");
+    var telnetOffBtn = $("btn-telnet-off");
+    if (telnetOnBtn) {
+      if (telnetKnown && telnetOpen) {
+        telnetOnBtn.disabled = true;
+        telnetOnBtn.title = "Telnet 当前已开启";
+      } else {
+        telnetOnBtn.disabled = !!state.busy;
+        telnetOnBtn.title = "";
+      }
+    }
+    if (telnetOffBtn) {
+      if (telnetKnown && !telnetOpen) {
+        telnetOffBtn.disabled = true;
+        telnetOffBtn.title = "Telnet 当前已关闭";
+      } else {
+        telnetOffBtn.disabled = !!state.busy;
+        telnetOffBtn.title = "";
+      }
+    }
+
+    var upgBtn = $("btn-lock-upgrade");
+    if (upgBtn && caps.can_lock_upgrade) {
+      if (upgradeAllLocked) {
+        upgBtn.disabled = true;
+        upgBtn.textContent = "已全部关闭";
+        upgBtn.title = "原厂自动升级开关已全部关闭";
+      } else if (!state.busy) {
+        upgBtn.disabled = false;
+        upgBtn.textContent = "关闭原厂自动升级";
+        upgBtn.title = "";
+      }
+    }
+  }
+
+  function upgradeSwitchesComplete(switches) {
+    return ["CloudServer.AutoUpgrade", "CloudServer.ScheduledUpgrade", "TimeUpgrade.TimerSwitch", "Upgrade.UpgradeUserCfgEn"].every(function (key) {
+      return switches.some(function (sw) { return sw.table + "." + sw.field === key && typeof sw.value === "string" && sw.value !== ""; });
+    });
+  }
+
+  function updateGuide(data) {
+    var box = $("guide");
+    var pill = $("guide-pill");
+    var title = $("guide-title");
+    var text = $("guide-text");
+    $("preset-full").classList.remove("recommended");
+    $("preset-ssh").classList.remove("recommended");
+
+    if (!data) { return; }
+
+    var sshOpen = !!(data.ssh && data.ssh.open);
+    var sshAuthed = !!(data.ssh && data.ssh.authenticated);
+    var zteRunning = !!(data.zteplus && data.zteplus.console_open);
+    var zteInstalled = !!(data.zteplus && data.zteplus.installed);
+    var ztePresent = !!(zteRunning || zteInstalled);
+    var host = data.host || $("gateHost").value.trim() || "192.168.5.1";
+    var tier1ConfigOnly = isTier1ConfigOnly(data);
+    var liteBeta = isLiteBeta(data);
+    applyTier1ControlState(data);
+
+    if (liteBeta) {
+      $("btn-quick-full").textContent = ztePresent ? "保留配置修复轻量版" : "安装轻量增强版（Beta）";
+      if ($("btn-install")) {
+        $("btn-install").textContent = ztePresent ? "保留配置修复轻量版" : "安装 ZTEPlus-Lite（Beta）";
+      }
+      $("btn-quick-ssh").textContent = sshAuthed ? "重新固化 SSH" : "仅开启 SSH（Beta）";
+    } else {
+      $("btn-quick-full").textContent = ztePresent ? "保留配置修复 ZTEPlus" : "开始一键安装";
+      if ($("btn-install")) {
+        $("btn-install").textContent = ztePresent ? "保留配置修复 ZTEPlus" : "安装 ZTEPlus";
+      }
+      $("btn-quick-ssh").textContent = sshAuthed ? "重新固化 SSH" : "仅开启 SSH";
+    }
+    if ($("quick-reset-config-wrap")) {
+      $("quick-reset-config-wrap").hidden = !ztePresent;
+      if (!ztePresent && $("quickResetConfig")) { $("quickResetConfig").checked = false; }
+    }
+    if ($("install-reset-config-wrap")) {
+      $("install-reset-config-wrap").hidden = !ztePresent;
+      if (!ztePresent && $("resetConfig")) { $("resetConfig").checked = false; }
+    }
+
+    var presetConsole = $("btn-preset-console");
+    if (presetConsole) {
+      presetConsole.hidden = !zteRunning;
+      if (zteRunning) { presetConsole.href = consoleURL(host); }
+    }
+
+    if (data.web_ok === false && !sshAuthed) {
+      box.hidden = false;
+      box.className = "guide warn";
+      pill.textContent = "待核对";
+      title.textContent = "尚未登录原厂管理页或 SSH";
+      text.textContent = "请核对设备、管理地址和登录信息后再检测。端口状态不能证明设备已恢复原厂。";
+      return;
+    }
+
+    if (tier1ConfigOnly) {
+      box.hidden = false;
+      box.className = "guide warn";
+      pill.textContent = "基础模式";
+      title.textContent = "该机型仅支持基础模式";
+      text.textContent = "检测到本机型暂不支持扩展空间与自启平台，可使用原厂配置备份校验、开关局域网 Telnet 及导入备份还原；不支持固化持久 SSH 或安装 ZTEPlus 控制台。";
+      return;
+    }
+
+    if (liteBeta) {
+      box.hidden = false;
+      box.className = "guide info";
+      pill.textContent = "Beta · 轻量增强";
+      title.textContent = zteRunning
+        ? "ZTEPlus-Lite（Beta）运行中，SSH 已就绪"
+        : (sshAuthed ? "Lite SSH 已就绪（可选安装轻量面板）" : "支持 ZTEPlus-Lite（Beta）轻量增强");
+      text.textContent = "已适配 E2631 轻量版：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存限制，不含 AI 原厂调优。";
+      if (!zteRunning) {
+        $("preset-full").classList.add("recommended");
+      }
+      return;
+    }
+
+    if (sshOpen && !sshAuthed) {
+      // The contextual #ssh-key-banner above already shows the amber prompt and key picker;
+      // hide #guide here to avoid duplicating the same warning twice.
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+
+    if (zteRunning && sshAuthed) {
+      box.className = "guide ok";
+      pill.textContent = "运行中";
+      title.textContent = "ZTEPlus 控制台正在运行，SSH 已就绪";
+      text.textContent = "现在可以直接打开控制台管理网络；需要重置控制台密码、备份或恢复原厂时可随时操作。";
+      return;
+    }
+
+    if (sshAuthed && !zteRunning) {
+      box.className = "guide info";
+      pill.textContent = "SSH 已就绪";
+      title.textContent = "SSH 已就绪（未安装面板）";
+      text.textContent = "如果你只需要 SSH，当前已可直接使用；如需图形化管理面板，点击左侧「开始一键安装」即可。";
+      $("preset-full").classList.add("recommended");
+      return;
+    }
+
+    box.className = "guide info";
+    pill.textContent = "原厂状态";
+    title.textContent = "当前为原厂状态";
+    text.textContent = "推荐点击左侧「开始一键安装」一步配好；如果只需要 SSH 命令行管理，点击右侧「仅开启 SSH」。";
+    $("preset-full").classList.add("recommended");
+  }
+
+  function needsReview(kind) {
+    return kind !== "backup" && kind.indexOf("plugins-") !== 0;
+  }
+
+  var autoRecheckTimer = null;
+  var autoRecheckAttempts = 0;
+  var autoRecheckInFlight = false;
+  var autoRecheckBaseAdvice = "";
+  var AUTO_RECHECK_MAX = 28;
+  var AUTO_RECHECK_INTERVAL_MS = 4500;
+
+  function stopAutoRecheck() {
+    if (autoRecheckTimer) {
+      if (typeof clearTimeout === "function") { clearTimeout(autoRecheckTimer); }
+      autoRecheckTimer = null;
+    }
+    autoRecheckAttempts = 0;
+    autoRecheckBaseAdvice = "";
+    if (typeof syncMobileProgress === "function") { syncMobileProgress(); }
+  }
+
+  function lastInspectLoggedIn() {
+    var d = state.lastInspect;
+    return !!(d && (d.web_ok || (d.ssh && d.ssh.authenticated)));
+  }
+
+  function updateAutoRecheckAdvice(suffix, dockTitle) {
+    var el = $("reconnect-advice");
+    if (el && state.reconnect && state.reconnect.pending) {
+      var base = autoRecheckBaseAdvice || state.reconnect.advice || "";
+      el.textContent = suffix ? (base + " " + suffix) : base;
+    }
+    if (typeof syncMobileProgress === "function" && dockTitle) {
+      syncMobileProgress({ tone: "warn", title: dockTitle });
+    }
+  }
+
+  function scheduleAutoRecheck(delayMs, ignoreStaleInspect) {
+    if (autoRecheckTimer || !state.connected || !state.reconnect || !state.reconnect.pending) { return; }
+    if (!ignoreStaleInspect && lastInspectLoggedIn()) { stopAutoRecheck(); return; }
+    if (autoRecheckAttempts >= AUTO_RECHECK_MAX) {
+      updateAutoRecheckAdvice(
+        "自动重试已结束，请确认已连回路由器 Wi-Fi 并关闭 VPN/TUN 后点击「重新检测」。",
+        "自动重试已结束，请点击重新检测"
+      );
+      return;
+    }
+    if (typeof document === "undefined" || document.hidden || typeof setTimeout !== "function") { return; }
+    var wait = typeof delayMs === "number" ? delayMs : AUTO_RECHECK_INTERVAL_MS;
+    autoRecheckTimer = setTimeout(function () {
+      autoRecheckTimer = null;
+      if (!state.connected || !state.reconnect || !state.reconnect.pending || (!ignoreStaleInspect && lastInspectLoggedIn())) {
+        stopAutoRecheck();
+        return;
+      }
+      if (typeof document === "undefined" || document.hidden || typeof setTimeout !== "function") { return; }
+      if (state.busy || autoRecheckInFlight) {
+        scheduleAutoRecheck(AUTO_RECHECK_INTERVAL_MS, ignoreStaleInspect);
+        return;
+      }
+      var prevAttempts = autoRecheckAttempts;
+      autoRecheckAttempts++;
+      autoRecheckInFlight = true;
+      var dockLabel = "等待设备重新上线并自动检测 (" + autoRecheckAttempts + "/" + AUTO_RECHECK_MAX + ")…";
+      updateAutoRecheckAdvice("（" + dockLabel + "）", dockLabel);
+      post("/api/inspect", {}).then(function (res) {
+        autoRecheckInFlight = false;
+        if (!state.connected || !state.reconnect || !state.reconnect.pending) {
+          stopAutoRecheck();
+          return;
+        }
+        if (res && !res.ok) {
+          var errTxt = String(res.error || "");
+          var isBusyResp = res.httpStatus === 409 || /busy/i.test(errTxt) || errTxt.indexOf("已有任务") !== -1;
+          if (isBusyResp) {
+            autoRecheckAttempts = prevAttempts;
+            scheduleAutoRecheck(AUTO_RECHECK_INTERVAL_MS, ignoreStaleInspect);
+            return;
+          }
+        }
+        if (res && res.ok && res.data) {
+          var okLogin = !!(res.data.web_ok || (res.data.ssh && res.data.ssh.authenticated));
+          if (okLogin) {
+            stopAutoRecheck();
+            renderStatus(res.data, res.reconnect);
+            setPercent(100);
+            if (state.reconnect) {
+              setRunBadge("请核对检测结果", "warn");
+              appendLog("设备已恢复在线，已自动重新检测，请核对当前状态。");
+            } else {
+              state.lastRunActive = false;
+              setRunBadge("检测完成", "ok");
+              appendLog("设备已恢复在线，已自动重新检测完成。");
+            }
+            return;
+          }
+          renderStatus(res.data, res.reconnect);
+        }
+        scheduleAutoRecheck(AUTO_RECHECK_INTERVAL_MS, false);
+      }).catch(function () {
+        autoRecheckInFlight = false;
+        scheduleAutoRecheck(AUTO_RECHECK_INTERVAL_MS, ignoreStaleInspect);
+      });
+    }, wait);
+    if (typeof syncMobileProgress === "function") { syncMobileProgress(); }
+  }
+
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && state.connected && state.reconnect && state.reconnect.pending && (state.reconnect.autoRecheck || !lastInspectLoggedIn())) {
+        scheduleAutoRecheck(AUTO_RECHECK_INTERVAL_MS, !!state.reconnect.autoRecheck);
+      }
+    });
+  }
+
+  function renderReconnect(review) {
+    state.reconnect = review || null;
+    var box = $("reconnect");
+    box.hidden = !review;
+    if (!review) {
+      stopAutoRecheck();
+      return;
+    }
+    $("reconnect-title").textContent = review.title;
+    $("reconnect-identity").textContent = review.identity || "";
+    $("reconnect-advice").textContent = review.advice;
+    var stepList = review.steps || [];
+    var steps = $("reconnect-steps");
+    steps.textContent = "";
+    stepList.forEach(function (text) {
+      var item = document.createElement("li");
+      item.textContent = text;
+      steps.appendChild(item);
+    });
+    var details = $("reconnect-details");
+    if (details) {
+      details.hidden = stepList.length === 0;
+      details.open = stepList.length > 0 && String(review.identity || "").indexOf("不一致") !== -1;
+    }
+    $("btn-reconnect-close").hidden = !review.pending || !review.receipt;
+    $("btn-reconnect-next").hidden = review.next !== "backup" && (review.next !== "install" || review.pending);
+    $("btn-reconnect-next").textContent = review.next === "install" ? "前往面板安装设置" : "前往备份配置";
+    if (review.pending) { $("guide").hidden = true; }
+    if (review.pending && state.connected && (review.autoRecheck || !lastInspectLoggedIn())) {
+      autoRecheckBaseAdvice = review.advice || "";
+      if (!autoRecheckTimer && !autoRecheckInFlight && autoRecheckAttempts < AUTO_RECHECK_MAX) {
+        scheduleAutoRecheck(AUTO_RECHECK_INTERVAL_MS, !!review.autoRecheck);
+      } else if (autoRecheckAttempts > 0 && autoRecheckAttempts < AUTO_RECHECK_MAX) {
+        var dockLabel = "等待设备重新上线并自动检测 (" + autoRecheckAttempts + "/" + AUTO_RECHECK_MAX + ")…";
+        updateAutoRecheckAdvice("（" + dockLabel + "）", dockLabel);
+      }
+    } else {
+      stopAutoRecheck();
+    }
+  }
+
+  function closeReconnect() {
+    var review = state.reconnect;
+    if (!review || !review.receipt || state.busy) { return; }
+    setBusy(true);
+    return post("/api/reconnect/close", { receipt: review.receipt }).then(function (res) {
+      if (!res.ok) { throw new Error(res.error || "回执已失效，请重新检测"); }
+      if (review.next) {
+        review.pending = false;
+        review.receipt = "";
+        review.title = "已确认，可继续下一步";
+        renderReconnect(review);
+      } else {
+        renderReconnect(null);
+      }
+      updateGuide(state.lastInspect);
+      setRunBadge("就绪", "neutral");
+      appendLog("已确认当前状态，可继续操作。");
+    }).catch(function (err) {
+      setRunBadge("请重新检测", "warn");
+      appendLog(err.message);
+    }).then(function () { setBusy(false); });
+  }
+
+  function openRemainingStep() {
+    var review = state.reconnect;
+    if (state.busy || !review) { return; }
+    var target;
+    if (review.next === "backup") {
+      target = $("btn-backup-current");
+    } else if (review.next === "install" && !review.pending) {
+      // Navigation only. Do not repair SSH, replace keys or reset the panel
+      // as a side effect of resuming the remaining hand-picked step.
+      $("autoSsh").checked = false;
+      $("forceKey").checked = false;
+      $("resetConfig").checked = false;
+      target = $("btn-install");
+    }
+    if (target) {
+      if (typeof setMobileTab === "function") { setMobileTab("home", false); }
+      switchMode("advanced");
+      target.focus();
+      target.scrollIntoView({ block: "center" });
+    }
+  }
+
+  function renderStatus(data, review) {
+    // A completed probe is not a successful login. Stored config facts are
+    // not live observations, particularly after the phone changes networks.
+    var loggedIn = data.web_ok || (data.ssh && data.ssh.authenticated);
+    var unreachable = !loggedIn && !(data.ports || []).some(function (p) { return p.open; });
+    if (loggedIn) { $("network-change").hidden = true; }
+    if (!loggedIn && !review && state.reconnect && state.reconnect.pending) {
+      review = { pending: true, title: "设备身份待核对", advice: "尚未登录，请确认管理地址和设备身份后再检测。" };
+    }
+    if (unreachable) {
+      // Keep the selected package family, not the probe's default profile.
+      data = { web_ok: false, support_tier: state.lastInspect && state.lastInspect.support_tier,
+        network_hints: data.network_hints, warnings: data.warnings };
+      review = {
+        pending: true,
+        title: "设备暂未连通，当前状态未知",
+        steps: review && review.advice ? [review.advice] : [],
+        advice: "请连回原路由器的 Wi-Fi，确认管理地址后再点「重新检测」。顶部「离线恢复与说明」在断网时也能打开。"
+      };
+    }
+    state.lastInspect = data;
+    var box = $("status");
+    box.textContent = "";
+    box.hidden = false;
+
+    var telnetOpen = !!(data.telnet && data.telnet.enabled);
+    var sshOpen = !!(data.ssh && data.ssh.open);
+    var sshAuthed = !!(data.ssh && data.ssh.authenticated);
+    var hostKeyChanged = !!(data.ssh && data.ssh.host_key_changed);
+    var zteRunning = !!(data.zteplus && data.zteplus.console_open);
+    var zteInstalled = !!(data.zteplus && data.zteplus.installed);
+
+    var profilePill = $("profile-pill");
+    var profMeta = findProfileMeta(data.profile_id);
+    if (profilePill) {
+      if (data.profile_id) {
+        var pinned = !!(state.profile && state.profile.profile_pinned);
+        var profLabel = (profMeta && profMeta.display_name) ? profMeta.display_name : data.profile_id;
+        profilePill.textContent = profLabel + " · " + (pinned ? "手动" : "自动识别");
+        profilePill.title = "当前机型档案：" + data.profile_id + (profMeta && profMeta.firmware_min ? ("（最低支持固件 " + profMeta.firmware_min + "）") : "");
+        profilePill.hidden = false;
+      } else {
+        profilePill.hidden = true;
+      }
+    }
+
+    var st = data.stock_tuning || null;
+    var baselineCount = (st && typeof st.baseline_count === "number") ? st.baseline_count : 0;
+    var effCaps = resolveEffectiveCapabilities(data);
+
+    // Home-screen Trouble-Only Rescue Banner:
+    // NEVER show when :9099 is online; ONLY show when :9099 is down, SSH is authenticated,
+    // and recorded AI stock modifications exist.
+    var rescueBanner = $("stock-tuning-rescue-banner");
+    var rescueItems = $("stock-tuning-rescue-items");
+    var rescueDesc = $("stock-tuning-rescue-desc");
+    if (rescueBanner) {
+      var showRescueBanner = effCaps.can_stock_tuning && !zteRunning && sshAuthed && !!st && baselineCount > 0;
+      rescueBanner.hidden = !showRescueBanner;
+      if (showRescueBanner) {
+        if (rescueDesc) {
+          rescueDesc.textContent = st.journal_source === "local_mirror"
+            ? "检测到 ZTEPlus 控制台（:9099）当前无法访问，但 SSH 应急恢复通道仍在线。已从本机备份记录读取到 AI 曾修改过以下原厂设置，可一键撤销恢复："
+            : "检测到 ZTEPlus 控制台（:9099）当前无法访问，但 SSH 应急恢复通道仍在线。记录显示 AI 曾修改过以下原厂设置，可一键撤销恢复：";
+        }
+        if (rescueItems) {
+          rescueItems.textContent = "";
+          var areaList = (Array.isArray(st.changed_items) && st.changed_items.length)
+            ? st.changed_items
+            : ["已记录 " + baselineCount + " 项原厂修改"];
+          areaList.forEach(function (label) {
+            var tag = document.createElement("span");
+            tag.className = "tag warn";
+            tag.textContent = label;
+            rescueItems.appendChild(tag);
+          });
+        }
+      }
+    }
+
+    var cardStockTuning = $("card-stock-tuning");
+    if (cardStockTuning) {
+      cardStockTuning.hidden = !(effCaps.can_stock_tuning && sshAuthed && !!st && baselineCount > 0);
+    }
+
+    var stockTuningTag = $("stock-tuning-tag");
+    if (stockTuningTag) {
+      if (sshAuthed && baselineCount > 0) {
+        stockTuningTag.textContent = "可撤销 " + baselineCount + " 项";
+        stockTuningTag.className = "tag warn";
+      } else if (sshAuthed) {
+        stockTuningTag.textContent = "SSH 就绪";
+        stockTuningTag.className = "tag info";
+      } else if (unreachable) {
+        stockTuningTag.textContent = "待重连";
+        stockTuningTag.className = "tag neutral";
+      } else {
+        stockTuningTag.textContent = "需先开启 SSH";
+        stockTuningTag.className = "tag neutral";
+      }
+    }
+
+    var stockStatusNote = $("stock-tuning-status-note");
+    if (stockStatusNote) {
+      if (sshAuthed && baselineCount > 0) {
+        var srcText = st.journal_source === "local_mirror" ? "记录来源：本机备份记录" : "记录来源：路由器";
+        stockStatusNote.textContent = "检测到 " + baselineCount + " 项可撤销的 AI 原厂修改（" + srcText + "）。";
+        stockStatusNote.className = "stock-tuning-status-note warn";
+        stockStatusNote.hidden = false;
+      } else {
+        stockStatusNote.hidden = true;
+        stockStatusNote.textContent = "";
+      }
+    }
+
+    var telnetPill = $("telnet-pill");
+    if (telnetPill) {
+      telnetPill.hidden = unreachable;
+      telnetPill.textContent = telnetOpen ? "Telnet 已开启 (:23)" : "Telnet 已关闭";
+      telnetPill.className = "tag " + (telnetOpen ? "warn" : "ok");
+    }
+    var telnetCardTag = $("telnet-card-tag");
+    if (telnetCardTag) {
+      telnetCardTag.textContent = unreachable ? "待重连" : (telnetOpen ? "已开启 (:23)" : "已关闭");
+      telnetCardTag.className = "tag " + (unreachable ? "neutral" : (telnetOpen ? "warn" : "ok"));
+    }
+    var telnetCardDesc = $("telnet-card-desc");
+    if (telnetCardDesc) {
+      if (unreachable) {
+        telnetCardDesc.textContent = "设备暂未连通，无法核对 Telnet 状态。";
+      } else if (telnetOpen) {
+        telnetCardDesc.textContent = "当前局域网 Telnet（23 端口）已开启；可随时免重启直接点击「关闭 Telnet」收口，不会断网。";
+      } else if (sshAuthed) {
+        telnetCardDesc.textContent = "当前局域网 Telnet（23 端口）已关闭；因 SSH 已连接，开关 Telnet 均可免重启即时生效。";
+      } else {
+        telnetCardDesc.textContent = "当前局域网 Telnet（23 端口）已关闭；无 SSH 时首次开启需写入配置并重启路由器（断网约 1–2 分钟）。";
+      }
+    }
+
+    var needsUnlockReboot = !sshAuthed && !telnetOpen;
+    var impactText = needsUnlockReboot
+      ? "⚠ 首次解锁将自动重启路由器一次（断网/断 Wi-Fi 约 1–2 分钟，期间请勿断电）"
+      : "✓ 管理通道已就绪，本次操作无需重启路由器（不会断网）";
+    var impactCls = "impact-note " + (needsUnlockReboot ? "warn" : "ok");
+    if (unreachable) { impactText = "请先连回原设备并重新检测。"; }
+    if ($("preset-full-impact")) {
+      $("preset-full-impact").textContent = impactText;
+      $("preset-full-impact").className = impactCls;
+    }
+    if ($("preset-ssh-impact")) {
+      $("preset-ssh-impact").textContent = impactText;
+      $("preset-ssh-impact").className = impactCls;
+    }
+
+    var sshLabel = sshAuthed
+      ? ("已连接 (" + (data.ssh.user || "root") + ")")
+      : (hostKeyChanged ? "主机指纹已变更" : (sshOpen ? "已开启 · 需选私钥" : "未开启"));
+    var sshCls = sshAuthed ? "ok" : ((sshOpen || hostKeyChanged) ? "warn" : "muted-v");
+
+    var openSwitches = 0;
+    var totalSwitches = Array.isArray(data.upgrade_switches) ? data.upgrade_switches.length : 0;
+    if (totalSwitches > 0) {
+      for (var i = 0; i < totalSwitches; i++) {
+        if (data.upgrade_switches[i].value !== "0") { openSwitches++; }
+      }
+    }
+    var incomplete = totalSwitches > 0 && !upgradeSwitchesComplete(data.upgrade_switches);
+    var upgLabel = incomplete ? "读取不完整" : totalSwitches === 0
+      ? (sshAuthed ? "未读取" : "待检测")
+      : (openSwitches === 0 ? ("已全部关闭 (" + totalSwitches + "/" + totalSwitches + ")") : ("开启 (" + openSwitches + "/" + totalSwitches + " 项)"));
+    var upgCls = incomplete ? "warn" : totalSwitches === 0 ? "muted-v" : (openSwitches === 0 ? "ok" : "warn");
+
+    var upgTag = $("upgrade-status-tag");
+    if (upgTag) {
+      upgTag.textContent = upgLabel;
+      upgTag.className = "tag " + (upgCls === "ok" ? "ok" : (upgCls === "warn" ? "warn" : "neutral"));
+    }
+    var sshUpgPill = $("ssh-upgrade-pill");
+    if (sshUpgPill) {
+      sshUpgPill.textContent = incomplete ? "读取不完整" : totalSwitches === 0
+        ? "待检测"
+        : (openSwitches === 0 ? "当前已关闭" : ("开启 " + openSwitches + " 项"));
+      sshUpgPill.className = "tag " + (upgCls === "ok" ? "ok" : (upgCls === "warn" ? "warn" : "neutral"));
+    }
+    var upgDesc = $("upgrade-card-desc");
+    var upgBtn = $("btn-lock-upgrade");
+    if (upgDesc && upgBtn) {
+      if (incomplete) {
+        upgDesc.textContent = "未读全 4 项必需开关，无法确认原厂自动升级状态。";
+        upgBtn.textContent = "关闭原厂自动升级";
+      } else if (totalSwitches > 0 && openSwitches === 0) {
+        upgDesc.textContent = "已检测到当前路由器 " + totalSwitches + " 项原厂后台静默升级开关均已关闭。";
+        upgBtn.textContent = "已全部关闭";
+        upgBtn.disabled = true;
+      } else if (totalSwitches > 0) {
+        upgDesc.textContent = "当前仍有 " + openSwitches + " 项原厂自动升级开关处于开启状态，建议立即关闭，避免固件静默更新覆盖 SSH 或插件。";
+        upgBtn.textContent = "立即关闭原厂自动升级";
+      } else {
+        upgDesc.textContent = "关闭原厂 4 项后台静默升级开关，避免固件自动更新覆盖 SSH 或插件。";
+        upgBtn.textContent = "关闭原厂自动升级";
+      }
+    }
+
+    var freeLabel = sshAuthed ? formatBytes(data.plugin_free_bytes) : "需 SSH 读取";
+    var freeCls = !sshAuthed ? "muted-v" : (data.plugin_free_bytes >= 2621440 ? "ok" : "warn");
+
+    var modelFw = [data.model || "未知", data.firmware || ""].filter(Boolean).join(" · ");
+    var items = [
+      { k: "型号与固件", v: modelFw || "未知", cls: (data.model || data.firmware) ? "ok" : "muted-v" },
+      { k: "SSH (22)", v: sshLabel, cls: sshCls },
+      { k: "Telnet (23)", v: telnetOpen ? "已开启 (:23)" : "已关闭", cls: telnetOpen ? "warn" : "ok" },
+      { k: "ZTEPlus", v: zteRunning ? "运行中 (:9099)" : (zteInstalled ? "已安装" : "未安装"), cls: zteRunning ? "ok" : (zteInstalled ? "warn" : "muted-v") },
+      { k: "原厂自动升级", v: upgLabel, cls: upgCls },
+      { k: "扩展空间可用", v: freeLabel, cls: freeCls },
+    ];
+
+    if (unreachable) { items = [{ k: "设备状态", v: "待重连", cls: "warn" }]; }
+    items.forEach(function (item) {
+      var el = document.createElement("div");
+      el.className = "badge " + item.cls;
+      var k = document.createElement("span");
+      k.className = "k";
+      k.textContent = item.k;
+      var v = document.createElement("span");
+      v.className = "v";
+      v.textContent = item.v;
+      el.appendChild(k);
+      el.appendChild(v);
+      box.appendChild(el);
+    });
+
+    var keyBanner = $("ssh-key-banner");
+    if (keyBanner) {
+      keyBanner.hidden = !(sshOpen && !sshAuthed && !hostKeyChanged);
+    }
+    var appendKeyBtn = $("btn-append-key-banner");
+    if (appendKeyBtn) {
+      appendKeyBtn.textContent = (!sshAuthed && !telnetOpen) ? "一键追加本机公钥（会重启）" : "一键追加本机公钥";
+    }
+
+    var hostKeyBanner = $("ssh-hostkey-banner");
+    if (hostKeyBanner) {
+      hostKeyBanner.hidden = !hostKeyChanged;
+      if (hostKeyChanged && $("ssh-hostkey-detail") && data.ssh && data.ssh.detail) {
+        $("ssh-hostkey-detail").textContent = "当前路由器提供的 SSH 主机指纹与本机已固定记录不一致（" + data.ssh.detail + "）。如路由器刚重刷或恢复原厂，可点击右侧重新信任当前主机指纹。";
+      }
+    }
+
+    var openBtn = $("btn-open-console");
+    if (openBtn) {
+      openBtn.hidden = !zteRunning;
+      if (zteRunning) { openBtn.href = consoleURL(data.host || $("gateHost").value.trim()); }
+    }
+
+    var quickPwBtn = $("btn-quick-panel-pw");
+    if (quickPwBtn) {
+      quickPwBtn.hidden = !(zteInstalled || zteRunning) || !effCaps.can_reset_panel_password;
+    }
+
+    var quickStockBtn = $("btn-quick-stock-tuning");
+    if (quickStockBtn) {
+      quickStockBtn.hidden = true;
+    }
+
+    var netHintsBanner = $("net-hints-banner");
+    var netHintsList = $("net-hints-list");
+    if (netHintsBanner && netHintsList) {
+      var hints = Array.isArray(data.network_hints) ? data.network_hints : [];
+      netHintsList.textContent = "";
+      if (hints.length) {
+        hints.forEach(function (h) {
+          var li = document.createElement("li");
+          li.textContent = h;
+          netHintsList.appendChild(li);
+        });
+        netHintsBanner.hidden = false;
+      } else {
+        netHintsBanner.hidden = true;
+      }
+    }
+
+    var tpBanner = $("third-party-plugins-banner");
+    var tpNames = $("third-party-plugins-names");
+    if (tpBanner && tpNames) {
+      var tp = Array.isArray(data.third_party_plugins) ? data.third_party_plugins : [];
+      if (tp.length) {
+        tpNames.textContent = tp.join("、");
+        tpBanner.hidden = false;
+      } else {
+        tpBanner.hidden = true;
+      }
+    }
+
+    var sshCmdBar = $("ssh-cmd-bar");
+    var sshCmdText = $("ssh-cmd-text");
+    if (sshCmdBar && sshCmdText) {
+      if (sshAuthed && effCaps.can_ssh) {
+        var hostStr = data.host || $("gateHost").value.trim() || "192.168.5.1";
+        var userStr = (data.ssh && data.ssh.user) || "Z500_w9bZ";
+        var keyStr = $("sshKey").value.trim() || (state.discovered && state.discovered.default_key) || "";
+        var cmd = keyStr
+          ? ('ssh -i "' + keyStr.replace(/"/g, '\\"') + '" -o IdentitiesOnly=yes ' + userStr + "@" + hostStr)
+          : ("ssh " + userStr + "@" + hostStr);
+        sshCmdText.textContent = cmd;
+        sshCmdBar.hidden = false;
+      } else {
+        sshCmdBar.hidden = true;
+      }
+    }
+
+    if (data.warnings && data.warnings.length) {
+      data.warnings.forEach(function (w) { appendLog("提示: " + w); });
+    }
+    updateGuide(data);
+    updatePresetHints();
+    renderReconnect(review);
+  }
+
+  function formatBytes(n) {
+    if (typeof n !== "number" || n <= 0) { return "未知"; }
+    if (n < 1024) { return n + " B"; }
+    if (n < 1048576) { return (n / 1024).toFixed(1) + " KiB"; }
+    return (n / 1048576).toFixed(2) + " MiB";
+  }
+
+  function renderChips(containerId, inputId, items) {
+    var box = $(containerId);
+    if (!box) { return; }
+    box.textContent = "";
+    if (!items || !items.length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    var cur = $(inputId).value.trim();
+    items.forEach(function (it) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip" + (cur === it.path ? " active" : "");
+      btn.textContent = it.label;
+      btn.title = it.path;
+      btn.addEventListener("click", function () {
+        $(inputId).value = it.path;
+        if (inputId === "gateSshKey") { $("sshKey").value = it.path; }
+        if (inputId === "sshKey") { $("gateSshKey").value = it.path; }
+        var allKeys = state.discovered ? state.discovered.ssh_keys : items;
+        if (inputId === "gateSshKey" || inputId === "sshKey") {
+          renderChips("chips-gateSshKey", "gateSshKey", allKeys);
+          renderChips("chips-sshKey", "sshKey", allKeys);
+          renderChips("chips-sshKeyBanner", "sshKey", allKeys);
+        } else {
+          renderChips(containerId, inputId, items);
+        }
+        updatePresetHints();
+        appendLog("已选择：" + it.path);
+        if (inputId === "sshKey" && state.connected && !state.busy) {
+          runInspect();
+        }
+      });
+      box.appendChild(btn);
+    });
+  }
+
+  function discoverLocal(autoFill) {
+    var wd = (($("gateWorkDir") && $("gateWorkDir").value) || "").trim();
+    var q = wd ? ("?work_dir=" + encodeURIComponent(wd)) : "";
+    return fetch("/api/discover" + q, { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        if (!res.ok || !res.data) { return; }
+        var d = res.data;
+        state.discovered = d;
+        if (d.work_dir) {
+          if ($("gateWorkDir")) { $("gateWorkDir").placeholder = "默认 " + d.work_dir; }
+        }
+        if (autoFill) {
+          if (!$("sshKey").value.trim() && d.default_key) {
+            $("sshKey").value = d.default_key;
+            $("gateSshKey").value = d.default_key;
+          }
+        }
+        renderChips("chips-gateSshKey", "gateSshKey", d.ssh_keys);
+        renderChips("chips-sshKey", "sshKey", d.ssh_keys);
+        renderChips("chips-sshKeyBanner", "sshKey", d.ssh_keys);
+        renderChips("chips-restoreConfig", "restoreConfig", d.config_bins);
+
+        var effCaps = resolveEffectiveCapabilities(state.lastInspect);
+        syncPackageInputsForCapabilities(effCaps, !!autoFill);
+        syncWizardPkgUI();
+
+        var hint = $("discover-hint");
+        if (hint) {
+          var found = [];
+          if (d.default_key) { found.push("已有私钥"); }
+          if (effCaps.install_product === "zteplus-lite") {
+            if (d.default_zteplus_lite_xz) { found.push("本地轻量安装包就绪"); }
+          } else if (effCaps.can_install && d.default_zteplus_xz) {
+            found.push("本地安装包就绪");
+          }
+          hint.textContent = found.length ? found.join(" · ") : "";
+        }
+        updatePresetHints();
+      })
+      .catch(function () { /* ignore */ });
+  }
+
+  function applyPickedPath(targetId, pickedPath, inspectAfter) {
+    var input = $(targetId);
+    if (input) { input.value = pickedPath; }
+    if (targetId === "gateSshKey") { $("sshKey").value = pickedPath; }
+    if (targetId === "sshKey") { $("gateSshKey").value = pickedPath; }
+    updatePresetHints();
+    appendLog("已选择路径：" + pickedPath);
+    if (targetId === "gateWorkDir") {
+      return saveConfig(true).then(function () { return Promise.all([discoverLocal(false), refreshFiles(), refreshBackups()]); });
+    }
+    if (targetId === "zteplusXz") {
+      hideCloudFallback();
+      syncWizardPkgUI();
+      if (state.connected) { saveConfig(true).catch(function () { /* ignore */ }); }
+      showToast("已选本地包，点击「开始一键安装」即可离线安装", "ok");
+    }
+    if (targetId === "restoreConfig") {
+      syncSmartDisabledStates();
+    }
+    if (inspectAfter && state.connected) {
+      return runInspect();
+    }
+    return Promise.resolve();
+  }
+
+  function uploadAcceptForPurpose() {
+    // Omit narrow MIME/extension filters on all platforms: macOS/iOS NSOpenPanel UTI
+    // mapping and Android SAF frequently grey out .xz / .bin / .rpkg / extensionless keys.
+    return "";
+  }
+
+  function triggerBrowserUpload(purpose, targetId, inspectAfter) {
+    var input = $("file-upload-input");
+    if (!input) {
+      appendLog("提示: 浏览器文件选择器不可用");
+      return;
+    }
+    state.pendingUpload = {
+      purpose: purpose || "",
+      targetId: targetId,
+      inspectAfter: !!inspectAfter,
+    };
+    input.value = "";
+    input.accept = uploadAcceptForPurpose(purpose);
+    input.click();
+  }
+
+  function handleFileUploadSelection() {
+    var input = $("file-upload-input");
+    var pending = state.pendingUpload;
+    state.pendingUpload = null;
+    if (!input || !pending || !input.files || !input.files.length) {
+      return;
+    }
+    var file = input.files[0];
+    if (file.size > MAX_UPLOAD_BYTES) {
+      appendLog("错误: 所选文件超过 10 MiB 上限");
+      showToast("所选文件超过 10 MiB 上限", "warn");
+      return;
+    }
+    var fd = new FormData();
+    fd.append("file", file, file.name);
+    if (pending.purpose) {
+      fd.append("purpose", pending.purpose);
+    }
+    appendLog("正在导入文件：" + file.name + "…");
+    showToast("正在导入文件：" + file.name + "…", "info");
+    fetch("/api/upload", {
+      method: "POST",
+      credentials: "same-origin",
+      body: fd,
+    })
+      .then(function (resp) {
+        return resp.json().catch(function () { return { ok: false, error: "HTTP " + resp.status }; });
+      })
+      .then(function (res) {
+        if (!res.ok || !res.path) {
+          throw new Error(res.error || "导入文件失败");
+        }
+        appendLog("已导入文件：" + res.name + " (" + formatBytes(res.size) + ")");
+        showToast("已导入文件：" + res.name, "ok");
+        return applyPickedPath(pending.targetId, res.path, pending.inspectAfter)
+          .then(function () { return discoverLocal(false); });
+      })
+      .catch(function (err) {
+        appendLog("错误: " + err.message);
+        showToast("导入文件失败：" + err.message, "warn");
+      });
+  }
+
+  function triggerPick(kind, purpose, targetId, inspectAfter) {
+    if (state.busy) { return; }
+    if (kind === "file" && !state.capabilities.native_picker) {
+      triggerBrowserUpload(purpose, targetId, inspectAfter);
+      return;
+    }
+    if (kind === "dir" && !state.capabilities.native_dir_picker) {
+      appendLog("提示: 当前平台不支持目录选择弹窗，请手动输入路径");
+      return;
+    }
+    appendLog("正在打开系统选择窗口…");
+    post("/api/pick", { kind: kind, purpose: purpose })
+      .then(function (res) {
+        if (!res.ok) {
+          if (kind === "file" && state.capabilities.upload_supported) {
+            appendLog("提示: 系统原生文件选择器不可用，已切换为文件导入");
+            triggerBrowserUpload(purpose, targetId, inspectAfter);
+            return;
+          }
+          throw new Error(res.error || "无法打开文件选择器");
+        }
+        if (res.cancelled || !res.path) { return; }
+        return applyPickedPath(targetId, res.path, inspectAfter);
+      })
+      .catch(function (err) { appendLog("提示: " + err.message); });
+  }
+
+  function connectRouter(useSaved) {
+    if (state.busy) { return Promise.resolve(); }
+    var mySeq = ++autoConnectSeq;
+    var host = $("gateHost").value.trim() || "192.168.5.1";
+    var pw = $("gatePassword").value;
+    if (!pw && !useSaved) {
+      showGateError("请输入路由器原厂管理员密码");
+      $("gatePassword").focus();
+      return Promise.resolve();
+    }
+    syncSharedInputs(true);
+    showGateError("");
+    resetRun();
+    setBusy(true);
+    if (useSaved && !pw) {
+      $("gate-auto").hidden = false;
+      $("connect-form").hidden = true;
+    }
+    appendLog("正在验证路由器原厂密码并检测状态…");
+
+    return post("/api/connect", {
+      host: host,
+      profile_id: ($("gateProfile") && $("gateProfile").value) || "auto",
+      web_password: pw,
+      use_saved_password: !!useSaved,
+      remember_password: $("rememberPassword").checked,
+      auto_backup: $("autoBackup").checked,
+      work_dir: $("gateWorkDir").value.trim(),
+      ssh_key_path: $("gateSshKey").value.trim(),
+    })
+      .then(function (res) {
+        if (mySeq !== autoConnectSeq) { return null; }
+        if (!res.ok) {
+          var err = new Error(res.error || "连接路由器失败");
+          err.networkHints = res.network_hints || [];
+          throw err;
+        }
+        if (res.profile) { state.profile = res.profile; }
+        $("gatePassword").value = "";
+        showWorkbench(res.data && res.data.host ? res.data.host : host);
+        renderStatus(res.data, res.reconnect);
+        setPercent(100);
+        if ($("stage-caption")) {
+          $("stage-caption").hidden = true;
+          $("stage-caption").textContent = "";
+        }
+        if (res.reconnect) { setRunBadge("设备提醒", "warn"); }
+        else {
+          state.lastRunActive = false;
+          setRunBadge("就绪", "ok");
+        }
+        if (res.backup && res.backup.dir) {
+          if (res.backup.clean_stock === false) {
+            appendLog("已自动保存当前配置快照：" + res.backup.dir);
+          } else {
+            appendLog("已自动备份原厂配置：" + res.backup.dir);
+          }
+        } else if (res.existing_backup) {
+          appendLog("本机已有已校验配置备份：" + res.existing_backup);
+        }
+        if (!$("aboutAutoCheckUpdate") || $("aboutAutoCheckUpdate").checked) {
+          checkForUpdatesQuiet(false);
+        }
+        return Promise.all([refreshFiles(), refreshBackups(), discoverLocal(false)]);
+      })
+      .catch(function (err) {
+        if (mySeq !== autoConnectSeq) { return; }
+        setRunBadge("连接失败", "warn");
+        appendLog("错误: " + err.message);
+        showGate(err.message, err.networkHints);
+      })
+      .then(function () {
+        if (mySeq !== autoConnectSeq) { return; }
+        setBusy(false);
+      });
+  }
+
+  function forgetSavedPassword(stayConnected) {
+    if (state.busy) { return; }
+    setBusy(true);
+    post("/api/profile/forget", {})
+      .then(function (res) {
+        if (res && res.ok && res.data) {
+          state.profile = res.data;
+        } else if (state.profile) {
+          state.profile.has_saved_password = false;
+        }
+        $("gatePassword").value = "";
+        if ($("btn-forget-saved")) { $("btn-forget-saved").hidden = true; }
+        syncForgetTopButton();
+        syncGatePasswordPlaceholder();
+        appendLog("已清除本机保存的路由器密码");
+        showToast("已清除本机保存的密码", "ok");
+        if (!stayConnected) {
+          showGate("");
+        }
+      })
+      .catch(function (err) {
+        appendLog("错误: " + err.message);
+        showToast("清除密码失败：" + err.message, "warn");
+      })
+      .then(function () { setBusy(false); });
+  }
+
+  function runInspect() {
+    if (state.busy) { return Promise.resolve(); }
+    stopAutoRecheck();
+    resetRun();
+    setBusy(true);
+    appendLog("开始检测路由器状态…");
+    return saveConfig(true)
+      .then(function () { return post("/api/inspect", {}); })
+      .then(function (res) {
+        if (!res.ok) { throw new Error(res.error || "检测失败"); }
+        renderStatus(res.data, res.reconnect);
+        setPercent(100);
+        if (state.reconnect) {
+          setRunBadge("设备提醒", "warn");
+          appendLog(state.reconnect.title);
+        } else if (!res.data.web_ok && !(res.data.ssh && res.data.ssh.authenticated)) {
+          setRunBadge("暂未登录", "warn");
+        } else {
+          state.lastRunActive = false;
+          setRunBadge("检测完成", "ok");
+          appendLog("检测完成");
+        }
+      })
+      .catch(function (err) {
+        setRunBadge("检测失败", "warn");
+        appendLog("错误: " + err.message);
+        if (state.reconnect && state.reconnect.pending) {
+          renderReconnect({ pending: true, title: "检测失败，结果待核对", advice: "请连回原路由器 Wi-Fi 后再点击「重新检测」。" });
+        }
+      })
+      .then(function () { setBusy(false); });
+  }
+
+  function quietInspect(delayMs) {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, delayMs || 500);
+    }).then(function () {
+      return post("/api/inspect", {});
+    }).then(function (res) {
+      if (res && res.ok && res.data) {
+        renderStatus(res.data, res.reconnect);
+        if (state.reconnect) { setRunBadge("设备提醒", "warn"); }
+        return true;
+      }
+      return false;
+    }).catch(function () { return false; });
+  }
+
+  function renderStockTuningResult(tone, text) {
+    var box = $("stock-tuning-result");
+    if (!box) { return; }
+    box.textContent = "";
+    if (!text) {
+      box.hidden = true;
+      box.className = "stock-tuning-result";
+      return;
+    }
+    box.className = "stock-tuning-result " + (tone || "");
+    var msg = document.createElement("div");
+    msg.textContent = text;
+    box.appendChild(msg);
+    box.hidden = false;
+  }
+
+  function moveRescue(target) {
+    $("rescue-items").textContent = "";
+    $("plugin-rescue-result").hidden = true;
+    $(target).appendChild($("card-plugin-rescue"));
+  }
+
+  function rescueLabel(item) {
+    return (item.package || item.id) + " · " + item.version + (item.package && item.package !== item.id ? " · " + item.id.slice(0, 8) : "");
+  }
+
+  function renderRescue(host, data) {
+    var area = $("rescue-items");
+    area.textContent = "";
+    var text = host + " · " + data.summary;
+    if (data.quarantined) { text += " 有 " + data.quarantined + " 条隔离记录，请保留原件。"; }
+    if (data.disabled) { text += " 已全局禁启，恢复管理会清除原有授权。"; }
+    $("plugin-rescue-result").textContent = text;
+    $("plugin-rescue-result").hidden = false;
+    (data.items || []).forEach(function (item) {
+      var card = document.createElement("article");
+      card.className = "action";
+      var title = document.createElement("strong");
+      title.textContent = rescueLabel(item);
+      card.appendChild(title);
+      var detail = document.createElement("p");
+      detail.className = "muted";
+      detail.textContent = (item.trial ? "试用中" : item.running ? "进程运行中" : "未运行") +
+        (data.disabled ? " · 全局禁启" : item.autostart ? " · 会自启" : " · 不自启") +
+        (item.failures ? " · 宿主记录近期失败 " + item.failures + " 次" : "") +
+        (item.business === "degraded" ? " · 服务状态异常，原因待确认" :
+          item.business === "ok" ? " · 服务运行正常" : item.running ? " · 服务状态未知" : "");
+      if (item.trial) {
+        detail.textContent += "。如需救援，先结束试用，再核对当前版本。";
+      } else if (item.failures || item.business === "degraded") {
+        detail.textContent += (item.running || item.autostart) && !data.disabled ?
+          "。先停用这一项，对比网络是否恢复。" : "。先保持停用，检查原厂网络是否正常。";
+        if (item.previous && data.ready && !data.disabled) {
+          detail.textContent += "若更新后才出现异常，可回退至 " + item.previous + "。";
+        }
+      } else if (item.running && item.business !== "ok") {
+        detail.textContent += "。可稍后重新查询，进程运行不能证明服务可用。";
+      }
+      card.appendChild(detail);
+      var actions = document.createElement("div");
+      actions.className = "row";
+      function button(op, label) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = op === "remove" ? "danger small" : "ghost small";
+        btn.textContent = label;
+        btn.addEventListener("click", function () { runRescue(op, item, host); });
+        actions.appendChild(btn);
+      }
+      if (item.running || item.autostart || item.trial) { button("stop", item.trial ? "结束试用" : "停用"); }
+      if (data.ready && !data.disabled && !item.trial) {
+        if (item.previous) { button("rollback", "回退至 " + (item.previous_id && item.previous_id !== item.id ? item.previous_id + " " : "") + item.previous); }
+        button("remove", "删除");
+      }
+      card.appendChild(actions);
+      area.appendChild(card);
+    });
+  }
+
+  function runRescue(action, item, originalHost) {
+    if (state.busy) { return; }
+    var host = $("gateHost").value.trim();
+    var profile = state.connected ? ((state.lastInspect || {}).profile_id || ($("gateProfile") && $("gateProfile").value)) : ($("gateProfile") && $("gateProfile").value);
+    if (!profile || profile === "auto") { profile = (state.profile || {}).active_profile_id || ""; }
+    var output = $("plugin-rescue-result");
+    output.hidden = false;
+    if (!host || (originalHost && host !== originalHost)) {
+      output.textContent = "目标已改变，请先重新查询。";
+      $("rescue-items").textContent = "";
+      return;
+    }
+    var messages = {
+      "disable-all": ["停用全部插件", "将停止全部插件并禁止自启（完整版同时暂停自动化）。\n操作免重启，不会断开原厂宽带和 Wi-Fi。"],
+      recover: ["恢复插件管理", "将清除原有插件授权并解除禁启，插件保持停用。\n操作免重启，完整版自动化会恢复调度。"],
+      direct: ["恢复原厂直连", "将停止 ZTEPlus、插件及自动化，保留 SSH 和设置数据。\n操作免重启，过滤和设备暂停会暂时失效。"],
+      restart: ["重新启动主程序", "将重新启动 ZTEPlus 主程序并加载原有网络设置。\n操作免重启，插件仍保持禁启状态。"],
+      stop: ["停用选中插件", item && item.trial ? "将结束该插件试用，原版本可能恢复运行。\n操作免重启，完成后请核对状态。" : "将停止该插件运行并禁止自启，数据保留。\n操作免重启，不会影响原厂上网。"],
+      revoke: ["撤销授权", "将停止该插件运行，并清除授权与自启设置。\n操作免重启，不会影响原厂上网。"],
+      rollback: ["回退选中插件", "将把该插件回退至 " + (item ? (item.previous_id || item.package || item.id) + " " + item.previous : "上一版") + " 及对应配置，并保持停用。\n操作免重启，不会影响原厂上网。"],
+      remove: ["删除选中插件", "将删除该插件的安装包、历史版本、授权和配置，无法撤销。\n操作免重启，不会影响原厂上网。"]
+    };
+    var message = messages[action];
+    setBusy(true);
+    var proceed = action === "status" ? Promise.resolve(true) : confirmDialog(message[0], message[1], action === "remove" || action === "disable-all");
+    return proceed.then(function (ok) {
+      if (!ok) { return null; }
+      $("rescue-items").textContent = "";
+      output.textContent = "正在通过 SSH 核对，请稍候…";
+      return post("/api/plugins/rescue", {action: action, host: host, profile_id: profile,
+        id: item && item.id, etag: item && item.etag, confirm: action !== "status"});
+    }).then(function (res) {
+      if (!res) { setRunBadge("已取消", "neutral"); return; }
+      if (!res.ok || !res.data) { throw new Error(res.error || "结果未知"); }
+      renderRescue(host, res.data);
+      setRunBadge(res.data.partial ? "当前状态待复核" : "已核实", res.data.partial ? "warn" : "ok");
+    }).catch(function (err) {
+      output.textContent = err.message + "。请先查询状态确认当前结果。";
+      setRunBadge("操作未确认", "warn");
+    }).then(function () { setBusy(false); });
+  }
+
+  function runAction(kind) {
+    if (kind.indexOf("plugins-") === 0) { return runRescue(kind.slice(8)); }
+    if (state.busy) { return Promise.resolve(); }
+    if (state.lastInspect && state.lastInspect.ssh && state.lastInspect.ssh.host_key_changed &&
+      (kind === "quick-full" || kind === "quick-ssh" || kind === "install" || kind === "ssh" || kind === "upgrade-router")) {
+      showToast("路由器 SSH 主机指纹已变更，请先点击「信任新主机指纹」", "warn");
+      return Promise.resolve();
+    }
+    var effCaps = resolveEffectiveCapabilities(state.lastInspect);
+    var reqCap = ACTION_CAPABILITY[kind];
+    if (reqCap && !effCaps[reqCap]) {
+      setRunBadge(effCaps.tier === "lite_beta" ? "轻量版不含此功能" : "当前机型不支持", "warn");
+      appendLog("提示: " + capabilityBlockedReason(effCaps));
+      return Promise.resolve();
+    }
+    if (kind === "restore-full" && effCaps.tier === "tier1_config" && !$("restoreConfig").value.trim()) {
+      var rd = $("restore-config-details");
+      if (rd) { rd.open = true; }
+      setRunBadge("需选择原厂备份", "warn");
+      appendLog("提示: 该机型暂不支持扩展空间，彻底恢复原厂前请先选择纯净原厂配置备份。");
+      if ($("restoreConfig")) { $("restoreConfig").focus(); }
+      return Promise.resolve();
+    }
+    resetRun();
+    setBusy(true);
+    var start = saveConfig(true);
+    var shouldRefreshInspect = kind !== "backup" || !!state.reconnect;
+    var refreshDelay = (kind === "restore-full" || kind === "telnet-off") ? 2200 : 500;
+
+    function isZTEPresent() {
+      var d = state.lastInspect;
+      return !!(d && d.zteplus && (d.zteplus.installed || d.zteplus.console_open));
+    }
+
+    function needsRebootConfirm(actionKind) {
+      var ins = state.lastInspect;
+      var sshAuthed = !!(ins && ins.ssh && ins.ssh.authenticated);
+      var telnetOpen = !!(ins && ins.telnet && ins.telnet.enabled);
+      if (sshAuthed || telnetOpen) {
+        return false;
+      }
+      if (actionKind === "install" && $("autoSsh") && !$("autoSsh").checked) {
+        return false;
+      }
+      return actionKind === "quick-full" || actionKind === "install" ||
+        actionKind === "upgrade-router" || actionKind === "quick-ssh" ||
+        actionKind === "ssh" || actionKind === "telnet-on" || actionKind === "telnet-off";
+    }
+
+    function rebootConfirmSpec(actionKind) {
+      var titleMap = {
+        "quick-full": "一键安装 ZTEPlus",
+        "install": "安装 ZTEPlus",
+        "upgrade-router": "平滑升级路由器端",
+        "quick-ssh": "仅开启 SSH",
+        "ssh": "固化 / 修复 SSH",
+        "telnet-on": "开启 Telnet",
+        "telnet-off": "关闭 Telnet",
+      };
+      var title = titleMap[actionKind];
+      if (!title) { return null; }
+      var summaryMap = {
+        "quick-full": "将自动备份原厂配置、开启公钥 SSH 并安装 ZTEPlus 控制台。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
+        "install": "将自动备份原厂配置并安装 ZTEPlus 控制台。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
+        "upgrade-router": "将自动备份并平滑升级路由器端 ZTEPlus，保留原有密码和规则。\n期间路由器会重启一次，断网约 1–2 分钟。",
+        "quick-ssh": "将自动备份原厂配置并开启局域网公钥 SSH，完成后关闭临时 Telnet。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
+        "ssh": "将自动备份原厂配置并开启局域网公钥 SSH，完成后关闭临时 Telnet。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
+        "telnet-on": "将自动备份原厂配置并开启临时 Telnet（23 端口）。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
+        "telnet-off": "将写入关闭 Telnet 配置并重启路由器。\n期间断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
+      };
+      return {
+        title: title,
+        summary: summaryMap[actionKind],
+        plan: null,
+      };
+    }
+
+    function confirmRebootIfNeeded(actionKind) {
+      if (!needsRebootConfirm(actionKind)) {
+        return Promise.resolve(true);
+      }
+      var spec = rebootConfirmSpec(actionKind);
+      if (!spec) {
+        return Promise.resolve(true);
+      }
+      return confirmDialog(spec.title, spec.summary, false, null, false, "确认开始（会重启）");
+    }
+
+    function installWithConfirm(actionKind, payload, cancelLabel, startLabel) {
+      var rebootSpec = needsRebootConfirm(actionKind) ? rebootConfirmSpec(actionKind) : null;
+      if (!payload.zteplus_xz) {
+        var gate = rebootSpec
+          ? confirmDialog(rebootSpec.title, rebootSpec.summary, false, null, false, "确认开始（会重启）")
+          : Promise.resolve(true);
+        return gate.then(function (ok) {
+          if (!ok) { appendLog(cancelLabel); return null; }
+          appendLog(startLabel);
+          return post("/api/install", payload);
+        });
+      }
+      // Preview local package first so reboot + package verification share ONE modal.
+      return post("/api/install/preview", { path: payload.zteplus_xz, lite: effCaps.install_product === "zteplus-lite" }).then(function (r) {
+        if (!r || !r.ok || !r.data) {
+          var pfRes = (r && typeof r === "object") ? r : { ok: false, error: "无法校验本地安装包" };
+          pfRes._preflight = true;
+          return pfRes;
+        }
+        var info = r.data;
+        var baseName = payload.zteplus_xz.replace(/^.*[\\/]/, "");
+        var title, message, plan = null, okLabel;
+        if (info.official) {
+          title = rebootSpec ? rebootSpec.title : "确认安装本地安装包";
+          message = rebootSpec
+            ? ("已通过官方数字签名校验（" + info.version + "）。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。")
+            : ("已通过官方数字签名校验（" + info.version + "）。\n确认后将立即安装，无需重启路由器。");
+          plan = {
+            kind: "list",
+            tone: "ok",
+            heading: "本地安装包摘要",
+            items: [
+              "签名状态：已通过官方数字签名校验（" + info.version + "）",
+              "文件：" + baseName + " · " + formatBytes(info.size),
+            ],
+          };
+          okLabel = rebootSpec ? "确认开始（会重启）" : "确认安装";
+        } else {
+          title = rebootSpec ? (rebootSpec.title + "（未签名包）") : "安装未签名的本地包";
+          message = rebootSpec
+            ? "未检测到官方数字签名，仍允许安装；请仅在确认来源可信时继续。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。"
+            : "未检测到官方数字签名，仍允许安装；请仅在确认来源可信时继续。\n确认后将立即安装，无需重启路由器。";
+          plan = {
+            kind: "list",
+            tone: "warn",
+            heading: "本地安装包摘要",
+            items: [
+              "签名状态：未签名（仍允许安装，请确认来源可信）",
+              "文件：" + baseName + " · " + formatBytes(info.size),
+            ],
+          };
+          okLabel = rebootSpec ? "信任并开始（会重启）" : "信任并安装";
+        }
+        return confirmDialog(title, message, !info.official, plan, false, okLabel).then(function (ok) {
+          if (!ok) { appendLog(cancelLabel); return null; }
+          payload.reviewed_sha256 = info.sha256;
+          payload.accept_custom_package = !info.official;
+          appendLog(startLabel);
+          return post("/api/install", payload);
+        });
+      }, function (err) {
+        return { ok: false, _preflight: true, error: (err && err.message) || "无法校验本地安装包" };
+      });
+    }
+
+    function buildInstallPayload(cfgMode, forceOnline) {
+      var isLiteInst = effCaps.install_product === "zteplus-lite";
+      var ztePath = forceOnline ? "" : ($("zteplusXz") ? $("zteplusXz").value.trim() : "");
+      if (!forceOnline && ztePath) {
+        if (isLiteInst && !isLitePackagePath(ztePath)) {
+          return { error: "当前机型为 ZTEPlus-Lite（ARMv5），不能使用非 zteplus-lite 安装包，请清空路径或选择 zteplus-lite-arm5.xz。" };
+        }
+        if (!isLiteInst && isLitePackagePath(ztePath)) {
+          return { error: "当前机型为完整套件（ARM64），不能使用 ZTEPlus-Lite（ARMv5）安装包，请清空路径或选择 zteplus.xz。" };
+        }
+      }
+      return {
+        payload: {
+          zteplus_xz: ztePath,
+          config_mode: cfgMode,
+          auto_ssh: true,
+          lock_upgrade: true,
+          keep_telnet: false,
+          force_key: false,
+        },
+      };
+    }
+
+    function execute() {
+      switch (kind) {
+        case "quick-full": {
+          var ztePresent = isZTEPresent();
+          var resetCfg = ztePresent && $("quickResetConfig") && $("quickResetConfig").checked;
+          var cfgMode = resetCfg ? "reset" : (ztePresent ? "preserve" : "auto");
+          var builtQuick = buildInstallPayload(cfgMode, false);
+          if (builtQuick.error) { return Promise.resolve({ ok: false, _preflight: true, error: builtQuick.error }); }
+          return installWithConfirm(
+            kind,
+            builtQuick.payload,
+            "一键安装 ZTEPlus：已取消",
+            ztePresent
+              ? (resetCfg ? "开始重置配置并修复 ZTEPlus…" : "开始保留配置修复 ZTEPlus…")
+              : "开始一键安装 ZTEPlus 全套…"
+          );
+        }
+        case "upgrade-router": {
+          var builtUpgrade = buildInstallPayload("preserve", true);
+          return installWithConfirm(
+            kind,
+            builtUpgrade.payload,
+            "平滑升级路由器端：已取消",
+            "开始从已验签的在线清单平滑升级路由器端…"
+          );
+        }
+        case "quick-ssh":
+          return confirmRebootIfNeeded(kind).then(function (ok) {
+            if (!ok) { appendLog("仅开启 SSH：已取消"); return null; }
+            appendLog("开始一键开启并固化 SSH…");
+            return post("/api/ssh", {
+              lock_upgrade: true,
+              keep_telnet: false,
+              force_key: false,
+            });
+          });
+        case "telnet-on":
+          return confirmRebootIfNeeded(kind).then(function (ok) {
+            if (!ok) { appendLog("开启 LAN Telnet：已取消"); return null; }
+            appendLog("开启 LAN Telnet…");
+            return post("/api/telnet", { enable: true });
+          });
+        case "telnet-off":
+          return confirmRebootIfNeeded(kind).then(function (ok) {
+            if (!ok) { appendLog("关闭 Telnet：已取消"); return null; }
+            appendLog("关闭 Telnet…");
+            return post("/api/telnet", { enable: false });
+          });
+        case "lock-upgrade":
+          appendLog("正在关闭原厂自动升级开关…");
+          return post("/api/lock-upgrade", {});
+        case "ssh":
+          return confirmRebootIfNeeded(kind).then(function (ok) {
+            if (!ok) { appendLog("固化 / 修复 SSH：已取消"); return null; }
+            appendLog("开始固化 / 修复 SSH…");
+            return post("/api/ssh", {
+              lock_upgrade: $("lockUpgrade").checked,
+              keep_telnet: $("keepTelnet").checked,
+              force_key: $("forceKey").checked,
+            });
+          });
+        case "install": {
+          var advPresent = isZTEPresent();
+          var advReset = advPresent && $("resetConfig") && $("resetConfig").checked;
+          var advMode = advReset ? "reset" : (advPresent ? "preserve" : "auto");
+          var builtAdv = buildInstallPayload(advMode, false);
+          if (builtAdv.error) { return Promise.resolve({ ok: false, _preflight: true, error: builtAdv.error }); }
+          builtAdv.payload.auto_ssh = $("autoSsh").checked;
+          builtAdv.payload.lock_upgrade = $("lockUpgrade").checked;
+          builtAdv.payload.keep_telnet = $("keepTelnet").checked;
+          builtAdv.payload.force_key = $("forceKey").checked;
+          return installWithConfirm(
+            kind,
+            builtAdv.payload,
+            "安装 ZTEPlus：已取消",
+            advPresent
+              ? (advReset ? "开始重置配置并修复 ZTEPlus…" : "开始保留配置修复 ZTEPlus…")
+              : "开始安装 ZTEPlus…"
+          );
+        }
+        case "backup":
+          appendLog("开始备份原厂配置…");
+          return post("/api/backup", {});
+        case "stock-tuning-rollback":
+          appendLog("正在检查需要撤销的 AI 原厂修改…");
+          return post("/api/stock-tuning/rollback", { dry_run: true }).then(function (dryRes) {
+            if (!dryRes || !dryRes.ok) {
+              return dryRes;
+            }
+            var dry = dryRes.data || {};
+            var count = typeof dry.restored_count === "number" ? dry.restored_count : 0;
+            if (count <= 0) {
+              renderStockTuningResult("ok", "当前没有需要撤销的 AI 原厂修改");
+              appendLog("当前没有需要撤销的 AI 原厂修改");
+              showToast("当前没有需要撤销的 AI 原厂修改", "ok");
+              return { ok: true, _noop: true, data: dry };
+            }
+            var readableItems = (Array.isArray(dry.human_items) && dry.human_items.length)
+              ? dry.human_items
+              : ((Array.isArray(dry.changed_items) && dry.changed_items.length)
+                ? dry.changed_items
+                : ["共 " + count + " 项由 AI 修改过的原厂设置"]);
+            return confirmDialog(
+              "撤销 AI 原厂修改",
+              "将通过 SSH 恢复 " + count + " 项 AI 修改前的原厂设置并保存。\n无需重启路由器；如涉及无线参数，Wi-Fi 可能短暂闪断几秒。",
+              true,
+              {
+                kind: "list",
+                tone: "info",
+                heading: "将恢复的设置",
+                items: readableItems,
+              },
+              false,
+              "确认撤销"
+            ).then(function (confirmed) {
+              if (!confirmed) {
+                appendLog("撤销 AI 原厂修改：已取消");
+                return null;
+              }
+              appendLog("正在通过 SSH 撤销 AI 原厂修改…");
+              return post("/api/stock-tuning/rollback", { dry_run: false });
+            });
+          });
+        case "restore-standard":
+          return planAndConfirmRestore(
+            "仅卸载面板",
+            "将卸载 ZTEPlus 控制台并清理相关规则，保留 SSH 登录通道。\n无需重启、不断网，宽带和 Wi-Fi 设置会保留。",
+            { tier: "standard" },
+            false
+          );
+        case "restore-full":
+          var restoreDetails = $("restore-config-details");
+          var cfgBinRaw = $("restoreConfig") ? $("restoreConfig").value.trim() : "";
+          var cfgBin = (restoreDetails && restoreDetails.open && cfgBinRaw) ? cfgBinRaw : "";
+          var tier1Only = isTier1ConfigOnly(state.lastInspect);
+          var delPreSSH = !tier1Only && !!($("deletePreExistingSSH") && $("deletePreExistingSSH").checked);
+          var desc = cfgBin
+            ? "将用所选配置备份覆盖当前网络设置并重启路由器，期间断网约 1–2 分钟。\n操作后 Wi-Fi 名称、密码或管理地址可能变回备份时的设置。"
+            : (delPreSSH
+              ? "将移除 ZTEPlus 和全部 SSH（含已有归属）并重启路由器，期间断网约 1–2 分钟。\n宽带拨号和 Wi-Fi 设置会保留。"
+              : "将移除 ZTEPlus、SSH 并重启路由器，期间断网约 1–2 分钟。\n宽带拨号和 Wi-Fi 设置会保留。");
+          return planAndConfirmRestore(
+            "彻底恢复原厂",
+            desc,
+            {
+              tier: "full",
+              confirm_full: true,
+              restore_config: !!cfgBin,
+              config_bin_path: cfgBin,
+              delete_pre_existing_ssh: delPreSSH,
+            },
+            true
+          );
+        default:
+          return Promise.resolve({ ok: false, error: "未知操作" });
+      }
+    }
+
+    return start
+      .then(execute)
+      .then(function (res) {
+        if (!res) {
+          setRunBadge("已取消", "neutral");
+          return;
+        }
+        if (res.unknownOutcome) {
+          setRunBadge("结果未知，请重新检测", "warn");
+          renderReconnect({ pending: true, autoRecheck: true, title: "上次操作结果待核对", advice: "请等待设备重新上线，工具箱会自动重新检测。" });
+          if (res.error) { appendLog("错误: " + res.error); }
+          var inspectBtn = $("btn-inspect");
+          if (inspectBtn && typeof inspectBtn.focus === "function") {
+            inspectBtn.focus();
+          }
+          return;
+        }
+        if (!res.ok) {
+          var actErr = new Error(res.error || "操作失败");
+          if (res.error_code) { actErr.errorCode = res.error_code; }
+          if (res._preflight) { actErr.preflight = true; }
+          throw actErr;
+        }
+        if (res._noop) {
+          setRunBadge("无需操作", "neutral");
+          appendLog("无需操作");
+          return;
+        }
+        if (kind === "quick-full" || kind === "install" || kind === "upgrade-router") {
+          hideCloudFallback();
+        }
+        if (res.data && res.data.key_path) {
+          $("sshKey").value = res.data.key_path;
+          $("gateSshKey").value = res.data.key_path;
+        }
+        if (res.data && res.data.fast_path_used) {
+          appendLog("已走多设备快速通道追加本机公钥（跳过重复上传 SSH 组件）");
+        }
+        if (res.ssh_command) {
+          if ($("ssh-cmd-text")) { $("ssh-cmd-text").textContent = res.ssh_command; }
+          if ($("ssh-cmd-bar")) { $("ssh-cmd-bar").hidden = false; }
+          appendLog("可直接运行登录：" + res.ssh_command);
+        }
+        if (res.data && res.data.console_url && $("btn-open-console")) {
+          $("btn-open-console").href = res.data.console_url;
+          $("btn-open-console").hidden = false;
+        }
+        if (kind === "ssh" && $("forceKey")) {
+          $("forceKey").checked = false;
+        }
+        if (kind === "quick-full" || kind === "install") {
+          if ($("quickResetConfig")) { $("quickResetConfig").checked = false; }
+          if ($("resetConfig")) { $("resetConfig").checked = false; }
+        }
+        if (kind === "restore-full") {
+          if ($("deletePreExistingSSH")) { $("deletePreExistingSSH").checked = false; }
+          if ($("restoreConfig")) { $("restoreConfig").value = ""; }
+          if ($("restore-config-details")) { $("restore-config-details").open = false; }
+        }
+        if (kind === "stock-tuning-rollback" && res.data && !res._noop) {
+          var rb = res.data;
+          var rbParts = [rb.summary || ("已撤销 " + (rb.restored_count || 0) + " 项 AI 做过的原厂修改")];
+          if (Array.isArray(rb.changed_items) && rb.changed_items.length) {
+            rbParts.push("已恢复范围：" + rb.changed_items.join("、"));
+          }
+          if (rb.journal_source && rb.journal_source !== "none") {
+            rbParts.push("记录来源：" + (rb.journal_source === "router" ? "路由器" : "本机备份记录"));
+          }
+          var hasRbWarn = Array.isArray(rb.warnings) && rb.warnings.length > 0;
+          if (hasRbWarn) {
+            rbParts.push("提示：" + rb.warnings.join("；"));
+          }
+          renderStockTuningResult(hasRbWarn ? "warn" : "ok", rbParts.join(" · "));
+          appendLog(rbParts.join(" · "));
+        }
+        setPercent(100);
+        if (kind === "restore-full" && res.data && res.data.ssh_kept) {
+          setRunBadge("恢复完成（已保留原有 SSH）", "warn");
+          if (Array.isArray(res.data.warnings) && res.data.warnings.length) {
+            res.data.warnings.forEach(function (w) { appendLog("提示: " + w); });
+          }
+          appendLog("恢复完成（已保留原有 SSH）");
+        } else if (res.data && res.data.partial) {
+          var hasResidue = Array.isArray(res.data.residue) && res.data.residue.length > 0;
+          setRunBadge(hasResidue ? "部分完成（存在残留）" : "部分完成（存在告警）", "warn");
+          appendLog(hasResidue ? "提示: 操作部分完成，检测到以下残留项：" : "提示: 操作部分完成，请检查以下告警项：");
+          if (hasResidue) {
+            appendLog("残留项: " + res.data.residue.join(", "));
+          }
+          if (Array.isArray(res.data.warnings) && res.data.warnings.length) {
+            res.data.warnings.forEach(function (w) { appendLog("提示: " + w); });
+          }
+        } else {
+          setRunBadge("已完成", "ok");
+          if (res.data && Array.isArray(res.data.warnings) && res.data.warnings.length) {
+            res.data.warnings.forEach(function (w) { appendLog("提示: " + w); });
+          }
+          appendLog("操作完成");
+        }
+        var after = [refreshFiles(), refreshBackups(), discoverLocal(false)];
+        if (shouldRefreshInspect && !res._noop) {
+          var inspectPromise = quietInspect(refreshDelay).then(function (checked) {
+            if (!lastInspectLoggedIn()) {
+              var waitAdvice = checked
+                ? "设备正在重启或尚未恢复连接，工具箱会自动等待上线并重新检测…"
+                : "暂时无法连上设备，工具箱会自动等待上线并重新检测…";
+              setRunBadge("等待设备恢复上线…", "warn");
+              if (state.reconnect && state.reconnect.pending) {
+                scheduleAutoRecheck(AUTO_RECHECK_INTERVAL_MS, true);
+              } else {
+                renderReconnect({
+                  pending: true,
+                  autoRecheck: true,
+                  title: "等待设备恢复上线",
+                  advice: waitAdvice,
+                });
+              }
+            }
+          });
+          if (kind === "upgrade-router") {
+            inspectPromise = inspectPromise.then(function () {
+              checkForUpdatesQuiet(false);
+            });
+          }
+          after.push(inspectPromise);
+        }
+        return Promise.all(after);
+      })
+      .catch(function (err) {
+        var errMsg = (err && err.message) ? String(err.message) : "操作失败";
+        var hasLocalPkg = !!($("zteplusXz") && $("zteplusXz").value.trim());
+        var cloudFail = !!(err && err.errorCode === "cloud_download_failed") || (
+          (kind === "quick-full" || kind === "install") && !hasLocalPkg && (
+            errMsg.indexOf("下载发布清单失败") !== -1 ||
+            (errMsg.indexOf("下载") !== -1 && (
+              errMsg.indexOf("404") !== -1 ||
+              errMsg.indexOf("超时") !== -1 ||
+              errMsg.indexOf("EOF") !== -1 ||
+              errMsg.indexOf("连接") !== -1 ||
+              /network/i.test(errMsg)
+            ))
+          )
+        );
+        if (cloudFail) {
+          setRunBadge("云端拉取失败，可改用本地包", "warn");
+          appendLog("错误: " + errMsg);
+          var fbBanner = $("cloud-fallback-banner");
+          var fbMsg = $("cloud-fallback-msg");
+          if (fbMsg) {
+            var isLiteFb = effCaps.install_product === "zteplus-lite";
+            fbMsg.textContent = "未能从在线发布源拉取安装包（" + errMsg + "）。可点击下方选择已下载的 " +
+              (isLiteFb ? "zteplus-lite-arm5.xz" : "zteplus.xz") + " 进行离线安装。";
+          }
+          if (fbBanner) { fbBanner.hidden = false; }
+          showToast("云端拉取失败，可点此选择本地安装包离线安装", "warn");
+          return;
+        }
+        if (err && (err.preflight || err.errorCode === "host_key_changed")) {
+          setRunBadge(err.errorCode === "host_key_changed" ? "主机指纹已变更" : "校验未通过", "warn");
+          appendLog("错误: " + errMsg);
+          showToast(
+            err.errorCode === "host_key_changed"
+              ? "路由器 SSH 主机指纹已变更，请先点击「信任新主机指纹」"
+              : errMsg,
+            "warn"
+          );
+          return;
+        }
+        setRunBadge("执行失败", "warn");
+        appendLog("错误: " + errMsg);
+        if (needsReview(kind)) {
+          setRunBadge("操作未确认", "warn");
+          appendLog("请重新检测设备状态后再决定下一步。");
+          return quietInspect(500).then(function (checked) {
+            if (!checked) {
+              renderReconnect({ pending: true, autoRecheck: true, title: "上次操作结果待核对", advice: "检测暂未完成，工具箱会自动等待设备上线并重新检测。" });
+            }
+          });
+        }
+      })
+      .then(function () { setBusy(false); });
+  }
+
+  function openPanelPasswordDialog() {
+    var effCaps = resolveEffectiveCapabilities(state.lastInspect);
+    if (!effCaps.can_reset_panel_password) {
+      appendLog("提示: " + capabilityBlockedReason(effCaps));
+      return;
+    }
+    var dlg = $("panel-pw-dialog");
+    $("panelNewPw").value = "";
+    $("panelConfirmPw").value = "";
+    $("panel-pw-error").hidden = true;
+    $("panel-pw-error").textContent = "";
+    var radios = document.querySelectorAll('input[name="pwMode"]');
+    if (radios.length) { radios[0].checked = true; }
+    $("panel-pw-fields").hidden = false;
+    var sshAuthed = !!(state.lastInspect && state.lastInspect.ssh && state.lastInspect.ssh.authenticated);
+    var sshWarn = $("panel-pw-ssh-warn");
+    if (sshWarn) { sshWarn.hidden = sshAuthed; }
+    var submitBtn = $("btn-submit-panel-pw");
+    if (submitBtn) { submitBtn.disabled = !sshAuthed; }
+    dlg.showModal();
+    if (sshAuthed) {
+      setTimeout(function () { $("panelNewPw").focus(); }, 30);
+    }
+  }
+
+  function submitPanelPassword(e) {
+    e.preventDefault();
+    if (state.busy) { return; }
+    var modeInput = document.querySelector('input[name="pwMode"]:checked');
+    var clearMode = !!(modeInput && modeInput.value === "clear");
+    var newPw = $("panelNewPw").value;
+    var confirmPw = $("panelConfirmPw").value;
+    var errBox = $("panel-pw-error");
+    errBox.hidden = true;
+
+    var effCaps = resolveEffectiveCapabilities(state.lastInspect);
+    if (!effCaps.can_reset_panel_password) {
+      errBox.textContent = capabilityBlockedReason(effCaps);
+      errBox.hidden = false;
+      return;
+    }
+
+    if (!clearMode) {
+      if (newPw.length < 8) {
+        errBox.textContent = "面板新密码至少需要 8 个字符。";
+        errBox.hidden = false;
+        return;
+      }
+      if (newPw !== confirmPw) {
+        errBox.textContent = "两次输入的密码不一致，请核对。";
+        errBox.hidden = false;
+        return;
+      }
+    }
+
+    $("panel-pw-dialog").close("ok");
+    resetRun();
+    setBusy(true);
+    appendLog(clearMode ? "正在清空 ZTEPlus 面板密码…" : "正在重置 ZTEPlus 面板密码…");
+    saveConfig(true)
+      .then(function () {
+        return post("/api/panel-password", clearMode ? { clear: true } : { new_password: newPw });
+      })
+      .then(function (res) {
+        $("panelNewPw").value = "";
+        $("panelConfirmPw").value = "";
+        if (!res.ok) { throw new Error(res.error || "重置失败"); }
+        setRunBadge("密码已重置", "ok");
+        appendLog(clearMode
+          ? "面板密码已清空，下次打开 ZTEPlus 控制台时将提示设置新密码。"
+          : "面板密码已重置生效，旧登录状态已清除。");
+      })
+      .catch(function (err) {
+        setRunBadge("重置失败", "warn");
+        appendLog("错误: " + err.message);
+      })
+      .then(function () { setBusy(false); });
+  }
+
+  function renderPlanBox(plan) {
+    var box = $("dialog-plan");
+    if (!box) { return; }
+    box.textContent = "";
+    if (!plan) {
+      box.hidden = true;
+      return;
+    }
+    if (plan.kind === "list") {
+      var listWrap = document.createElement("div");
+      listWrap.className = "dialog-list-box " + (plan.tone || "info");
+      if (plan.heading) {
+        var hd = document.createElement("strong");
+        hd.className = "dialog-list-head";
+        hd.textContent = plan.heading;
+        listWrap.appendChild(hd);
+      }
+      var listUl = document.createElement("ul");
+      listUl.className = "dialog-plain-list";
+      (Array.isArray(plan.items) ? plan.items : []).forEach(function (itemText) {
+        var li = document.createElement("li");
+        li.textContent = itemText;
+        listUl.appendChild(li);
+      });
+      listWrap.appendChild(listUl);
+      box.appendChild(listWrap);
+      box.hidden = false;
+      return;
+    }
+    var meta = document.createElement("div");
+    meta.className = "plan-meta";
+
+    var chLabel = "通道未就绪";
+    var chTone = "warn";
+    if (plan.already_clean) {
+      chLabel = "已是目标状态";
+      chTone = "ok";
+    } else if (plan.channel === "ssh") {
+      chLabel = "通道：现有 SSH（直连）";
+      chTone = "ok";
+    } else if (plan.channel === "telnet_existing") {
+      chLabel = "通道：现有 LAN Telnet（免重启）";
+      chTone = "info";
+    } else if (plan.channel === "telnet_reboot") {
+      chLabel = "通道：自动开启临时 Telnet（需重启一次）";
+      chTone = "warn";
+    } else if (plan.channel === "web") {
+      chLabel = "通道：原厂 Web 配置导入";
+      chTone = "info";
+    }
+    var chTag = document.createElement("span");
+    chTag.className = "tag " + chTone;
+    chTag.textContent = chLabel;
+    meta.appendChild(chTag);
+
+    var rbTag = document.createElement("span");
+    rbTag.className = "tag " + (plan.will_reboot ? "warn" : "ok");
+    rbTag.textContent = plan.will_reboot ? "期间会重启路由器" : "无需重启";
+    meta.appendChild(rbTag);
+
+    if (plan.estimated_duration) {
+      var durTag = document.createElement("span");
+      durTag.className = "tag neutral";
+      durTag.textContent = "预计：" + plan.estimated_duration;
+      meta.appendChild(durTag);
+    }
+    box.appendChild(meta);
+
+    if (!plan.already_clean && plan.channel !== "none") {
+      var impact = document.createElement("div");
+      impact.className = "plan-impact " + (plan.will_reboot ? "warn" : "ok");
+      impact.textContent = plan.will_reboot
+        ? "⚠ 会重启路由器并短暂断网（约 1–2 分钟）：确认后期间 Wi-Fi 与宽带会中断，请勿给路由器断电；如使用纯 Wi-Fi 操作，重启后请确保设备已连回该路由器 Wi-Fi，工具箱会全程显示安抚进度并自动复检上线。"
+        : "✓ 无需重启路由器，不会断网：操作期间 Wi-Fi 与宽带保持在线，通常 5–15 秒内完成。";
+      box.appendChild(impact);
+    }
+
+    var steps = Array.isArray(plan.steps) ? plan.steps : [];
+    if (steps.length) {
+      var ul = document.createElement("ul");
+      ul.className = "plan-steps";
+      steps.forEach(function (st) {
+        var li = document.createElement("li");
+        li.className = "plan-step";
+        var tag = document.createElement("span");
+        if (st.status === "skip") {
+          tag.className = "tag neutral";
+          tag.textContent = "跳过";
+        } else if (st.status === "prereq") {
+          tag.className = "tag warn";
+          tag.textContent = "前置";
+        } else {
+          tag.className = "tag info";
+          tag.textContent = "执行";
+        }
+        var body = document.createElement("div");
+        body.className = "plan-step-body";
+        var strong = document.createElement("strong");
+        strong.textContent = st.label || st.key || "";
+        var detail = document.createElement("span");
+        detail.textContent = st.detail || "";
+        body.appendChild(strong);
+        if (st.detail) { body.appendChild(detail); }
+        li.appendChild(tag);
+        li.appendChild(body);
+        ul.appendChild(li);
+      });
+      box.appendChild(ul);
+    }
+    box.hidden = false;
+  }
+
+  function confirmDialog(title, text, danger, plan, infoOnly, okLabel) {
+    var dialog = $("confirm-dialog");
+    if (dialog.open) { return Promise.resolve(false); }
+    // Android Back / Esc may close the dialog without changing returnValue.
+    dialog.returnValue = "cancel";
+    $("dialog-title").textContent = title;
+    $("dialog-text").textContent = text;
+    renderPlanBox(plan || null);
+    var cancelBtn = $("dialog-cancel");
+    var okBtn = $("dialog-ok");
+    if (cancelBtn) { cancelBtn.hidden = !!infoOnly; }
+    if (okBtn) {
+      var defaultLabel = infoOnly ? "知道了" : ((plan && plan.will_reboot) ? "确认执行（会重启）" : "确认执行");
+      okBtn.textContent = okLabel || defaultLabel;
+      okBtn.className = infoOnly ? "primary small" : (danger ? "danger small" : "primary small");
+    }
+    return new Promise(function (resolve) {
+      function done() {
+        dialog.removeEventListener("close", done);
+        renderPlanBox(null);
+        resolve(dialog.returnValue === "ok");
+      }
+      dialog.addEventListener("close", done);
+      dialog.showModal();
+    });
+  }
+
+  function confirmThen(title, text, body, danger, plan) {
+    if (body.restore_config && body.config_bin_path) {
+      var selected = (state.backups || []).find(function (entry) {
+        return entry.config_bin_path === body.config_bin_path;
+      });
+      var note = backupFirmwareNote(selected, state.lastInspect);
+      if (note) { text += "\n\n" + note; }
+    }
+    return confirmDialog(title, text, danger, plan, false).then(function (confirmed) {
+      if (!confirmed) {
+        appendLog(title + "：已取消");
+        return null;
+      }
+      appendLog(title + "：已确认执行" + ((plan && plan.will_reboot) ? "（期间将自动重启路由器并等待上线）" : ""));
+      return post("/api/restore", body).catch(function (err) {
+        var detail = (err && err.message) ? err.message : "连接中断";
+        var msg = "恢复请求已发送，但响应中断，结果未知（" + detail + "）。请先重新检测路由器当前状态。";
+        appendLog("提示: " + msg);
+        return {
+          ok: false,
+          unknownOutcome: true,
+          needsInspect: true,
+          error: msg,
+        };
+      });
+    });
+  }
+
+  // Integrity of the stored bytes and compatibility with the last observed
+  // device are separate checks. A legacy device.json hint is not a receipt.
+  function backupFirmwareNote(item, live) {
+    if (!item || !item.verified) {
+      return "尚未核实配置文件与备份清单是否一致。请先核对来源、设备和固件。";
+    }
+    if (!item.firmware_recorded || !item.firmware) {
+      return "备份清单未记录固件版本，无法确认与当前固件一致。请保留原文件，另存当前配置。";
+    }
+    if (!live || !(live.web_ok || (live.ssh && live.ssh.authenticated)) || !live.firmware) {
+      return "尚未核实当前设备的固件。请连接后重新检测。";
+    }
+    if (live.profile_id && item.profile_id && live.profile_id !== item.profile_id) {
+      return "备份机型与上次检测的机型不同。请核对目标设备。";
+    }
+    if (item.firmware.trim().toLowerCase() !== live.firmware.trim().toLowerCase()) {
+      return "备份固件与上次检测的固件不同。请保留旧备份，另存当前配置。";
+    }
+    if (item.host && live.host && item.host !== live.host && !item.same_device) {
+      return "备份地址与上次检测的地址不同。请核对是否为同一台设备。";
+    }
+    if (!item.same_device) { return "无法确认备份来自同一台设备。请保留旧文件，在当前设备重新冷备。"; }
+    return "";
+  }
+
+  function planAndConfirmRestore(title, fallbackText, body, danger) {
+    if (body.tier === "full" && !body.restore_config && !isTier1ConfigOnly(state.lastInspect)) {
+      body.reboot_after = true;
+    }
+    return post("/api/restore/plan", {
+      tier: body.tier,
+      restore_config: !!body.restore_config,
+      config_bin_path: body.config_bin_path || "",
+      delete_pre_existing_ssh: !!body.delete_pre_existing_ssh,
+      reboot_after: !!body.reboot_after,
+    }).then(function (planRes) {
+      return (planRes && planRes.ok && planRes.data) ? planRes.data : null;
+    }, function () {
+      return null;
+    }).then(function (plan) {
+      if (!plan) {
+        return confirmThen(title, fallbackText, body, danger, null);
+      }
+      if (plan.already_clean) {
+        var msg = plan.nothing_to_do_reason || plan.summary || "当前已是目标状态，无需执行。";
+        appendLog("提示: " + msg);
+        if (typeof showToast === "function") {
+          showToast(msg, "ok");
+        }
+        return { ok: true, _noop: true, data: plan };
+      }
+      if (plan.channel === "none") {
+        var blockMsg = plan.summary || "当前暂不满足恢复前置条件，请先处理提示项后再试。";
+        appendLog("预检提示：" + blockMsg);
+        return confirmDialog(title, blockMsg, false, null, true).then(function () {
+          return null;
+        });
+      }
+      var concisePlan = null;
+      if (body.restore_config && body.config_bin_path) {
+        var pickedName = String(body.config_bin_path).replace(/^.*[\\/]/, "");
+        concisePlan = {
+          kind: "list",
+          tone: "warn",
+          heading: "将导入的配置备份",
+          items: [pickedName],
+        };
+      }
+      return confirmThen(title, fallbackText, body, danger, concisePlan);
+    });
+  }
+
+  function formatTimestamp(iso) {
+    if (!iso) { return "未知时间"; }
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) { return iso; }
+    var pad = function (n) { return n < 10 ? "0" + n : String(n); };
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " +
+      pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+  }
+
+  function selectBackupForRestore(item) {
+    if (!item || !item.config_bin_path) { return; }
+    setMobileTab("home", false);
+    switchMode("advanced");
+    var input = $("restoreConfig");
+    if (input) {
+      input.value = item.config_bin_path;
+      syncSmartDisabledStates();
+    }
+    var details = $("restore-config-details");
+    if (details) { details.open = true; }
+    if (state.discovered && state.discovered.config_bins) {
+      renderChips("chips-restoreConfig", "restoreConfig", state.discovered.config_bins);
+    }
+    appendLog("已选择配置文件 " + (item.dir_name || item.rel_path));
+    var review = backupFirmwareNote(item, state.lastInspect);
+    if (review) { appendLog(review); }
+    var card = $("card-restore");
+    if (card && card.scrollIntoView) {
+      card.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+    }
+  }
+
+  function deleteBackup(item) {
+    if (!item || !item.rel_path || state.busy) { return; }
+    var label = item.dir_name || item.rel_path;
+    confirmDialog(
+      "删除已保存的配置备份",
+      "确认删除备份「" + label + "」？删除后无法找回。\n如尚未另存，请先点击「导出」保存一份。",
+      true
+    ).then(function (confirmed) {
+      if (!confirmed) { return; }
+      return fetch("/api/backups?path=" + encodeURIComponent(item.rel_path), {
+        method: "DELETE",
+        credentials: "same-origin",
+      })
+        .then(function (resp) {
+          return resp.json().catch(function () { return { ok: false, error: "HTTP " + resp.status }; });
+        })
+        .then(function (res) {
+          if (!res || !res.ok) {
+            throw new Error((res && res.error) || "删除备份失败");
+          }
+          var input = $("restoreConfig");
+          if (input && item.config_bin_path && input.value.trim() === item.config_bin_path) {
+            input.value = "";
+            syncSmartDisabledStates();
+          }
+          appendLog("已删除配置备份：" + label);
+          showToast("已删除配置备份：" + label, "ok");
+          return Promise.all([refreshBackups(), refreshFiles(), discoverLocal(false)]);
+        })
+        .catch(function (err) {
+          appendLog("错误: " + err.message);
+          showToast("删除备份失败：" + err.message, "warn");
+        });
+    });
+  }
+
+  function renderBackupVault(items) {
+    state.backups = Array.isArray(items) ? items : [];
+    var count = state.backups.length;
+    var countEl = $("vault-count");
+    if (countEl) {
+      countEl.textContent = count + " 份";
+      countEl.className = "tag " + (count > 0 ? "ok" : "neutral");
+    }
+    var statusCount = $("status-vault-count");
+    if (statusCount) {
+      statusCount.textContent = String(count);
+    }
+    var list = $("vault-list");
+    if (!list) { return; }
+    list.textContent = "";
+    if (!count) {
+      var empty = document.createElement("li");
+      empty.className = "muted vault-empty";
+      empty.textContent = "暂无已保存的配置备份；首次连接路由器或点击「立即备份配置」后会自动保存至此。";
+      list.appendChild(empty);
+      return;
+    }
+
+    state.backups.forEach(function (it) {
+      var li = document.createElement("li");
+      li.className = "vault-item";
+
+      var main = document.createElement("div");
+      main.className = "vault-item-main";
+
+      var head = document.createElement("div");
+      head.className = "vault-item-head";
+
+      var ts = document.createElement("strong");
+      ts.className = "vault-item-time";
+      ts.textContent = formatTimestamp(it.created_at);
+      head.appendChild(ts);
+
+      var badge = document.createElement("span");
+      badge.className = "tag " + (it.verified ? "ok" : "warn");
+      badge.textContent = it.verified ? (it.same_device ? "文件已校验 · 同机已核对" : "文件已校验") : "文件未校验";
+      head.appendChild(badge);
+
+      if (it.clean_stock === true && it.verified) {
+        var cleanTag = document.createElement("span");
+        cleanTag.className = "tag ok";
+        cleanTag.textContent = "纯净原厂";
+        head.appendChild(cleanTag);
+      } else if (it.clean_stock === false) {
+        var snapTag = document.createElement("span");
+        snapTag.className = "tag warn";
+        snapTag.textContent = "当前快照";
+        snapTag.title = "路由器已含插件或已开 Telnet，仅作当前配置留底；恢复原厂时可不选文件直接保留当前上网设置";
+        head.appendChild(snapTag);
+      }
+
+      var sz = document.createElement("span");
+      sz.className = "muted vault-item-size";
+      sz.textContent = formatBytes(it.size_bytes);
+      head.appendChild(sz);
+
+      main.appendChild(head);
+
+      var metaParts = [];
+      if (it.model) { metaParts.push(it.model); }
+      if (it.firmware) { metaParts.push((it.firmware_recorded ? "" : "设备记录提示 ") + it.firmware); }
+      if (it.host) { metaParts.push(it.host); }
+      if (it.clean_stock === false) {
+        metaParts.push("含已装插件/非出厂态（仅作留底，不用于导入覆盖原厂）");
+      }
+      if (metaParts.length) {
+        var meta = document.createElement("div");
+        meta.className = "muted vault-item-meta";
+        meta.textContent = metaParts.join(" · ");
+        main.appendChild(meta);
+      }
+
+      var firmwareNote = backupFirmwareNote(it, state.lastInspect);
+      if (firmwareNote) {
+        var warning = document.createElement("div");
+        warning.className = "vault-item-review";
+        warning.textContent = firmwareNote;
+        main.appendChild(warning);
+      }
+      var dirEl = document.createElement("div");
+      dirEl.className = "vault-item-dir";
+      dirEl.textContent = it.dir_name || it.rel_path;
+      dirEl.title = it.config_bin_path || "";
+      main.appendChild(dirEl);
+
+      li.appendChild(main);
+
+      var actions = document.createElement("div");
+      actions.className = "row tight vault-item-actions";
+
+      if (it.download_url && state.capabilities.download_supported) {
+        var exp = document.createElement("a");
+        exp.className = "btn-link ghost tiny";
+        exp.href = it.download_url;
+        exp.setAttribute("download", "");
+        exp.textContent = "导出";
+        actions.appendChild(exp);
+      }
+
+      if (it.config_bin_path && it.clean_stock !== false) {
+        var useBtn = document.createElement("button");
+        useBtn.type = "button";
+        useBtn.className = "ghost tiny";
+        useBtn.textContent = "用于恢复配置";
+        useBtn.addEventListener("click", function () { selectBackupForRestore(it); });
+        actions.appendChild(useBtn);
+      }
+
+      var delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "danger tiny";
+      delBtn.textContent = "删除";
+      delBtn.addEventListener("click", function () { deleteBackup(it); });
+      actions.appendChild(delBtn);
+
+      li.appendChild(actions);
+      list.appendChild(li);
+    });
+  }
+
+  function refreshBackups() {
+    return fetch("/api/backups", { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        if (!res || !res.ok) { return; }
+        if (res.platform && !state.capabilities.platform) {
+          state.capabilities.platform = res.platform;
+        }
+        if (res.storage_mode) {
+          state.capabilities.storage_mode = res.storage_mode;
+          applyCapabilities();
+        }
+        renderBackupVault(res.data || []);
+      })
+      .catch(function () { /* ignore */ });
+  }
+
+  function refreshFiles() {
+    return fetch("/api/artifacts", { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        if (!res.ok) { return; }
+        if ($("storage-path") && res.work_dir) {
+          $("storage-path").textContent = res.work_dir;
+        }
+        if ($("profile-path") && res.profile_dir) {
+          $("profile-path").textContent = res.profile_dir;
+        }
+        if ($("legacy-storage-block")) {
+          var hasLegacy = !!res.legacy_work_dir;
+          $("legacy-storage-block").hidden = !hasLegacy;
+          if (hasLegacy) { $("legacy-path").textContent = res.legacy_work_dir; }
+        }
+        var keys = $("keys");
+        if (keys) { keys.textContent = ""; }
+        var items = res.data || [];
+        var kCount = 0;
+        var seenKeys = Object.create(null);
+        var latestDownloadPath = "";
+
+        function addKeyItem(label, path, isLegacy) {
+          if (!keys) { return; }
+          var norm = path.toLowerCase();
+          if (seenKeys[norm]) { return; }
+          seenKeys[norm] = true;
+          var li = document.createElement("li");
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "pick-item";
+          btn.textContent = label;
+          btn.title = "点击选用：" + path;
+          btn.addEventListener("click", function () {
+            $("sshKey").value = path;
+            $("gateSshKey").value = path;
+            updatePresetHints();
+            appendLog("已选用密钥：" + path);
+            if (state.connected && !state.busy) { runInspect(); }
+          });
+          li.appendChild(btn);
+          if (isLegacy) {
+            var tag = document.createElement("span");
+            tag.className = "legacy-tag";
+            tag.textContent = "旧目录";
+            li.appendChild(tag);
+          }
+          keys.appendChild(li);
+          kCount++;
+        }
+
+        items.forEach(function (it) {
+          if (it.kind === "backup") {
+            if (!latestDownloadPath && it.download_path && state.capabilities.download_supported) {
+              latestDownloadPath = it.download_path;
+            }
+          } else {
+            addKeyItem(it.name, it.path, !!it.legacy);
+          }
+        });
+
+        var latestBtn = $("btn-download-latest-backup");
+        if (latestBtn) {
+          if (latestDownloadPath && state.capabilities.download_supported) {
+            latestBtn.href = backupDownloadURL(latestDownloadPath);
+            latestBtn.hidden = false;
+          } else {
+            latestBtn.hidden = true;
+          }
+        }
+
+        if (keys && !kCount) {
+          var lk = document.createElement("li");
+          lk.className = "muted";
+          lk.textContent = "暂无密钥";
+          keys.appendChild(lk);
+        }
+        state.lastKeyCount = kCount;
+      })
+      .catch(function () { /* ignore */ });
+  }
+
+  function loadInitialProfile() {
+    return fetch("/api/profile", { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        if (!res.ok || !res.data) { return null; }
+        var p = res.data;
+        state.profile = p;
+        $("gateHost").value = p.host || "192.168.5.1";
+        if ($("gateProfile")) { $("gateProfile").value = p.profile_id || "auto"; }
+        if (p.effective_work_dir) {
+          if ($("gateWorkDir")) { $("gateWorkDir").placeholder = "默认 " + p.effective_work_dir; }
+        }
+        if (p.work_dir) {
+          if ($("gateWorkDir")) { $("gateWorkDir").value = p.work_dir; }
+        }
+        if (p.ssh_key_path) {
+          $("gateSshKey").value = p.ssh_key_path;
+          $("sshKey").value = p.ssh_key_path;
+        }
+        $("rememberPassword").checked = p.remember_password !== false;
+        $("autoBackup").checked = p.auto_backup !== false;
+        if ($("aboutAutoCheckUpdate")) {
+          $("aboutAutoCheckUpdate").checked = p.auto_check_update !== false;
+        }
+        renderGatewayChips();
+        return p;
+      })
+      .catch(function () { return null; });
+  }
+
+  function copyTextToClipboard(text, okMsg) {
+    if (!text) { return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text)
+        .then(function () {
+          var msg = okMsg || "已复制到剪贴板";
+          appendLog(msg);
+          showToast(msg, "ok");
+        })
+        .catch(function () {
+          appendLog("提示: 剪贴板写入失败，请手动选中复制");
+          showToast("剪贴板写入失败，请手动选中复制", "warn");
+        });
+    } else {
+      appendLog("提示: 当前环境不支持自动复制，请手动选中文本复制");
+      showToast("当前环境不支持自动复制，请手动复制", "warn");
+    }
+  }
+
+  function renderAboutMeta(about) {
+    if (!about) { return; }
+    state.about = about;
+    if ($("about-app-name") && about.app_name) {
+      $("about-app-name").textContent = about.app_name;
+    }
+    if ($("about-version") && about.version) {
+      $("about-version").textContent = "v" + String(about.version).replace(/^v/i, "");
+    }
+    if ($("about-license") && about.license) {
+      $("about-license").textContent = about.license;
+    }
+    if ($("about-platform")) {
+      var plat = (about.platform || about.os || "") + (about.arch ? (" / " + about.arch) : "");
+      $("about-platform").textContent = (about.package_name || "ZTEPlus-Tool") + (plat ? (" · " + plat) : "");
+    }
+    if ($("about-verify-note") && about.verification) {
+      $("about-verify-note").textContent = "安全校验：" + about.verification;
+    }
+    if ($("about-author-tag") && about.author) {
+      $("about-author-tag").textContent = about.author;
+    }
+    if ($("about-author-desc") && about.author) {
+      $("about-author-desc").textContent = "访问 " + about.author + " 的 GitHub 主页";
+    }
+    var links = [
+      ["link-about-github", about.github_url],
+      ["link-about-author", about.author_url],
+      ["link-about-project", about.project_url],
+      ["link-about-releases", about.releases_url],
+      ["link-about-issues", about.issues_url],
+    ];
+    links.forEach(function (pair) {
+      var el = $(pair[0]);
+      if (!el) { return; }
+      if (pair[1]) {
+        el.href = pair[1];
+        el.hidden = false;
+      } else {
+        el.hidden = true;
+      }
+    });
+  }
+
+  function renderAboutUpdateStatus(info, checkErr) {
+    var badge = $("about-update-badge");
+    var text = $("about-update-text");
+    var selfBtn = $("btn-about-self-update");
+    var upgBtn = $("btn-about-upgrade-router");
+    if (!badge || !text) { return; }
+
+    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
+    var effCaps = resolveEffectiveCapabilities(state.lastInspect);
+    var routerName = effCaps.install_product === "zteplus-lite" ? "ZTEPlus-Lite" : "ZTEPlus";
+    var selfLabel = isAndroid ? "一键下载并更新 APK" : "一键更新工具箱";
+    if (selfBtn) { selfBtn.textContent = selfLabel; }
+
+    var lastTimeNote = state.lastUpdateCheckAt
+      ? (" 上次成功检查：" + formatTimestamp(state.lastUpdateCheckAt) + "。")
+      : "";
+    if (checkErr || state.updateStatus === "source_unreachable") {
+      badge.textContent = "更新源不可用";
+      badge.className = "tag warn";
+      text.textContent = "更新源不可用（无法确认是否有新版本）：" + (checkErr || "当前网络或发布源不可达") + "。" + lastTimeNote;
+      if (selfBtn) { selfBtn.hidden = true; }
+      if (upgBtn) { upgBtn.hidden = true; }
+      return;
+    }
+    if (!info) {
+      badge.textContent = "未检查";
+      badge.className = "tag neutral";
+      text.textContent = "尚未检查更新（未访问云端）。点击「立即检查更新」可获取经官方数字签名校验的最新版本信息。";
+      if (selfBtn) { selfBtn.hidden = true; }
+      if (upgBtn) { upgBtn.hidden = true; }
+      return;
+    }
+
+    var latest = info.latest_version ? ("v" + info.latest_version.replace(/^v/i, "")) : "未知";
+    var rawLatestRouter = info.latest_router_version || info.latest_version;
+    var latestRouter = rawLatestRouter ? ("v" + rawLatestRouter.replace(/^v/i, "")) : latest;
+    var badgeVer = info.tool_update_available ? latest : latestRouter;
+    var curTool = info.current_tool_version ? ("v" + info.current_tool_version.replace(/^v/i, "")) : ($("version") ? $("version").textContent : "");
+    var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && (!isAndroid || state.capabilities.can_install_apk));
+
+    if (info.tool_update_available || info.router_update_available) {
+      badge.textContent = "发现 " + badgeVer;
+      badge.className = "tag info";
+      var lines = [];
+      if (info.tool_update_available) {
+        lines.push("工具箱当前 " + curTool + "，可升级至 " + latest + (canSelfUpdate
+          ? (isAndroid ? "（支持 App 内验签下载并唤起系统覆盖安装）" : "（支持原地验签替换并重启，免重复系统授权）")
+          : "（可前往发行版页面下载）"));
+      } else {
+        lines.push("工具箱当前 " + curTool + " 已是最新");
+      }
+      if (info.router_update_available) {
+        lines.push("路由器端 " + routerName + " 可平滑升级至 " + latestRouter);
+      }
+      text.textContent = lines.join("；") + "。";
+    } else {
+      badge.textContent = "已是最新";
+      badge.className = "tag ok";
+      var routerNote = info.current_router_version ? ("，路由器端 v" + info.current_router_version.replace(/^v/i, "")) : "";
+      var cloudNote = (info.latest_router_version && info.latest_router_version !== info.latest_version)
+        ? ("云端工具箱 " + latest + " / " + routerName + " " + latestRouter)
+        : ("云端最新 " + latest);
+      text.textContent = "当前工具箱 " + curTool + routerNote + " 已是最新版本（" + cloudNote + "，已通过签名校验）。" + lastTimeNote;
+    }
+
+    if (selfBtn) { selfBtn.hidden = !canSelfUpdate; }
+    if (upgBtn) { upgBtn.hidden = !(info.router_update_available && state.connected && effCaps.can_install); }
+  }
+
+  function renderUpdateInfo(info, checkErr) {
+    if (!checkErr) {
+      state.updateInfo = info || null;
+    }
+    renderAboutUpdateStatus(info || null, checkErr || "");
+    var pill = $("update-pill");
+    var banner = $("update-banner");
+    if (!info || (!info.tool_update_available && !info.router_update_available)) {
+      if (pill) { pill.hidden = true; }
+      if (banner) { banner.hidden = true; }
+      return;
+    }
+    var latest = info.latest_version ? ("v" + info.latest_version.replace(/^v/i, "")) : "新版本";
+    var rawLatestRouter = info.latest_router_version || info.latest_version;
+    var latestRouter = rawLatestRouter ? ("v" + rawLatestRouter.replace(/^v/i, "")) : latest;
+    var bannerVer = info.tool_update_available ? latest : latestRouter;
+    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
+    var effCaps = resolveEffectiveCapabilities(state.lastInspect);
+    var routerName = effCaps.install_product === "zteplus-lite" ? "ZTEPlus-Lite" : "ZTEPlus";
+    var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && (!isAndroid || state.capabilities.can_install_apk));
+
+    if (pill) {
+      pill.textContent = "发现 " + bannerVer;
+      pill.hidden = false;
+    }
+    if (banner) {
+      var parts = [];
+      if (info.router_update_available) {
+        parts.push("路由器端 " + routerName + " 可平滑升级至 " + latestRouter + "（保留密码、规则与配置）");
+      }
+      if (info.tool_update_available) {
+        if (canSelfUpdate) {
+          parts.push(isAndroid
+            ? ("工具箱已有新版 " + latest + "（支持 App 内验签下载并唤起系统覆盖安装，保留全部冷备与密钥）")
+            : ("工具箱已有新版 " + latest + "（支持通过官方数字签名校验后原地更新并重启）"));
+        } else {
+          parts.push("工具箱客户端已有新版 " + latest);
+        }
+      }
+      if (info.used_mirror) {
+        parts.push("已通过签名校验");
+      }
+      $("update-banner-title").textContent = "发现可更新版本 " + bannerVer;
+      $("update-banner-detail").textContent = parts.join("；");
+      var selfBtn = $("btn-self-update-tool");
+      if (selfBtn) {
+        selfBtn.textContent = isAndroid ? "一键下载并更新 APK" : "一键更新工具箱";
+        selfBtn.hidden = !canSelfUpdate;
+      }
+      var upgBtn = $("btn-upgrade-router");
+      if (upgBtn) { upgBtn.hidden = !(info.router_update_available && effCaps.can_install); }
+      var relLink = $("btn-release-page");
+      if (relLink) {
+        if (info.release_page_url) {
+          relLink.href = info.release_page_url;
+          relLink.hidden = false;
+        } else {
+          relLink.hidden = true;
+        }
+      }
+      banner.hidden = false;
+    }
+  }
+
+  function runToolSelfUpdate() {
+    if (state.busy || state.relaunchLock) { return; }
+    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
+    var latest = (state.updateInfo && state.updateInfo.latest_version)
+      ? ("v" + state.updateInfo.latest_version.replace(/^v/i, ""))
+      : "最新版本";
+    var bodyText = isAndroid
+      ? ("将下载 " + latest + " 并通过官方数字签名校验后唤起系统安装器更新。\n无需重启路由器，本机备份和密钥会完整保留。")
+      : ("将下载 " + latest + " 并通过官方数字签名校验后自动替换并重启工具箱。\n无需重启路由器，本机备份和密钥会完整保留。");
+    confirmDialog(
+      "一键更新 ZTEPlus 工具箱至 " + latest,
+      bodyText,
+      false,
+      null,
+      false
+    ).then(function (confirmed) {
+      if (!confirmed) { return; }
+      resetRun();
+      setBusy(true);
+      appendLog("开始下载并验签工具箱更新 " + latest + "…");
+      return post("/api/updates/self-update", {})
+        .then(function (res) {
+          if (!res || !res.ok || !res.data) {
+            throw new Error((res && res.error) || "工具箱更新失败");
+          }
+          var d = res.data;
+          setPercent(100);
+          var verLabel = d.version ? ("v" + d.version.replace(/^v/i, "")) : latest;
+          if (d.relaunching) {
+            state.relaunchLock = true;
+            setRunBadge("正在重启新版…", "ok");
+            appendLog("已升级至 " + verLabel + "，新版本工具箱窗口即将自动打开；此旧页面可安全关闭。");
+            if ($("update-banner-title")) {
+              $("update-banner-title").textContent = "工具箱已升级至 " + verLabel + "，正在重启…";
+            }
+            if ($("update-banner-detail")) {
+              $("update-banner-detail").textContent = "新版界面将在几秒内自动打开，此旧标签页可以安全关闭。";
+            }
+            if ($("btn-self-update-tool")) { $("btn-self-update-tool").hidden = true; }
+          } else {
+            setRunBadge(isAndroid ? "已唤起安装器" : "已更新", "ok");
+            appendLog(d.manual_hint || ("已替换程序至 " + verLabel + "，请重新打开 ZTEPlus 工具箱。"));
+            setBusy(false);
+          }
+        })
+        .catch(function (err) {
+          setRunBadge("更新失败", "warn");
+          appendLog("错误: " + err.message);
+          setBusy(false);
+        });
+    });
+  }
+
+  function checkForUpdatesQuiet(manual) {
+    if (state.checkingUpdates) { return Promise.resolve(); }
+    state.checkingUpdates = true;
+    var chkBtn = $("btn-about-check-update");
+    if (chkBtn) {
+      chkBtn.disabled = true;
+      chkBtn.textContent = "检查中…";
+    }
+    return fetch("/api/updates/check", { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        if (res && res.ok && res.data) {
+          state.updateStatus = res.data.status || ((res.data.tool_update_available || res.data.router_update_available) ? "update_available" : "up_to_date");
+          state.lastUpdateCheckAt = new Date().toISOString();
+          renderUpdateInfo(res.data, "");
+          if (manual) {
+            var latest = res.data.latest_version ? ("v" + res.data.latest_version.replace(/^v/i, "")) : "";
+            var rawRouter = res.data.latest_router_version || res.data.latest_version;
+            var latestRouter = rawRouter ? ("v" + rawRouter.replace(/^v/i, "")) : latest;
+            var foundVer = res.data.tool_update_available ? latest : latestRouter;
+            appendLog((res.data.tool_update_available || res.data.router_update_available)
+              ? ("检查更新完成：发现新版本 " + foundVer)
+              : ("检查更新完成：当前已是最新版本" + (latest ? ("（" + latest + "）") : "")));
+          }
+        } else {
+          state.updateStatus = (res && res.status) || "source_unreachable";
+          if (manual) {
+            var errMsg = (res && res.error) || "无法连接发布源";
+            renderAboutUpdateStatus(state.updateInfo, errMsg);
+            appendLog("提示: 更新源不可用：" + errMsg);
+          }
+        }
+      })
+      .catch(function (err) {
+        state.updateStatus = "source_unreachable";
+        if (manual) {
+          var msg = (err && err.message) || "网络不可达";
+          renderAboutUpdateStatus(state.updateInfo, msg);
+          appendLog("提示: 更新源不可用：" + msg);
+        }
+      })
+      .then(function () {
+        state.checkingUpdates = false;
+        if (chkBtn) {
+          chkBtn.disabled = false;
+          chkBtn.textContent = "立即检查更新";
+        }
+      });
+  }
+
+  function loadAuthorizedKeys() {
+    var list = $("authkeys-list");
+    if (!list) { return; }
+    var effCaps = resolveEffectiveCapabilities(state.lastInspect);
+    if (!effCaps.can_manage_ssh_keys) {
+      list.textContent = "";
+      var disabledLi = document.createElement("li");
+      disabledLi.className = "muted";
+      disabledLi.textContent = capabilityBlockedReason(effCaps);
+      list.appendChild(disabledLi);
+      return;
+    }
+    list.textContent = "";
+    var loading = document.createElement("li");
+    loading.className = "muted";
+    loading.textContent = "正在通过 SSH 读取路由器已授权公钥…";
+    list.appendChild(loading);
+    fetch("/api/ssh/keys", { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        list.textContent = "";
+        if (res && res.ssh_command && $("ssh-cmd-text")) {
+          $("ssh-cmd-text").textContent = res.ssh_command;
+        }
+        if (!res || !res.ok) {
+          var errLi = document.createElement("li");
+          errLi.className = "muted";
+          errLi.textContent = (res && res.error) ? ("无法读取：" + res.error) : "需要 SSH 已连接后才能读取公钥列表";
+          list.appendChild(errLi);
+          return;
+        }
+        var items = Array.isArray(res.data) ? res.data : [];
+        if (!items.length) {
+          var empty = document.createElement("li");
+          empty.className = "muted";
+          empty.textContent = "路由器上未找到已授权公钥";
+          list.appendChild(empty);
+          return;
+        }
+        items.forEach(function (k) {
+          var li = document.createElement("li");
+          li.className = "authkey-item";
+          var meta = document.createElement("div");
+          meta.className = "authkey-meta";
+          var top = document.createElement("div");
+          top.className = "row tight";
+          var typeTag = document.createElement("strong");
+          typeTag.textContent = k.comment || k.key_type || "SSH 公钥";
+          top.appendChild(typeTag);
+          if (k.is_current_device) {
+            var curTag = document.createElement("span");
+            curTag.className = "tag ok";
+            curTag.textContent = "当前设备";
+            top.appendChild(curTag);
+          }
+          meta.appendChild(top);
+          var fp = document.createElement("span");
+          fp.className = "muted authkey-fp";
+          fp.textContent = k.fingerprint;
+          meta.appendChild(fp);
+          li.appendChild(meta);
+
+          if (!k.is_current_device && items.length > 1) {
+            var rmBtn = document.createElement("button");
+            rmBtn.type = "button";
+            rmBtn.className = "danger tiny";
+            rmBtn.textContent = "移除";
+            rmBtn.addEventListener("click", function () { removeAuthorizedKey(k); });
+            li.appendChild(rmBtn);
+          }
+          list.appendChild(li);
+        });
+      })
+      .catch(function (err) {
+        list.textContent = "";
+        var li = document.createElement("li");
+        li.className = "muted";
+        li.textContent = "读取失败：" + err.message;
+        list.appendChild(li);
+      });
+  }
+
+  function removeAuthorizedKey(item) {
+    if (!item || !item.fingerprint || state.busy) { return; }
+    confirmDialog(
+      "移除已授权 SSH 公钥",
+      "确认移除公钥「" + (item.comment || item.fingerprint) + "」？\n移除后对应设备将无法登录，当前设备和网络不受影响。",
+      true
+    ).then(function (confirmed) {
+      if (!confirmed) { return; }
+      return post("/api/ssh/keys/remove", { fingerprint: item.fingerprint })
+        .then(function (res) {
+          if (!res || !res.ok) { throw new Error((res && res.error) || "移除公钥失败"); }
+          appendLog("已从路由器移除 SSH 公钥：" + item.fingerprint);
+          showToast("已移除 SSH 公钥", "ok");
+          loadAuthorizedKeys();
+        })
+        .catch(function (err) {
+          appendLog("错误: " + err.message);
+          showToast("移除公钥失败：" + err.message, "warn");
+        });
+    });
+  }
+
+  function openDiagnosticsDialog() {
+    var dlg = $("diag-dialog");
+    var pre = $("diag-preview");
+    if (!dlg || !pre) { return; }
+    state.diagMarkdown = "";
+    pre.textContent = "正在生成脱敏排障报告…";
+    dlg.showModal();
+    fetch("/api/diagnostics", { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        if (!res || !res.ok || !res.data) {
+          throw new Error((res && res.error) || "生成排障报告失败");
+        }
+        state.diagMarkdown = res.data.markdown || "";
+        pre.textContent = state.diagMarkdown || "无可用内容";
+      })
+      .catch(function (err) {
+        pre.textContent = "生成失败：" + err.message;
+      });
+  }
+
+  function handleMigrationImportSelection() {
+    var input = $("migration-upload-input");
+    if (!input || !input.files || !input.files.length) { return; }
+    var file = input.files[0];
+    input.value = "";
+    if (file.size > 16 * 1024 * 1024) {
+      appendLog("错误: 迁移包超过 16 MiB 上限");
+      return;
+    }
+    var fd = new FormData();
+    fd.append("file", file, file.name);
+    appendLog("正在导入迁移包：" + file.name + "…");
+    fetch("/api/migration/import", {
+      method: "POST",
+      credentials: "same-origin",
+      body: fd,
+    })
+      .then(function (resp) {
+        return resp.json().catch(function () { return { ok: false, error: "HTTP " + resp.status }; });
+      })
+      .then(function (res) {
+        if (!res || !res.ok || !res.data) {
+          throw new Error((res && res.error) || "导入迁移包失败");
+        }
+        var d = res.data;
+        var summary = "迁移包导入完成：新增备份 " + (d.imported_backups ? d.imported_backups.length : 0) +
+          " 份、新增密钥 " + (d.imported_keys ? d.imported_keys.length : 0) + " 个";
+        if ((d.skipped_backups && d.skipped_backups.length) || (d.skipped_keys && d.skipped_keys.length)) {
+          summary += "（已自动跳过相同文件）";
+        }
+        appendLog(summary);
+        showToast("迁移包导入成功，正在重新检测 SSH…", "ok");
+        return Promise.all([refreshBackups(), refreshFiles(), discoverLocal(true)])
+          .then(function () {
+            if (state.connected && !state.busy) {
+              return saveConfig(true).then(function () { return runInspect(); });
+            }
+            return undefined;
+          });
+      })
+      .catch(function (err) {
+        appendLog("错误: " + err.message);
+        showToast("导入迁移包失败：" + err.message, "warn");
+      });
+  }
+
+  function pollRecoveredRunning() {
+    if (!state.recoveredBusy) { return; }
+    fetch("/api/status", { credentials: "same-origin" })
+      .then(function (resp) {
+        if (!resp.ok) { throw new Error("状态请求失败"); }
+        return resp.json();
+      })
+      .then(function (res) {
+        if (!state.recoveredBusy) { return; }
+        if (!res || !res.ok || typeof res.running !== "boolean") { throw new Error("任务状态未知"); }
+        if (res.running) {
+          setRunBadge("后台任务执行中…", "info");
+          setTimeout(pollRecoveredRunning, 2000);
+          return;
+        }
+        state.recoveredBusy = false;
+        if (!state.relaunchLock) {
+          setRunBadge("后台任务结束，正在检测", "info");
+          appendLog("后台任务已结束，正在重新检测当前状态…");
+          quietInspect(400).then(function (checked) {
+            if (!checked) {
+              renderReconnect({ pending: true, autoRecheck: true, title: "后台任务结果待核对", advice: "工具箱会自动等待设备上线并重新检测。" });
+            }
+            if (state.reconnect) { setRunBadge("设备提醒", "warn"); }
+            else { setRunBadge("检测完成", "neutral"); }
+            setBusy(false);
+            Promise.all([refreshFiles(), refreshBackups(), discoverLocal(false)]);
+          });
+        }
+      })
+      .catch(function () {
+        if (state.recoveredBusy) {
+          setRunBadge("正在等待后台任务…", "warn");
+          setTimeout(pollRecoveredRunning, 2500);
+        }
+      });
+  }
+
+  function init() {
+    // onLine reflects internet access on some phones. Show advice only.
+    window.addEventListener("offline", function () { $("network-change").hidden = false; });
+    syncVaultPlacement();
+    syncTopbarHeight();
+    window.addEventListener("resize", syncTopbarHeight);
+    if (typeof ResizeObserver === "function" && typeof document !== "undefined" && typeof document.querySelector === "function") {
+      var topbarEl = document.querySelector(".topbar");
+      if (topbarEl) {
+        new ResizeObserver(syncTopbarHeight).observe(topbarEl);
+      }
+    }
+    if (window.matchMedia) {
+      var mq = window.matchMedia("(max-width: 1023px)");
+      if (mq && typeof mq.addEventListener === "function") {
+        mq.addEventListener("change", syncVaultPlacement);
+      }
+    }
+    if (window.location.search.indexOf("token=") !== -1 && window.history && window.history.replaceState) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+    var serverRunning = false;
+    var statusReq = fetch("/api/status", { credentials: "same-origin" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (res) {
+        if (res.ok && res.version && $("version")) {
+          $("version").textContent = formatHeaderVersion(res.version);
+          $("version").title = "v" + String(res.version).replace(/^v/i, "");
+          syncTopbarHeight();
+        }
+        if (res.ok && res.gateway) { state.gateway = res.gateway; }
+        if (res.ok && Array.isArray(res.profiles)) {
+          state.profiles = res.profiles;
+          renderProfileOptions(state.profiles);
+        }
+        if (res.ok && res.running) { serverRunning = true; }
+        if (res.ok && res.about) { renderAboutMeta(res.about); }
+      })
+      .catch(function () { /* ignore */ });
+
+    connectEvents();
+
+    var uploadInput = $("file-upload-input");
+    if (uploadInput) {
+      uploadInput.addEventListener("change", handleFileUploadSelection);
+    }
+    var migrationInput = $("migration-upload-input");
+    if (migrationInput) {
+      migrationInput.addEventListener("change", handleMigrationImportSelection);
+    }
+
+    Promise.all([loadCapabilities(), statusReq])
+      .then(function () { return loadInitialProfile(); })
+      .then(function (p) {
+        return discoverLocal(true).then(function () { return p; });
+      })
+      .then(function (p) {
+        refreshFiles();
+        refreshBackups();
+        if (serverRunning) {
+          showWorkbench((p && p.host) || "192.168.5.1");
+          state.recoveredBusy = true;
+          setBusy(true);
+          setRunBadge("后台任务执行中…", "info");
+          appendLog("检测到后台任务仍在执行，已自动恢复实时进度显示…");
+          setTimeout(pollRecoveredRunning, 1500);
+          return;
+        }
+        if (p && p.has_saved_password) {
+          return connectRouter(true);
+        }
+        showGate("");
+        if (!p || p.auto_check_update !== false) {
+          checkForUpdatesQuiet(false);
+        }
+      });
+
+    $("connect-form").addEventListener("submit", function (e) {
+      e.preventDefault();
+      var savedHost = (state.profile && state.profile.host) ? String(state.profile.host).trim() : "";
+      var curHost = $("gateHost").value.trim();
+      var hasSaved = !!(state.profile && state.profile.has_saved_password && (!savedHost || !curHost || curHost === savedHost));
+      connectRouter(hasSaved && !$("gatePassword").value);
+    });
+    if ($("gateHost")) {
+      $("gateHost").addEventListener("input", function () {
+        syncGatePasswordPlaceholder();
+        renderGatewayChips();
+      });
+      $("gateHost").addEventListener("change", function () {
+        syncGatePasswordPlaceholder();
+        renderGatewayChips();
+      });
+    }
+    if ($("btn-cancel-auto-connect")) {
+      $("btn-cancel-auto-connect").addEventListener("click", function () {
+        autoConnectSeq++;
+        if ($("gate-auto")) { $("gate-auto").hidden = true; }
+        if ($("connect-form")) { $("connect-form").hidden = false; }
+        setBusy(false);
+        setRunBadge("已取消自动连接", "neutral");
+        appendLog("已取消自动连接，可手动输入密码或更换地址。");
+        var pw = $("gatePassword");
+        if (pw && typeof pw.focus === "function") { pw.focus(); }
+      });
+    }
+    if ($("btn-dismiss-net-change")) {
+      $("btn-dismiss-net-change").addEventListener("click", function () {
+        if ($("network-change")) { $("network-change").hidden = true; }
+      });
+    }
+    $("btn-switch-conn").addEventListener("click", function () { showGate(""); });
+    $("btn-forget-saved").addEventListener("click", function () { forgetSavedPassword(false); });
+    $("btn-forget-top").addEventListener("click", function () { forgetSavedPassword(true); });
+
+    $("tab-wizard").addEventListener("click", function () { switchMode("wizard"); });
+    $("tab-advanced").addEventListener("click", function () { switchMode("advanced"); });
+    var mobTabs = ["home", "progress", "files"];
+    for (var mt = 0; mt < mobTabs.length; mt++) {
+      (function (tabName) {
+        var tabBtn = $("mob-tab-" + tabName);
+        if (tabBtn) {
+          tabBtn.addEventListener("click", function () { setMobileTab(tabName, true); });
+        }
+      })(mobTabs[mt]);
+    }
+    if ($("btn-mob-progress-open")) {
+      $("btn-mob-progress-open").addEventListener("click", function () { setMobileTab("progress", true); });
+    }
+    if ($("btn-mob-progress-close")) {
+      $("btn-mob-progress-close").addEventListener("click", function (e) {
+        if (e && typeof e.stopPropagation === "function") { e.stopPropagation(); }
+        clearMobDockTimer();
+        state.lastRunActive = false;
+        state.dockDismissed = true;
+        if ($("mobile-progress-bar")) { $("mobile-progress-bar").hidden = true; }
+        syncMobileProgress();
+      });
+    }
+    if ($("btn-mob-menu")) {
+      $("btn-mob-menu").addEventListener("click", function (e) {
+        if (e && typeof e.stopPropagation === "function") { e.stopPropagation(); }
+        setMobileMenuOpen(!state.mobMenuOpen);
+      });
+    }
+    if ($("topbar-menu")) {
+      $("topbar-menu").addEventListener("click", function (e) {
+        var t = e && e.target;
+        if (t && (t.tagName === "BUTTON" || t.tag === "button" || (typeof t.closest === "function" && t.closest("button")))) {
+          closeMobileMenu();
+        }
+      });
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("click", function (e) {
+        if (!state.mobMenuOpen) { return; }
+        var t = e && e.target;
+        var menu = $("topbar-menu");
+        var btn = $("btn-mob-menu");
+        if (t && ((menu && (t === menu || (typeof menu.contains === "function" && menu.contains(t)))) ||
+          (btn && (t === btn || (typeof btn.contains === "function" && btn.contains(t)))))) {
+          return;
+        }
+        closeMobileMenu();
+      });
+      document.addEventListener("keydown", function (e) {
+        if (state.mobMenuOpen && e && (e.key === "Escape" || e.key === "Esc")) {
+          closeMobileMenu();
+          var btn = $("btn-mob-menu");
+          if (btn && typeof btn.focus === "function") { btn.focus(); }
+        }
+      });
+    }
+    $("btn-goto-advanced").addEventListener("click", function () {
+      setMobileTab("home", false);
+      switchMode("advanced");
+    });
+    $("btn-goto-restore").addEventListener("click", function () {
+      setMobileTab("home", false);
+      switchMode("advanced");
+      var card = $("card-restore");
+      if (card && card.scrollIntoView) { card.scrollIntoView({ behavior: scrollBehavior(), block: "center" }); }
+    });
+    function jumpToBackupVault() {
+      syncVaultPlacement();
+      if (isMobileViewport()) {
+        setMobileTab("files", true);
+      } else {
+        setMobileTab("home", false);
+        switchMode("advanced");
+      }
+      refreshBackups();
+      var card = $("card-backup-vault");
+      if (card && card.scrollIntoView) { card.scrollIntoView({ behavior: scrollBehavior(), block: "center" }); }
+    }
+    if ($("btn-goto-vault")) {
+      $("btn-goto-vault").addEventListener("click", jumpToBackupVault);
+    }
+    if ($("btn-manage-backups-from-files")) {
+      $("btn-manage-backups-from-files").addEventListener("click", jumpToBackupVault);
+    }
+    if ($("btn-status-vault")) {
+      $("btn-status-vault").addEventListener("click", jumpToBackupVault);
+    }
+    if ($("btn-quick-stock-tuning")) {
+      $("btn-quick-stock-tuning").addEventListener("click", function () {
+        setMobileTab("home", false);
+        switchMode("advanced");
+        var card = $("card-stock-tuning");
+        if (card) {
+          if (card.scrollIntoView) { card.scrollIntoView({ behavior: scrollBehavior(), block: "center" }); }
+          card.classList.remove("card-highlight");
+          void card.offsetWidth;
+          card.classList.add("card-highlight");
+        }
+      });
+    }
+    if ($("gateProfile")) {
+      $("gateProfile").addEventListener("change", function () {
+        var sel = $("gateProfile").value || "auto";
+        applyTier1ControlState(sel === "auto" ? state.lastInspect : null);
+      });
+    }
+    if ($("btn-refresh-vault")) {
+      $("btn-refresh-vault").addEventListener("click", function () {
+        refreshBackups();
+        refreshFiles();
+        discoverLocal(false);
+      });
+    }
+    $("btn-pick-key-banner").addEventListener("click", function () {
+      triggerPick("file", "ssh_key", "sshKey", true);
+    });
+    if ($("btn-append-key-banner")) {
+      $("btn-append-key-banner").addEventListener("click", function () {
+        if (state.busy) { return; }
+        runAction("quick-ssh");
+      });
+    }
+    if ($("btn-import-mig-banner")) {
+      $("btn-import-mig-banner").addEventListener("click", function () {
+        if ($("migration-upload-input")) { $("migration-upload-input").click(); }
+      });
+    }
+    if ($("btn-panel-pw-fix-ssh")) {
+      $("btn-panel-pw-fix-ssh").addEventListener("click", function () {
+        $("panel-pw-dialog").close("cancel");
+        if (!state.busy) { runAction("quick-ssh"); }
+      });
+    }
+    if ($("btn-panel-pw-pick-key")) {
+      $("btn-panel-pw-pick-key").addEventListener("click", function () {
+        $("panel-pw-dialog").close("cancel");
+        triggerPick("file", "ssh_key", "sshKey", true);
+      });
+    }
+    if ($("btn-reset-hostkey")) {
+      $("btn-reset-hostkey").addEventListener("click", function () {
+        if (state.busy) { return; }
+        var host = $("gateHost").value.trim() || "192.168.5.1";
+        confirmDialog(
+          "重新信任 SSH 主机指纹",
+          "将清除本机记录的 " + host + " 指纹并重新配对检测。\n请确认这是你的路由器（如刚恢复原厂或重装 SSH），操作免重启。",
+          false
+        ).then(function (confirmed) {
+          if (!confirmed) { return; }
+          post("/api/ssh/reset-host-key", { host: host })
+            .then(function (res) {
+              if (!res.ok) { throw new Error(res.error || "重置主机指纹失败"); }
+              if (res.profile) { state.profile = res.profile; }
+              appendLog("已清除 " + host + " 的旧 SSH 主机指纹，正在重新连接配对…");
+              return runInspect();
+            })
+            .catch(function (err) { appendLog("错误: " + err.message); });
+        });
+      });
+    }
+
+    $("btn-inspect").addEventListener("click", runInspect);
+    $("btn-reconnect-inspect").addEventListener("click", runInspect);
+    $("btn-reconnect-close").addEventListener("click", closeReconnect);
+    $("btn-reconnect-next").addEventListener("click", openRemainingStep);
+    $("btn-clear-log").addEventListener("click", clearLog);
+    $("btn-copy-log").addEventListener("click", function () {
+      var text = $("log").textContent;
+      if (!text) { return; }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { appendLog("日志已复制到剪贴板"); });
+      }
+    });
+    $("btn-refresh-files").addEventListener("click", function () {
+      refreshFiles();
+      refreshBackups();
+      discoverLocal(false);
+    });
+    $("btn-help").addEventListener("click", function () { $("help-dialog").showModal(); });
+    if ($("btn-about")) {
+      $("btn-about").addEventListener("click", function () {
+        renderAboutMeta(state.about);
+        renderAboutUpdateStatus(state.updateInfo, "");
+        $("about-dialog").showModal();
+      });
+    }
+    if ($("btn-about-check-update")) {
+      $("btn-about-check-update").addEventListener("click", function () {
+        checkForUpdatesQuiet(true);
+      });
+    }
+    if ($("btn-about-self-update")) {
+      $("btn-about-self-update").addEventListener("click", function () {
+        if ($("about-dialog") && $("about-dialog").open) { $("about-dialog").close("ok"); }
+        runToolSelfUpdate();
+      });
+    }
+    if ($("btn-about-upgrade-router")) {
+      $("btn-about-upgrade-router").addEventListener("click", function () {
+        if ($("about-dialog") && $("about-dialog").open) { $("about-dialog").close("ok"); }
+        if (!state.busy) { runAction("upgrade-router"); }
+      });
+    }
+    if ($("aboutAutoCheckUpdate")) {
+      $("aboutAutoCheckUpdate").addEventListener("change", function () {
+        var enabled = $("aboutAutoCheckUpdate").checked;
+        post("/api/config", { auto_check_update: enabled })
+          .then(function (res) {
+            if (res && res.ok && res.profile) { state.profile = res.profile; }
+            appendLog(enabled ? "已开启启动时自动检查新版本" : "已关闭启动时自动检查新版本");
+          })
+          .catch(function () { /* ignore */ });
+      });
+    }
+    if ($("btn-diag")) {
+      $("btn-diag").addEventListener("click", openDiagnosticsDialog);
+    }
+    if ($("btn-copy-diag")) {
+      $("btn-copy-diag").addEventListener("click", function () {
+        copyTextToClipboard(state.diagMarkdown, "脱敏排障报告已复制到剪贴板");
+      });
+    }
+    if ($("btn-copy-ssh-cmd")) {
+      $("btn-copy-ssh-cmd").addEventListener("click", function () {
+        var txt = $("ssh-cmd-text") ? $("ssh-cmd-text").textContent : "";
+        copyTextToClipboard(txt, "SSH 登录命令已复制到剪贴板");
+      });
+    }
+    if ($("btn-write-ssh-cfg")) {
+      $("btn-write-ssh-cfg").addEventListener("click", function () {
+        if (state.busy) { return; }
+        var host = $("gateHost").value.trim() || "192.168.5.1";
+        var key = $("sshKey").value.trim() || (state.discovered && state.discovered.default_key) || "";
+        post("/api/ssh/write-config", { alias: "zteplus-router", host: host, key_path: key })
+          .then(function (res) {
+            if (!res || !res.ok) { throw new Error((res && res.error) || "写入失败"); }
+            appendLog("已写入 " + res.path + "，现在可在终端直接运行：" + res.command);
+            showToast("已写入 " + res.path, "ok");
+          })
+          .catch(function (err) {
+            appendLog("错误: " + err.message);
+            showToast("写入 SSH 配置失败：" + err.message, "warn");
+          });
+      });
+    }
+    if ($("btn-wizard-pick-pkg")) {
+      $("btn-wizard-pick-pkg").addEventListener("click", function () {
+        var effCaps = resolveEffectiveCapabilities(state.lastInspect);
+        triggerPick("file", effCaps.install_product === "zteplus-lite" ? "zteplus_lite_xz" : "zteplus_xz", "zteplusXz");
+      });
+    }
+    if ($("btn-wizard-clear-pkg")) {
+      $("btn-wizard-clear-pkg").addEventListener("click", function () {
+        if ($("zteplusXz")) { $("zteplusXz").value = ""; }
+        hideCloudFallback();
+        syncWizardPkgUI();
+        updatePresetHints();
+        if (state.connected) { saveConfig(true).catch(function () { /* ignore */ }); }
+        showToast("已切换回在线官方下载", "neutral");
+      });
+    }
+    if ($("btn-cloud-fallback-pick")) {
+      $("btn-cloud-fallback-pick").addEventListener("click", function () {
+        var effCaps = resolveEffectiveCapabilities(state.lastInspect);
+        triggerPick("file", effCaps.install_product === "zteplus-lite" ? "zteplus_lite_xz" : "zteplus_xz", "zteplusXz");
+      });
+    }
+    if ($("btn-cloud-fallback-close")) {
+      $("btn-cloud-fallback-close").addEventListener("click", hideCloudFallback);
+    }
+    if ($("zteplusXz")) {
+      $("zteplusXz").addEventListener("input", function () {
+        syncWizardPkgUI();
+        updatePresetHints();
+      });
+      $("zteplusXz").addEventListener("change", function () {
+        syncWizardPkgUI();
+        updatePresetHints();
+        if (state.connected) { saveConfig(true).catch(function () { /* ignore */ }); }
+      });
+    }
+    if ($("restoreConfig")) {
+      $("restoreConfig").addEventListener("input", function () { syncSmartDisabledStates(); });
+      $("restoreConfig").addEventListener("change", function () { syncSmartDisabledStates(); });
+    }
+    if ($("sshKey")) {
+      $("sshKey").addEventListener("change", function () {
+        updatePresetHints();
+        if (state.connected) { saveConfig(true).catch(function () { /* ignore */ }); }
+      });
+    }
+    if ($("btn-export-migration")) {
+      $("btn-export-migration").addEventListener("click", function (e) {
+        var hasCleanStock = (state.backups || []).some(function (b) {
+          return b && b.clean_stock !== false;
+        });
+        var hasKeys = (state.lastKeyCount > 0) || !!(state.discovered && Array.isArray(state.discovered.ssh_keys) && state.discovered.ssh_keys.length > 0);
+        if (!hasCleanStock && !hasKeys) {
+          if (e && typeof e.preventDefault === "function") { e.preventDefault(); }
+          showToast("暂无可导出的纯净原厂备份或私钥，请先备份配置", "warn");
+        }
+      });
+    }
+    if ($("btn-import-migration")) {
+      $("btn-import-migration").addEventListener("click", function () {
+        if ($("migration-upload-input")) { $("migration-upload-input").click(); }
+      });
+    }
+    if ($("ssh-authkeys-details")) {
+      $("ssh-authkeys-details").addEventListener("toggle", function () {
+        if (!$("ssh-authkeys-details").open) { return; }
+        if (!resolveEffectiveCapabilities(state.lastInspect).can_manage_ssh_keys) {
+          $("ssh-authkeys-details").open = false;
+          return;
+        }
+        loadAuthorizedKeys();
+      });
+    }
+    if ($("btn-refresh-authkeys")) {
+      $("btn-refresh-authkeys").addEventListener("click", loadAuthorizedKeys);
+    }
+    if ($("btn-self-update-tool")) {
+      $("btn-self-update-tool").addEventListener("click", runToolSelfUpdate);
+    }
+    if ($("btn-upgrade-router")) {
+      $("btn-upgrade-router").addEventListener("click", function () {
+        if (state.busy) { return; }
+        runAction("upgrade-router");
+      });
+    }
+    if ($("update-pill")) {
+      $("update-pill").addEventListener("click", function () {
+        var b = $("update-banner");
+        if (state.connected && b && !b.hidden) {
+          setMobileTab("home", false);
+          if (b.scrollIntoView) {
+            b.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+          }
+          return;
+        }
+        if ($("about-dialog")) {
+          renderAboutMeta(state.about);
+          renderAboutUpdateStatus(state.updateInfo, "");
+          $("about-dialog").showModal();
+        }
+      });
+    }
+    $("btn-toggle-gate-pw").addEventListener("click", function () {
+      var pw = $("gatePassword");
+      var show = pw.type === "password";
+      pw.type = show ? "text" : "password";
+      $("btn-toggle-gate-pw").textContent = show ? "隐藏" : "显示";
+    });
+    $("btn-toggle-panel-pw").addEventListener("click", function () {
+      var pw = $("panelNewPw");
+      var cf = $("panelConfirmPw");
+      var show = pw.type === "password";
+      pw.type = show ? "text" : "password";
+      cf.type = show ? "text" : "password";
+      $("btn-toggle-panel-pw").textContent = show ? "隐藏" : "显示";
+    });
+
+    $("btn-quick-panel-pw").addEventListener("click", openPanelPasswordDialog);
+    $("panel-pw-form").addEventListener("submit", submitPanelPassword);
+    var pwRadios = document.querySelectorAll('input[name="pwMode"]');
+    for (var r = 0; r < pwRadios.length; r++) {
+      pwRadios[r].addEventListener("change", function (ev) {
+        $("panel-pw-fields").hidden = ev.target.value === "clear";
+        $("panel-pw-error").hidden = true;
+      });
+    }
+
+    var actionButtons = document.querySelectorAll("[data-action]");
+    for (var i = 0; i < actionButtons.length; i++) {
+      (function (btn) {
+        btn.addEventListener("click", function () { runAction(btn.getAttribute("data-action")); });
+      })(actionButtons[i]);
+    }
+
+    var pickButtons = document.querySelectorAll("[data-pick]");
+    for (var j = 0; j < pickButtons.length; j++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          triggerPick(btn.getAttribute("data-pick"), btn.getAttribute("data-purpose"), btn.getAttribute("data-target"), btn.getAttribute("data-target") === "sshKey");
+        });
+      })(pickButtons[j]);
+    }
+
+    var clearButtons = document.querySelectorAll("[data-clear]");
+    for (var k = 0; k < clearButtons.length; k++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          var id = btn.getAttribute("data-clear");
+          var target = $(id);
+          if (target) { target.value = ""; }
+          if (id === "sshKey") { $("gateSshKey").value = ""; }
+          if (id === "gateSshKey") { $("sshKey").value = ""; }
+          if (id === "zteplusXz") {
+            hideCloudFallback();
+            syncWizardPkgUI();
+            showToast("已切换回在线官方下载", "neutral");
+          }
+          if (id === "restoreConfig") {
+            syncSmartDisabledStates();
+          }
+          updatePresetHints();
+          if (state.connected) { saveConfig(true).catch(function () { /* ignore */ }); }
+        });
+      })(clearButtons[k]);
+    }
+
+    var dirButtons = document.querySelectorAll("[data-open-dir]");
+    for (var m = 0; m < dirButtons.length; m++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          var target = btn.getAttribute("data-open-dir");
+          post("/api/open-dir", { target: target }).then(function (res) {
+            if (!res.ok) { appendLog("提示: " + (res.error || "无法打开目录")); }
+          });
+        });
+      })(dirButtons[m]);
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

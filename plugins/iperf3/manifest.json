@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "id": "iperf3",
+  "name": "iPerf3 内网测速服务",
+  "version": "1.0.0",
+  "revision": 1,
+  "description": "按需启动路由器侧 iPerf3 服务端，用于实测家庭 Wi-Fi 7 与 2.5G 有线口吞吐。",
+  "author": "ZTEPlus Community",
+  "homepage": "https://software.es.net/iperf/",
+  "arch": "arm64",
+  "kind": "service",
+  "entry": "bin/iperf3",
+  "args": ["-s", "-p", "5201"],
+  "restart": "never",
+  "memory_mb": 16,
+  "network": {
+    "lan_ports": ["5201/tcp", "5201/udp"]
+  }
+}

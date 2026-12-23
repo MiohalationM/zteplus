@@ -1,0 +1,611 @@
+import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
+import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  Box,
+  Cable,
+  Clock3,
+  ChevronRight,
+  Cpu,
+  HardDrive,
+  MemoryStick,
+  Router,
+  TrendingUp,
+} from 'lucide-preact'
+import { useRemote } from './api'
+import { chartScale } from './chart'
+import { DeviceList } from './devices'
+import { GuardQuick } from './adblock'
+import { t } from './i18n'
+import type { Rate } from './model'
+import {
+  Badge,
+  bytes,
+  Card,
+  count,
+  Failure,
+  Link,
+  Meter,
+  Metric,
+  names,
+  percent,
+  Selection,
+  speed,
+  State,
+  time,
+  uptime,
+  useConsole,
+} from './ui'
+
+type Direction = 'rx_bps' | 'tx_bps'
+type Range = keyof typeof t.ranges
+type History = { bucket_seconds: number; points: { time: string; rx_bytes: number; tx_bytes: number; sampled_seconds?: number }[] | null }
+const directions: Direction[] = ['rx_bps', 'tx_bps']
+const ifaceLabel = (iface: string) => (iface === 'br0' ? `${t.bridgeIface} · br0` : `WAN · ${iface || '—'}`)
+
+type Sample = { x: number; rx_bps: number; tx_bps: number }
+type View = { samples: Sample[]; span: number; scale: number; end: number }
+
+function chartView(points: Rate[]): View {
+  const end = Date.parse(points[points.length - 1].time)
+  const samples = points.map(p => ({ ...p, x: (Date.parse(p.time) - end) / 1000 }))
+  const peak = points.reduce((max, p) => Math.max(max, p.rx_bps, p.tx_bps), 0)
+  return { samples, span: Math.max(1, -samples[0].x), scale: chartScale(peak), end }
+}
+
+function interpolate(a: Sample, b: Sample, t: number): Sample {
+  return {
+    x: a.x + (b.x - a.x) * t,
+    rx_bps: a.rx_bps + (b.rx_bps - a.rx_bps) * t,
+    tx_bps: a.tx_bps + (b.tx_bps - a.tx_bps) * t,
+  }
+}
+
+// The minute buckets usually match exactly. Only live samples and revised buckets
+// need interpolation, and only at the same distance from the newest reading.
+function zoomSeries(from: View, to: View) {
+  const wider = from.span > to.span ? from : to
+  const start = -Math.min(from.span, to.span)
+  const older = wider.samples.filter(p => p.x < start)
+  const recent = [...from.samples, ...to.samples].filter(p => p.x >= start)
+  const times = [...new Set(recent.map(p => p.x))].sort((a, b) => a - b)
+  function align(samples: Sample[]) {
+    let i = 0
+    return times.map(x => {
+      while (i < samples.length - 1 && samples[i].x < x) i++
+      const right = samples[i]
+      if (!i || right.x === x) return right
+      const left = samples[i - 1]
+      return interpolate(left, right, (x - left.x) / (right.x - left.x))
+    })
+  }
+  const a = align(from.samples)
+  const b = align(to.samples)
+  if (a.every((p, i) => p.rx_bps === b[i].rx_bps && p.tx_bps === b[i].tx_bps)) {
+    return () => wider.samples
+  }
+  return (t: number) => older.concat(a.map((p, i) => interpolate(p, b[i], t)))
+}
+
+// Keep previous readings at their actual timestamps. Only the new segment grows in.
+function liveSeries(from: View, to: View, step: number) {
+  const latest = to.samples[to.samples.length - 1]
+  const previous = to.samples[to.samples.length - 2]
+  return (t: number) => {
+    const samples = from.samples.map(p => ({ ...p, x: p.x - step * t }))
+    samples.push({ ...interpolate(previous, latest, t), x: 0 })
+    return samples
+  }
+}
+
+function useChartView(target: View, range: Range, inspecting: boolean) {
+  const previous = useRef(range)
+  const visible = useRef(target)
+  const frame = useRef(0)
+  const zooming = useRef(false)
+  const [animation, setAnimation] = useState<View | null>(null)
+  const view = animation ?? target
+  useLayoutEffect(() => () => cancelAnimationFrame(frame.current), [])
+  useLayoutEffect(() => {
+    const changed = previous.current !== range
+    previous.current = range
+    // A live sample can arrive mid-zoom. Finish the gesture, then show the latest view.
+    if (!changed && zooming.current && !inspecting) return
+    cancelAnimationFrame(frame.current)
+    zooming.current = false
+    const motion = matchMedia('(prefers-reduced-motion: reduce)')
+    const from = visible.current
+    const step = (target.end - from.end) / 1000
+    // Skip gaps on reconnect, background tabs, and the initial history load.
+    const consecutive = range === 'live' && step > 0 && step <= from.span * 0.05 &&
+      target.samples.at(-2)?.x === -step
+    if (inspecting || document.hidden || motion.matches || (!changed && !consecutive)) {
+      setAnimation(null)
+      return
+    }
+    const start = performance.now()
+    const series = changed ? zoomSeries(from, target) : liveSeries(from, target, step)
+    const ratio = target.span / from.span
+    const duration = changed ? Math.min(385, 260 + 16 * Math.abs(Math.log2(ratio))) : 160
+    zooming.current = changed
+    setAnimation(from)
+    function draw(now: number) {
+      const progress = Math.max(0, (now - start) / duration)
+      if (progress >= 1 || motion.matches || document.hidden) {
+        zooming.current = false
+        setAnimation(null)
+        return
+      }
+      const t = 1 - (1 - progress) ** 2.35
+      // A logarithmic zoom keeps the right edge fixed and the apparent speed even.
+      setAnimation({
+        samples: series(t),
+        span: from.span * ratio ** t,
+        scale: from.scale + (target.scale - from.scale) * t,
+        end: target.end,
+      })
+      frame.current = requestAnimationFrame(draw)
+    }
+    frame.current = requestAnimationFrame(draw)
+  }, [range, inspecting, target])
+  useLayoutEffect(() => {
+    visible.current = view
+  }, [view])
+  return view
+}
+
+// A monotone Hermite segment keeps each control point within the two readings.
+// At a local extremum the tangent is horizontal, so even isolated peaks stay round.
+function curve(data: Sample[], key: Direction, gap: number) {
+  const slope = (a: Sample, b: Sample) => b.x > a.x ? (b[key] - a[key]) / (b.x - a.x) : 0
+  const tangent = (i: number) => {
+    if (!i || i === data.length - 1) return 0
+    const left = slope(data[i - 1], data[i])
+    const right = slope(data[i], data[i + 1])
+    return left * right > 0 ? 2 * left * right / (left + right) : 0
+  }
+  let path = '', area = '', start = data[0].x
+  for (let i = 0; i < data.length; i++) {
+    const p = data[i], a = data[i - 1]
+    if (!a || p.x - a.x > gap) {
+      if (a) area += `L${a.x} 0 L${start} 0 Z`
+      start = p.x
+      const move = `M${p.x} ${-p[key]}`
+      path += move
+      area += move
+    } else {
+      const h = (p.x - a.x) / 3
+      const segment = `C${a.x + h} ${-a[key] - h * tangent(i - 1)} ${p.x - h} ${-p[key] + h * tangent(i)} ${p.x} ${-p[key]}`
+      path += segment
+      area += segment
+    }
+  }
+  return { path, area: `${area}L0 0 L${start} 0 Z` }
+}
+
+function formatTick(d: Date, range: Range) {
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  if (range === 'live') {
+    const ss = String(d.getSeconds()).padStart(2, '0')
+    return `${hh}:${mm}:${ss}`
+  }
+  if (range === '24h' || range === 'all') {
+    const mo = String(d.getMonth() + 1).padStart(2, '0')
+    const da = String(d.getDate()).padStart(2, '0')
+    return `${mo}/${da} ${hh}:${mm}`
+  }
+  return `${hh}:${mm}`
+}
+
+function RateChart({ points, range }: { points: Rate[]; range: Range }) {
+  const [cursor, highlight] = useState<string | null>(null)
+  const index = cursor === null ? -1 : points.findIndex(p => p.time === cursor)
+  const target = useMemo(() => chartView(points), [points])
+  const { samples, span, scale } = useChartView(target, range, index >= 0)
+  useLayoutEffect(() => highlight(null), [range])
+  const paths = useMemo(() => directions.map(key => curve(samples, key, range === 'live' ? 8 : 90)), [samples, range])
+  const position = index < 0 ? points.length - 1 : index
+  const focus = points[position]
+  const marker = index < 0 ? samples[samples.length - 1] : target.samples[position]
+  const left = (1 + marker.x / span) * 100
+  // Tick labels change once per reading, independently of the animated viewport.
+  const { unitLabel, levels, ticks } = useMemo(() => {
+    const { scale, end, span } = target
+    const unit = scale >= 1e9 ? 1e9 : scale >= 1e6 ? 1e6 : scale >= 1000 ? 1000 : 1
+    const stops = [0, 1, 2, 3, 4]
+    const levels = stops.map(n => Number(((n * scale) / unit / 4).toFixed(2)))
+    const ticks = stops.map(n => {
+      const tick = new Date(end - span * 1000 * (1 - n / 4))
+      return formatTick(tick, range)
+    })
+    return { unitLabel: speed(unit).split(' ')[1], levels, ticks }
+  }, [target, range])
+  function inspect(clientX: number, chart: HTMLElement) {
+    const rect = chart.getBoundingClientRect()
+    const x = ((clientX - rect.right) / rect.width) * target.span
+    const nearest = target.samples.reduce((best, p, i, data) =>
+      Math.abs(p.x - x) < Math.abs(data[best].x - x) ? i : best, 0)
+    if (nearest !== index) highlight(points[nearest].time)
+  }
+  return (
+    <div
+      class="chart"
+      tabIndex={0}
+      aria-label={`${t.speed} (${unitLabel}) · ${t.chartHelp}`}
+      onPointerDown={(e) => inspect(e.clientX, e.currentTarget)}
+      onPointerMove={(e) => inspect(e.clientX, e.currentTarget)}
+      onPointerCancel={() => highlight(null)}
+      onPointerLeave={(e) => {
+        if (e.pointerType !== 'touch') highlight(null)
+      }}
+      onBlur={() => highlight(null)}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') highlight(null)
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          e.preventDefault()
+          const next = position + (e.key === 'ArrowRight' ? 1 : -1)
+          highlight(points[Math.max(0, Math.min(points.length - 1, next))].time)
+        }
+      }}
+    >
+      {levels.map((level, n) => (
+        <div key={n} class="grid-line" style={{ bottom: `${25 * n}%` }}>
+          <small>
+            {level}
+            {n === 4 && <span>{unitLabel}</span>}
+          </small>
+        </div>
+      ))}
+      <svg viewBox={`${-span} ${-scale} ${span} ${scale}`} preserveAspectRatio="none" aria-hidden="true">
+        {paths.map(({ path, area }, i) => (
+          <g key={i} class={i ? 'upload' : 'blue'}>
+            <linearGradient id={`gradient-${i}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="currentColor" stop-opacity=".29" />
+              <stop offset="1" stop-color="currentColor" stop-opacity=".015" />
+            </linearGradient>
+            <path d={area} fill={`url(#gradient-${i})`} />
+            <path d={path} fill="none" stroke="currentColor" stroke-linejoin="round"
+              vector-effect="non-scaling-stroke" stroke-width={points.length > 240 ? 1.4 : 2.6} />
+          </g>
+        ))}
+      </svg>
+      {directions.map((key, i) => (
+        <i key={key} class={`dot ${i ? 'upload' : 'blue'}`}
+          style={{ left: `${left}%`, bottom: `${(marker[key] / scale) * 100}%` }} />
+      ))}
+      {index >= 0 && (
+        <div class="cursor" style={{ left: `${left}%` }}>
+          <div role="status" class={`tooltip ${left > 50 ? 'flip' : ''}`}>
+            {range === '24h' || range === 'all' ? formatTick(new Date(focus.time), range) : time(focus.time, false)}
+            <span class="blue">
+              <ArrowDown />
+              {speed(focus.rx_bps)}
+            </span>
+            <span class="upload">
+              <ArrowUp />
+              {speed(focus.tx_bps)}
+            </span>
+          </div>
+        </div>
+      )}
+      <div class="axis">
+        {ticks.map((tick, i) => <small key={i}>{tick}</small>)}
+      </div>
+    </div>
+  )
+}
+
+function Plot({ compact = false }: { compact?: boolean }) {
+  const { status, history, sample, live, connecting } = useConsole()
+  const [range, setRange] = useState<Range>(compact ? 'live' : '24h')
+  const path = range === 'live' ? null : `/telemetry/history?range=${range}`
+  const source = useRemote<History>(path, 60000, { reuseWithinPoll: true })
+  const archived = useMemo(() => {
+    const bucket = source.data?.bucket_seconds || 60
+    return (source.data?.points || []).map((p) => ({
+      time: p.time,
+      rx_bps: (p.rx_bytes * 8) / (p.sampled_seconds || bucket),
+      tx_bps: (p.tx_bytes * 8) / (p.sampled_seconds || bucket),
+    }))
+  }, [source.data])
+  const windowStats = useMemo(() => {
+    if (!archived.length) return undefined
+    let rxSum = 0
+    let txSum = 0
+    let rxPeak = 0
+    let txPeak = 0
+    for (const p of archived) {
+      rxSum += p.rx_bps
+      txSum += p.tx_bps
+      if (p.rx_bps > rxPeak) rxPeak = p.rx_bps
+      if (p.tx_bps > txPeak) txPeak = p.tx_bps
+    }
+    return {
+      avg: { rx_bps: rxSum / archived.length, tx_bps: txSum / archived.length },
+      peak: { rx_bps: rxPeak, tx_bps: txPeak },
+    }
+  }, [archived])
+  // Keep the title, rates and graph on the same time range until its replacement arrives.
+  const pending = range !== 'live' && !source.data && !source.error
+  const current = range === 'live'
+    ? { range, points: history, rates: ((live || connecting) && sample) || status.wan, peak: undefined }
+    : { range, points: archived, rates: windowStats?.avg, peak: windowStats?.peak }
+  const last = useRef(current)
+  useLayoutEffect(() => {
+    if (!pending) last.current = current
+  })
+  const { range: displayed, points, rates, peak } = pending ? last.current : current
+  const title = displayed === 'live' ? t.burst : `${t.ranges[displayed]}均速`
+  const ranges: Range[] = compact ? ['live', '1h', '24h'] : names(t.ranges)
+  return (
+    <Card
+      class="plot"
+      title={
+        <>
+          <Activity class="blue" />
+          {compact ? (
+            <Link class="section-link" page="traffic">{title}</Link>
+          ) : title}
+        </>
+      }
+      side={
+        <div class="tabs">
+          <Selection value={range} />
+          {ranges.map((key) => (
+            <button key={key} onClick={() => setRange(key)} aria-pressed={range === key}>
+              {t.ranges[key]}
+            </button>
+          ))}
+        </div>
+      }
+    >
+      <div class="speeds">
+        {directions.map((key, i) => {
+          const [value, unit] = rates ? speed(rates[key]).split(' ') : ['—', '']
+          const label = displayed === 'live' ? (i ? t.upload : t.download) : i ? '上传均速' : '下载均速'
+          return (
+            <div key={key} class={i ? 'upload' : 'blue'}>
+              <span>
+                {i ? <ArrowUp /> : <ArrowDown />}
+                <span class="speed-label">{label}</span>
+              </span>
+              <strong>{value}</strong> <small>{unit}</small>
+              {peak && <small class="speed-peak">峰值 {speed(peak[key])}</small>}
+            </div>
+          )
+        })}
+      </div>
+      <div class="chart-wrap" aria-busy={pending}>
+        {points.length > 1 && <RateChart points={points} range={displayed} />}
+        {source.error ? (
+          <Failure error={source.error} retry={source.reload} />
+        ) : pending ? (
+          <small class="chart-loading" role="status">{t.ranges[range]} · {t.loading}</small>
+        ) : points.length < 2 && <small class="chart-empty">正在收集流量样本…</small>}
+      </div>
+      <div class="summary">
+        <span>
+          {t.dailyDown} <b>{bytes(status.wan.daily_rx_bytes)}</b>
+        </span>
+        <span>
+          {t.dailyUp} <b>{bytes(status.wan.daily_tx_bytes)}</b>
+        </span>
+        {compact ? (
+          <Link page="traffic" class="subtle-link push">{t.transferDetails}</Link>
+        ) : (
+          <small class="push">{ifaceLabel(status.wan.iface)}</small>
+        )}
+      </div>
+    </Card>
+  )
+}
+
+function PluginsQuick() {
+  const { status } = useConsole()
+  const { plugins } = status
+  const activeHooks = plugins.active_hooks ?? []
+  const dnsHooks = activeHooks.filter((h) => h.dns).length
+  const redirectHooks = activeHooks.filter((h) => h.redirect).length
+  const hookSummary =
+    status.update_pending && plugins.installed > 0 && plugins.running === 0
+      ? '升级确认后自动启动'
+      : dnsHooks || redirectHooks
+        ? [dnsHooks ? `DNS ${dnsHooks}` : '', redirectHooks ? `转发 ${redirectHooks}` : ''].filter(Boolean).join(' · ')
+        : '未改动网络'
+  return (
+    <Card
+      class="quick plugins-quick"
+      title={
+        <>
+          <Box class="violet" />
+          <Link class="section-link" page="plugins">扩展插件</Link>
+        </>
+      }
+      side={
+        plugins.running > 0 ? (
+          <State on yes="运行中" no="已停止" />
+        ) : plugins.installed > 0 ? (
+          status.update_pending ? (
+            <Badge tone="amber">待确认</Badge>
+          ) : (
+            <State on={false} yes="运行中" no="已停止" />
+          )
+        ) : (
+          <Badge tone="muted">未安装</Badge>
+        )
+      }
+    >
+      {plugins.installed > 0 ? (
+        <>
+          <div class="plugins-quick-stats">
+            <Metric label="运行中 / 已安装" value={`${count(plugins.running)} / ${count(plugins.installed)}`} />
+            <div class="plugins-quick-meta">
+              <small class="muted">网络增强</small>
+              <b class={dnsHooks || redirectHooks ? 'violet' : undefined}>{hookSummary}</b>
+            </div>
+          </div>
+          <div class="plugins-quick-links">
+            <a href="/plugins" class="subtle-link">管理插件<ChevronRight /></a>
+            <a href="/ai" class="subtle-link">AI 与 MCP<ChevronRight /></a>
+          </div>
+        </>
+      ) : (
+        <>
+          <small class="plugins-quick-desc">按需安装扩展插件，支持在线更新与免重启启用</small>
+          <div class="plugins-quick-links">
+            <a href="/plugins" class="subtle-link">进入插件中心<ChevronRight /></a>
+            <a href="/ai" class="subtle-link">AI 与 MCP<ChevronRight /></a>
+          </div>
+        </>
+      )}
+    </Card>
+  )
+}
+
+function RouterCard() {
+  const { status, sample, live } = useConsole()
+  const { storage } = status
+  const cpu = sample?.cpu_percent
+  const totalMemory = sample?.mem_total_bytes || 0
+  const usedMemory = sample && totalMemory ? Math.max(0, totalMemory - sample.mem_available_bytes) : undefined
+  const memoryRatio = usedMemory != null && totalMemory ? usedMemory / totalMemory : undefined
+  const flashTotal = storage.plugin_total_bytes
+  const flashFree = storage.plugin_free_bytes
+  const flashUsed = flashTotal ? Math.max(0, flashTotal - flashFree) : 0
+  const flashTone = !flashTotal
+    ? 'muted'
+    : flashFree <= storage.plugin_floor_bytes
+      ? 'red'
+      : flashFree <= storage.plugin_floor_bytes * 2
+        ? 'amber'
+        : 'green'
+  const cpuTone = cpu == null ? 'muted' : cpu >= 85 ? 'red' : cpu >= 60 ? 'amber' : 'green'
+  const memoryTone =
+    memoryRatio == null ? 'muted' : memoryRatio >= 0.9 ? 'red' : memoryRatio >= 0.72 ? 'amber' : 'violet'
+  const connections = (live && sample ? sample.conntrack_entries : status.wan.conntrack_entries) || 0
+  const model = status.model.replace(' (dev-mock)', '')
+  return (
+    <Card
+      class="router"
+      title={
+        <>
+          <Router class="teal" />
+          <Link class="section-link" page="system">{t.router}</Link>
+        </>
+      }
+    >
+      <div class="gateway-id">
+        <div class="gateway-meta">
+          <b>{model}</b>
+          <small>
+            <Clock3 />
+            {t.uptime} {uptime(status.uptime_seconds)}
+          </small>
+        </div>
+      </div>
+      <div class="gauges">
+        <div class="gauge">
+          <div class="gauge-head">
+            <span>
+              <Cpu />
+              {t.cpuLoad}
+            </span>
+            <b class={cpuTone}>{cpu == null ? '—' : percent(cpu / 100)}</b>
+          </div>
+          <Meter value={cpu || 0} max={100} label={t.cpuLoad} tone={cpuTone} />
+        </div>
+        <div class="gauge">
+          <div class="gauge-head">
+            <span>
+              <MemoryStick />
+              {t.memoryUse}
+            </span>
+            <b class={memoryTone}>{memoryRatio == null ? '—' : percent(memoryRatio)}</b>
+          </div>
+          <Meter value={memoryRatio || 0} max={1} label={t.memoryUse} tone={memoryTone} />
+          <small class="gauge-note">
+            {t.used} {bytes(usedMemory)} / {bytes(totalMemory || undefined)}
+          </small>
+        </div>
+        <div class="gauge">
+          <div class="gauge-head">
+            <span>
+              <HardDrive />
+              {t.pluginFlash}
+            </span>
+            <b class={flashTone}>
+              {t.available} {bytes(flashFree)}
+            </b>
+          </div>
+          <Meter value={flashUsed} max={flashTotal || 1} label={t.pluginFlash} tone={flashTone} />
+          <small class="gauge-note">
+            {t.used} {bytes(flashTotal ? flashUsed : undefined)} / {bytes(flashTotal || undefined)} · {t.pluginUsage}{' '}
+            {bytes(storage.plugin_installed_bytes ?? 0)}
+          </small>
+        </div>
+      </div>
+      <div class="router-links">
+        <div class="router-stat">
+          <Cable />
+          <span>当前连接数</span>
+          <b>{count(connections)}</b>
+        </div>
+        <a href="/system#health-center" class="settings-link">
+          <Activity /> 系统健康与体检
+          <b>查看状态</b>
+          <ChevronRight />
+        </a>
+      </div>
+    </Card>
+  )
+}
+
+function WANStats() {
+  const { status, live, sample } = useConsole()
+  const wan = status.wan
+  const ratio = wan.daily_rx_bytes ? percent(wan.daily_tx_bytes / wan.daily_rx_bytes) : '—'
+  const connections = count(live && sample ? sample.conntrack_entries : wan.conntrack_entries)
+  return (
+    <Card
+      title={
+        <>
+          <TrendingUp class="blue" />
+          {ifaceLabel(wan.iface)}
+        </>
+      }
+    >
+      <div class="wan-grid">
+        <Metric label={t.totalDown} value={bytes(wan.rx_bytes_total)} />
+        <Metric label={t.totalUp} value={bytes(wan.tx_bytes_total)} />
+        <Metric label={t.dailyRatio} value={ratio} />
+        <Metric label={t.activeLinks} value={connections} />
+      </div>
+    </Card>
+  )
+}
+
+export function Overview() {
+  return (
+    <div class="stack">
+      <div class="overview">
+        <Plot compact />
+        <GuardQuick />
+        <PluginsQuick />
+        <DeviceList view="mini" />
+        <RouterCard />
+      </div>
+    </div>
+  )
+}
+
+export function Traffic() {
+  return (
+    <div class="stack">
+      <Plot />
+      <WANStats />
+      <DeviceList view="rank" />
+    </div>
+  )
+}

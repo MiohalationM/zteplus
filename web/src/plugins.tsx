@@ -1,0 +1,1329 @@
+import { useEffect, useRef, useState } from 'preact/hooks'
+import {
+  ArrowLeft, ArrowUpRight, FileUp, LoaderCircle, MoreHorizontal, Package, Play, RefreshCw, RotateCcw,
+  Settings, Square, Terminal, Trash2, Zap,
+} from 'lucide-preact'
+import { api, useRemote } from './api'
+import type { Device } from './model'
+import { Marketplace } from './plugin-market'
+import {
+  allSchemaFields, formatCpuAffinity, hasNetworkHook, sigLabel,
+  type ActionResult, type NetworkScope, type PluginInventory, type PluginItem,
+  type RpkgReport, type UIField,
+} from './rpkg'
+import {
+  configurePlugin, deletePluginIcon, fetchPluginConfig, fetchPluginLogs, inspectPackage, installPackage,
+  pluginControl, runCustomAction, uploadPluginIcon,
+} from './rpkg-api'
+import { Badge, Button, bytes, Card, Confirm, Failure, Loader, Modal, Password, Select, Selection, Toggle, useAction, useConsole, useModalClose, type Close } from './ui'
+
+const dnsScopeOptions = [
+  { value: 'off', label: '关闭' },
+  { value: 'lan', label: '全屋局域网（默认，自动跳过豁免设备）' },
+  { value: 'devices', label: '仅下方选定设备' },
+]
+const redirectScopeOptions = [
+  { value: 'off', label: '关闭' },
+  { value: 'lan', label: '全屋局域网（默认，自动跳过豁免与直连设备）' },
+  { value: 'devices', label: '仅下方选定设备' },
+]
+
+function BindDismiss({ target, fallback }: { target: { current: () => void }; fallback: () => void }) {
+  target.current = useModalClose(fallback)
+  return null
+}
+
+function PluginAvatar({ iconUrl, isPage }: { iconUrl?: string; isPage?: boolean }) {
+  const [broken, setBroken] = useState(false)
+  useEffect(() => {
+    setBroken(false)
+  }, [iconUrl])
+  const showImg = !!iconUrl && !broken
+  return (
+    <span class={`rpkg-icon ${isPage ? 'page' : ''} ${showImg ? 'has-img' : ''}`} aria-hidden="true">
+      {showImg ? (
+        <img class="rpkg-icon-img" src={iconUrl} alt="" onError={() => setBroken(true)} />
+      ) : (
+        <Package size={19} />
+      )}
+    </span>
+  )
+}
+
+type Dialog =
+  | { kind: 'import'; file?: File }
+  | { kind: 'config'; item: PluginItem }
+  | { kind: 'logs'; item: PluginItem }
+
+const sameRec = (a: Record<string, unknown>, b: Record<string, unknown>) => {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)])
+  for (const k of keys) {
+    if ((a[k] ?? '') !== (b[k] ?? '')) return false
+  }
+  return true
+}
+
+const sameStrArr = (a: string[], b: string[]) => {
+  if (a.length !== b.length) return false
+  const sa = [...a].sort()
+  const sb = [...b].sort()
+  return sa.every((v, i) => v === sb[i])
+}
+
+function ImportModal({
+  close,
+  items,
+  reload,
+  initialFile,
+}: Close & { items: PluginItem[]; reload: () => Promise<void>; initialFile?: File }) {
+  const { notify } = useConsole()
+  const action = useAction()
+  const dismissRef = useRef(close)
+  dismissRef.current = close
+  const reqIdRef = useRef(0)
+  const [pkgFile, setPkgFile] = useState<File | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const [report, setReport] = useState<RpkgReport>()
+  const [inspecting, setInspecting] = useState(false)
+  const [inspectError, setInspectError] = useState('')
+  const [busyOp, setBusyOp] = useState<'' | 'install' | 'install_start'>('')
+
+  const existing = report ? items.find((i) => i.id === report.manifest.id) : undefined
+  const isUpgrade = !!existing
+  const sameVersion = !!existing && existing.manifest.version === report?.manifest.version
+  const wasRunning = !!existing?.running
+
+  useEffect(() => () => {
+    reqIdRef.current += 1
+  }, [])
+
+  useEffect(() => {
+    if (!initialFile) return
+    setPkgFile(initialFile)
+    action.clear()
+    void runInspect(initialFile)
+  }, [initialFile])
+
+  async function runInspect(file: File | null) {
+    const reqId = ++reqIdRef.current
+    setReport(undefined)
+    setInspectError('')
+    if (!file) {
+      setInspecting(false)
+      return
+    }
+    setInspecting(true)
+    try {
+      const next = await inspectPackage(file)
+      if (reqIdRef.current === reqId) setReport(next)
+    } catch (e) {
+      if (reqIdRef.current === reqId) {
+        setInspectError(e instanceof Error ? e.message : String(e))
+      }
+    } finally {
+      if (reqIdRef.current === reqId) setInspecting(false)
+    }
+  }
+
+  function selectPkg(file: File | null) {
+    setPkgFile(file)
+    action.clear()
+    void runInspect(file)
+  }
+
+  async function doInstall(startNow: boolean) {
+    if (!pkgFile) return
+    setBusyOp(startNow ? 'install_start' : 'install')
+    try {
+      const installed = await installPackage(pkgFile)
+      const shouldStart = startNow && installed.manifest.kind !== 'page'
+      let startErr = ''
+      if (shouldStart && !installed.running) {
+        try {
+          await pluginControl(installed.id, 'start')
+        } catch (e) {
+          startErr = e instanceof Error ? e.message : String(e)
+        }
+      }
+      await reload()
+      dismissRef.current()
+      const verb = isUpgrade ? '更新' : '安装'
+      notify(
+        startErr
+          ? `插件已${verb}，但启动失败：${startErr}`
+          : shouldStart
+            ? isUpgrade && wasRunning
+              ? '插件已更新并重启'
+              : `插件已${verb}并启动`
+            : `插件已${verb}`,
+        startErr ? 'warn' : 'ok',
+      )
+    } finally {
+      setBusyOp('')
+    }
+  }
+
+  const isPage = report?.manifest.kind === 'page'
+  const canInstall = !!pkgFile && !inspecting && !inspectError && !action.busy
+
+  return (
+    <Modal title={isUpgrade ? '更新插件' : '导入插件'} close={close} busy={action.busy} wide>
+      <BindDismiss target={dismissRef} fallback={close} />
+      <div class="stack">
+        <div
+          class={`drop rpkg-drop ${dragging ? 'over' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault()
+            if (!action.busy) setDragging(true)
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault()
+            setDragging(false)
+            if (action.busy) return
+            const file = e.dataTransfer?.files?.[0] ?? null
+            if (file) selectPkg(file)
+          }}
+        >
+          <FileUp />
+          {pkgFile ? (
+            <>
+              <b>{pkgFile.name}</b>
+              <small>{bytes(pkgFile.size)} · 点击或拖拽更换</small>
+            </>
+          ) : (
+            <>
+              <b>点击或拖拽 .rpkg 插件包到这里</b>
+              <small>单个插件包不超过 32 MB</small>
+            </>
+          )}
+          <input
+            type="file"
+            aria-label="选择插件包"
+            disabled={action.busy}
+            onChange={(e) => {
+              selectPkg(e.currentTarget.files?.[0] ?? null)
+              e.currentTarget.value = ''
+            }}
+          />
+        </div>
+
+        {inspecting && (
+          <div class="inset row rpkg-gap-xs rpkg-preview">
+            <LoaderCircle size={16} class="spin muted" />
+            <small class="muted">正在读取插件信息…</small>
+          </div>
+        )}
+
+        {report && !inspecting && (
+          <div class="inset stack tight rpkg-preview">
+            <div class="row wrap between rpkg-gap-sm">
+              <div class="row wrap rpkg-gap-xs">
+                <b>{report.manifest.name}</b>
+                <span class="rpkg-ver">v{report.manifest.version}</span>
+              </div>
+              <div class="row wrap rpkg-gap-xs">
+                {existing && (
+                  <Badge tone="blue">
+                    {sameVersion
+                      ? `覆盖 v${existing.manifest.version}`
+                      : `更新 v${existing.manifest.version} → v${report.manifest.version}`}
+                  </Badge>
+                )}
+                <Badge tone={report.signature_status === 'verified' ? 'green' : 'muted'}>
+                  {sigLabel(report.signature_status)}
+                </Badge>
+              </div>
+            </div>
+            {existing && (
+              <div class="rpkg-upgrade-note">
+                <small>检测到已安装同名插件，将保留现有配置与网络接入设置。</small>
+              </div>
+            )}
+            {report.manifest.description && <small class="muted">{report.manifest.description}</small>}
+            <small class="muted">
+              体积 {bytes(report.package_bytes)}
+              {report.signature_status !== 'verified' && ' · 未通过签名校验，仍允许安装，请确认来源可信'}
+            </small>
+            {!!report.warnings?.length && (
+              <div class="hint amber stack tight">
+                {report.warnings.map((w) => <small key={w}>{w}</small>)}
+              </div>
+            )}
+          </div>
+        )}
+
+        <Failure error={inspectError || action.error} />
+        <div class="modal-foot">
+          <Button disabled={action.busy} onClick={() => dismissRef.current()}>取消</Button>
+          {isPage ? (
+            <Button
+              kind="primary"
+              disabled={!canInstall}
+              busy={busyOp === 'install'}
+              onClick={() => void action.run(() => doInstall(false))}
+            >
+              {isUpgrade ? '立即更新' : '立即安装'}
+            </Button>
+          ) : (
+            <>
+              <Button
+                disabled={!canInstall}
+                busy={busyOp === 'install'}
+                onClick={() => void action.run(() => doInstall(false))}
+              >
+                {isUpgrade ? '仅更新' : '仅安装'}
+              </Button>
+              <Button
+                kind="primary"
+                icon={<Play />}
+                disabled={!canInstall}
+                busy={busyOp === 'install_start'}
+                onClick={() => void action.run(() => doInstall(true))}
+              >
+                {isUpgrade ? (wasRunning ? '更新并重启' : '更新并启动') : '安装并启动'}
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+function ConfigModal({ item, close, reload }: Close & { item: PluginItem; reload: () => Promise<void> }) {
+  const { notify } = useConsole()
+  const action = useAction()
+  const dismissRef = useRef(close)
+  dismissRef.current = close
+  const iconInputRef = useRef<HTMLInputElement>(null)
+  const devicesRes = useRemote<{ devices: Device[] }>('/devices', 0)
+  const devices = (devicesRes.data?.devices ?? []).filter((d) => d.mac && !d.internal)
+
+  const topFields = item.schema?.fields ?? []
+  const sections = (item.schema?.sections ?? []).filter((s) => (s.fields?.length ?? 0) > 0)
+  const fields = allSchemaFields(item.schema)
+  const initialValues = useRef<Record<string, unknown>>({ ...(item.config ?? {}) })
+  const initialFiles = useRef<Record<string, string>>({ ...(item.config_files ?? {}) })
+  const initialDevices = useRef<string[]>(item.network_config?.devices ?? [])
+  const [values, setValues] = useState<Record<string, unknown>>(() => ({ ...(item.config ?? {}) }))
+  const [files, setFiles] = useState<Record<string, string>>(() => ({ ...(item.config_files ?? {}) }))
+  const fileNames = item.config_file_names ?? (item.manifest.config_files ?? []).map((f) => f.name)
+  const [activeFile, setActiveFile] = useState(fileNames[0] ?? '')
+
+  const [autostart, setAutostart] = useState(item.autostart)
+  const [isRunning, setIsRunning] = useState(!!item.running)
+  const [mcpEnabled, setMcpEnabled] = useState(item.mcp_enabled)
+  const [autoUpdate, setAutoUpdate] = useState(!!item.auto_update)
+  const [iconUrl, setIconUrl] = useState(item.icon_url)
+  const [customIcon, setCustomIcon] = useState(!!item.custom_icon)
+  const [iconBusy, setIconBusy] = useState(false)
+  const [dnsScope, setDnsScope] = useState<NetworkScope>(item.network_config?.dns_scope || 'off')
+  const [redirectScope, setRedirectScope] = useState<NetworkScope>(item.network_config?.redirect_scope || 'off')
+  const [selectedDevices, setSelectedDevices] = useState<string[]>(item.network_config?.devices ?? [])
+  const isDirty =
+    !sameRec(values, initialValues.current) ||
+    !sameRec(files, initialFiles.current) ||
+    autostart !== item.autostart ||
+    mcpEnabled !== item.mcp_enabled ||
+    autoUpdate !== !!item.auto_update ||
+    dnsScope !== (item.network_config?.dns_scope || 'off') ||
+    redirectScope !== (item.network_config?.redirect_scope || 'off') ||
+    !sameStrArr(selectedDevices, initialDevices.current)
+
+  const netSpec = item.manifest.network
+  const hasDNS = (netSpec?.dns_port ?? 0) > 0
+  const hasRedirect = (netSpec?.redirect_tcp_port ?? 0) > 0 || (netSpec?.redirect_udp_port ?? 0) > 0
+  const needDevicePicker = dnsScope === 'devices' || redirectScope === 'devices'
+
+  function toggleMac(mac: string) {
+    setSelectedDevices((prev) => (prev.includes(mac) ? prev.filter((x) => x !== mac) : [...prev, mac]))
+  }
+
+  async function onPickIcon(file: File | null) {
+    if (!file) return
+    setIconBusy(true)
+    try {
+      await action.run(async () => {
+        const updated = await uploadPluginIcon(item.id, file)
+        setIconUrl(updated.icon_url)
+        setCustomIcon(!!updated.custom_icon)
+        await reload()
+        notify('插件图标已更新')
+      })
+    } finally {
+      setIconBusy(false)
+    }
+  }
+
+  async function onResetIcon() {
+    setIconBusy(true)
+    try {
+      await action.run(async () => {
+        const updated = await deletePluginIcon(item.id)
+        setIconUrl(updated.icon_url)
+        setCustomIcon(!!updated.custom_icon)
+        await reload()
+        notify('已恢复默认图标')
+      })
+    } finally {
+      setIconBusy(false)
+    }
+  }
+
+  async function syncRunningState(fallback: boolean) {
+    try {
+      const inv = await api<PluginInventory>('/rpkg')
+      const fresh = inv.items.find((x) => x.id === item.id)
+      setIsRunning(fresh ? fresh.running : fallback)
+    } catch {
+      setIsRunning(fallback)
+    }
+  }
+
+  async function save(restart: boolean) {
+    let updated: PluginItem
+    try {
+      updated = await configurePlugin(item.id, {
+        values: fields.length > 0 ? values : undefined,
+        files: fileNames.length > 0 ? files : undefined,
+        autostart,
+        mcp_enabled: mcpEnabled,
+        auto_update: item.can_auto_update ? autoUpdate : undefined,
+        network: hasNetworkHook(item.manifest)
+          ? { dns_scope: dnsScope, redirect_scope: redirectScope, devices: selectedDevices }
+          : undefined,
+        restart,
+      })
+    } catch (e) {
+      await reload()
+      if (restart) await syncRunningState(false)
+      throw e
+    }
+    setIsRunning(updated.running)
+    if (restart && !updated.running && item.manifest.kind !== 'page') {
+      await reload()
+      throw new Error('配置已保存，但插件未能恢复运行，请查看日志')
+    }
+    await reload()
+    dismissRef.current()
+  }
+
+  function renderField(f: UIField) {
+    const isSecret = f.secret || f.type === 'secret' || f.type === 'password'
+    const hasStored = item.secret_set?.includes(f.key)
+    const val = values[f.key]
+    if (f.type === 'bool' || f.type === 'boolean') {
+      return (
+        <Toggle
+          key={f.key}
+          label={f.label}
+          checked={val === true}
+          onChange={(e) => setValues({ ...values, [f.key]: e.currentTarget.checked })}
+        />
+      )
+    }
+    if (f.type === 'select' && f.options?.length) {
+      return (
+        <div class="field-group" key={f.key}>
+          <span class="field-label">{f.label}</span>
+          <Select
+            aria-label={f.label}
+            value={String(val ?? f.default ?? '')}
+            options={f.options}
+            onChange={(next) => setValues({ ...values, [f.key]: next })}
+          />
+          {f.help && <small class="muted">{f.help}</small>}
+        </div>
+      )
+    }
+    if (f.type === 'textarea') {
+      return (
+        <label key={f.key}>{f.label}
+          <textarea
+            rows={5}
+            value={String(val ?? '')}
+            placeholder={f.placeholder}
+            onInput={(e) => setValues({ ...values, [f.key]: e.currentTarget.value })}
+          />
+        </label>
+      )
+    }
+    if (isSecret) {
+      return (
+        <div class="field-group" key={f.key}>
+          <Password
+            label={hasStored ? `${f.label}（已保存，留空则保持不变）` : f.label}
+            icon={null}
+            required={false}
+            autoComplete="off"
+            value={val == null ? '' : String(val)}
+            placeholder={f.placeholder}
+            onInput={(e) => setValues({ ...values, [f.key]: e.currentTarget.value })}
+          />
+          {f.help && <small class="muted">{f.help}</small>}
+        </div>
+      )
+    }
+    return (
+      <label key={f.key}>
+        {f.label}
+        <input
+          type={f.type === 'number' || f.type === 'integer' || f.type === 'port' ? 'number' : 'text'}
+          value={val == null ? '' : String(val)}
+          placeholder={f.placeholder}
+          onInput={(e) => {
+            const raw = e.currentTarget.value
+            setValues({
+              ...values,
+              [f.key]: f.type === 'number' || f.type === 'integer' || f.type === 'port' ? (raw === '' ? '' : Number(raw)) : raw,
+            })
+          }}
+        />
+        {f.help && <small class="muted">{f.help}</small>}
+      </label>
+    )
+  }
+
+  return (
+    <Modal title={`配置 · ${item.manifest.name}`} close={close} busy={action.busy} dirty={isDirty} wide>
+      <BindDismiss target={dismissRef} fallback={close} />
+      <div class="stack">
+        {topFields.length > 0 && (
+          <div class="stack tight">
+            <b>参数设置</b>
+            {topFields.map(renderField)}
+          </div>
+        )}
+        {sections.map((sec) => (
+          <div class="stack tight" key={sec.id}>
+            <b>{sec.title}</b>
+            {sec.fields.map(renderField)}
+          </div>
+        ))}
+
+        {fileNames.length > 0 && (
+          <div class="stack tight">
+            <b>配置文件</b>
+            {fileNames.length > 1 && (
+              <div class="row wrap rpkg-gap-xs">
+                {fileNames.map((name) => (
+                  <Button key={name} kind={activeFile === name ? 'primary' : undefined} onClick={() => setActiveFile(name)}>
+                    {name}
+                  </Button>
+                ))}
+              </div>
+            )}
+            <textarea
+              class="code-area"
+              rows={12}
+              spellcheck={false}
+              value={files[activeFile] ?? ''}
+              onInput={(e) => setFiles({ ...files, [activeFile]: e.currentTarget.value })}
+            />
+          </div>
+        )}
+
+        {hasNetworkHook(item.manifest) && (
+          <div class="inset stack tight">
+            <b>网络接入</b>
+            {hasDNS && (
+              <div class="field-group">
+                <span class="field-label">DNS 接管</span>
+                <Select
+                  aria-label="DNS 接管"
+                  value={dnsScope}
+                  options={dnsScopeOptions}
+                  onChange={(next) => setDnsScope(next as NetworkScope)}
+                />
+                <small class="muted">端口 127.0.0.1:{netSpec?.dns_port} · 异常时自动回落默认 DNS</small>
+              </div>
+            )}
+            {hasRedirect && (
+              <div class="field-group">
+                <span class="field-label">透明流量转发</span>
+                <Select
+                  aria-label="透明流量转发"
+                  value={redirectScope}
+                  options={redirectScopeOptions}
+                  onChange={(next) => setRedirectScope(next as NetworkScope)}
+                />
+                <small class="muted">
+                  {[
+                    netSpec?.redirect_tcp_port ? `TCP :${netSpec.redirect_tcp_port}` : '',
+                    netSpec?.redirect_udp_port ? `UDP :${netSpec.redirect_udp_port}` : '',
+                  ].filter(Boolean).join(' / ')}
+                </small>
+              </div>
+            )}
+            {needDevicePicker && (
+              <div class="stack tight">
+                <small class="muted">选择要接管的设备：</small>
+                <div class="row wrap rpkg-gap-sm">
+                  {devices.map((d) => {
+                    const hints = [
+                      d.role === 'direct_clean' && '直连豁免',
+                      dnsScope !== 'off' && d.adblock_bypass && '过滤豁免',
+                      d.uu_coexist && 'UU 共存',
+                      d.internet_paused && '已暂停',
+                    ].filter(Boolean)
+                    return (
+                      <label class="row rpkg-gap-xs" key={d.mac}>
+                        <input
+                          type="checkbox"
+                          checked={selectedDevices.includes(d.mac)}
+                          onChange={() => toggleMac(d.mac)}
+                        />
+                        <small>
+                          {d.alias || d.hostname || d.ip}
+                          {hints.length > 0 && <span class="muted"> · {hints.join(' / ')}</span>}
+                        </small>
+                      </label>
+                    )
+                  })}
+                  {devices.length === 0 && <small class="muted">暂无在线设备记录</small>}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div class="inset rpkg-icon-row">
+          <div class="row rpkg-gap-sm" style={{ minWidth: 0 }}>
+            <PluginAvatar iconUrl={iconUrl} isPage={item.manifest.kind === 'page'} />
+            <div class="rpkg-icon-copy">
+              <b>插件图标</b>
+              <small class="muted">支持 PNG / WebP / JPG / SVG，不超过 64 KiB</small>
+            </div>
+          </div>
+          <div class="row rpkg-gap-xs">
+            <input
+              ref={iconInputRef}
+              type="file"
+              accept="image/png,image/webp,image/jpeg,image/svg+xml,.png,.webp,.jpg,.jpeg,.svg"
+              style={{ display: 'none' }}
+              disabled={action.busy || iconBusy}
+              onChange={(e) => {
+                void onPickIcon(e.currentTarget.files?.[0] ?? null)
+                e.currentTarget.value = ''
+              }}
+            />
+            <Button
+              icon={<FileUp />}
+              busy={iconBusy}
+              disabled={action.busy || iconBusy}
+              onClick={() => iconInputRef.current?.click()}
+            >
+              {customIcon ? '更换图标' : '上传图标'}
+            </Button>
+            {customIcon && (
+              <Button
+                kind="ghost"
+                disabled={action.busy || iconBusy}
+                onClick={() => void onResetIcon()}
+              >
+                恢复默认
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {(item.manifest.kind !== 'page' || item.can_auto_update) && (
+          <div class="inset stack tight">
+            {item.manifest.kind !== 'page' && (
+              <>
+                <Toggle
+                  label="随路由器开机自启"
+                  checked={autostart}
+                  onChange={(e) => setAutostart(e.currentTarget.checked)}
+                />
+                <Toggle
+                  label="允许 AI 读取插件状态"
+                  checked={mcpEnabled}
+                  onChange={(e) => setMcpEnabled(e.currentTarget.checked)}
+                />
+              </>
+            )}
+            {item.can_auto_update && (
+              <Toggle
+                label={`发现新版本时自动更新（${item.market_repo}）`}
+                checked={autoUpdate}
+                onChange={(e) => setAutoUpdate(e.currentTarget.checked)}
+              />
+            )}
+          </div>
+        )}
+
+        <Failure error={action.error} />
+        <div class="modal-foot">
+          <Button disabled={action.busy} onClick={() => dismissRef.current()}>取消</Button>
+          <Button
+            disabled={action.busy}
+            onClick={() => void action.run(
+              () => save(false),
+              isRunning && item.manifest.kind !== 'page' ? '配置已保存（重启插件后生效）' : '配置已保存',
+            )}
+          >
+            保存配置
+          </Button>
+          {item.manifest.kind !== 'page' && (
+            isRunning ? (
+              <Button kind="primary" busy={action.busy} onClick={() => void action.run(() => save(true), '配置已保存并重启插件')}>
+                保存并重启生效
+              </Button>
+            ) : (
+              <Button kind="primary" icon={<Play />} busy={action.busy} onClick={() => void action.run(() => save(true), '配置已保存并启动插件')}>
+                保存并启动
+              </Button>
+            )
+          )}
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+function LogsModal({ item, close }: Close & { item: PluginItem }) {
+  const [logs, setLogs] = useState('正在读取日志…')
+  const [loading, setLoading] = useState(false)
+  const [follow, setFollow] = useState(true)
+  const inFlight = useRef(false)
+  const mounted = useRef(true)
+  const preRef = useRef<HTMLPreElement>(null)
+  const stickRef = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!follow || !stickRef.current || !preRef.current) return
+    preRef.current.scrollTop = preRef.current.scrollHeight
+  }, [logs, follow])
+
+  async function refresh(manual = false) {
+    if (inFlight.current) return
+    inFlight.current = true
+    if (manual) setLoading(true)
+    try {
+      const text = await fetchPluginLogs(item.id)
+      if (mounted.current) setLogs(text || '暂无输出日志')
+    } catch (e) {
+      if (mounted.current) setLogs('读取日志失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      inFlight.current = false
+      if (manual && mounted.current) setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void refresh(true)
+  }, [item.id])
+
+  useEffect(() => {
+    if (!follow) return
+    const timer = window.setInterval(() => {
+      if (document.hidden || inFlight.current) return
+      void refresh(false)
+    }, 2000)
+    return () => clearInterval(timer)
+  }, [item.id, follow])
+
+  return (
+    <Modal title={`运行日志 · ${item.manifest.name}`} close={close} wide>
+      <div class="stack">
+        <div class="row wrap between rpkg-gap-sm">
+          <small class="muted">最近运行日志（仅保存在内存，不损耗闪存）</small>
+          <div class="row rpkg-gap-md">
+            <div class="rpkg-follow">
+              <Toggle
+                label="自动刷新"
+                checked={follow}
+                onChange={(e) => {
+                  const next = e.currentTarget.checked
+                  if (next) stickRef.current = true
+                  setFollow(next)
+                }}
+              />
+            </div>
+            <Button icon={<RefreshCw />} busy={loading} onClick={() => void refresh(true)}>刷新</Button>
+          </div>
+        </div>
+        <pre
+          ref={preRef}
+          class="log-box"
+          onScroll={(e) => {
+            const el = e.currentTarget
+            stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48
+          }}
+        >
+          {logs}
+        </pre>
+      </div>
+    </Modal>
+  )
+}
+
+function PluginCard({
+  item,
+  available,
+  onOpenDialog,
+  reload,
+}: {
+  item: PluginItem
+  available: boolean
+  onOpenDialog: (d: Dialog) => void
+  reload: () => Promise<void>
+}) {
+  const { notify } = useConsole()
+  const action = useAction()
+  const [busyOp, setBusyOp] = useState('')
+  const [actionOut, setActionOut] = useState<{ label: string; res: ActionResult }>()
+  const [confirmOp, setConfirmOp] = useState<'rollback' | 'remove'>()
+  const [menuOpen, setMenuOpen] = useState(false)
+  const moreRef = useRef<HTMLDivElement>(null)
+  const closeMore = () => setMenuOpen(false)
+  useEffect(() => {
+    if (!menuOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMenuOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [menuOpen])
+  const m = item.manifest
+  const cpuLabel = formatCpuAffinity(m.cpu_affinity)
+  const declaresTrafficHook = (m.network?.dns_port ?? 0) > 0 || (m.network?.redirect_tcp_port ?? 0) > 0
+  const trafficDetached =
+    item.running &&
+    declaresTrafficHook &&
+    (item.network_config?.dns_scope || 'off') === 'off' &&
+    (item.network_config?.redirect_scope || 'off') === 'off'
+  const isPage = m.kind === 'page'
+  const stateTone = isPage
+    ? 'teal'
+    : item.running
+      ? 'green'
+      : item.state === 'starting'
+        ? 'blue'
+        : item.state === 'failed'
+          ? 'red'
+          : item.state === 'backoff'
+            ? 'amber'
+            : 'muted'
+  const stateLabel = isPage
+    ? '可访问'
+    : item.running
+      ? '运行中'
+      : item.state === 'starting'
+        ? '启动中'
+        : item.state === 'backoff'
+          ? '重试中'
+          : item.state === 'failed'
+            ? '异常'
+            : '已停止'
+  const hasWebUI = !!(item.web_ui_path && (item.running || isPage))
+  const customActions = m.actions ?? []
+  const canRestart = item.running && !isPage
+  const hasTopMenuItems =
+    canRestart ||
+    customActions.length > 0 ||
+    hasWebUI ||
+    !!(item.direct_ui_url && item.running) ||
+    item.rollback_available
+  const menuBusy = busyOp === 'restart' || busyOp.startsWith('act:')
+
+  function runOp(op: string, task: () => Promise<void>, message?: string) {
+    setBusyOp(op)
+    void action.run(
+      async () => {
+        try {
+          await task()
+        } finally {
+          setBusyOp('')
+        }
+      },
+      message,
+    )
+  }
+
+  async function openConfig() {
+    const configFiles = item.config_file_names?.length ? await fetchPluginConfig(item.id) : undefined
+    onOpenDialog({ kind: 'config', item: { ...item, config_files: configFiles ?? {} } })
+  }
+
+  const ctrlLabels = { start: '已启动', stop: '已停止', restart: '已重启' }
+  function doCtrl(op: 'start' | 'stop' | 'restart') {
+    runOp(
+      op,
+      async () => {
+        await pluginControl(item.id, op)
+        await reload()
+      },
+      `${m.name} ${ctrlLabels[op]}`,
+    )
+  }
+
+  function doCustomAction(act: { id: string; label: string }) {
+    runOp(`act:${act.id}`, async () => {
+      const res = await runCustomAction(item.id, act.id)
+      setActionOut({ label: act.label, res })
+      notify(
+        res.ok ? `${act.label} 已执行` : `${act.label} 执行异常（退出码 ${res.exit_code}）`,
+        res.ok ? 'ok' : 'warn',
+      )
+    })
+  }
+
+  return (
+    <section class={`card rpkg rpkg-card ${menuOpen ? 'menu-open' : ''}`}>
+      <div class="rpkg-card-head">
+        <PluginAvatar iconUrl={item.icon_url} isPage={isPage} />
+        <div class="rpkg-title-stack">
+          <div class="rpkg-title-row">
+            <h2 class="rpkg-title">{m.name}</h2>
+            <span class="rpkg-ver">v{m.version}</span>
+          </div>
+        </div>
+        <Badge tone={stateTone}>{stateLabel}</Badge>
+      </div>
+
+      <div class="rpkg-card-body">
+        {m.description && <p class="rpkg-desc">{m.description}</p>}
+        {item.last_error && (
+          <div class="hint amber rpkg-err"><small>{item.last_error}</small></div>
+        )}
+
+        <div class="rpkg-meta">
+          <span
+            class={`rpkg-meta-item ${item.signature_status === 'verified' ? 'green' : ''}`}
+            title={
+              item.signature_status === 'verified'
+                ? '安装时已通过发布者数字签名校验'
+                : '未包含或未核验数字签名，已允许运行'
+            }
+          >
+            {sigLabel(item.signature_status)}
+          </span>
+          {item.running && !!item.rss_bytes && (
+            <span class="rpkg-meta-item">内存 {bytes(item.rss_bytes)}</span>
+          )}
+          {!isPage && (
+            <span class="rpkg-meta-item">{item.autostart ? '开机自启' : '手动启动'}</span>
+          )}
+          {cpuLabel && <span class="rpkg-meta-item">{cpuLabel}</span>}
+          {item.network_status.dns_active && (
+            <Badge
+              tone="teal"
+              title={`已应答 ${item.network_status.dns_answered} · 回落 ${item.network_status.dns_fallback}`}
+            >
+              DNS 接管
+            </Badge>
+          )}
+          {item.network_status.redirect_active && (
+            <Badge
+              tone="teal"
+              title={item.network_status.ipv6_nat ? 'IPv4 / IPv6 透明转发' : 'IPv4 透明转发'}
+            >
+              透明转发
+            </Badge>
+          )}
+          {trafficDetached && (
+            <span class="rpkg-meta-item">未接入流量</span>
+          )}
+        </div>
+
+        <Failure error={action.error} />
+
+        {actionOut && (
+          <div class="inset stack tight">
+            <div class="row wrap between rpkg-gap-xs">
+              <small class={actionOut.res.ok ? 'green' : 'amber'}>
+                {actionOut.label} · {actionOut.res.ok ? '执行完成' : `执行失败（${actionOut.res.exit_code}）`}
+              </small>
+              <Button kind="ghost" class="inline-btn" onClick={() => setActionOut(undefined)}>
+                关闭
+              </Button>
+            </div>
+            <pre class="log-box">{actionOut.res.output || '（无输出）'}</pre>
+          </div>
+        )}
+      </div>
+
+      <div class="rpkg-foot">
+        <div class="rpkg-foot-actions">
+          {hasWebUI && (
+            <a class="btn primary" href={`/plugins?ui=${encodeURIComponent(item.id)}`}>打开界面</a>
+          )}
+          {!isPage && (
+            item.running ? (
+              <Button icon={<Square />} busy={busyOp === 'stop'} disabled={action.busy} onClick={() => doCtrl('stop')}>
+                停止
+              </Button>
+            ) : (
+              <Button kind="primary" icon={<Play />} busy={busyOp === 'start'} disabled={!available || action.busy} onClick={() => doCtrl('start')}>
+                启动
+              </Button>
+            )
+          )}
+          <Button icon={<Settings />} busy={busyOp === 'config'} disabled={action.busy} onClick={() => runOp('config', openConfig)}>
+            配置
+          </Button>
+          {!isPage && (
+            <Button icon={<Terminal />} onClick={() => onOpenDialog({ kind: 'logs', item })}>
+              日志
+            </Button>
+          )}
+        </div>
+
+        <div ref={moreRef} class={`rpkg-menu ${menuOpen ? 'open' : ''}`}>
+          <button
+            type="button"
+            class="rpkg-menu-btn"
+            aria-label="更多操作"
+            title="更多操作"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onClick={() => setMenuOpen((prev) => !prev)}
+          >
+            {menuBusy ? <LoaderCircle size={16} class="spin" /> : <MoreHorizontal size={16} />}
+          </button>
+          {menuOpen && (
+          <div class="rpkg-menu-list" role="menu">
+            {canRestart && (
+              <button
+                type="button"
+                class="rpkg-menu-item"
+                role="menuitem"
+                disabled={action.busy}
+                onClick={() => { closeMore(); doCtrl('restart') }}
+              >
+                <RefreshCw size={15} />
+                <span>重启插件</span>
+              </button>
+            )}
+            {customActions.map((act) => (
+              <button
+                key={act.id}
+                type="button"
+                class="rpkg-menu-item"
+                role="menuitem"
+                disabled={action.busy}
+                onClick={() => { closeMore(); doCustomAction(act) }}
+              >
+                <Zap size={15} />
+                <span>{act.label}</span>
+              </button>
+            ))}
+            {hasWebUI && (
+              <a
+                class="rpkg-menu-item"
+                role="menuitem"
+                href={`/plugins?ui=${encodeURIComponent(item.id)}&view=standalone`}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={closeMore}
+              >
+                <ArrowUpRight size={15} />
+                <span>新窗口打开</span>
+              </a>
+            )}
+            {item.direct_ui_url && item.running && (
+              <a
+                class="rpkg-menu-item"
+                role="menuitem"
+                href={item.direct_ui_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={closeMore}
+              >
+                <ArrowUpRight size={15} />
+                <span>局域网直连</span>
+              </a>
+            )}
+            {item.rollback_available && (
+              <button
+                type="button"
+                class="rpkg-menu-item"
+                role="menuitem"
+                disabled={action.busy}
+                onClick={() => { closeMore(); setConfirmOp('rollback') }}
+              >
+                <RotateCcw size={15} />
+                <span>回退至 v{item.previous_version}</span>
+              </button>
+            )}
+            {hasTopMenuItems && <hr class="rpkg-menu-sep" />}
+            <button
+              type="button"
+              class="rpkg-menu-item danger"
+              role="menuitem"
+              disabled={action.busy}
+              onClick={() => { closeMore(); setConfirmOp('remove') }}
+            >
+              <Trash2 size={15} />
+              <span>卸载插件</span>
+            </button>
+          </div>
+          )}
+        </div>
+      </div>
+
+      {confirmOp && (
+        <Confirm
+          title={confirmOp === 'remove' ? `卸载 ${m.name}` : `回退 ${m.name}`}
+          danger={confirmOp === 'remove'}
+          close={() => setConfirmOp(undefined)}
+          success={confirmOp === 'remove' ? `已卸载 ${m.name}` : `已回退至 v${item.previous_version}`}
+          task={async () => {
+            await pluginControl(item.id, confirmOp)
+            await reload()
+          }}
+        >
+          {confirmOp === 'remove'
+            ? `卸载 ${m.name} 后，其运行进程与相关网络规则将被移除，插件数据也会一并清空。`
+            : `将 ${m.name} 恢复至上一版本 v${item.previous_version}？`}
+        </Confirm>
+      )}
+    </section>
+  )
+}
+
+export default function PluginsPage() {
+  const { status, tab, reload: reloadConsole } = useConsole()
+  const source = useRemote<PluginInventory>('/rpkg', 10000)
+  const uiAction = useAction()
+  const refreshAll = async () => {
+    await Promise.all([source.reload(), reloadConsole()])
+  }
+  const syncKey = `${status.update_pending ? 1 : 0}:${status.plugins?.installed ?? 0}:${status.plugins?.running ?? 0}`
+  const prevSyncKey = useRef(syncKey)
+  useEffect(() => {
+    if (prevSyncKey.current === syncKey) return
+    prevSyncKey.current = syncKey
+    void source.reload()
+  }, [syncKey, source.reload])
+  const [dialog, setDialog] = useState<Dialog>()
+  const [view, setView] = useState<'installed' | 'market'>('installed')
+  const [pageDragging, setPageDragging] = useState(false)
+  const pageDragDepth = useRef(0)
+  const inv = source.data
+  const items = inv?.items ?? []
+
+  const iframeRef = useRef<HTMLIFrameElement>(null)
+  const [frameHeight, setFrameHeight] = useState<number | null>(null)
+  const params = new URLSearchParams(tab ?? '')
+  const uiId = params.get('ui')
+  const standalone = params.get('view') === 'standalone'
+  const uiTarget = uiId ? items.find((i) => i.id === uiId) : undefined
+  const uiReady = !!(inv?.available && uiTarget && (uiTarget.running || uiTarget.manifest.kind === 'page') && uiTarget.web_ui_path)
+
+  useEffect(() => {
+    setFrameHeight(null)
+    if (!uiId) return
+    const onMessage = (e: MessageEvent) => {
+      if (e.origin !== window.location.origin) return
+      if (!iframeRef.current || e.source !== iframeRef.current.contentWindow) return
+      const data = e.data as { type?: unknown; height?: unknown } | null
+      if (!data || typeof data !== 'object' || data.type !== 'zteplus-rpkg-height') return
+      if (typeof data.height !== 'number' || !Number.isFinite(data.height)) return
+      const next = Math.max(420, Math.min(8000, Math.ceil(data.height)))
+      setFrameHeight((prev) => (prev === next ? prev : next))
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
+  }, [uiId])
+
+  if (uiId) {
+    return (
+      <div class="stack rpkg rpkg-embed">
+        <div class="rpkg-embed-bar">
+          <div class="rpkg-embed-crumb">
+            <a class="btn ghost rpkg-back" href="/plugins"><ArrowLeft size={15} /> 插件中心</a>
+            {uiTarget && (
+              <>
+                <span class="rpkg-embed-sep">/</span>
+                <strong class="rpkg-embed-title">{uiTarget.manifest.web_ui?.title || uiTarget.manifest.name || uiId}</strong>
+              </>
+            )}
+          </div>
+          <div class="rpkg-embed-actions">
+            {!standalone && uiReady && uiTarget?.web_ui_path && (
+              <a class="btn rpkg-embed-btn" href={`/plugins?ui=${encodeURIComponent(uiId)}&view=standalone`} target="_blank" rel="noopener noreferrer">
+                全屏打开 <ArrowUpRight size={14} />
+              </a>
+            )}
+            {uiTarget?.direct_ui_url && uiTarget.running && (
+              <a class="btn rpkg-embed-btn" href={uiTarget.direct_ui_url} target="_blank" rel="noopener noreferrer">
+                局域网直连 <ArrowUpRight size={14} />
+              </a>
+            )}
+          </div>
+        </div>
+        {source.error && <Failure error={source.error} retry={source.reload} />}
+        {!inv && !source.error ? (
+          <div class="empty"><Loader /></div>
+        ) : !inv?.available && uiTarget ? (
+          <Card title={uiTarget.manifest.web_ui?.title || uiTarget.manifest.name}>
+            <small class="muted">{inv?.reason || '插件宿主尚未就绪，请稍候自动刷新。'}</small>
+          </Card>
+        ) : uiReady && uiTarget?.web_ui_path ? (
+          <iframe
+            ref={iframeRef}
+            class="rpkg-frame rpkg-frame-seamless"
+            src={uiTarget.web_ui_path}
+            title={uiTarget.manifest.name}
+            style={frameHeight && !standalone ? { height: `${frameHeight}px` } : undefined}
+          />
+        ) : uiTarget && !uiTarget.running && uiTarget.manifest.kind !== 'page' ? (
+          <Card title={uiTarget.manifest.web_ui?.title || uiTarget.manifest.name}>
+            <div class="stack tight">
+              <small class="muted">插件当前已停止，启动后即可打开界面。</small>
+              <Failure error={uiAction.error} />
+              <div class="row">
+                <Button
+                  kind="primary"
+                  icon={<Play />}
+                  busy={uiAction.busy}
+                  disabled={!inv?.available}
+                  onClick={() => void uiAction.run(async () => {
+                    await pluginControl(uiTarget.id, 'start')
+                    await refreshAll()
+                  }, `${uiTarget.manifest.name} 已启动`)}
+                >
+                  启动
+                </Button>
+              </div>
+            </div>
+          </Card>
+        ) : (
+          <Card title="插件界面不可用">
+            <small class="muted">未找到该插件，或该插件未提供可打开的界面。</small>
+          </Card>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <div
+      class={`stack rpkg ${pageDragging ? 'drop-target-over' : ''}`}
+      onDragEnter={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files') || dialog) return
+        pageDragDepth.current += 1
+        setPageDragging(true)
+      }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files') || dialog) return
+        e.preventDefault()
+      }}
+      onDragLeave={() => {
+        if (pageDragDepth.current <= 0) return
+        pageDragDepth.current -= 1
+        if (pageDragDepth.current === 0) setPageDragging(false)
+      }}
+      onDrop={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files') || dialog) return
+        e.preventDefault()
+        pageDragDepth.current = 0
+        setPageDragging(false)
+        const dropped = e.dataTransfer?.files?.[0]
+        if (dropped) setDialog({ kind: 'import', file: dropped })
+      }}
+    >
+      <div class="rpkg-topbar">
+        <div class="tabs rpkg-tabs" role="group" aria-label="插件视图">
+          <Selection value={view} />
+          <button
+            type="button"
+            aria-pressed={view === 'installed'}
+            onClick={() => setView('installed')}
+          >
+            {inv ? `已安装 (${items.length})` : '已安装'}
+          </button>
+          <button
+            type="button"
+            aria-pressed={view === 'market'}
+            onClick={() => setView('market')}
+          >
+            探索市场
+          </button>
+        </div>
+
+        <div class="rpkg-topbar-actions">
+          <Button kind="primary" icon={<FileUp />} onClick={() => setDialog({ kind: 'import' })}>
+            导入插件
+          </Button>
+        </div>
+      </div>
+
+      {inv && !inv.available && (
+        <div class="hint amber rpkg-slim-hint"><small>{inv.reason || '插件功能暂未就绪'}</small></div>
+      )}
+      {view === 'installed' && !!inv?.quarantined && (
+        <div class="hint amber rpkg-slim-hint"><small>已自动隔离 {inv.quarantined} 条异常记录。</small></div>
+      )}
+
+      {view === 'installed' ? (
+        <>
+          {source.error && <Failure error={source.error} retry={source.reload} />}
+          {!inv && !source.error ? (
+            <div class="empty"><Loader /></div>
+          ) : inv && items.length === 0 && !inv.available ? (
+            <div class="card rpkg-empty">
+              <Package />
+              <b>插件暂未就绪</b>
+              <small>{inv.reason || '正在等待主程序完成启动或升级确认，请稍候自动刷新。'}</small>
+            </div>
+          ) : inv && items.length === 0 ? (
+            <div class="card rpkg-empty">
+              <Package />
+              <b>还没有安装插件</b>
+              <small>可前往社区市场按热度浏览安装，或拖拽 / 导入本地 .rpkg 插件包。</small>
+              <div class="row wrap rpkg-gap-sm rpkg-empty-actions">
+                <Button kind="primary" onClick={() => setView('market')}>探索市场</Button>
+                <Button icon={<FileUp />} onClick={() => setDialog({ kind: 'import' })}>导入插件</Button>
+              </div>
+            </div>
+          ) : (
+            <div class="rpkg-grid">
+              {items.map((item) => (
+                <PluginCard
+                  key={item.id}
+                  item={item}
+                  available={!!inv?.available}
+                  onOpenDialog={setDialog}
+                  reload={refreshAll}
+                />
+              ))}
+            </div>
+          )}
+        </>
+      ) : (
+        <Marketplace
+          installedItems={items}
+          onInstalled={refreshAll}
+          onOpenImport={() => setDialog({ kind: 'import' })}
+        />
+      )}
+
+      {dialog?.kind === 'import' && (
+        <ImportModal close={() => setDialog(undefined)} items={items} reload={refreshAll} initialFile={dialog.file} />
+      )}
+      {dialog?.kind === 'config' && <ConfigModal item={dialog.item} close={() => setDialog(undefined)} reload={refreshAll} />}
+      {dialog?.kind === 'logs' && <LogsModal item={dialog.item} close={() => setDialog(undefined)} />}
+    </div>
+  )
+}

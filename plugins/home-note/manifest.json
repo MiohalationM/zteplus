@@ -1,0 +1,17 @@
+{
+  "format": 1,
+  "id": "home-note",
+  "name": "家庭网络备忘",
+  "version": "1.0.0",
+  "revision": 1,
+  "description": "纯静态排障速查页示例，不启动后台进程，零内存占用。",
+  "author": "ZTEPlus Community",
+  "arch": "any",
+  "kind": "page",
+  "web_ui": {
+    "static_dir": "assets",
+    "path": "/index.html",
+    "mount": "menu",
+    "title": "网络备忘"
+  }
+}

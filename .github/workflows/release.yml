@@ -1,0 +1,1374 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Git release tag to build (e.g. v1.2.0)'
+        required: true
+        default: ''
+      publish_release:
+        description: 'Publish GitHub Release (default false = upload preview artifact only)'
+        required: false
+        type: boolean
+        default: false
+      rebuild_lite:
+        description: 'Force fresh Go build of zteplus-lite-arm5.xz instead of reusing pinned verified release artifact'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  # Cryptographically pinned zteplus-lite-arm5.xz for decoupled release cadence.
+  # Leave empty for the first decoupled release to compile fresh; afterwards set
+  # LITE_REUSE_TAG and LITE_PINNED_SHA256 to skip rebuilding only when
+  # the Lite command and its target-specific local dependencies are unchanged.
+  LITE_REUSE_TAG: ""
+  LITE_PINNED_SHA256: ""
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      is_tag_push: ${{ steps.resolve.outputs.is_tag_push }}
+      release_signed: ${{ steps.resolve.outputs.release_signed }}
+      android_signed: ${{ steps.resolve.outputs.android_signed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag, pin exact commit SHA, and enforce signing gates
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REQUEST_PUBLISH: ${{ inputs.publish_release || false }}
+          RELEASE_SIGN_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+
+          if [ "${EVENT_NAME}" = "push" ]; then
+            TAG="${REF_NAME}"
+            IS_TAG_PUSH="true"
+            if ! TARGET_SHA="$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}")"; then
+              echo "::error::Tag refs/tags/${TAG} does not resolve to a commit."
+              exit 1
+            fi
+            if [ "${TARGET_SHA}" != "${EVENT_SHA}" ]; then
+              echo "::error::Tag ${TAG} points to ${TARGET_SHA}, expected push SHA ${EVENT_SHA}."
+              exit 1
+            fi
+          else
+            TAG="${INPUT_TAG}"
+            IS_TAG_PUSH="false"
+            if [ -z "${TAG}" ]; then
+              echo "::error::workflow_dispatch requires a non-empty inputs.tag."
+              exit 1
+            fi
+            if ! TARGET_SHA="$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}")"; then
+              echo "::error::Requested release tag '${TAG}' does not exist in this repository."
+              exit 1
+            fi
+          fi
+
+          VERSION="${TAG#v}"
+          if [ -z "${VERSION}" ]; then
+            echo "::error::Could not derive version from tag '${TAG}'."
+            exit 1
+          fi
+          SHORT_SHA="$(git rev-parse --short "${TARGET_SHA}")"
+
+          # Gate #09: official tag pushes MUST sign zteplus.xz and canonical manifest.json.
+          RELEASE_SIGNED="false"
+          if [ -n "$(printf '%s' "${RELEASE_SIGN_KEY}" | tr -d '[:space:]')" ]; then
+            RELEASE_SIGNED="true"
+          elif [ "${IS_TAG_PUSH}" = "true" ]; then
+            echo "::error::Official tag release (${TAG}) requires secret RELEASE_ED25519_PRIVATE_KEY."
+            exit 1
+          else
+            echo "::warning::workflow_dispatch running without RELEASE_ED25519_PRIVATE_KEY; test artifacts will be unsigned and uploaded only as a GitHub Actions preview artifact (GitHub Release will not be modified)."
+          fi
+
+          # Gate #16: official tag pushes MUST release-sign the Android APK.
+          # Prefer ANDROID_KEYSTORE_BASE64; retain backward-compatible fallback to ANDROID_KEYSTORE_B64.
+          KEYSTORE_DATA="${ANDROID_KEYSTORE_BASE64:-${ANDROID_KEYSTORE_B64:-}}"
+          ANDROID_SECRET_COUNT=0
+          [ -n "${KEYSTORE_DATA}" ] && ANDROID_SECRET_COUNT=$((ANDROID_SECRET_COUNT + 1))
+          [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && ANDROID_SECRET_COUNT=$((ANDROID_SECRET_COUNT + 1))
+          [ -n "${ANDROID_KEY_ALIAS}" ] && ANDROID_SECRET_COUNT=$((ANDROID_SECRET_COUNT + 1))
+          [ -n "${ANDROID_KEY_PASSWORD}" ] && ANDROID_SECRET_COUNT=$((ANDROID_SECRET_COUNT + 1))
+
+          if [ "${ANDROID_SECRET_COUNT}" -gt 0 ] && [ "${ANDROID_SECRET_COUNT}" -lt 4 ]; then
+            echo "::error::Incomplete Android signing secrets (${ANDROID_SECRET_COUNT}/4 set). Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD together."
+            exit 1
+          fi
+
+          ANDROID_SIGNED="false"
+          if [ "${ANDROID_SECRET_COUNT}" -eq 4 ]; then
+            ANDROID_SIGNED="true"
+          elif [ "${IS_TAG_PUSH}" = "true" ]; then
+            echo "::error::Official tag release (${TAG}) requires Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)."
+            exit 1
+          else
+            echo "::warning::workflow_dispatch running without Android keystore secrets; APK will be built as ZTEPlus-Tool-android-debug-preview.apk and uploaded only as a GitHub Actions preview artifact (GitHub Release will not be modified)."
+          fi
+
+          echo "Resolved release target: tag=${TAG} version=${VERSION} sha=${TARGET_SHA} (${SHORT_SHA}) is_tag_push=${IS_TAG_PUSH} release_signed=${RELEASE_SIGNED} android_signed=${ANDROID_SIGNED}"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "sha=${TARGET_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "is_tag_push=${IS_TAG_PUSH}"
+            echo "release_signed=${RELEASE_SIGNED}"
+            echo "android_signed=${ANDROID_SIGNED}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout pinned release commit for signing key check
+        if: steps.resolve.outputs.release_signed == 'true'
+        env:
+          TARGET_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git checkout --detach "${TARGET_SHA}"
+          test "$(git rev-parse HEAD)" = "${TARGET_SHA}"
+
+      - name: Set up Go for signing key verification
+        if: steps.resolve.outputs.release_signed == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache: false
+
+      - name: Verify signing private key matches embedded client public keys
+        if: steps.resolve.outputs.release_signed == 'true'
+        env:
+          SIGN_KEY_B64: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          cat >/tmp/verify_release_key.go <<'GO'
+          package main
+
+          import (
+          	"bytes"
+          	"crypto/ed25519"
+          	"crypto/x509"
+          	"encoding/base64"
+          	"encoding/pem"
+          	"fmt"
+          	"go/ast"
+          	"go/parser"
+          	"go/token"
+          	"os"
+          	"strconv"
+          	"strings"
+          )
+
+          func loadPriv(raw string) (ed25519.PrivateKey, error) {
+          	raw = strings.TrimSpace(raw)
+          	if raw == "" {
+          		return nil, fmt.Errorf("RELEASE_ED25519_PRIVATE_KEY is empty")
+          	}
+          	if strings.Contains(raw, "BEGIN ") {
+          		b, _ := pem.Decode([]byte(raw))
+          		if b == nil {
+          			return nil, fmt.Errorf("invalid PEM private key")
+          		}
+          		k, err := x509.ParsePKCS8PrivateKey(b.Bytes)
+          		if err != nil {
+          			return nil, fmt.Errorf("parse PKCS8 private key: %w", err)
+          		}
+          		priv, ok := k.(ed25519.PrivateKey)
+          		if !ok {
+          			return nil, fmt.Errorf("PKCS8 private key is %T, expected ed25519.PrivateKey", k)
+          		}
+          		return priv, nil
+          	}
+          	dec, err := base64.StdEncoding.DecodeString(raw)
+          	if err != nil {
+          		return nil, fmt.Errorf("base64 decode private key: %w", err)
+          	}
+          	switch len(dec) {
+          	case ed25519.SeedSize:
+          		return ed25519.NewKeyFromSeed(dec), nil
+          	case ed25519.PrivateKeySize:
+          		priv := ed25519.PrivateKey(dec)
+          		derived := ed25519.NewKeyFromSeed(priv.Seed())
+          		if !bytes.Equal(priv.Public().(ed25519.PublicKey), derived.Public().(ed25519.PublicKey)) {
+          			return nil, fmt.Errorf("64-byte Ed25519 private key public half does not match its seed")
+          		}
+          		return priv, nil
+          	default:
+          		return nil, fmt.Errorf("unexpected Ed25519 private key length: got %d bytes, expected 32 or 64", len(dec))
+          	}
+          }
+
+          func extractBuiltinPubKey(path string) (string, error) {
+          	fset := token.NewFileSet()
+          	file, err := parser.ParseFile(fset, path, nil, 0)
+          	if err != nil {
+          		return "", fmt.Errorf("parse %s: %w", path, err)
+          	}
+          	for _, decl := range file.Decls {
+          		gd, ok := decl.(*ast.GenDecl)
+          		if !ok || (gd.Tok != token.VAR && gd.Tok != token.CONST) {
+          			continue
+          		}
+          		for _, spec := range gd.Specs {
+          			vs, ok := spec.(*ast.ValueSpec)
+          			if !ok {
+          				continue
+          			}
+          			for i, name := range vs.Names {
+          				if name.Name != "BuiltinReleasePublicKey" {
+          					continue
+          				}
+          				if i >= len(vs.Values) {
+          					return "", fmt.Errorf("%s: BuiltinReleasePublicKey has no initializer", path)
+          				}
+          				lit, ok := vs.Values[i].(*ast.BasicLit)
+          				if !ok || lit.Kind != token.STRING {
+          					return "", fmt.Errorf("%s: BuiltinReleasePublicKey is not a string literal", path)
+          				}
+          				val, err := strconv.Unquote(lit.Value)
+          				if err != nil {
+          					return "", fmt.Errorf("%s: unquote BuiltinReleasePublicKey: %w", path, err)
+          				}
+          				return val, nil
+          			}
+          		}
+          	}
+          	return "", fmt.Errorf("%s: BuiltinReleasePublicKey declaration not found", path)
+          }
+
+          func main() {
+          	priv, err := loadPriv(os.Getenv("SIGN_KEY_B64"))
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "::error::Failed to load RELEASE_ED25519_PRIVATE_KEY: %v\n", err)
+          		os.Exit(1)
+          	}
+          	pub := priv.Public().(ed25519.PublicKey)
+          	if len(pub) != ed25519.PublicKeySize {
+          		fmt.Fprintf(os.Stderr, "::error::Derived Ed25519 public key length is %d, expected %d.\n", len(pub), ed25519.PublicKeySize)
+          		os.Exit(1)
+          	}
+          	probe := []byte("zteplus-release-key-self-check")
+          	if !ed25519.Verify(pub, probe, ed25519.Sign(priv, probe)) {
+          		fmt.Fprintln(os.Stderr, "::error::Ed25519 sign/verify self-check failed for RELEASE_ED25519_PRIVATE_KEY.")
+          		os.Exit(1)
+          	}
+          	derived := base64.StdEncoding.EncodeToString(pub)
+
+          	targets := []string{
+          		"src/zteplus/internal/app/selfupdate.go",
+          		"companion/core/workflow/manifest_sig.go",
+          	}
+          	mismatch := false
+          	for _, path := range targets {
+          		embedded, err := extractBuiltinPubKey(path)
+          		if err != nil {
+          			fmt.Fprintf(os.Stderr, "::error::%v\n", err)
+          			os.Exit(1)
+          		}
+          		if embedded != derived {
+          			fmt.Fprintf(os.Stderr, "::error::Ed25519 signing key mismatch: RELEASE_ED25519_PRIVATE_KEY derives public key %q, but BuiltinReleasePublicKey in %s is %q.\n", derived, path, embedded)
+          			mismatch = true
+          		}
+          	}
+          	if mismatch {
+          		os.Exit(1)
+          	}
+          	fmt.Printf("Verified RELEASE_ED25519_PRIVATE_KEY derived public key (%s) matches BuiltinReleasePublicKey in both router and companion clients.\n", derived)
+          }
+          GO
+          go run /tmp/verify_release_key.go
+          rm -f /tmp/verify_release_key.go
+
+  ci:
+    needs: [prepare]
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+      release_mode: true
+      skip_packaging_checks: true
+
+  build-android:
+    runs-on: ubuntu-latest
+    needs: [prepare]
+    outputs:
+      apk_name: ${{ steps.android.outputs.apk_name }}
+      android_release_signed: ${{ steps.android.outputs.android_release_signed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Verify checked-out commit matches pinned release SHA
+        env:
+          TARGET_SHA: ${{ needs.prepare.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "${TARGET_SHA}"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache-dependency-path: companion/go.sum
+
+      - name: Cache gomobile/gobind tools
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin
+          key: ${{ runner.os }}-gomobile-${{ hashFiles('src/zteplus/go.mod', 'companion/scripts/build-android.sh') }}
+
+      - name: Cache compiled Android AAR (gomobile)
+        uses: actions/cache@v4
+        with:
+          path: companion/android/app/libs/zteplus.aar
+          key: ${{ runner.os }}-android-aar-${{ needs.prepare.outputs.version }}-${{ hashFiles('companion/core/**', 'companion/go.mod', 'companion/go.sum', 'src/zteplus/go.mod', 'companion/scripts/build-android.sh') }}
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Build Android Companion APK (arm64)
+        id: android
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_TAG_PUSH: ${{ needs.prepare.outputs.is_tag_push }}
+          ANDROID_SIGNED: ${{ needs.prepare.outputs.android_signed }}
+          SKIP_GOMOBILE_IF_AAR_EXISTS: '1'
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          KEYSTORE_TMP="${RUNNER_TEMP}/zteplus-release.keystore"
+          KEYSTORE_DATA="${ANDROID_KEYSTORE_BASE64:-${ANDROID_KEYSTORE_B64:-}}"
+
+          if [ "${IS_TAG_PUSH}" = "true" ] || [ "${ANDROID_SIGNED}" = "true" ]; then
+            if [ -z "${KEYSTORE_DATA}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD}" ] || [ -z "${ANDROID_KEY_ALIAS}" ] || [ -z "${ANDROID_KEY_PASSWORD}" ]; then
+              echo "::error::Android release signing secrets are required (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)."
+              exit 1
+            fi
+            printf '%s' "${KEYSTORE_DATA}" | tr -d '[:space:]' | base64 -d > "${KEYSTORE_TMP}"
+            chmod 0600 "${KEYSTORE_TMP}"
+            test -s "${KEYSTORE_TMP}"
+            export ANDROID_KEYSTORE_PATH="${KEYSTORE_TMP}"
+            export ANDROID_BUILD_TYPE="release"
+            export REQUIRE_RELEASE_SIGNING="1"
+            APK_NAME="ZTEPlus-Tool-android-arm64.apk"
+            ANDROID_RELEASE_SIGNED="true"
+          else
+            echo "::warning::workflow_dispatch without Android release keystore; building debug preview APK."
+            export ANDROID_BUILD_TYPE="debug"
+            APK_NAME="ZTEPlus-Tool-android-debug-preview.apk"
+            ANDROID_RELEASE_SIGNED="false"
+          fi
+
+          bash companion/scripts/build-android.sh "dist/${APK_NAME}" "${VERSION}"
+          test -s "dist/${APK_NAME}"
+          test -s "dist/${APK_NAME}.sha256"
+          git diff --exit-code -- companion/go.mod companion/go.sum
+
+          # Verify release-signed APK is never an unsigned or debug fallback (fail-closed).
+          if [ "${ANDROID_BUILD_TYPE}" = "release" ]; then
+            if [ -f "companion/android/app/build/outputs/apk/release/app-release-unsigned.apk" ] && [ ! -f "companion/android/app/build/outputs/apk/release/app-release.apk" ]; then
+              echo "::error::Gradle produced an unsigned release APK; refusing to publish."
+              exit 1
+            fi
+            APKSIGNER="$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -z "${APKSIGNER}" ] || [ ! -x "${APKSIGNER}" ]; then
+              echo "::error::apksigner not found in Android SDK build-tools; refusing to publish unverified release APK."
+              exit 1
+            fi
+            CERT_INFO="$("${APKSIGNER}" verify --print-certs "dist/${APK_NAME}" 2>&1)"
+            echo "${CERT_INFO}"
+            if echo "${CERT_INFO}" | grep -qi 'CN=Android Debug'; then
+              echo "::error::Release APK is signed with Android Debug key; refusing to publish."
+              exit 1
+            fi
+          fi
+
+          {
+            echo "apk_name=${APK_NAME}"
+            echo "android_release_signed=${ANDROID_RELEASE_SIGNED}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/zteplus-release.keystore"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: companion-android
+          path: |
+            dist/${{ steps.android.outputs.apk_name }}
+            dist/${{ steps.android.outputs.apk_name }}.sha256
+          if-no-files-found: error
+
+  build-release:
+    runs-on: ubuntu-latest
+    needs: [prepare, ci, build-android]
+    outputs:
+      should_publish: ${{ steps.sign_gate.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Verify checked-out commit matches pinned release SHA
+        env:
+          TARGET_SHA: ${{ needs.prepare.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "${TARGET_SHA}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache-dependency-path: companion/go.sum
+
+      - name: Build embedded Web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build static ARM64 zteplus.xz (CRC32 + embedded Ed25519 signature)
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REBUILD_LITE: ${{ inputs.rebuild_lite || false }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.short_sha }}
+          IS_TAG_PUSH: ${{ needs.prepare.outputs.is_tag_push }}
+          SIGN_KEY_B64: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          HAS_SIGN_KEY="$(printf '%s' "${SIGN_KEY_B64}" | tr -d '[:space:]')"
+          if [ "${IS_TAG_PUSH}" = "true" ] && [ -z "${HAS_SIGN_KEY}" ]; then
+            echo "::error::Official tag release (${TAG}) requires RELEASE_ED25519_PRIVATE_KEY."
+            exit 1
+          fi
+
+          # Read and validate decoupled ZTEPlus-Lite version from src/zteplus/cmd/zteplus-lite/VERSION.
+          LITE_VERSION="$(python3 - <<'PY'
+          import re
+          raw = open("src/zteplus/cmd/zteplus-lite/VERSION", "r", encoding="utf-8").read()
+          lines = raw.splitlines()
+          if len(lines) != 1 or not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", lines[0]):
+              raise SystemExit(f"ERROR: invalid ZTEPlus-Lite VERSION content: {raw!r}")
+          print(lines[0])
+          PY
+          )"
+          echo "Resolved ZTEPlus-Lite version: ${LITE_VERSION}"
+
+          EPOCH="$(date +%s)"
+          PUBLISHED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          mkdir -p dist
+          (
+            cd src/zteplus
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+              -ldflags "-s -w -X main.buildVersion=${VERSION} -X zteplus/internal/model.Version=${VERSION} -X main.buildCommit=${COMMIT} -X zteplus/internal/clock.BuildEpochUnix=${EPOCH}" \
+              -o ../../dist/zteplus .
+          )
+
+          # Verify static AArch64 ELF (zero PT_INTERP).
+          readelf -h dist/zteplus | grep 'AArch64' >/dev/null
+          if readelf -l dist/zteplus | grep 'INTERP' >/dev/null; then
+            echo "ERROR: dynamic binary produced"
+            exit 1
+          fi
+
+          # Embed 80-byte Ed25519 signature trailer directly inside dist/zteplus
+          # and dist/zteplus-lite-arm5 so offline single-file uploads verify automatically.
+          if [ -n "${HAS_SIGN_KEY}" ]; then
+            cat >/tmp/sign_elf.go <<'GO'
+          package main
+
+          import (
+          	"crypto/ed25519"
+          	"crypto/x509"
+          	"encoding/base64"
+          	"encoding/pem"
+          	"os"
+          	"strings"
+          )
+
+          func loadPriv(raw string) ed25519.PrivateKey {
+          	raw = strings.TrimSpace(raw)
+          	if strings.Contains(raw, "BEGIN ") {
+          		b, _ := pem.Decode([]byte(raw))
+          		if b == nil {
+          			panic("invalid PEM private key")
+          		}
+          		k, err := x509.ParsePKCS8PrivateKey(b.Bytes)
+          		if err != nil {
+          			panic(err)
+          		}
+          		return k.(ed25519.PrivateKey)
+          	}
+          	dec, err := base64.StdEncoding.DecodeString(raw)
+          	if err != nil {
+          		panic(err)
+          	}
+          	if len(dec) == ed25519.SeedSize {
+          		return ed25519.NewKeyFromSeed(dec)
+          	}
+          	if len(dec) != ed25519.PrivateKeySize {
+          		panic("unexpected Ed25519 private key length")
+          	}
+          	return ed25519.PrivateKey(dec)
+          }
+
+          func main() {
+          	if len(os.Args) != 2 {
+          		panic("usage: sign_elf <path>")
+          	}
+          	target := os.Args[1]
+          	priv := loadPriv(os.Getenv("SIGN_KEY_B64"))
+          	elf, err := os.ReadFile(target)
+          	if err != nil {
+          		panic(err)
+          	}
+          	sig := ed25519.Sign(priv, elf)
+          	pub := priv.Public().(ed25519.PublicKey)
+          	if !ed25519.Verify(pub, elf, sig) {
+          		panic("self-verification of embedded ELF signature failed")
+          	}
+          	magic := []byte("ZTEPSIG1")
+          	out := make([]byte, 0, len(elf)+80)
+          	out = append(out, elf...)
+          	out = append(out, magic...)
+          	out = append(out, sig...)
+          	out = append(out, magic...)
+          	if err := os.WriteFile(target, out, 0755); err != nil {
+          		panic(err)
+          	}
+          }
+          GO
+            go run /tmp/sign_elf.go dist/zteplus
+          fi
+
+          # BE5100 stock BusyBox xzcat requires CRC32 check ID.
+          xz -9e --lzma2=dict=4MiB --check=crc32 -c dist/zteplus > dist/zteplus.xz
+          (cd dist && sha256sum zteplus.xz > zteplus.xz.sha256)
+
+          # Build or reuse static 32-bit ARMv5 soft-float ZTEPlus-Lite (Beta) for legacy routers (e.g. ZXHN E2631).
+          LITE_REUSED="false"
+          LITE_PINNED_LOWER="$(printf '%s' "${LITE_PINNED_SHA256:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          if [ "${REBUILD_LITE}" != "true" ] && [ -n "${LITE_REUSE_TAG:-}" ] && [ -n "${LITE_PINNED_LOWER}" ]; then
+            # Include shared package verification and process isolation code.
+            # Query the ARMv5 build, since the runner's imports can differ.
+            LITE_DEPS="$(cd src/zteplus && CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 go list -mod=readonly -deps -f '{{if and .Module .Module.Main}}{{.ImportPath}}{{end}}' ./cmd/zteplus-lite)"
+            LITE_INPUTS=(src/zteplus/go.mod src/zteplus/go.sum)
+            while IFS= read -r pkg; do
+              [[ "$pkg" == zteplus/* ]] || exit 1
+              LITE_INPUTS+=("src/$pkg/")
+            done <<< "$LITE_DEPS"
+            grep -Fxq 'zteplus/cmd/zteplus-lite' <<< "$LITE_DEPS"
+            if ! git rev-parse --verify --quiet "refs/tags/${LITE_REUSE_TAG}^{commit}" >/dev/null; then
+              git fetch --tags --force origin || true
+            fi
+            if ! git rev-parse --verify --quiet "refs/tags/${LITE_REUSE_TAG}^{commit}" >/dev/null; then
+              echo "::warning::LITE_REUSE_TAG '${LITE_REUSE_TAG}' not found; falling back to from-source Go build."
+            elif ! git diff --quiet "refs/tags/${LITE_REUSE_TAG}" HEAD -- "${LITE_INPUTS[@]}"; then
+              echo "::notice::Lite build inputs changed since ${LITE_REUSE_TAG}. Rebuilding zteplus-lite-arm5.xz."
+            else
+              rm -rf /tmp/reuse-lite
+              mkdir -p /tmp/reuse-lite
+              if ! gh release download "${LITE_REUSE_TAG}" \
+                --repo "${REPO}" \
+                -p "zteplus-lite-arm5.xz" \
+                -D /tmp/reuse-lite; then
+                echo "::warning::Could not download zteplus-lite-arm5.xz from ${LITE_REUSE_TAG}; falling back to from-source Go build."
+              else
+                GOT_LITE_SHA="$(sha256sum /tmp/reuse-lite/zteplus-lite-arm5.xz | awk '{print tolower($1)}')"
+                if [ "${GOT_LITE_SHA}" != "${LITE_PINNED_LOWER}" ]; then
+                  echo "::warning::Downloaded zteplus-lite-arm5.xz SHA-256 (${GOT_LITE_SHA}) != pinned (${LITE_PINNED_LOWER}); falling back to from-source Go build."
+                elif ! xz -t /tmp/reuse-lite/zteplus-lite-arm5.xz; then
+                  echo "::warning::Downloaded zteplus-lite-arm5.xz failed xz integrity check; falling back to from-source Go build."
+                elif ! python3 - <<'PY'
+          import os
+          path = "/tmp/reuse-lite/zteplus-lite-arm5.xz"
+          size = os.path.getsize(path)
+          if size <= 0 or size > 1730150:
+              raise SystemExit(f"size {size} out of (0, 1730150] range")
+          with open(path, "rb") as f:
+              hdr = f.read(12)
+          if len(hdr) < 8 or hdr[:6] != b"\xfd7zXZ\x00" or hdr[6] != 0x00 or hdr[7] != 0x01:
+              raise SystemExit(f"invalid XZ CRC32 header: {hdr[:8].hex()}")
+          PY
+                then
+                  echo "::warning::Downloaded zteplus-lite-arm5.xz failed 1730150 B / XZ CRC32 check; falling back to from-source Go build."
+                else
+                  xzcat /tmp/reuse-lite/zteplus-lite-arm5.xz > /tmp/reuse-lite/zteplus-lite-arm5
+                  if ! python3 - <<'PY'
+          import struct
+          raw = open("/tmp/reuse-lite/zteplus-lite-arm5", "rb").read()
+          if raw[:4] != b"\x7fELF":
+              raise SystemExit("missing ELF magic")
+          ei_class, ei_data = raw[4], raw[5]
+          e_type, e_machine, _, _, e_phoff, _, e_flags = struct.unpack_from("<HHIIIII", raw, 16)
+          e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 42)
+          if ei_class != 1 or ei_data != 1 or e_type != 2 or e_machine != 40:
+              raise SystemExit(f"unexpected ELF header class={ei_class} data={ei_data} type={e_type} machine={e_machine}")
+          if (e_flags & 0xFF000000) != 0x05000000 or (e_flags & 0x400) != 0:
+              raise SystemExit(f"unexpected e_flags={hex(e_flags)}")
+          for i in range(e_phnum):
+              if struct.unpack_from("<I", raw, e_phoff + i * e_phentsize)[0] == 3:
+                  raise SystemExit("PT_INTERP present")
+          PY
+                  then
+                    echo "::warning::Downloaded zteplus-lite-arm5.xz failed ELF32 ARM EABI5 static check; falling back to from-source Go build."
+                  elif ! REUSE_ARM_ATTRS="$(readelf -A /tmp/reuse-lite/zteplus-lite-arm5)"; then
+                    echo "::warning::readelf -A failed on downloaded zteplus-lite-arm5; falling back to from-source Go build."
+                  elif printf '%s\n' "${REUSE_ARM_ATTRS}" | grep -E 'Tag_FP_arch|Tag_Advanced_SIMD_arch|VFP|NEON' >/dev/null; then
+                    echo "::warning::Downloaded zteplus-lite-arm5.xz contains unexpected VFP/NEON attributes; falling back to from-source Go build."
+                  else
+                    cp /tmp/reuse-lite/zteplus-lite-arm5.xz dist/zteplus-lite-arm5.xz
+                    LITE_REUSED="true"
+                    echo "Reused verified zteplus-lite-arm5.xz from ${LITE_REUSE_TAG} (version ${LITE_VERSION}, sha256=${GOT_LITE_SHA})."
+                  fi
+                fi
+              fi
+              rm -rf /tmp/reuse-lite
+            fi
+          else
+            echo "Skipping zteplus-lite-arm5.xz reuse (rebuild_lite=${REBUILD_LITE}, reuse_tag='${LITE_REUSE_TAG:-}'); will build from Go source."
+          fi
+
+          if [ "${LITE_REUSED}" != "true" ]; then
+            (
+              cd src/zteplus
+              CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 go build -trimpath \
+                -ldflags="-s -w -X main.Version=${LITE_VERSION} -X main.BuildEpochUnix=${EPOCH}" \
+                -o ../../dist/zteplus-lite-arm5 ./cmd/zteplus-lite
+            )
+            # Verify ELF32 ARM EABI5 non-hard-float static binary (Go's internal ARM
+            # linker emits e_flags=0x5000002 without EF_ARM_ABI_FLOAT_SOFT 0x200,
+            # unlike C/Zig toolchains which emit 0x5000200, so also assert GOARM=5).
+            BUILD_META="$(go version -m dist/zteplus-lite-arm5)"
+            echo "${BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+CGO_ENABLED=0$'
+            echo "${BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+GOARCH=arm$'
+            echo "${BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+GOARM=5$'
+            python3 - <<'PY'
+          import struct
+          raw = open("dist/zteplus-lite-arm5", "rb").read()
+          if raw[:4] != b"\x7fELF":
+              raise SystemExit("ERROR: missing ELF magic")
+          ei_class, ei_data = raw[4], raw[5]
+          e_type, e_machine, _, _, e_phoff, _, e_flags = struct.unpack_from("<HHIIIII", raw, 16)
+          e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 42)
+          if ei_class != 1 or ei_data != 1 or e_type != 2 or e_machine != 40:
+              raise SystemExit(f"ERROR: unexpected ELF header class={ei_class} data={ei_data} type={e_type} machine={e_machine}")
+          if (e_flags & 0xFF000000) != 0x05000000 or (e_flags & 0x400) != 0:
+              raise SystemExit(f"ERROR: unexpected e_flags={hex(e_flags)} (expected EABI5 without hard-float)")
+          for i in range(e_phnum):
+              p_type = struct.unpack_from("<I", raw, e_phoff + i * e_phentsize)[0]
+              if p_type == 3:
+                  raise SystemExit("ERROR: dynamic zteplus-lite-arm5 binary produced (PT_INTERP present)")
+          print(f"Verified ELF32 ARM EABI5 static zteplus-lite-arm5: raw={len(raw)} B, e_flags={hex(e_flags)}")
+          PY
+            ARM_ATTRS="$(readelf -A dist/zteplus-lite-arm5)"
+            if echo "${ARM_ATTRS}" | grep -E 'Tag_FP_arch|Tag_Advanced_SIMD_arch|VFP|NEON' >/dev/null; then
+              echo "ERROR: zteplus-lite-arm5 contains unexpected VFP/NEON attributes:"
+              echo "${ARM_ATTRS}"
+              exit 1
+            fi
+            # Append the same 80-byte ZTEPSIG1 Ed25519 signature trailer before xz compression (+80 B).
+            if [ -n "${HAS_SIGN_KEY}" ]; then
+              go run /tmp/sign_elf.go dist/zteplus-lite-arm5
+            fi
+            xz -9 --lzma2=dict=2MiB --check=crc32 -c dist/zteplus-lite-arm5 > dist/zteplus-lite-arm5.xz
+            xz -t dist/zteplus-lite-arm5.xz
+            python3 - <<'PY'
+          import os
+          path = "dist/zteplus-lite-arm5.xz"
+          size = os.path.getsize(path)
+          if size <= 0 or size > 1730150:
+              raise SystemExit(f"ERROR: zteplus-lite-arm5.xz size {size} bytes exceeds 1.65 MiB (1730150 B) ceiling")
+          with open(path, "rb") as f:
+              hdr = f.read(12)
+          if len(hdr) < 8 or hdr[:6] != b"\xfd7zXZ\x00" or hdr[6] != 0x00 or hdr[7] != 0x01:
+              raise SystemExit(f"ERROR: zteplus-lite-arm5.xz is not a CRC32 XZ stream (header={hdr[:8].hex()})")
+          print(f"Verified zteplus-lite-arm5.xz: {size} bytes (<= 1.65 MiB), XZ CRC32 header ok (byte[7]=0x{hdr[7]:02x}), soft-float ARMv5 (no VFP/NEON)")
+          PY
+          fi
+          rm -f /tmp/sign_elf.go
+          (cd dist && sha256sum zteplus-lite-arm5.xz > zteplus-lite-arm5.xz.sha256)
+
+          SHA256="$(awk '{print $1}' dist/zteplus.xz.sha256)"
+          SIZE="$(stat -c %s dist/zteplus.xz)"
+          LITE_SHA256="$(awk '{print $1}' dist/zteplus-lite-arm5.xz.sha256)"
+
+          {
+            echo "published=${PUBLISHED}"
+            echo "sha256=${SHA256}"
+            echo "size=${SIZE}"
+            echo "lite_sha256=${LITE_SHA256}"
+            echo "lite_version=${LITE_VERSION}"
+            echo "lite_reused=${LITE_REUSED}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: companion-android
+          path: dist
+
+      - name: Build Desktop Companion (Windows / macOS / Linux)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          LDFLAGS="-s -w -X main.buildVersion=${VERSION}"
+          mkdir -p dist /tmp/companion-darwin
+
+          (
+            cd companion
+            pids=()
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
+              -ldflags "${LDFLAGS}" \
+              -o ../dist/ZTEPlus-Tool-windows-amd64.exe ./cmd/zteplus-tool &
+            pids+=($!)
+
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath \
+              -ldflags "${LDFLAGS}" \
+              -o /tmp/companion-darwin/ZTEPlus-Tool-darwin-arm64 ./cmd/zteplus-tool &
+            pids+=($!)
+
+            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath \
+              -ldflags "${LDFLAGS}" \
+              -o /tmp/companion-darwin/ZTEPlus-Tool-darwin-amd64 ./cmd/zteplus-tool &
+            pids+=($!)
+
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+              -ldflags "${LDFLAGS}" \
+              -o ../dist/ZTEPlus-Tool-linux-amd64 ./cmd/zteplus-tool &
+            pids+=($!)
+
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+              -ldflags "${LDFLAGS}" \
+              -o ../dist/ZTEPlus-Tool-linux-arm64 ./cmd/zteplus-tool &
+            pids+=($!)
+
+            for pid in "${pids[@]}"; do
+              wait "$pid"
+            done
+          )
+
+          bash companion/scripts/package-macos-app.sh \
+            /tmp/companion-darwin/ZTEPlus-Tool-darwin-arm64 \
+            dist/ZTEPlus-Tool-darwin-arm64.zip \
+            "${VERSION}" \
+            arm64
+
+          bash companion/scripts/package-macos-app.sh \
+            /tmp/companion-darwin/ZTEPlus-Tool-darwin-amd64 \
+            dist/ZTEPlus-Tool-darwin-amd64.zip \
+            "${VERSION}" \
+            amd64
+
+          rm -rf /tmp/companion-darwin
+
+          (
+            cd dist
+            for f in \
+              ZTEPlus-Tool-windows-amd64.exe \
+              ZTEPlus-Tool-darwin-arm64.zip \
+              ZTEPlus-Tool-darwin-amd64.zip \
+              ZTEPlus-Tool-linux-amd64 \
+              ZTEPlus-Tool-linux-arm64; do
+              sha256sum "$f" > "${f}.sha256"
+            done
+          )
+
+      - name: Generate signed manifest.json (signature + canonical manifest_signature + manifest.json.sig)
+        env:
+          SIGN_KEY_B64: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+          IS_TAG_PUSH: ${{ needs.prepare.outputs.is_tag_push }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.short_sha }}
+          PUBLISHED: ${{ steps.build.outputs.published }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+          SIZE: ${{ steps.build.outputs.size }}
+          LITE_SHA256: ${{ steps.build.outputs.lite_sha256 }}
+          LITE_VERSION: ${{ steps.build.outputs.lite_version }}
+          APK_NAME: ${{ needs.build-android.outputs.apk_name }}
+          ANDROID_RELEASE_SIGNED: ${{ needs.build-android.outputs.android_release_signed }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test -s dist/zteplus-lite-arm5.xz
+          test -s dist/zteplus-lite-arm5.xz.sha256
+          for f in \
+            ZTEPlus-Tool-windows-amd64.exe \
+            ZTEPlus-Tool-darwin-arm64.zip \
+            ZTEPlus-Tool-darwin-amd64.zip \
+            ZTEPlus-Tool-linux-amd64 \
+            ZTEPlus-Tool-linux-arm64; do
+            test -s "dist/${f}"
+            test -s "dist/${f}.sha256"
+          done
+          HAS_SIGN_KEY="$(printf '%s' "${SIGN_KEY_B64}" | tr -d '[:space:]')"
+          if [ "${IS_TAG_PUSH}" = "true" ] && [ -z "${HAS_SIGN_KEY}" ]; then
+            echo "::error::Official tag release (${TAG}) requires RELEASE_ED25519_PRIVATE_KEY."
+            exit 1
+          fi
+
+          # Step 1: build base manifest and exact canonical signing payloads (ZTEPLUS-MANIFEST-V1 and V2).
+          # Include all desktop & Android tool artifacts so ZTEPlus-Tool can perform
+          # Ed25519 + SHA-256 verified in-place self-updates without OS quarantine re-prompts.
+          python3 - <<'PY'
+          import json, os
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          base_dl = f'https://github.com/{repo}/releases/download/{tag}'
+          pkg_url = f'{base_dl}/zteplus.xz'
+          pkg_sha = os.environ["SHA256"].strip().lower()
+          lite_url = f'{base_dl}/zteplus-lite-arm5.xz'
+          lite_sha = os.environ["LITE_SHA256"].strip().lower()
+          lite_ver = os.environ["LITE_VERSION"].strip()
+          size = int(os.environ["SIZE"])
+
+          def read_sha256(path):
+              with open(path, "r", encoding="utf-8") as sf:
+                  return sf.read().strip().split()[0].lower()
+
+          files = [
+              {
+                  "name": "zteplus.xz",
+                  "kind": "zteplus",
+                  "url": pkg_url,
+                  "sha256": pkg_sha,
+              },
+              {
+                  "name": "zteplus-lite-arm5.xz",
+                  "kind": "zteplus-lite",
+                  "version": lite_ver,
+                  "url": lite_url,
+                  "sha256": lite_sha,
+              },
+          ]
+
+          tool_artifacts = [
+              ("tool-windows-amd64", "ZTEPlus-Tool-windows-amd64.exe"),
+              ("tool-darwin-arm64", "ZTEPlus-Tool-darwin-arm64.zip"),
+              ("tool-darwin-amd64", "ZTEPlus-Tool-darwin-amd64.zip"),
+              ("tool-linux-amd64", "ZTEPlus-Tool-linux-amd64"),
+              ("tool-linux-arm64", "ZTEPlus-Tool-linux-arm64"),
+          ]
+          apk_name = os.environ.get("APK_NAME", "").strip()
+          if apk_name == "ZTEPlus-Tool-android-arm64.apk" and os.environ.get("ANDROID_RELEASE_SIGNED") == "true":
+              if os.path.isfile(f"dist/{apk_name}.sha256"):
+                  tool_artifacts.append(("tool-android-arm64", apk_name))
+
+          for kind, fname in tool_artifacts:
+              files.append({
+                  "name": fname,
+                  "kind": kind,
+                  "url": f"{base_dl}/{fname}",
+                  "sha256": read_sha256(f"dist/{fname}.sha256"),
+              })
+
+          manifest = {
+              "version": os.environ["VERSION"],
+              "lite_version": lite_ver,
+              "build": f'{os.environ["VERSION"]}+{os.environ["COMMIT"]}',
+              "published_at": os.environ["PUBLISHED"],
+              "notes": f'ZTEPlus {tag} 发布版本，详见 GitHub Release 更新说明。',
+              "url": pkg_url,
+              "sha256": pkg_sha,
+              "size": size,
+              "files": files,
+          }
+
+          canonical_lines = [
+              "ZTEPLUS-MANIFEST-V1",
+              f"version={manifest['version']}",
+              f"build={manifest['build']}",
+              f"published_at={manifest['published_at']}",
+              f"url={manifest['url']}",
+              f"sha256={manifest['sha256'].lower()}",
+              f"size={manifest['size']}",
+          ]
+          canonical_v2_lines = [
+              "ZTEPLUS-MANIFEST-V2",
+              f"version={manifest['version']}",
+              f"lite_version={manifest.get('lite_version', '')}",
+              f"build={manifest['build']}",
+              f"published_at={manifest['published_at']}",
+              f"url={manifest['url']}",
+              f"sha256={manifest['sha256'].lower()}",
+              f"size={manifest['size']}",
+          ]
+          for entry in sorted(manifest["files"], key=lambda e: (e["kind"], e["name"], e["url"])):
+              canonical_lines.append(
+                  f"file={entry['kind']}|{entry['name']}|{entry['sha256'].lower()}|{entry['url']}"
+              )
+              canonical_v2_lines.append(
+                  f"file={entry['kind']}|{entry['name']}|{entry.get('version', '')}|{entry['sha256'].lower()}|{entry['url']}"
+              )
+          canonical = "\n".join(canonical_lines) + "\n"
+          canonical_v2 = "\n".join(canonical_v2_lines) + "\n"
+
+          with open("/tmp/manifest-base.json", "w", encoding="utf-8", newline="\n") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          with open("/tmp/manifest-canonical.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write(canonical)
+          with open("/tmp/manifest-canonical-v2.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write(canonical_v2)
+          PY
+
+          SIGN_SIG=""
+          MANIFEST_SIG=""
+          MANIFEST_SIG_V2=""
+          if [ -n "${HAS_SIGN_KEY}" ]; then
+            cat >/tmp/sign_release.go <<'GO'
+          package main
+
+          import (
+          	"crypto/ed25519"
+          	"crypto/x509"
+          	"encoding/base64"
+          	"encoding/pem"
+          	"fmt"
+          	"os"
+          	"strings"
+          )
+
+          func loadPriv(raw string) ed25519.PrivateKey {
+          	raw = strings.TrimSpace(raw)
+          	if strings.Contains(raw, "BEGIN ") {
+          		b, _ := pem.Decode([]byte(raw))
+          		if b == nil {
+          			panic("invalid PEM private key")
+          		}
+          		k, err := x509.ParsePKCS8PrivateKey(b.Bytes)
+          		if err != nil {
+          			panic(err)
+          		}
+          		return k.(ed25519.PrivateKey)
+          	}
+          	dec, err := base64.StdEncoding.DecodeString(raw)
+          	if err != nil {
+          		panic(err)
+          	}
+          	if len(dec) == ed25519.SeedSize {
+          		return ed25519.NewKeyFromSeed(dec)
+          	}
+          	if len(dec) != ed25519.PrivateKeySize {
+          		panic("unexpected Ed25519 private key length")
+          	}
+          	return ed25519.PrivateKey(dec)
+          }
+
+          func main() {
+          	priv := loadPriv(os.Getenv("SIGN_KEY_B64"))
+          	pub := priv.Public().(ed25519.PublicKey)
+
+          	pkgBytes, err := os.ReadFile("dist/zteplus.xz")
+          	if err != nil {
+          		panic(err)
+          	}
+          	pkgSig := ed25519.Sign(priv, pkgBytes)
+          	if !ed25519.Verify(pub, pkgBytes, pkgSig) {
+          		panic("self-verification of zteplus.xz signature failed")
+          	}
+
+          	canonicalBytes, err := os.ReadFile("/tmp/manifest-canonical.txt")
+          	if err != nil {
+          		panic(err)
+          	}
+          	manSig := ed25519.Sign(priv, canonicalBytes)
+          	if !ed25519.Verify(pub, canonicalBytes, manSig) {
+          		panic("self-verification of canonical manifest V1 signature failed")
+          	}
+
+          	canonicalV2Bytes, err := os.ReadFile("/tmp/manifest-canonical-v2.txt")
+          	if err != nil {
+          		panic(err)
+          	}
+          	manSigV2 := ed25519.Sign(priv, canonicalV2Bytes)
+          	if !ed25519.Verify(pub, canonicalV2Bytes, manSigV2) {
+          		panic("self-verification of canonical manifest V2 signature failed")
+          	}
+
+          	fmt.Println(base64.StdEncoding.EncodeToString(pkgSig))
+          	fmt.Println(base64.StdEncoding.EncodeToString(manSig))
+          	fmt.Println(base64.StdEncoding.EncodeToString(manSigV2))
+          }
+          GO
+            SIG_OUTPUT="$(go run /tmp/sign_release.go)"
+            rm -f /tmp/sign_release.go
+            SIGN_SIG="$(printf '%s\n' "${SIG_OUTPUT}" | sed -n '1p')"
+            MANIFEST_SIG="$(printf '%s\n' "${SIG_OUTPUT}" | sed -n '2p')"
+            MANIFEST_SIG_V2="$(printf '%s\n' "${SIG_OUTPUT}" | sed -n '3p')"
+            test -n "${SIGN_SIG}"
+            test -n "${MANIFEST_SIG}"
+            test -n "${MANIFEST_SIG_V2}"
+          fi
+          export SIGN_SIG MANIFEST_SIG MANIFEST_SIG_V2
+
+          python3 - <<'PY'
+          import json, os
+
+          with open("/tmp/manifest-base.json", "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          sig = os.environ.get("SIGN_SIG", "").strip()
+          manifest_sig = os.environ.get("MANIFEST_SIG", "").strip()
+          manifest_sig_v2 = os.environ.get("MANIFEST_SIG_V2", "").strip()
+          if sig:
+              manifest["signature"] = sig
+          if manifest_sig:
+              manifest["manifest_signature"] = manifest_sig
+              with open("dist/manifest.json.sig", "w", encoding="ascii", newline="\n") as sf:
+                  sf.write(manifest_sig + "\n")
+          if manifest_sig_v2:
+              manifest["manifest_signature_v2"] = manifest_sig_v2
+
+          with open("dist/manifest.json", "w", encoding="utf-8", newline="\n") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+          rm -f /tmp/manifest-base.json /tmp/manifest-canonical.txt /tmp/manifest-canonical-v2.txt
+          cat dist/manifest.json
+
+      - name: Assemble full license compliance bundle (ZTEPlus-LICENSES)
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          BUNDLE_NAME="ZTEPlus-LICENSES-${TAG}"
+          BUNDLE_ROOT="/tmp/zteplus-licenses"
+          BUNDLE_DIR="${BUNDLE_ROOT}/${BUNDLE_NAME}"
+          rm -rf "${BUNDLE_ROOT}"
+          mkdir -p "${BUNDLE_DIR}"
+
+          cp LICENSE "${BUNDLE_DIR}/LICENSE"
+          cp THIRD_PARTY_NOTICES.md "${BUNDLE_DIR}/THIRD_PARTY_NOTICES.md"
+          cp SOURCE-OFFER.md "${BUNDLE_DIR}/SOURCE-OFFER.md"
+          cp src/zteplus/web/dist/licenses.txt "${BUNDLE_DIR}/web-licenses.txt"
+          cp src/zteplus/web/dist/geist-license.txt "${BUNDLE_DIR}/geist-license.txt"
+          cp docs/licenses/dropbear-LICENSE.txt "${BUNDLE_DIR}/dropbear-LICENSE.txt"
+          cp docs/licenses/LICENSE-musl-MIT.txt "${BUNDLE_DIR}/LICENSE-musl-MIT.txt"
+          cp docs/licenses/mozilla-ca-MPL-2.0.txt "${BUNDLE_DIR}/mozilla-ca-MPL-2.0.txt"
+          cp docs/licenses/golang-x-BSD-3-Clause.txt "${BUNDLE_DIR}/golang-x-BSD-3-Clause.txt"
+
+          for f in \
+            LICENSE \
+            THIRD_PARTY_NOTICES.md \
+            SOURCE-OFFER.md \
+            web-licenses.txt \
+            geist-license.txt \
+            dropbear-LICENSE.txt \
+            LICENSE-musl-MIT.txt \
+            mozilla-ca-MPL-2.0.txt \
+            golang-x-BSD-3-Clause.txt; do
+            test -s "${BUNDLE_DIR}/${f}"
+          done
+
+          COPYFILE_DISABLE=1 tar -czf "dist/${BUNDLE_NAME}.tar.gz" -C "${BUNDLE_ROOT}" "${BUNDLE_NAME}"
+          (cd dist && sha256sum "${BUNDLE_NAME}.tar.gz" > "${BUNDLE_NAME}.tar.gz.sha256")
+          tar -tzvf "dist/${BUNDLE_NAME}.tar.gz"
+          rm -rf "${BUNDLE_ROOT}"
+
+      - name: Stage and verify release artifacts and checksums
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          APK_NAME: ${{ needs.build-android.outputs.apk_name }}
+          RELEASE_SIGNED: ${{ needs.prepare.outputs.release_signed }}
+          SIGN_KEY_B64: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          rm -rf dist/release
+          mkdir -p dist/release
+
+          for f in \
+            zteplus.xz \
+            zteplus-lite-arm5.xz \
+            manifest.json \
+            "ZTEPlus-LICENSES-${TAG}.tar.gz" \
+            ZTEPlus-Tool-windows-amd64.exe \
+            ZTEPlus-Tool-darwin-arm64.zip \
+            ZTEPlus-Tool-darwin-amd64.zip \
+            ZTEPlus-Tool-linux-amd64 \
+            ZTEPlus-Tool-linux-arm64 \
+            "${APK_NAME}"; do
+            test -s "dist/${f}"
+            cp "dist/${f}" "dist/release/${f}"
+          done
+
+          if [ "${RELEASE_SIGNED}" = "true" ] || [ -n "$(printf '%s' "${SIGN_KEY_B64}" | tr -d '[:space:]')" ]; then
+            test -s dist/manifest.json.sig
+            cp dist/manifest.json.sig dist/release/manifest.json.sig
+          fi
+          unset SIGN_KEY_B64
+
+          # Consolidate checksums for every staged release asset (including manifest.json
+          # and manifest.json.sig, excluding SHA256SUMS.txt itself).
+          (
+            cd dist/release
+            rm -f SHA256SUMS.txt
+            LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          ls -lh dist/release/
+
+      - name: Evaluate release signing and publish gates
+        id: sign_gate
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_TAG_PUSH: ${{ needs.prepare.outputs.is_tag_push }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release || false }}
+          RELEASE_SIGNED: ${{ needs.prepare.outputs.release_signed }}
+          ANDROID_SIGNED: ${{ needs.prepare.outputs.android_signed }}
+          ANDROID_RELEASE_SIGNED: ${{ needs.build-android.outputs.android_release_signed }}
+          APK_NAME: ${{ needs.build-android.outputs.apk_name }}
+          SIGN_KEY_B64: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          HAS_SIGN_KEY="false"
+          if [ -n "$(printf '%s' "${SIGN_KEY_B64}" | tr -d '[:space:]')" ]; then
+            HAS_SIGN_KEY="true"
+          fi
+
+          MANIFEST_SIGNED="false"
+          if [ -s dist/release/manifest.json.sig ]; then
+            if python3 -c 'import json, sys; m = json.load(open("dist/release/manifest.json", encoding="utf-8")); sys.exit(0 if str(m.get("signature", "")).strip() and str(m.get("manifest_signature", "")).strip() and str(m.get("manifest_signature_v2", "")).strip() else 1)'; then
+              MANIFEST_SIGNED="true"
+            fi
+          fi
+
+          APK_IS_RELEASE="false"
+          case "${APK_NAME}" in
+            *debug-preview*)
+              APK_IS_RELEASE="false"
+              ;;
+            ZTEPlus-Tool-android-arm64.apk)
+              if [ "${ANDROID_SIGNED}" = "true" ] && [ "${ANDROID_RELEASE_SIGNED}" = "true" ] && [ -s "dist/release/${APK_NAME}" ]; then
+                APK_IS_RELEASE="true"
+              fi
+              ;;
+          esac
+
+          FULLY_SIGNED="false"
+          if [ "${HAS_SIGN_KEY}" = "true" ] && [ "${RELEASE_SIGNED}" = "true" ] && [ "${MANIFEST_SIGNED}" = "true" ] && [ "${APK_IS_RELEASE}" = "true" ]; then
+            FULLY_SIGNED="true"
+          fi
+
+          if [ "${IS_TAG_PUSH}" = "true" ] && [ "${FULLY_SIGNED}" != "true" ]; then
+            echo "::error::Official tag release (${TAG}) failed full signing gate (has_sign_key=${HAS_SIGN_KEY} release_signed=${RELEASE_SIGNED} manifest_signed=${MANIFEST_SIGNED} apk_is_release=${APK_IS_RELEASE} apk_name=${APK_NAME})."
+            exit 1
+          fi
+
+          SHOULD_PUBLISH="false"
+          if [ "${FULLY_SIGNED}" = "true" ] && { [ "${IS_TAG_PUSH}" = "true" ] || [ "${PUBLISH_RELEASE}" = "true" ]; }; then
+            SHOULD_PUBLISH="true"
+            echo "Release gate PASSED (should_publish=true): Ed25519 + Android release signing verified; proceeding to publish-release job."
+          elif [ "${FULLY_SIGNED}" = "true" ]; then
+            echo "::notice::workflow_dispatch publish_release=${PUBLISH_RELEASE} (preview-only default). Uploading Actions artifact release-preview-${TAG} without mutating GitHub Release."
+          else
+            echo "::warning::Release signing gate NOT satisfied (has_sign_key=${HAS_SIGN_KEY} release_signed=${RELEASE_SIGNED} manifest_signed=${MANIFEST_SIGNED} apk_is_release=${APK_IS_RELEASE} apk_name=${APK_NAME}). Skipping Publish GitHub Release so unsigned/preview artifacts never mutate official release tag ${TAG}; uploading Actions artifact release-preview-${TAG} instead."
+          fi
+
+          {
+            echo "fully_signed=${FULLY_SIGNED}"
+            echo "should_publish=${SHOULD_PUBLISH}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Upload preview release bundle as Actions artifact
+        if: steps.sign_gate.outputs.should_publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-preview-${{ needs.prepare.outputs.tag }}
+          path: dist/release/*
+          if-no-files-found: error
+
+      - name: Prepare Release Notes
+        if: steps.sign_gate.outputs.should_publish == 'true'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET_SHA: ${{ needs.prepare.outputs.sha }}
+          LITE_VERSION: ${{ steps.build.outputs.lite_version }}
+          LITE_REUSED: ${{ steps.build.outputs.lite_reused }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+
+          tag = os.environ["TAG"]
+          sha = os.environ["TARGET_SHA"]
+          lite_ver = os.environ["LITE_VERSION"].strip()
+          lite_reused = os.environ.get("LITE_REUSED", "false").strip() == "true"
+          lite_reuse_tag = os.environ.get("LITE_REUSE_TAG", "").strip()
+          lite_label = f"`ZTEPlus-Lite v{lite_ver}`"
+          if lite_reused and lite_reuse_tag:
+              lite_label += f"，沿用 `{lite_reuse_tag}`"
+          ver_doc = os.path.join("docs", "versions", f"{tag}.md")
+
+          if os.path.isfile(ver_doc) and os.path.getsize(ver_doc) > 0:
+              with open(ver_doc, "r", encoding="utf-8") as fh:
+                  doc_body = fh.read().strip()
+              banner = (
+                  "> **平台实机验证说明**：路由器本体（巡天 BE3600 Pro（`ZXSLC SR7011`，256M 紧凑档）/ 巡天 BE5100 / 巡天 BE5100 Pro+ / 问天 BE6800 Pro+ / 问天 BE7200 Pro+，"
+                  "以及巡天 AX3000 `ZXHN E2631` `ZTEPlus-Lite Beta`）、"
+                  "Windows (`amd64`)、macOS (Apple Silicon `arm64`) 与 Android (`arm64`) 端 `ZTEPlus-Tool` 已实机验证；"
+                  "macOS (`amd64`) / Linux 已通过 CI 自动构建与核心单测，欢迎实机测试反馈。\n"
+                  f"> **发布提交锁定**：本发行版全部产物均由全套 CI 门禁通过后的锁定提交 `{sha}` 构建生成"
+                  f"（含控制面 `zteplus.xz` 与轻量守护 `zteplus-lite-arm5.xz`（{lite_label}），不附带第三方转发核心；统一校验见 `SHA256SUMS.txt`）。\n\n"
+              )
+              notes = banner + doc_body + "\n"
+          else:
+              notes = (
+                  f"## ZTEPlus {tag}\n\n"
+                  "> **平台实机验证说明**：路由器本体（巡天 BE3600 Pro（`ZXSLC SR7011`，256M 紧凑档）/ 巡天 BE5100 / 巡天 BE5100 Pro+ / 问天 BE6800 Pro+ / 问天 BE7200 Pro+，"
+                  "以及巡天 AX3000 `ZXHN E2631` `ZTEPlus-Lite Beta`）、"
+                  "Windows (`amd64`)、macOS (Apple Silicon `arm64`) 与 Android (`arm64`) 端 `ZTEPlus-Tool` 已实机验证；"
+                  "macOS (`amd64`) / Linux 已通过 CI 自动构建与核心单测，欢迎实机测试反馈。\n"
+                  f"> **发布提交锁定**：本发行版全部产物均由全套 CI 门禁通过后的锁定提交 `{sha}` 构建生成。\n\n"
+                  "### 本版亮点\n"
+                  "- **五机完整套件 + `ZTEPlus-Lite (Beta)`**：已在中兴巡天 **BE3600 Pro（`ZXSLC SR7011`，`V1.0.0.2B4.8000+`，256M 紧凑档）**、"
+                  "中兴巡天 **BE5100（`ZXSLC SR7100`，`V1.0.0.4B8.8000+`）**、"
+                  "中兴巡天 **BE5100 Pro+（`ZXSLC SR7110`，`V1.0.0.4B8.8000+`）**、中兴问天 **BE6800 Pro+（`ZXSLC SR7310`，`V1.0.0.4B8.8000+`）** 与中兴问天 "
+                  "**BE7200 Pro+（`ZXSLC SR7410`，`V1.0.0.7B4.8000+` / `8B4`）** 五机型完成完整 Tier 2 适配"
+                  "（加密 DNS、分档去广告、设备管控、家庭实用工具、三层多机型能力架构与原生 MCP 原厂底层联合调优；不含任何第三方转发核心或私有配置）；"
+                  f"另在无 `/Plugin` 软浮点机型中兴巡天 **AX3000（`ZXHN E2631`，`V1.0.0.7B6` / `8B8`）** 完成 **`ZTEPlus-Lite v{lite_ver}` (Beta)** 验收"
+                  "（`zteplus-lite-arm5.xz` + `dropbear-arm5.xz` 持久 SSH、`:1055` DoT/去广告/Hosts/WOL/UU 安全暂停与 `:9099` 离线控制台；不含 AI MCP 与原厂无线/硬件调优）。\n"
+                  "- **可独立使用的轻量四端工具箱 `ZTEPlus-Tool`（内嵌 Dropbear 2026.94 / MIT 与 `musl libc` / MIT，含 ARM64 与 ARMv5 软浮点双版本）**："
+                  "支持免网线纯 Wi-Fi 开箱、原厂 `config.bin` 冷备校验、开关 Telnet、一键固化永久公钥 SSH、"
+                  "关闭 4 项原厂静默升级、一键在线安装与国内镜像回退（强制 Ed25519 + SHA-256 验签）、"
+                  "免重复授权原地升级与两档可逆还原原厂。\n"
+                  f"- **完整许可证合规打包**：本 Release 附带静态 ARM64 控制面 `zteplus.xz`、"
+                  f"静态 ARMv5 软浮点轻量守护 `zteplus-lite-arm5.xz`（{lite_label}，内嵌 `ZTEPSIG1` 签名尾标）、"
+                  "`manifest.json`（含 `ZTEPLUS-MANIFEST-V1` / `V2` 签名）、`manifest.json.sig`、"
+                  f"统一校验汇总 `SHA256SUMS.txt`（覆盖含清单与独立签名在内的全部发布文件）与完整许可证合规包 `ZTEPlus-LICENSES-{tag}.tar.gz`（含 `LICENSE-musl-MIT.txt`）。\n"
+                  "- **更多详情**：安装与复原步骤见 `docs/INSTALL-AND-RESTORE.md`，"
+                  "兼容性矩阵见 `docs/COMPATIBILITY.md`，第三方许可证与可复现构建说明见 "
+                  "`THIRD_PARTY_NOTICES.md` 与 `SOURCE-OFFER.md`。\n"
+              )
+
+          with open("dist/release-notes.md", "w", encoding="utf-8", newline="\n") as out:
+              out.write(notes)
+          PY
+          cat dist/release-notes.md
+
+      - name: Upload signed release bundle for publish job
+        if: steps.sign_gate.outputs.should_publish == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.tag }}
+          path: |
+            dist/release/*
+            dist/release-notes.md
+          if-no-files-found: error
+
+  publish-release:
+    runs-on: ubuntu-latest
+    needs: [prepare, build-release]
+    if: ${{ needs.build-release.outputs.should_publish == 'true' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag still targets pinned commit and refuse overwriting published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET_SHA: ${{ needs.prepare.outputs.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          LIVE_SHA="$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}" || true)"
+          if [ -z "${LIVE_SHA}" ]; then
+            echo "::error::Tag refs/tags/${TAG} no longer exists."
+            exit 1
+          fi
+          if [ "${LIVE_SHA}" != "${TARGET_SHA}" ]; then
+            echo "::error::Tag ${TAG} moved (${LIVE_SHA} != pinned ${TARGET_SHA}); refusing to publish."
+            exit 1
+          fi
+          if EXISTING_JSON="$(gh release view "${TAG}" --repo "${REPO}" --json isDraft 2>/dev/null)"; then
+            IS_DRAFT="$(python3 -c 'import json, sys; print(str(json.loads(sys.stdin.read()).get("isDraft", False)).lower())' <<< "${EXISTING_JSON}")"
+            if [ "${IS_DRAFT}" != "true" ]; then
+              echo "::error::Release ${TAG} is already published (non-draft); refusing to overwrite existing release assets."
+              exit 1
+            fi
+            echo "Found existing draft release ${TAG}; allowed to update draft."
+          else
+            echo "No existing GitHub Release for ${TAG}; ready to create."
+          fi
+
+      - name: Download signed release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.tag }}
+          path: staged
+
+      - name: Verify staged checksums before publishing
+        run: |
+          set -euo pipefail
+          test -s staged/release-notes.md
+          (cd staged/release && sha256sum -c SHA256SUMS.txt)
+          ls -lh staged/release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ZTEPlus ${{ needs.prepare.outputs.tag }}
+          body_path: staged/release-notes.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: staged/release/*

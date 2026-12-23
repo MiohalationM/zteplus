@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ZTEPlus 工具箱</string>
+
+    <string name="notification_channel_name">本地路由管理服务</string>
+    <string name="notification_channel_description">保持 ZTEPlus 工具箱本地服务运行，防止后台执行路由器配置或安装时被系统中断</string>
+    <string name="notification_starting">正在启动本地服务…</string>
+    <string name="notification_running">本地服务运行中 · 仅本机 127.0.0.1 可访问</string>
+    <string name="notification_running_wifi">本地服务运行中 · 已绑定 Wi-Fi 网络</string>
+    <string name="notification_busy_default">正在执行路由器操作，请保持应用运行…</string>
+    <string name="notification_error">本地服务启动失败</string>
+    <string name="notification_action_stop">退出服务</string>
+
+    <string name="loading_service">正在启动本地服务…</string>
+    <string name="error_title">本地服务启动失败</string>
+    <string name="error_unknown">未知错误，请重试</string>
+    <string name="action_retry">重试</string>
+
+    <string name="toast_no_browser">未找到可用的外部浏览器</string>
+    <string name="toast_wifi_lost">Wi-Fi 已断开。请连回原路由器，勿重复提交。可查看「离线恢复与说明」。</string>
+    <string name="toast_no_file_picker">无法打开系统文件选择器</string>
+    <string name="toast_download_blocked">仅允许从本地服务导出备份文件</string>
+    <string name="toast_download_saved">文件已保存并通过回读核验</string>
+    <string name="toast_download_failed">无法完整核验导出文件。请勿使用未核验的副本，请另选可读取的位置重新导出。</string>
+    <string name="toast_transfer_interrupted">上次文件操作未完成，请重新选择文件或保存位置。请勿使用未核验的副本。</string>
+    <string name="toast_transfer_cancelled">已取消文件操作</string>
+    <string name="toast_transfer_busy">请先完成当前文件操作</string>
+    <string name="toast_install_unconfirmed">尚未确认版本升级，请检查工具箱版本。取消安装不会自动重试。</string>
+</resources>

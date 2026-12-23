@@ -1,0 +1,661 @@
+import { useState } from 'preact/hooks'
+import { lazy, Suspense } from 'preact/compat'
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  ChevronRight,
+  Cpu,
+  Cable,
+  Tablet,
+  Watch,
+  HardDrive,
+  Printer,
+  Camera,
+  Lightbulb,
+  Speaker,
+  Network,
+  Gamepad2,
+  House,
+  Pause,
+  Play,
+  Laptop,
+  MonitorSmartphone,
+  Search,
+  Smartphone,
+  Tv,
+  Wifi,
+} from 'lucide-preact'
+import { api, useRemote } from './api'
+import { accessResult, isDNSCaptureActive, type Device, type Role } from './model'
+import { devicePluginBadges, formatHookLabel } from './rpkg'
+import { t } from './i18n'
+import {
+  Badge,
+  Button,
+  Card,
+  CopyButton,
+  Failure,
+  Facts,
+  Link,
+  Modal,
+  names,
+  Read,
+  Save,
+  Selection,
+  speed,
+  time,
+  Toggle,
+  useAction,
+  useConsole,
+  type Close,
+} from './ui'
+
+interface Vendors {
+  conflict: boolean
+}
+const DeviceDNSHistory = lazy(() => import('./adblock').then((m) => ({ default: m.DeviceDNSHistory })))
+const deviceName = (device: Device) => device.alias || device.hostname || device.vendor || device.ip || device.mac
+const isGameConsole = (device: Device) => {
+  const hint = `${device.alias || ''} ${device.hostname || ''} ${device.vendor || ''}`
+  return !!(device.uu_coexist || /ps[345]|xbox|playstation|nintendo|switch|steam\s*deck|游戏机/i.test(hint))
+}
+
+function DeviceGlyph({ device }: { device: Device }) {
+  const hint = `${device.alias || ''} ${device.hostname || ''} ${device.vendor || ''}`
+  const Icon =
+    device.internal ? Network : /ipad|tablet|matepad|平板/i.test(hint) ? Tablet :
+    /watch|手表/i.test(hint) ? Watch : /synology|qnap|diskstation|\bnas\b/i.test(hint) ? HardDrive :
+    /printer|打印机/i.test(hint) ? Printer : /camera|摄像|ipc[-_]/i.test(hint) ? Camera :
+    /yeelink|light|灯/i.test(hint) ? Lightbulb : /speaker|homepod|音箱/i.test(hint) ? Speaker :
+    isGameConsole(device)
+      ? Gamepad2
+      : /tv|电视|mibox/i.test(hint)
+        ? Tv
+        : device.smart_home ? House : /veth|vcli|lxc|lumi|aqara|chuangmi|mibt|miap|espressif|tasmota|tuya/i.test(hint)
+          ? Cpu
+          : /phone|ipad|watch|redmi|android|pixel|iphone/i.test(hint)
+            ? Smartphone
+            : /pc|book|desktop|laptop|asustek|microsoft|windows/i.test(hint)
+              ? Laptop
+              : device.interface?.startsWith('eth') ? Cable : device.interface?.startsWith('wlan') ? Wifi : MonitorSmartphone
+  return (
+    <div class="device-glyph">
+      <Icon />
+      <i class={`dot ${device.online ? 'green' : 'muted'}`} />
+    </div>
+  )
+}
+
+type DeviceActionProps = {
+  device: Device
+  reload: () => Promise<void>
+  action: ReturnType<typeof useAction>
+  onRequestPause?: () => void
+}
+
+const pauseDurations = [
+  [15, '15 分钟'],
+  [30, '30 分钟'],
+  [60, '1 小时'],
+  [120, '2 小时'],
+  [0, '直到手动恢复'],
+] as const
+
+function DevicePauseButton({ device, reload, action, onRequestPause }: DeviceActionProps) {
+  const [confirmPause, askPause] = useState(false)
+  const [minutes, duration] = useState<number>(15)
+  const modalAction = useAction()
+  const { notify } = useConsole()
+  async function patch(values: Partial<Device> & { pause_minutes?: number }) {
+    const result = await api<Device>(`/devices/${encodeURIComponent(device.mac)}`, 'PATCH', values)
+    notify(accessResult(result))
+    await reload()
+  }
+  return (
+    <>
+      <Button
+        class="push"
+        icon={device.internet_paused ? <Play /> : <Pause />}
+        busy={action.busy}
+        disabled={action.busy}
+        kind={device.internet_paused ? 'primary' : ''}
+        onClick={() => {
+          if (device.internet_paused) {
+            void action.run(() => patch({ internet_paused: false }))
+          } else if (onRequestPause) {
+            onRequestPause()
+          } else {
+            modalAction.clear()
+            askPause(true)
+          }
+        }}
+      >
+        {device.internet_paused ? '恢复上网' : '暂停上网'}
+      </Button>
+      {!onRequestPause && confirmPause && (
+        <Modal title="暂停上网" close={() => askPause(false)} busy={modalAction.busy}>
+          <p>
+            暂停「{deviceName(device)}」的互联网访问，局域网通信不受影响；可随时在「已暂停」中恢复。
+          </p>
+          <div class="field-group">
+            <span class="field-label">暂停时长</span>
+            <div class="filter-chips" role="radiogroup" aria-label="暂停时长">
+              {pauseDurations.map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  class="filter-chip"
+                  role="radio"
+                  aria-checked={minutes === val}
+                  aria-pressed={minutes === val}
+                  disabled={modalAction.busy}
+                  onClick={() => duration(val)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {!!minutes && <small>临时暂停在服务重启后自动解除。</small>}
+          </div>
+          <Failure error={modalAction.error} />
+          <div class="actions">
+            <Button disabled={modalAction.busy} onClick={() => askPause(false)}>
+              {t.cancel}
+            </Button>
+            <Button
+              kind="danger"
+              busy={modalAction.busy}
+              onClick={() =>
+                void modalAction.run(
+                  () => patch({ internet_paused: true, pause_minutes: minutes }),
+                  undefined,
+                  () => askPause(false),
+                )
+              }
+            >
+              确认暂停
+            </Button>
+          </div>
+        </Modal>
+      )}
+    </>
+  )
+}
+
+function DeviceEditor({ device, close, reload }: Close & { device: Device; reload: () => Promise<void> }) {
+  const action = useAction()
+  const pauseAction = useAction()
+  const { status, notify } = useConsole()
+  const hooks = status?.plugins?.active_hooks ?? []
+  const pHooks = device.internal ? [] : devicePluginBadges(device, hooks)
+  const [alias, setAlias] = useState(device.alias || '')
+  const [role, setRole] = useState<Role>(device.role)
+  const [uu, setUU] = useState(device.uu_coexist)
+  const [adblockBypass, setAdblockBypass] = useState(device.adblock_bypass)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [pausePickerOpen, setPausePickerOpen] = useState(false)
+  const [pauseMinutes, setPauseMinutes] = useState<number>(15)
+  const allowsBypassToggle = role !== 'direct_clean'
+  const roleChoices = names(t.roles).filter(
+    (key) => key === 'adblock_only' || key === 'direct_clean' || key === device.role,
+  )
+  const save = (patch: Partial<Device>, message = t.saved) =>
+    action.run(
+      async () => {
+        if (Object.keys(patch).length) await api(`/devices/${encodeURIComponent(device.mac)}`, 'PATCH', patch)
+        await reload()
+      },
+      message,
+      close,
+    )
+  return (
+    <Modal title={deviceName(device)} close={close} busy={action.busy || pauseAction.busy}>
+      <div class="device-identity">
+        <DeviceGlyph device={device} />
+        <div class="shrink">
+          <div class="copy-wrap">
+            <b>{device.ip || device.hostname || '—'}</b>
+            {device.ip && <CopyButton value={device.ip} label="复制 IP 地址" />}
+          </div>
+          <div class="copy-wrap">
+            <small>
+              {device.mac}
+              {device.vendor && ` · ${device.vendor}`}
+            </small>
+            <CopyButton value={device.mac} label="复制 MAC 地址" />
+          </div>
+        </div>
+        <DevicePauseButton
+          device={device}
+          reload={reload}
+          action={pauseAction}
+          onRequestPause={() => {
+            pauseAction.clear()
+            setPausePickerOpen((v) => !v)
+          }}
+        />
+      </div>
+      {pausePickerOpen && !device.internet_paused && (
+        <div class="inset stack tight" role="region" aria-label="暂停上网设置">
+          <small>
+            暂停「{deviceName(device)}」的互联网访问，局域网通信不受影响；可随时在「已暂停」中恢复。
+          </small>
+          <div class="field-group">
+            <span class="field-label">暂停时长</span>
+            <div class="filter-chips" role="radiogroup" aria-label="暂停时长">
+              {pauseDurations.map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  class="filter-chip"
+                  role="radio"
+                  aria-checked={pauseMinutes === val}
+                  aria-pressed={pauseMinutes === val}
+                  disabled={pauseAction.busy}
+                  onClick={() => setPauseMinutes(val)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {!!pauseMinutes && <small>临时暂停在服务重启后自动解除。</small>}
+          </div>
+          <div class="actions">
+            <Button disabled={pauseAction.busy} onClick={() => setPausePickerOpen(false)}>
+              {t.cancel}
+            </Button>
+            <Button
+              kind="danger"
+              busy={pauseAction.busy}
+              onClick={() =>
+                void pauseAction.run(
+                  async () => {
+                    const result = await api<Device>(`/devices/${encodeURIComponent(device.mac)}`, 'PATCH', {
+                      internet_paused: true,
+                      pause_minutes: pauseMinutes,
+                    })
+                    notify(accessResult(result))
+                    await reload()
+                  },
+                  undefined,
+                  () => setPausePickerOpen(false),
+                )
+              }
+            >
+              确认暂停
+            </Button>
+          </div>
+        </div>
+      )}
+      <Failure error={pauseAction.error} />
+      {!!device.pause_until && (
+        <small class="amber">预计 {time(new Date(device.pause_until * 1000).toISOString())} 恢复上网</small>
+      )}
+      <details class="disclosure">
+        <summary>{t.connectionInfo}</summary>
+        <Facts
+          rows={[
+            [t.hostname, device.hostname],
+            [t.vendor, device.vendor],
+            [t.iface, device.interface],
+            [
+              '速率来源',
+              device.rate_source === 'wifi'
+                ? '无线终端实时计数'
+                : device.rate_source === 'port'
+                  ? '有线端口实时计数'
+                  : device.online
+                    ? t.estimate
+                    : '—',
+            ],
+            ['无线下行链路', device.link_mbps ? `${device.link_mbps} Mbps` : undefined],
+            ['无线规格', device.wifi_mode],
+            ['信号', device.signal_dbm ? `${device.signal_dbm} dBm` : undefined],
+            [t.lastSeen, time(device.last_seen)],
+            [t.connection, device.conn_count],
+            ...(pHooks.length
+              ? ([['插件增强', pHooks.map(formatHookLabel).join('；')]] as [string, string][])
+              : []),
+          ]}
+        />
+      </details>
+      {!device.internal && device.mac && (
+        <details class="disclosure" onToggle={(e) => setHistoryOpen(e.currentTarget.open)}>
+          <summary>DNS 查询与命中来源</summary>
+          {historyOpen && (
+            <Suspense fallback={<small>{t.loading}</small>}>
+              <DeviceDNSHistory key={device.mac} mac={device.mac} />
+            </Suspense>
+          )}
+        </details>
+      )}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          const values = {
+            role,
+            alias: alias.trim(),
+            uu_coexist: role === 'direct_clean' ? uu : false,
+            adblock_bypass: allowsBypassToggle ? adblockBypass : false,
+          }
+          const changed = names(values).filter((k) => values[k] !== (device[k] ?? ''))
+          void save(Object.fromEntries(changed.map((k) => [k, values[k]])))
+        }}
+      >
+        <label>
+          {t.alias}
+          <input name="alias" value={alias} onInput={(e) => setAlias(e.currentTarget.value)} placeholder={device.hostname} />
+        </label>
+        <div class="field-group">
+          <span class="field-label">{t.role}</span>
+          <div class="choices" role="radiogroup" aria-label={t.role}>
+            {roleChoices.map((key) => (
+              <button
+                key={key}
+                type="button"
+                role="radio"
+                class="choice"
+                aria-checked={role === key}
+                aria-pressed={role === key}
+                disabled={action.busy}
+                onClick={() => {
+                  const next = key as Role
+                  setRole(next)
+                  if (next !== 'direct_clean') setUU(false)
+                  if (next === 'direct_clean') setAdblockBypass(false)
+                }}
+              >
+                <div>
+                  <b>{t.roles[key]}</b>
+                  <small>{t.roleInfo[key]}</small>
+                </div>
+                {role === key && <Check class="blue" />}
+              </button>
+            ))}
+          </div>
+          <small class="muted">
+            游戏主机、办公 VPN 或需要原厂 DNS 的设备，可设为「纯净直连」。
+          </small>
+          {isGameConsole(device) && role !== 'direct_clean' && (
+            <small class="amber">若这台主机使用网易 UU 加速器，建议设为「纯净直连」。</small>
+          )}
+        </div>
+        {status.safe_mode || status.recovery.safe_mode ? (
+          <small class="amber">安全模式中，域名过滤已暂停；退出安全模式后自动恢复。</small>
+        ) : isDNSCaptureActive(status) ? (
+          <small class="muted">「纯净直连」与「跳过域名过滤」实时生效。</small>
+        ) : (
+          <small class="amber">{t.roleInactive}</small>
+        )}
+        {allowsBypassToggle && (
+          <Toggle
+            label={t.adSkip}
+            checked={adblockBypass}
+            onChange={(e) => setAdblockBypass(e.currentTarget.checked)}
+          />
+        )}
+        {role === 'direct_clean' && (
+          <label>
+            <input
+              type="checkbox"
+              checked={uu}
+              disabled={action.busy}
+              onChange={(e) => setUU(e.currentTarget.checked)}
+            />
+            游戏主机 / UU 共存豁免（跳过插件转发与本地 DNS）
+          </label>
+        )}
+        <Save action={action} />
+      </form>
+    </Modal>
+  )
+}
+
+export function DeviceList({ view = 'full' }: { view?: 'full' | 'mini' | 'rank' }) {
+  const source = useRemote<{ devices: Device[] | null }>('/devices', 6000)
+  const [search, query] = useState('')
+  const [filter, select] = useState('all')
+  const [sortBy, setSortBy] = useState<'total' | 'down' | 'up'>('total')
+  const [selected, edit] = useState<Device>()
+  const [resumingMac, setResumingMac] = useState('')
+  const resumeAction = useAction()
+  const { notify, status } = useConsole()
+  const hooks = status?.plugins?.active_hooks ?? []
+  const filters = { all: t.all, online: t.online, offline: t.offline, paused: '已暂停' }
+  const devices = (source.data?.devices || []).filter((d) => !d.internal)
+  const filterCounts: Record<keyof typeof filters, number> = {
+    all: devices.length,
+    online: devices.filter((d) => d.online).length,
+    offline: devices.filter((d) => !d.online).length,
+    paused: devices.filter((d) => d.internet_paused).length,
+  }
+  const filtered = filter !== 'all' || !!search.trim()
+  function clearFilters() {
+    select('all')
+    query('')
+  }
+  const rows = devices.filter((device) => {
+    if (view === 'rank' || (view === 'mini' && filter === 'all')) return device.online
+    const found = [device.mac, device.alias, device.hostname, device.ip, device.vendor, device.interface]
+      .join(' ')
+      .toLowerCase()
+      .includes(search.toLowerCase().trim())
+    if (!found) return false
+    if (filter === 'paused') return device.internet_paused
+    return filter === 'all' || device.online === (filter === 'online')
+  })
+  const download = (d: Device) => (d.rate_source ? d.rx_bps || 0 : d.rx_bps_est)
+  const upload = (d: Device) => (d.rate_source ? d.tx_bps || 0 : d.tx_bps_est)
+  const totalRate = (d: Device) => download(d) + upload(d)
+  if (view === 'rank') {
+    const metric = sortBy === 'down' ? download : sortBy === 'up' ? upload : totalRate
+    rows.sort((a, b) => metric(b) - metric(a))
+  }
+  if (view === 'mini') {
+    rows.sort((a, b) => totalRate(b) - totalRate(a))
+    rows.splice(5)
+  }
+  const titles = { rank: t.ranking, full: t.clients, mini: t.onlineDevices }
+  const total = view === 'mini' && !filtered ? filterCounts.online : rows.length
+  const sortLabels: Record<typeof sortBy, string> = { total: '总速率', down: t.download, up: t.upload }
+  const list = (
+    <Card
+      class={`device-list list-${view}`}
+      title={
+        <>
+          <MonitorSmartphone class="blue" />
+          {titles[view]}
+          {source.data && <span class="device-count">{total}</span>}
+        </>
+      }
+      side={
+        view === 'rank' ? (
+          <div class="row wrap">
+            <div class="tabs">
+              <Selection value={sortBy} />
+              {names(sortLabels).map((key) => (
+                <button key={key} aria-pressed={sortBy === key} onClick={() => setSortBy(key)}>
+                  {sortLabels[key]}
+                </button>
+              ))}
+            </div>
+            <Link page="devices">{t.seeAll}</Link>
+          </div>
+        ) : undefined
+      }
+    >
+      {view === 'full' && (
+        <div class="stack tight">
+          <div class="filters">
+            <div class="search">
+              <Search />
+              <input
+                type="search"
+                aria-label={t.deviceSearch}
+                placeholder={t.deviceSearch}
+                value={search}
+                onInput={(e) => query(e.currentTarget.value)}
+              />
+            </div>
+          </div>
+          <div class="filter-chips" role="group" aria-label={t.device}>
+            {names(filters).map((key) => (
+              <button
+                key={key}
+                type="button"
+                class={`filter-chip ${key === 'paused' && filterCounts.paused > 0 ? 'warn' : ''}`}
+                aria-pressed={filter === key}
+                onClick={() => select(key)}
+              >
+                {filters[key]}
+                {source.data && <span>{filterCounts[key]}</span>}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      <Read source={source}>
+        {() =>
+          !rows.length ? (
+            <div class="empty">
+              {filtered ? t.noMatchingDevices : t.empty}
+              {filtered && (
+                <Button onClick={clearFilters}>
+                  {t.clearFilters}
+                </Button>
+              )}
+              {view === 'mini' && <Link page="devices">{t.seeAll}</Link>}
+            </div>
+          ) : (
+            <div>
+              <div class="device-row row-label">
+                <span>{t.device}</span>
+                <span>{t.role}</span>
+                <span>{t.download}</span>
+                <span>{t.upload}</span>
+              </div>
+              {rows.map((device) => {
+                const pHooks = device.internal ? [] : devicePluginBadges(device, hooks)
+                return (
+                <div
+                  key={device.mac}
+                  class="device-row"
+                  role="button"
+                  tabIndex={0}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => edit(device)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      edit(device)
+                    }
+                  }}
+                >
+                  <div class="row">
+                    <DeviceGlyph device={device} />
+                    <div class="shrink">
+                      <b class="truncate">
+                        {device.internet_paused && <span class="red">{accessResult(device)} · </span>}
+                        {deviceName(device)}
+                      </b>
+                      <small class="truncate">
+                        {[
+                          device.ip || device.mac,
+                          device.vendor && device.vendor !== deviceName(device) ? device.vendor : '',
+                          device.rate_source === 'port' ? `${device.interface} 端口` : device.interface,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}{' '}
+                      </small>
+                    </div>
+                  </div>
+                  <div class="role row wrap">
+                    <span class="truncate">{t.roles[device.role] || device.role}</span>
+                    {pHooks.length > 0 && (
+                      <Badge
+                        tone="violet"
+                        title={pHooks.map(formatHookLabel).join('；')}
+                      >
+                        {view === 'mini'
+                          ? `插件${pHooks.length > 1 ? ` +${pHooks.length - 1}` : ''}`
+                          : `插件 · ${pHooks[0].name}${pHooks.length > 1 ? ` +${pHooks.length - 1}` : ''}`}
+                      </Badge>
+                    )}
+                    {view === 'full' && device.internet_paused && (
+                      <Button
+                        kind="ghost"
+                        class="inline-btn"
+                        icon={<Play />}
+                        busy={resumingMac === device.mac}
+                        disabled={resumeAction.busy || !!status.update_pending}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setResumingMac(device.mac)
+                          void resumeAction.run(
+                            async () => {
+                              try {
+                                const result = await api<Device>(`/devices/${encodeURIComponent(device.mac)}`, 'PATCH', { internet_paused: false })
+                                notify(accessResult(result))
+                                await source.reload()
+                              } finally {
+                                setResumingMac('')
+                              }
+                            },
+                          )
+                        }}
+                      >
+                        恢复上网
+                      </Button>
+                    )}
+                  </div>
+                  <span>
+                    <ArrowDown class="blue" />
+                    {!device.online ? '—' : device.rate_source ? speed(device.rx_bps || 0) : `≈${speed(device.rx_bps_est)}`}
+                  </span>
+                  <span>
+                    <ArrowUp class="upload" />
+                    {!device.online ? '—' : `${device.rate_source ? '' : '≈'}${speed(upload(device))}`}
+                  </span>
+                  <ChevronRight class="muted" />
+                </div>
+                )
+              })}
+              <Failure error={resumeAction.error} />
+              <div class="device-foot">
+                <small>{t.estimateHelp}</small>
+                {view === 'mini' && <Link page="devices">{t.seeAll}</Link>}
+              </div>
+            </div>
+          )
+        }
+      </Read>
+      {selected && (
+        <DeviceEditor
+          device={devices.find((d) => d.mac === selected.mac) || selected}
+          close={() => edit(undefined)}
+          reload={source.reload}
+        />
+      )}
+    </Card>
+  )
+  if (view !== 'full') return list
+  return <DevicesWithConflictGuard list={list} />
+}
+
+// Only surface a banner when a genuine port conflict with stock game
+// accelerators is detected; otherwise stay invisible.
+function DevicesWithConflictGuard({ list }: { list: ReturnType<typeof Card> }) {
+  const vendors = useRemote<Vendors>('/vendors', 60000)
+  if (!vendors.data?.conflict) return list
+  return (
+    <div class="stack">
+      <Failure error={t.conflict} />
+      {list}
+    </div>
+  )
+}
+
+export function Devices() {
+  return <DeviceList />
+}

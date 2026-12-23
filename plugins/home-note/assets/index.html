@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>家庭网络备忘</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
+    body { max-width: 720px; margin: 24px auto; padding: 0 16px; line-height: 1.6; }
+    details { border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 10px; padding: 12px 16px; margin: 12px 0; }
+    summary { font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <article>
+    <h2>连上 Wi-Fi 却打不开网页？</h2>
+    <p>先用另一台设备打开同一个网页，判断是单台设备还是全家都受影响。</p>
+    <details open>
+      <summary>只有一台设备受影响</summary>
+      <p>重新连接 Wi-Fi，在 ZTEPlus「设备」页检查是否暂停了这台设备的上网，或检查其 DNS / 网络插件分组。</p>
+    </details>
+    <details>
+      <summary>多台设备都受影响</summary>
+      <p>先看网络体检与日志；如果刚开启了网络或 DNS 插件，可在插件中心暂时停用该插件立即恢复原厂直连。</p>
+    </details>
+  </article>
+</body>
+</html>

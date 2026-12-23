@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "id": "be5100",
+      "board": "SR7100",
+      "aliases": [],
+      "min_firmware": "V1.0.0.4B8.8000",
+      "support_tier": "full",
+      "autostart": "plugininfo"
+    },
+    {
+      "id": "sr7410",
+      "board": "SR7410",
+      "aliases": [],
+      "min_firmware": "V1.0.0.7B4.8000",
+      "support_tier": "full",
+      "autostart": "plugininfo"
+    },
+    {
+      "id": "sr7310",
+      "board": "SR7310",
+      "aliases": [],
+      "min_firmware": "V1.0.0.4B8.8000",
+      "support_tier": "full",
+      "autostart": "plugininfo"
+    },
+    {
+      "id": "sr7110",
+      "board": "E3710P",
+      "aliases": [
+        "SR7110"
+      ],
+      "min_firmware": "V1.0.0.4B8.8000",
+      "support_tier": "full",
+      "autostart": "plugininfo"
+    },
+    {
+      "id": "e2631",
+      "board": "E1630",
+      "aliases": [
+        "E2631"
+      ],
+      "min_firmware": "V1.0.0.7B6.8000",
+      "support_tier": "lite_beta",
+      "autostart": "owdpts"
+    },
+    {
+      "id": "sr7011",
+      "board": "SR7011",
+      "aliases": [
+        "SR7010",
+        "BE3600Pro",
+        "BE3600"
+      ],
+      "min_firmware": "V1.0.0.2B4.8000",
+      "support_tier": "full",
+      "autostart": "qduu"
+    }
+  ]
+}

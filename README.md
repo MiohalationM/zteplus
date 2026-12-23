@@ -1,0 +1,247 @@
+<div align="center">
+
+<img src="web/src/mark.svg" width="80" height="80" alt="ZTEPlus Logo" />
+
+# ZTEPlus
+
+**不刷机，只加能力。**
+
+面向自有中兴原厂路由器的开源增强套件与 AI 运维生态——**全程一部手机即可搞定**，保留原厂 Wi-Fi 7 与硬件加速，随时一键还原。
+
+<sub>免电脑 · 免网线 · 独立全平台工具箱 · 全链路 AI · 热加载插件 · <code>v2.0.0</code></sub>
+
+<p>
+  <a href="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml"><img src="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/MiohalationM/zteplus/releases"><img src="https://img.shields.io/badge/release-v2.0.0-0c8f6c" alt="v2.0.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Core-GPL--3.0-2563eb" alt="Core GPL-3.0" /></a>
+  <a href="#官方插件生态"><img src="https://img.shields.io/badge/Plugins-MIT-10b981" alt="Official Plugins MIT" /></a>
+  <img src="https://img.shields.io/badge/Go-Zero_Deps-00ADD8?logo=go&logoColor=white" alt="Go Pure Stdlib" />
+</p>
+
+<p>
+  <a href="#为什么选-zteplus">核心亮点</a> ·
+  <a href="#全链路-ai-生态">全链路 AI</a> ·
+  <a href="#官方插件生态">插件生态</a> ·
+  <a href="#界面一览">界面一览</a> ·
+  <a href="#3-分钟上手">快速开始</a> ·
+  <a href="#支持机型">支持机型</a> ·
+  <a href="#还原与维护">还原维护</a>
+</p>
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/overview-dark.png" />
+  <img src="docs/assets/overview-light.png" alt="ZTEPlus Web 控制台网络总览" width="100%" />
+</picture>
+
+</div>
+
+---
+
+## 为什么选 ZTEPlus
+
+- **📱 全程手机搞定**：不用电脑、不用网线，手机连上路由器 Wi-Fi 就能自动冷备、开 SSH 并装好面板；日常管理同样适配手机浏览器。
+- **🧰 独立全平台工具箱**：完全脱离面板，不装控制台也能单独拿去冷备配置、开关 Telnet、固化永久 SSH 和关闭静默升级。
+- **🤖 全链路 AI 打通**：从日常排障、原厂底层调优到插件接入、适配新机型全线打通，第三方插件装好就能直接接入路由器 AI。
+- **⚡ 零刷机，保留硬件加速**：不动原厂系统分区，原厂 Wi-Fi 7、硬件转发与官方后台原样保留；缓存日志全走内存，异常自动恢复直连。
+- **🧩 热加载插件 & 智能市场**：安装、配置、换图标、启停和卸载全都免重启；市场按机型架构与剩余空间自动匹配版本。
+- **🛡️ 开箱即用的家庭网络工具**：内置加密 DNS、域名过滤、按设备限速、游戏主机直连、远程唤醒与 IPv6 放行等常用功能。
+
+---
+
+## 全链路 AI 生态
+
+内置局域网 MCP 服务端（支持各类常见 AI 客户端接入）并随仓附带 AI 技能手册，把路由器的日常管理、底层调优、插件开发与新机适配串成完整闭环：
+
+- **操控面板与排障**：对话查网速、联网设备、DNS 延迟与过滤命中，按设备限速或放行；默认只读、逐项权限可控，修改前自动快照并支持一键回滚。
+- **调优原厂底层设置**：经工具箱核验同固件冷备并二次确认后，可直接让 AI 诊断并调优原厂无线、信道、硬件加速、DHCP 与端口转发，超时未确认自动回退。
+- **第三方插件接入 & 生态适配**：声明支持的插件装好即默认接入路由器只读 MCP（日志自动脱敏、不碰配置与凭据）；配合 [`插件适配指南`](skills/zteplus-plugin-adapt/SKILL.md) 可让 AI 辅助封装新插件。
+- **AI 辅助适配新路由器**：基于三层多机型架构，贴出脱敏后的真机探测信息，按 [`机型适配指南`](skills/zteplus-device-adapt/SKILL.md) 即可让 AI 辅助完成新机型适配 PR。
+
+---
+
+## 官方插件生态
+
+5 款官方插件均独立开源维护（统一 **MIT 协议**，方便直接参考与二开），打开面板 **「插件 → 探索市场」** 即可一键验签安装，也支持本地拖入 `.rpkg` 与自定义插件图标：
+
+| 插件 | 简介 | 体积 | 真机验证 |
+| :--- | :--- | :---: | :--- |
+| [**内网测速 `lan-speed`**](https://github.com/MiohalationM/zteplus-plugin-lan-speed) | 浏览器一键测内网 Wi-Fi 上下行速率、延迟抖动与点位对比 | `~2.1 MiB` | ✅ BE5100 |
+| [**动态域名 `ddns`**](https://github.com/MiohalationM/zteplus-plugin-ddns) | 多平台动态域名同步，原生支持 IPv6 动态前缀拼接 | `~2.1 MiB` | ✅ BE5100 |
+| [**回家组网 `wireguard`**](https://github.com/MiohalationM/zteplus-plugin-wireguard) | 内置用户态 WireGuard 服务端，手机扫码连回家，保留硬件加速 | `~2.3 MiB` | ✅ BE5100 |
+| [**异地组网 `tailscale`**](https://github.com/MiohalationM/zteplus-plugin-tailscale) | 免公网 IP 扫码绑定与子网路由，按闪存自动分发精简 / 完整版 | `~4.3` / `18.5 MiB` | ✅ 精简版 BE5100<br />🧪 完整版待验 |
+| [**内网域名 `home-dns`**](https://github.com/MiohalationM/zteplus-plugin-home-dns) | 给 NAS / 设备配好记的内网域名、通配符分流与家庭守护 | `~2.0 MiB` | ✅ BE5100 |
+
+> <sub>想自己开发插件？主仓 [`plugins/`](plugins/README.md) 提供无框架原生界面模板 [`ui-starter`](plugins/ui-starter/README.md) 与纯静态页模板 [`home-note`](plugins/home-note/README.md)，搭配 [`插件适配指南`](skills/zteplus-plugin-adapt/SKILL.md) 即可快速上手。</sub>
+
+---
+
+## 界面一览
+
+### 手机端体验（安装 + 日常管理，全程无需电脑）
+
+<table>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/mobile-overview.png"><img src="docs/assets/mobile-overview.png" alt="手机端网络总览" width="100%" /></a>
+      <br /><b>网络总览</b>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/mobile-devices.png"><img src="docs/assets/mobile-devices.png" alt="手机端设备管控" width="100%" /></a>
+      <br /><b>设备管控</b>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/mobile-dns.png"><img src="docs/assets/mobile-dns.png" alt="手机端加密 DNS 与过滤" width="100%" /></a>
+      <br /><b>加密 DNS 与过滤</b>
+    </td>
+  </tr>
+</table>
+
+### 独立全平台工具箱（不装面板也能单独开 SSH / 冷备）
+
+<table>
+  <tr>
+    <td width="75%" align="center" valign="top">
+      <a href="docs/assets/toolbox-desktop.png"><img src="docs/assets/toolbox-desktop.png" alt="ZTEPlus 工具箱桌面端" width="100%" /></a>
+      <br /><b>桌面端</b>
+    </td>
+    <td width="25%" align="center" valign="top">
+      <a href="docs/assets/toolbox-mobile.png"><img src="docs/assets/toolbox-mobile.png" alt="ZTEPlus 工具箱手机端" width="100%" /></a>
+      <br /><b>手机端</b>
+    </td>
+  </tr>
+</table>
+
+### 插件生态 & AI（MCP）中心
+
+<table>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/plugins-light.png"><img src="docs/assets/plugins-light.png" alt="插件中心" width="100%" /></a>
+      <br /><b>插件中心</b>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/plugin-market-light.png"><img src="docs/assets/plugin-market-light.png" alt="社区插件市场" width="100%" /></a>
+      <br /><b>探索市场</b>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/ai-mcp-light.png"><img src="docs/assets/ai-mcp-light.png" alt="AI 与 MCP 中心" width="100%" /></a>
+      <br /><b>AI 与 MCP 中心</b>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><b>更多桌面端截图（联网设备 / DNS 与过滤 / 实用工具）</b></summary>
+
+<br />
+
+<table>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/devices-light.png"><img src="docs/assets/devices-light.png" alt="联网设备管理" width="100%" /></a>
+      <br /><b>联网设备管理</b>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/dns-adblock-light.png"><img src="docs/assets/dns-adblock-light.png" alt="加密 DNS 与过滤" width="100%" /></a>
+      <br /><b>加密 DNS 与过滤</b>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/utilities-light.png"><img src="docs/assets/utilities-light.png" alt="家庭实用工具" width="100%" /></a>
+      <br /><b>家庭实用工具</b>
+    </td>
+  </tr>
+</table>
+
+</details>
+
+---
+
+## 3 分钟上手
+
+全程约 **3～5 分钟**，保留原有宽带拨号与 Wi-Fi，准备路由器原厂管理员密码即可开始：
+
+1. **下载全平台工具箱**：前往 [GitHub Releases](https://github.com/MiohalationM/zteplus/releases)（或引导页 [`zteplus.org`](https://zteplus.org)）下载对应手机或电脑版本（手机端目前支持 Android，暂不支持 iOS）。
+2. **连上路由器 Wi-Fi**：打开工具箱，输入路由器地址（默认 `192.168.5.1`）与原厂管理密码，工具箱会自动完成机型体检并导出校验原厂冷备。
+3. **按需二选一**：
+   - **一键安装全套**：自动冷备 → 固化永久公钥 SSH 并关临时 Telnet → 关闭静默升级 → 启动控制台，完成后浏览器访问 **`http://192.168.5.1:9099`**。
+   - **仅开启永久 SSH**：不装面板，只拿工具箱做冷备、固化永久 SSH 和关闭静默升级。
+
+<details>
+<summary><b>首次运行系统提示 & 备份保存提醒</b></summary>
+
+- **Windows 拦截提示**：点「更多信息 → 仍要运行」；后续新版支持在工具箱内直接「一键更新」。
+- **macOS 未公证提示**：先对照 Release 页面 `SHA256SUMS.txt` 核对校验和，再在「系统设置 → 隐私与安全性」点「仍要打开」，并在弹窗允许本地网络权限。
+- **备份位置**：桌面端冷备与 SSH 私钥保存在用户目录 `Documents/ZTEPlus`（删工具箱不丢）；手机端请在冷备完成后点「导出」另存到下载目录或网盘。
+- **纯 Wi-Fi 提示**：首次开临时 Telnet 时路由器会重启约 1 分钟，期间切勿断电；恢复后确认设备回连该路由器 Wi-Fi，向导会自动续跑。
+
+</details>
+
+---
+
+## 支持机型
+
+详细硬件参数与各档位说明见 [`兼容性矩阵`](docs/COMPATIBILITY.md) 与 [`6 款真机硬件档案`](docs/devices/README.md)：
+
+| 路由器型号 | 后台板号 | 最低固件 | 工具箱（冷备 / SSH） | 控制台 |
+| :--- | :--- | :--- | :---: | :---: |
+| **巡天 BE5100** | `SR7100` | `V1.0.0.4B8.8000+` | ✅ 真机验证 | ✅ 完整版 |
+| **巡天 BE5100 Pro+** | `SR7110` | `V1.0.0.4B8.8000+` | ✅ 真机验证 | ✅ 完整版 |
+| **巡天 BE3600 Pro** | `SR7011` | `V1.0.0.2B4.8000+` | ✅ 真机验证 | ✅ 紧凑版 |
+| **问天 BE6800 Pro+** | `SR7310` | `V1.0.0.4B8.8000+` | ✅ 真机验证 | ✅ 完整版 |
+| **问天 BE7200 Pro+** | `SR7410` | `V1.0.0.7B4.8000+` | ✅ 真机验证 | ✅ 完整版 |
+| **巡天 AX3000** | `E2631` | `V1.0.0.7B6.8000+` | ✅ 真机验证 | 🧪 Lite (Beta) |
+| **其他中兴机型** | 晴天 / 问天等 | — | 🤝 欢迎适配 | 🤝 支持 AI 辅助 |
+
+> <sub>有未适配机型？直接提交 [新机型适配申请](https://github.com/MiohalationM/zteplus/issues/new?template=device_adaptation.yml)，或对照 [`AI 机型适配指南`](skills/zteplus-device-adapt/SKILL.md) 参与适配 PR。</sub>
+
+---
+
+## 还原与维护
+
+所有日常维护与恢复均可在工具箱内一键完成（完整排障见 [`安装与恢复指南`](docs/INSTALL-AND-RESTORE.md)）：
+
+- **忘记面板密码**：在工具箱顶部点 **「重置面板密码」**。
+- **升级 ZTEPlus**：在面板「系统与维护」直接拖入新版固件包（自动验签），或用工具箱保留配置一键升级。
+- **升级中兴官方固件**：**切勿先点彻底还原**；推荐先在工具箱点「标准卸载（保留 SSH）」→ 原厂后台升级 → 补存新版冷备再装回。
+- **两档恢复原厂**：工具箱提供 **标准卸载（保留 SSH，秒恢复直连）** 与 **彻底还原原厂（移除 SSH，保留宽带与 Wi-Fi）**。
+
+<details>
+<summary><b>开发者入口：免真机本地预览（<code>--dev-mock</code>）、离线构建与文档索引</b></summary>
+
+<br />
+
+无需路由器即可在本地启动完整控制台预览（默认密码 `zteplus-dev-mock`）：
+
+```bash
+(cd web && npm ci && npm run build)
+(cd src/zteplus && go run -tags devmock . --dev-mock --listen 127.0.0.1:9099)
+# 访问 http://127.0.0.1:9099
+```
+
+离线测试命令（与 CI 对齐）：
+
+```bash
+(cd src/zteplus && go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...)
+(cd companion && go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...)
+(cd web && npm test && npm run build)
+REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -v
+```
+
+| 分类 | 文档入口 |
+| :--- | :--- |
+| **使用与工具箱** | [`文档总索引`](docs/README.md) · [`安装与恢复`](docs/INSTALL-AND-RESTORE.md) · [`工具箱说明`](companion/README.md) · [`Python 离线脚本`](tools/README.md) |
+| **机型与适配** | [`兼容性矩阵`](docs/COMPATIBILITY.md) · [`硬件档案`](docs/devices/README.md) · [`适配规范`](docs/DEVICE-ADAPTATION.md) · [`AI 适配 Skill`](skills/zteplus-device-adapt/SKILL.md) · [`AGENTS.md`](AGENTS.md) |
+| **架构与插件** | [`总体架构`](docs/design/ARCHITECTURE-DESIGN.md) · [`API 与 MCP 契约`](docs/design/API-CONTRACT.md) · [`插件契约 RPKG v1`](docs/design/RPKG-V1.md) · [`AI 插件 Skill`](skills/zteplus-plugin-adapt/SKILL.md) |
+| **版本与协议** | [`v2.0.0 发行说明`](docs/versions/README.md) · [`路线图`](docs/ROADMAP.md) · [`可复现构建`](SOURCE-OFFER.md) · [`第三方声明`](THIRD_PARTY_NOTICES.md) · [`贡献指南`](CONTRIBUTING.md) |
+
+</details>
+
+---
+
+## 致谢与声明
+
+- **开源协议**：主仓库以 **GNU GPL v3.0**（[`LICENSE`](LICENSE)）开源；5 款官方独立插件仓库均以 **MIT License** 开源。
+- **致谢**：感谢 [`Dropbear`](https://github.com/mkj/dropbear)、[`musl libc`](https://musl.libc.org/)、[`Preact`](https://github.com/preactjs/preact)、[`Vite`](https://github.com/vitejs/vite)、[`mkst/zte-config-utility`](https://github.com/mkst/zte-config-utility) 及中兴路由器开源社区（完整清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
+- **声明**：非中兴通讯（ZTE）官方项目，与中兴通讯无关联或背书。仅面向用户合法拥有的自有零售设备，全部操作均在局域网本机凭原厂管理员密码完成，不含任何免密未授权漏洞，不分发原厂固件或闭源转发核心。请在遵守当地法律法规的前提下使用，操作前务必先完成原厂 `config.bin` 冷备，使用风险自担。

@@ -1,0 +1,832 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>ZTEPlus 工具箱</title>
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="dot" aria-hidden="true"></span>
+    <h1>ZTEPlus 工具箱</h1>
+    <span class="ver" id="version"></span>
+  </div>
+  <div class="topbar-right">
+    <span id="update-pill" class="tag info clickable" hidden title="发现新版本"></span>
+    <span id="conn-pill" class="conn-pill" hidden>
+      <span class="conn-dot" aria-hidden="true"></span>
+      <span id="conn-host">192.168.5.1</span>
+    </span>
+    <button id="btn-mob-menu" type="button" class="ghost small mob-menu-btn" aria-expanded="false" aria-controls="topbar-menu" aria-label="更多操作"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg><span>更多</span></button>
+    <div id="topbar-menu" class="topbar-menu">
+      <button id="btn-switch-conn" type="button" class="ghost small" hidden>切换连接</button>
+      <button id="btn-diag" type="button" class="ghost small">排障报告</button>
+      <button id="btn-help" type="button" class="ghost small">离线恢复与说明</button>
+      <button id="btn-about" type="button" class="ghost small">关于</button>
+    </div>
+  </div>
+</header>
+<div id="network-change" class="inline-banner warn" role="status" hidden>
+  <span>网络可能已切换，请连回原路由器 Wi-Fi，等当前操作完成后再重新检测。</span>
+  <button id="btn-dismiss-net-change" type="button" class="ghost tiny">忽略</button>
+</div>
+
+<main id="connect-gate" class="gate">
+  <section class="gate-card" aria-labelledby="gate-title">
+    <div class="gate-head">
+      <div class="gate-mark" aria-hidden="true">
+        <img src="/icon.svg" alt="" width="34" height="34">
+      </div>
+      <div>
+        <h2 id="gate-title">连接路由器</h2>
+        <p class="muted">无需插网线，连上路由器 Wi-Fi 或网线均可操作；输入原厂管理密码即可连接，首次连接会自动备份原厂配置。</p>
+      </div>
+    </div>
+
+    <div id="gate-auto" class="gate-auto" hidden>
+      <span class="spinner" aria-hidden="true"></span>
+      <span class="gate-auto-text">正在使用已保存的凭据连接路由器…</span>
+      <button id="btn-cancel-auto-connect" type="button" class="ghost tiny">取消并手动输入</button>
+    </div>
+
+    <form id="connect-form" class="gate-form">
+      <label class="field">
+        <span>路由器地址</span>
+        <input id="gateHost" type="text" value="192.168.5.1" autocomplete="off" spellcheck="false" required>
+        <div id="gateway-chips" class="chips" hidden></div>
+      </label>
+
+      <label class="field">
+        <span class="req-label">原厂管理员密码</span>
+        <div class="input-row">
+          <input id="gatePassword" type="password" autocomplete="current-password" placeholder="请输入路由器原厂后台密码" required>
+          <button id="btn-toggle-gate-pw" type="button" class="ghost small" title="显示或隐藏密码">显示</button>
+        </div>
+      </label>
+
+      <div class="gate-checks">
+        <label class="check">
+          <input id="rememberPassword" type="checkbox" checked>
+          <span>记住密码（本机加密保存）</span>
+        </label>
+        <label class="check">
+          <input id="autoBackup" type="checkbox" checked>
+          <span>首次连接自动保存一份配置备份</span>
+        </label>
+      </div>
+
+      <details class="adv">
+        <summary>高级选项（机型档案、私钥与数据目录）</summary>
+        <div class="field compact">
+          <span>路由器机型档案</span>
+          <select id="gateProfile" class="select">
+            <option value="auto">自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / AX3000）</option>
+            <option value="be5100">中兴巡天 BE5100（ZXSLC SR7100）</option>
+            <option value="sr7011">中兴巡天 BE3600 Pro（ZXSLC SR7011）</option>
+            <option value="sr7110">中兴巡天 BE5100 Pro+（ZXSLC SR7110）</option>
+            <option value="sr7310">中兴问天 BE6800 Pro+（ZXSLC SR7310）</option>
+            <option value="sr7410">中兴问天 BE7200 Pro+（ZXSLC SR7410）</option>
+            <option value="e2631">中兴巡天 AX3000（ZXHN E2631 · Beta 轻量增强）</option>
+          </select>
+        </div>
+        <div class="field compact">
+          <span>SSH 私钥</span>
+          <div class="input-row">
+            <input id="gateSshKey" type="text" autocomplete="off" spellcheck="false" placeholder="留空则自动查找或生成到备份目录">
+            <button type="button" class="ghost small" data-pick="file" data-purpose="ssh_key" data-target="gateSshKey">浏览</button>
+            <button type="button" class="ghost small" data-clear="gateSshKey">清除</button>
+          </div>
+          <div id="chips-gateSshKey" class="chips" hidden></div>
+        </div>
+        <div class="field compact">
+          <span>备份与密钥目录</span>
+          <div class="input-row">
+            <input id="gateWorkDir" type="text" autocomplete="off" spellcheck="false" placeholder="默认保存在应用数据或文档的 ZTEPlus 目录">
+            <button type="button" class="ghost small" data-pick="dir" data-purpose="work_dir" data-target="gateWorkDir">浏览</button>
+          </div>
+        </div>
+      </details>
+
+      <div id="gate-error" class="alert error" role="alert" hidden></div>
+      <div id="gate-hints" class="hint-list" hidden></div>
+
+      <div class="gate-actions">
+        <button id="btn-connect" type="submit" class="primary">连接路由器</button>
+        <button id="btn-forget-saved" type="button" class="ghost small" hidden>清除已存密码</button>
+      </div>
+    </form>
+    <div id="rescue-gate">
+      <details class="action stock-tuning-card" id="card-plugin-rescue">
+        <summary><strong>网络与插件救援</strong> · 已有 SSH 即可使用</summary>
+        <p class="muted">使用已保存的路由器地址和 SSH 密钥。Lite 用户请先选对机型。面板打不开时可以先查询，断网时可以恢复原厂直连。</p>
+        <div class="row">
+          <button type="button" class="ghost small" data-action="plugins-status">查询状态</button>
+          <button type="button" class="primary small" data-action="plugins-direct">恢复原厂直连</button>
+          <button type="button" class="ghost small" data-action="plugins-restart">重新启动主程序</button>
+        </div>
+        <div class="row">
+          <button type="button" class="ghost small" data-action="plugins-disable-all">停用全部插件</button>
+          <button type="button" class="ghost small" data-action="plugins-recover">仅恢复插件管理</button>
+        </div>
+        <p class="muted" id="plugin-rescue-result" role="status" hidden></p>
+        <div id="rescue-items"></div>
+        <p class="muted">控制台打不开时，点「保留配置修复」通常就能恢复。SSH 也不可用时，请先检查本地连接和原厂管理页。</p>
+      </details>
+    </div>
+  </section>
+</main>
+
+<div id="workbench" class="workbench" data-mob-tab="home" hidden>
+  <div class="pane-left">
+    <section id="reconnect" class="guide warn" aria-live="polite" aria-labelledby="reconnect-title" tabindex="-1" hidden>
+      <div class="guide-head">
+        <span class="guide-pill">设备提醒</span>
+        <strong id="reconnect-title"></strong>
+      </div>
+      <p id="reconnect-identity" class="guide-text"></p>
+      <details id="reconnect-details" class="reconnect-details">
+        <summary>查看核对明细</summary>
+        <ul id="reconnect-steps" class="guide-text"></ul>
+      </details>
+      <p id="reconnect-advice" class="guide-text"></p>
+      <div class="actions">
+        <button id="btn-reconnect-inspect" class="ghost small" type="button">重新检测</button>
+        <button id="btn-reconnect-close" class="primary small" type="button" hidden>我知道了，继续使用</button>
+        <button id="btn-reconnect-next" class="primary small" type="button" hidden></button>
+      </div>
+    </section>
+    <section id="stock-tuning-rescue-banner" class="card rescue-banner" role="alert" hidden>
+      <div class="rescue-banner-head">
+        <span class="tag warn">应急恢复</span>
+        <h2>ZTEPlus 控制台暂时打不开 · 可一键撤销 AI 的原厂修改</h2>
+      </div>
+      <p id="stock-tuning-rescue-desc" class="muted">检测到 ZTEPlus 控制台（:9099）当前无法访问，但 SSH 应急恢复通道仍在线。记录显示 AI 曾修改过以下原厂设置，可一键撤销恢复：</p>
+      <div id="stock-tuning-rescue-items" class="rescue-items"></div>
+      <div class="row tight-btns rescue-actions">
+        <button id="btn-rescue-rollback-stock" type="button" data-action="stock-tuning-rollback" class="primary small">查看并撤销 AI 修改</button>
+        <button id="btn-rescue-restore-full" type="button" data-action="restore-full" class="danger small">彻底还原原厂</button>
+      </div>
+    </section>
+
+    <section class="card status-card" aria-labelledby="conn-title">
+      <div class="card-head">
+        <div class="head-left">
+          <h2 id="conn-title">路由器状态</h2>
+          <span id="profile-pill" class="tag info" hidden></span>
+          <span id="telnet-pill" class="tag neutral" hidden>Telnet 已关闭</span>
+        </div>
+        <span id="discover-hint" class="muted"></span>
+      </div>
+
+      <div id="status" class="status" hidden></div>
+
+      <div id="ssh-key-banner" class="inline-banner warn" hidden>
+        <div class="inline-banner-body">
+          <strong>路由器已开启 SSH，请选择本机私钥或追加公钥</strong>
+          <p class="muted">选中本机备份目录中的私钥即可直接管理；若是新电脑首次连入，可直接点「一键追加本机公钥」（不影响其他已授权设备）或导入迁移包。</p>
+          <div id="chips-sshKeyBanner" class="chips" hidden></div>
+        </div>
+        <div class="row tight">
+          <button id="btn-append-key-banner" type="button" class="primary small">一键追加本机公钥</button>
+          <button id="btn-pick-key-banner" type="button" class="ghost small">选择私钥</button>
+          <button id="btn-import-mig-banner" type="button" class="ghost small">导入迁移包</button>
+        </div>
+      </div>
+
+      <div id="ssh-hostkey-banner" class="inline-banner warn" hidden>
+        <div class="inline-banner-body">
+          <strong>路由器 SSH 主机指纹已变更，已阻止连接</strong>
+          <p id="ssh-hostkey-detail" class="muted">当前路由器提供的 SSH 主机指纹与本机已固定记录不一致。如路由器刚重刷或恢复原厂，可点击右侧重新信任当前主机指纹。</p>
+        </div>
+        <button id="btn-reset-hostkey" type="button" class="primary small">信任新主机指纹</button>
+      </div>
+
+      <div id="net-hints-banner" class="inline-banner info" hidden>
+        <div class="inline-banner-body">
+          <strong>检测到可能影响连接的网络环境提示</strong>
+          <ul id="net-hints-list" class="inline-hint-list"></ul>
+        </div>
+      </div>
+
+      <div id="third-party-plugins-banner" class="inline-banner info" hidden>
+        <div class="inline-banner-body">
+          <strong>检测到其他第三方插件自启项：<span id="third-party-plugins-names"></span></strong>
+          <p class="muted">本工具仅作只读识别，不会修改或删除这些插件；如遇路由器扩展空间不足或端口冲突请自行排查。</p>
+        </div>
+      </div>
+
+      <div id="update-banner" class="inline-banner info" hidden>
+        <div class="inline-banner-body">
+          <strong id="update-banner-title">发现新版本</strong>
+          <p id="update-banner-detail" class="muted"></p>
+        </div>
+        <div class="row tight">
+          <button id="btn-self-update-tool" type="button" class="primary small" hidden>一键更新工具箱</button>
+          <button id="btn-upgrade-router" type="button" class="primary small" hidden>平滑升级路由器端</button>
+          <a id="btn-release-page" class="btn-link ghost small" href="#" target="_blank" rel="noreferrer" hidden>查看更新 ↗</a>
+        </div>
+      </div>
+
+      <div id="ssh-cmd-bar" class="ssh-cmd-bar" hidden>
+        <div class="ssh-cmd-head">
+          <span>快捷 SSH 登录命令</span>
+          <div class="row tight">
+            <button id="btn-copy-ssh-cmd" type="button" class="ghost tiny">复制命令</button>
+            <button id="btn-write-ssh-cfg" type="button" class="ghost tiny">写入 ~/.ssh/config</button>
+          </div>
+        </div>
+        <code id="ssh-cmd-text" class="ssh-cmd-code"></code>
+      </div>
+
+      <div class="actions">
+        <button id="btn-inspect" class="ghost small" type="button">重新检测</button>
+        <button id="btn-status-vault" class="ghost small" type="button">配置备份 (<span id="status-vault-count">0</span>)</button>
+        <a id="btn-open-console" class="btn-link primary small" href="#" target="_blank" rel="noreferrer" hidden>打开 ZTEPlus 控制台 ↗</a>
+        <button id="btn-quick-panel-pw" type="button" class="ghost small" hidden>重置面板密码</button>
+        <button id="btn-quick-stock-tuning" type="button" class="ghost small" hidden aria-hidden="true">AI 原厂修改应急撤销</button>
+        <button id="btn-forget-top" type="button" class="ghost small" hidden>清除已存密码</button>
+      </div>
+    </section>
+
+    <div id="rescue-workbench"></div>
+
+    <section class="card mode-card" aria-label="功能区">
+      <div class="mode-header">
+        <div class="seg-tabs" role="tablist" aria-label="操作模式">
+          <button id="tab-wizard" type="button" role="tab" aria-selected="true" aria-controls="panel-wizard" class="seg-tab active">一键向导</button>
+          <button id="tab-advanced" type="button" role="tab" aria-selected="false" aria-controls="panel-advanced" class="seg-tab">高级工具</button>
+        </div>
+        <span class="muted" id="mode-summary">按目标一键完成，写入前自动备份原厂配置</span>
+      </div>
+
+      <div id="panel-wizard" class="tab-panel" role="tabpanel" aria-labelledby="tab-wizard">
+        <div id="guide" class="guide info" aria-live="polite">
+          <div class="guide-head">
+            <span class="guide-pill" id="guide-pill">就绪</span>
+            <strong id="guide-title">已连接路由器</strong>
+          </div>
+          <p id="guide-text" class="guide-text">根据你的使用需求选择下方任一方案，整个过程全自动完成。</p>
+        </div>
+
+        <div id="cloud-fallback-banner" class="inline-banner warn" role="alert" hidden>
+          <div class="inline-banner-body">
+            <strong>无法连接云端下载源（当前离线或镜像暂不可用）</strong>
+            <p id="cloud-fallback-msg" class="muted">路由器未被改动。若已提前下载好离线安装包，可直接选择本地 zteplus.xz 继续安装。</p>
+          </div>
+          <div class="row tight">
+            <button id="btn-cloud-fallback-pick" type="button" class="primary small">选择本地安装包</button>
+            <button id="btn-cloud-fallback-close" type="button" class="ghost tiny">关闭</button>
+          </div>
+        </div>
+
+        <div class="preset-grid">
+          <article class="preset" id="preset-full">
+            <div class="preset-head">
+              <h3>一键安装 ZTEPlus 全套</h3>
+              <span class="tag info">推荐</span>
+            </div>
+            <p class="muted">适合大多数用户。一次点击自动完成全部基础配置并装好增强控制台。</p>
+            <ul class="preset-steps">
+              <li>备份原厂配置（保留宽带与 Wi-Fi）</li>
+              <li>开启局域网公钥 SSH 并自动关闭临时 Telnet</li>
+              <li>关闭 4 项原厂静默升级开关</li>
+              <li>安装并启动 ZTEPlus 控制台（:9099）</li>
+            </ul>
+            <div id="preset-pkg-note" class="preset-note"></div>
+            <div id="wizard-local-pkg" class="wizard-local-pkg">
+              <input id="zteplusXz" type="hidden">
+              <span id="wizard-pkg-name" class="muted">来源：在线官方签名源</span>
+              <div class="row tight">
+                <button id="btn-wizard-pick-pkg" type="button" class="ghost tiny">选择本地安装包</button>
+                <button id="btn-wizard-clear-pkg" type="button" class="ghost tiny" hidden>改用在线下载</button>
+              </div>
+            </div>
+            <div id="preset-full-impact" class="impact-note"></div>
+            <label id="quick-reset-config-wrap" class="check" hidden>
+              <input id="quickResetConfig" type="checkbox">
+              <span>重置为默认配置（会清空现有控制台密码、过滤规则与 DNS 设置）</span>
+            </label>
+            <div class="row preset-actions">
+              <button id="btn-quick-full" type="button" data-action="quick-full" class="primary">开始一键安装</button>
+              <a id="btn-preset-console" class="btn-link small" href="#" target="_blank" rel="noreferrer" hidden>打开控制台 ↗</a>
+            </div>
+          </article>
+
+          <article class="preset" id="preset-ssh">
+            <div class="preset-head">
+              <h3>仅开启 SSH</h3>
+              <span class="tag ok">不装面板</span>
+            </div>
+            <p class="muted">适合不使用 ZTEPlus 面板、只想长期用 SSH 自主管理路由器的用户。</p>
+            <ul class="preset-steps">
+              <li>备份原厂配置（保留宽带与 Wi-Fi）</li>
+              <li>固化局域网公钥 SSH（自动沿用或生成本机私钥）</li>
+              <li>关闭 4 项原厂静默升级开关</li>
+              <li>完成后自动关闭临时 Telnet，不安装面板</li>
+            </ul>
+            <div id="preset-key-note" class="preset-note"></div>
+            <div id="preset-ssh-impact" class="impact-note"></div>
+            <div class="row preset-actions">
+              <button id="btn-quick-ssh" type="button" data-action="quick-ssh" class="primary">仅开启 SSH</button>
+            </div>
+          </article>
+        </div>
+
+        <div class="quick-footer">
+          <span class="muted">需要单独开关 Telnet、重新生成密钥、查看冷备或恢复原厂？</span>
+          <div class="row tight">
+            <button type="button" data-action="backup" class="ghost small">备份配置</button>
+            <button id="btn-goto-vault" type="button" class="ghost small">已保存备份</button>
+            <button id="btn-goto-restore" type="button" class="ghost small">恢复原厂</button>
+            <button id="btn-goto-advanced" type="button" class="ghost small">打开高级工具 →</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="panel-advanced" class="tab-panel" role="tabpanel" aria-labelledby="tab-advanced" hidden>
+        <div class="adv-group">
+          <div class="group-title">访问与安全</div>
+          <div class="action-grid">
+            <article class="action" id="card-ssh">
+              <div class="action-head">
+                <h3>SSH 管理</h3>
+                <span class="tag ok">基础</span>
+              </div>
+              <p class="muted">部署或修复局域网公钥 SSH（已内置 Dropbear 2026.94，无需手动配置）。若本机已有私钥，默认直接沿用。</p>
+              <div class="check-stack">
+                <label class="check"><input id="lockUpgrade" type="checkbox" checked> <span>同时关闭原厂自动升级</span> <span id="ssh-upgrade-pill" class="tag neutral">未检测</span></label>
+                <label class="check"><input id="keepTelnet" type="checkbox"> 保留 Telnet（仅调试）</label>
+                <label class="check"><input id="forceKey" type="checkbox"> 重新生成新私钥（旧密钥自动备份）</label>
+              </div>
+              <details class="adv">
+                <summary>SSH 私钥</summary>
+                <div class="field compact">
+                  <span>SSH 私钥</span>
+                  <div class="input-row">
+                    <input id="sshKey" type="text" autocomplete="off" spellcheck="false" placeholder="留空则使用默认目录下的 zteplus_ed25519">
+                    <button type="button" class="ghost small" data-pick="file" data-purpose="ssh_key" data-target="sshKey">浏览</button>
+                    <button type="button" class="ghost small" data-clear="sshKey">清除</button>
+                  </div>
+                  <div id="chips-sshKey" class="chips" hidden></div>
+                </div>
+              </details>
+              <details class="adv" id="ssh-authkeys-details">
+                <summary>路由器已授权公钥（多设备管理）</summary>
+                <div class="authkeys-head">
+                  <span class="muted">查看或撤销已授权登录这台路由器的设备公钥（不能删除当前设备或最后一把钥匙）。</span>
+                  <button id="btn-refresh-authkeys" type="button" class="ghost tiny">读取列表</button>
+                </div>
+                <ul id="authkeys-list" class="authkeys-list"><li class="muted">展开后自动读取路由器上的公钥列表…</li></ul>
+              </details>
+              <div class="row">
+                <button id="btn-ssh" type="button" data-action="ssh" class="primary small">固化 / 修复 SSH</button>
+              </div>
+            </article>
+
+            <div class="action-stack">
+              <article class="action" id="card-upgrade">
+                <div class="action-head">
+                  <h3>原厂自动升级</h3>
+                  <span id="upgrade-status-tag" class="tag neutral">未检测</span>
+                </div>
+                <p id="upgrade-card-desc" class="muted">关闭原厂 4 项后台静默升级开关，避免固件自动更新覆盖 SSH 或插件。</p>
+                <div class="row">
+                  <button id="btn-lock-upgrade" type="button" data-action="lock-upgrade" class="ghost small">关闭原厂自动升级</button>
+                </div>
+              </article>
+
+              <article class="action" id="card-telnet">
+                <div class="action-head">
+                  <h3>Telnet 开关</h3>
+                  <span id="telnet-card-tag" class="tag neutral">未检测</span>
+                </div>
+                <p id="telnet-card-desc" class="muted">局域网 23 端口调试入口，仅用于首次解锁或临时排障；平时建议保持关闭。</p>
+                <div class="row">
+                  <button id="btn-telnet-on" type="button" data-action="telnet-on" class="ghost small">开启 Telnet</button>
+                  <button id="btn-telnet-off" type="button" data-action="telnet-off" class="ghost small">关闭 Telnet</button>
+                </div>
+              </article>
+            </div>
+          </div>
+        </div>
+
+        <div class="adv-group">
+          <div class="group-title">ZTEPlus 控制台</div>
+          <article class="action" id="card-install">
+            <div class="action-head">
+              <h3>安装 / 重装 ZTEPlus</h3>
+              <span class="tag info">可选</span>
+            </div>
+            <p id="install-card-desc" class="muted">在路由器扩展空间安装增强控制台，不修改原厂系统分区。</p>
+            <div class="check-stack">
+              <label class="check"><input id="autoSsh" type="checkbox" checked> SSH 不可用时自动固化</label>
+              <label id="install-reset-config-wrap" class="check" hidden>
+                <input id="resetConfig" type="checkbox">
+                <span>重置为默认配置（会清空现有控制台密码、过滤规则与 DNS 设置）</span>
+              </label>
+            </div>
+            <div class="row">
+              <button id="btn-install" type="button" data-action="install" class="primary small">安装 ZTEPlus</button>
+            </div>
+          </article>
+
+          <article class="action stock-tuning-card" id="card-stock-tuning" hidden>
+            <div class="action-head">
+              <h3>AI 原厂修改应急撤销</h3>
+              <span id="stock-tuning-tag" class="tag neutral">未检测</span>
+            </div>
+            <p class="muted">当 AI 调整原厂设置后控制台异常或需要还原时，可通过 SSH 一键撤销全部 AI 原厂修改。</p>
+            <div id="stock-tuning-status-note" class="stock-tuning-status-note" hidden></div>
+            <div id="stock-tuning-result" class="stock-tuning-result" hidden></div>
+            <div class="row tight-btns">
+              <button id="btn-stock-tuning-rollback" type="button" data-action="stock-tuning-rollback" class="primary small">撤销 AI 原厂修改</button>
+            </div>
+          </article>
+        </div>
+
+        <div class="adv-group">
+          <div class="group-title">备份与恢复原厂</div>
+          <div class="action-grid">
+            <article class="action" id="card-backup">
+              <div class="action-head">
+                <h3>路由器配置备份</h3>
+                <span class="tag ok">免重启</span>
+              </div>
+              <p class="muted">立即导出并校验当前路由器的原厂配置备份保存到本机（已装插件的路由器将保存为当前配置快照，仅作本机留底，不影响其他设备使用）。</p>
+              <div class="row">
+                <button id="btn-backup-current" type="button" data-action="backup" class="primary small">立即备份配置</button>
+              </div>
+            </article>
+
+            <article class="action" id="card-restore">
+              <div class="action-head">
+                <h3>卸载与恢复原厂</h3>
+              </div>
+              <p class="muted">「仅卸载面板」保留 SSH、免重启不断网；「彻底恢复原厂」会移除插件与 SSH、关闭 Telnet 并自动重启路由器（断网约 1–2 分钟），默认保留宽带拨号与 Wi-Fi 设置。</p>
+              <p class="muted">如需连同网络设置覆盖为历史备份，请展开下方选择纯净原厂备份；若打算升级中兴官方固件，请勿点「彻底恢复原厂」，建议保留 SSH 或先「仅卸载面板」再去原厂后台升级。</p>
+              <label class="check">
+                <input id="deletePreExistingSSH" type="checkbox">
+                <span>同时移除已有/未知归属 SSH（谨慎）</span>
+              </label>
+              <details id="restore-config-details" class="adv">
+                <summary>高级：同时导入原厂备份覆盖网络设置（可选，会重启）</summary>
+                <div class="field compact">
+                  <span>原厂配置备份文件</span>
+                  <div class="input-row">
+                    <input id="restoreConfig" type="text" autocomplete="off" spellcheck="false" placeholder="留空即可（推荐：保留当前宽带与 Wi-Fi，不覆盖网络设置）">
+                    <button type="button" class="ghost small" data-pick="file" data-purpose="config_bin" data-target="restoreConfig">浏览</button>
+                    <button type="button" class="ghost small" data-clear="restoreConfig">清除</button>
+                  </div>
+                  <div id="chips-restoreConfig" class="chips" hidden></div>
+                </div>
+              </details>
+              <div class="row tight-btns">
+                <button type="button" data-action="restore-standard" class="ghost small">仅卸载面板（免重启）</button>
+                <button type="button" data-action="restore-full" class="danger small">彻底恢复原厂（会重启）</button>
+              </div>
+            </article>
+          </div>
+
+          <div id="vault-slot-desktop">
+          <article class="action backup-vault-card" id="card-backup-vault">
+            <div class="action-head">
+              <div class="head-left">
+                <h3>本机已保存的配置备份</h3>
+                <span id="vault-count" class="tag neutral">0 份</span>
+              </div>
+              <div class="row tight">
+                <a id="btn-export-migration" class="btn-link ghost tiny" href="/api/migration/export" download title="打包导出纯净原厂备份与本机 ZTEPlus 私钥，方便换设备导入">导出迁移包</a>
+                <button id="btn-import-migration" type="button" class="ghost tiny" title="导入其他设备导出的 ZTEPlus 迁移包 (.zip)">导入迁移包</button>
+                <button id="btn-refresh-vault" type="button" class="ghost tiny">刷新列表</button>
+              </div>
+            </div>
+            <p class="muted vault-mig-note">迁移 ZIP 可能含原厂配置和 SSH 私钥，未加密。仅用于本人换机，请勿用于反馈。</p>
+            <p id="vault-storage-notice" class="storage-note vault-notice">备份保存在独立数据目录（软件升级/重装不丢失），可随时点「导出」另存。</p>
+            <ul id="vault-list" class="vault-list"><li class="muted vault-empty">暂无已保存的配置备份；首次连接路由器或点击「立即备份配置」后会自动保存至此。</li></ul>
+          </article>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <aside class="pane-right" aria-label="执行日志与本机数据">
+    <section id="card-console" class="card console-card" aria-labelledby="progress-title">
+      <div class="card-head">
+        <h2 id="progress-title">执行进度</h2>
+        <span id="run-badge" class="tag neutral">就绪</span>
+      </div>
+      <div class="progress-wrap">
+        <div class="progress"><div id="bar" class="bar"></div></div>
+        <span id="percent" class="percent">0%</span>
+      </div>
+      <div id="stage-caption" class="muted" hidden></div>
+      <ol id="timeline" class="timeline"></ol>
+      <div class="log-head">
+        <span>日志</span>
+        <div class="row tight">
+          <button id="btn-copy-log" type="button" class="ghost tiny">复制</button>
+          <button id="btn-clear-log" type="button" class="ghost tiny">清空</button>
+        </div>
+      </div>
+      <pre id="log" class="log" aria-live="polite"></pre>
+    </section>
+
+    <div id="vault-slot-mobile"></div>
+
+    <section id="card-files" class="card" aria-labelledby="files-title">
+      <div class="card-head">
+        <h2 id="files-title">本机数据</h2>
+        <button id="btn-refresh-files" type="button" class="ghost tiny">刷新</button>
+      </div>
+
+      <div class="storage-block">
+        <div class="storage-label">
+          <span>备份与 SSH 密钥</span>
+          <div class="row tight storage-dir-actions">
+            <button type="button" class="ghost tiny" data-open-dir="work">打开目录</button>
+            <button type="button" class="ghost tiny" data-open-dir="backups">备份</button>
+            <button type="button" class="ghost tiny" data-open-dir="keys">密钥</button>
+          </div>
+        </div>
+        <div id="storage-path" class="storage-path"></div>
+      </div>
+
+      <div class="storage-block">
+        <div class="storage-label">
+          <span>加密凭据配置</span>
+          <button type="button" class="ghost tiny" data-open-dir="profile">打开</button>
+        </div>
+        <div id="profile-path" class="storage-path"></div>
+      </div>
+
+      <div id="legacy-storage-block" class="storage-block" hidden>
+        <div class="storage-label">
+          <span>旧版数据目录（只读兼容）</span>
+          <button type="button" class="ghost tiny" data-open-dir="legacy">打开</button>
+        </div>
+        <div id="legacy-path" class="storage-path"></div>
+      </div>
+
+      <p id="storage-note" class="storage-note">备份与私钥均保存在本机目录，重装工具箱不会删除。</p>
+
+      <div class="files-stack">
+        <div class="section-head">
+          <h3>原厂备份</h3>
+          <div class="row tight">
+            <a id="btn-download-latest-backup" class="btn-link ghost tiny" href="#" download hidden>下载最新备份</a>
+            <button id="btn-manage-backups-from-files" type="button" class="ghost tiny">管理全部备份</button>
+          </div>
+        </div>
+        <div>
+          <h3>SSH 密钥</h3>
+          <ul id="keys" class="filelist"><li class="muted">暂无密钥</li></ul>
+        </div>
+      </div>
+    </section>
+  </aside>
+</div><!-- /#workbench -->
+
+<div id="mobile-progress-bar" class="mobile-progress-bar" role="status" aria-live="polite" hidden>
+  <button id="btn-mob-progress-open" type="button" class="mob-prog-btn">
+    <span id="mob-prog-dot" class="mob-prog-dot neutral" aria-hidden="true"></span>
+    <span class="mob-prog-body">
+      <span id="mob-prog-title" class="mob-prog-title">就绪</span>
+      <span class="mob-prog-track"><span id="mob-prog-bar-fill" class="mob-prog-fill"></span></span>
+    </span>
+    <span class="mob-prog-pct" id="mob-prog-pct">0%</span>
+    <span class="mob-prog-cta">日志 ›</span>
+  </button>
+  <button id="btn-mob-progress-close" type="button" class="mob-prog-close" aria-label="收起进度条" hidden>×</button>
+</div>
+
+<nav id="mobile-nav" class="mobile-nav" aria-label="移动端导航" hidden>
+  <button id="mob-tab-home" type="button" class="mob-nav-btn active" data-mob-tab="home" aria-current="page">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M12 16v4"/></svg>
+    <span>操作</span>
+  </button>
+  <button id="mob-tab-progress" type="button" class="mob-nav-btn" data-mob-tab="progress">
+    <span class="mob-nav-icon-wrap">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      <span id="mob-nav-prog-dot" class="mob-nav-dot" hidden></span>
+    </span>
+    <span>进度</span>
+  </button>
+  <button id="mob-tab-files" type="button" class="mob-nav-btn" data-mob-tab="files">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+    <span>本机</span>
+  </button>
+</nav>
+
+<div id="toast-bar" class="toast-bar" role="status" aria-live="polite" hidden></div>
+
+<dialog id="confirm-dialog">
+  <form method="dialog" class="dialog-body">
+    <h2 id="dialog-title">确认</h2>
+    <p id="dialog-text" class="muted"></p>
+    <div id="dialog-plan" class="plan-box" hidden></div>
+    <div class="row end">
+      <button id="dialog-cancel" value="cancel" class="ghost small" type="submit">取消</button>
+      <button id="dialog-ok" value="ok" class="danger small" type="submit">确认</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="panel-pw-dialog">
+  <form id="panel-pw-form" method="dialog" class="dialog-body">
+    <div class="card-head">
+      <h2>重置 ZTEPlus 面板密码</h2>
+      <button value="cancel" class="ghost tiny" type="submit">关闭</button>
+    </div>
+    <p class="muted">通过 SSH 直接修改控制台密码，已登录设备会立即退出，登录锁定也会一并解除。</p>
+
+    <div id="panel-pw-ssh-warn" class="alert warn" role="alert" hidden>
+      <div>当前本机尚未建立 SSH 连接，重置面板密码需要通过 SSH 执行。请先选择已有私钥或一键追加本机公钥后再试。</div>
+      <div class="row tight alert-actions">
+        <button id="btn-panel-pw-fix-ssh" type="button" class="primary tiny">一键追加本机公钥</button>
+        <button id="btn-panel-pw-pick-key" type="button" class="ghost tiny">选择已有私钥</button>
+      </div>
+    </div>
+
+    <div class="mode-tabs" role="radiogroup" aria-label="重置方式">
+      <label class="mode-tab">
+        <input type="radio" name="pwMode" value="set" checked>
+        <span>设置新密码</span>
+      </label>
+      <label class="mode-tab">
+        <input type="radio" name="pwMode" value="clear">
+        <span>清空密码（下次访问面板重设）</span>
+      </label>
+    </div>
+
+    <div id="panel-pw-fields" class="pw-fields">
+      <label class="field">
+        <span class="req-label">新面板密码</span>
+        <div class="input-row">
+          <input id="panelNewPw" type="password" autocomplete="new-password" minlength="8" placeholder="至少 8 个字符">
+          <button id="btn-toggle-panel-pw" type="button" class="ghost small">显示</button>
+        </div>
+      </label>
+      <label class="field">
+        <span class="req-label">确认新密码</span>
+        <input id="panelConfirmPw" type="password" autocomplete="new-password" minlength="8" placeholder="再次输入新密码">
+      </label>
+    </div>
+
+    <div id="panel-pw-error" class="alert error" role="alert" hidden></div>
+
+    <div class="row end">
+      <button value="cancel" class="ghost small" type="submit">取消</button>
+      <button id="btn-submit-panel-pw" value="ok" class="primary small" type="submit">确认重置</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="help-dialog">
+  <form method="dialog" class="dialog-body help-body">
+    <div class="card-head">
+      <h2>离线恢复与说明</h2>
+      <button value="close" class="ghost tiny" type="submit">关闭</button>
+    </div>
+    <div class="help-list">
+      <div class="help-item" id="offline-recovery">
+        <strong>Wi-Fi 断开或操作中断时怎么办？</strong>
+        <ol>
+          <li>保留本机工具箱、备份和密钥。路由器重启通常需要 1–2 分钟，期间请勿断电或恢复出厂设置。</li>
+          <li>在手机设置中连回原路由器的 Wi-Fi，即使系统提示无法上网也请保持连接。若曾导入冷备，网络名和管理地址可能已变回备份时的设置。</li>
+          <li>回到原工具箱，等后台任务结束。若仍在连接页，核对地址后连接。已进入工具箱则点「重新检测」。核对同一台设备、固件和当前状态，再手动继续剩余步骤。</li>
+          <li>面板打不开时，先确认原厂管理页或 SSH 是否可用。两者都失联时请先检查网络，必要时用网线连接电脑排查。请勿盲目导入旧备份。</li>
+        </ol>
+      </div>
+      <div class="help-item">
+        <strong>备份、密钥与凭据存放在哪里？更新或删除软件安全吗？</strong>
+        <p class="muted">桌面版将原厂备份和 SSH 私钥保存在独立数据目录。Android 卸载或清除应用数据会删除应用内的备份、密钥与待核对记录。请提前在备份库将原厂冷备导出到安全位置，勿公开分享备份或含私钥的迁移包。已保存的原厂密码加密保存在本机，可点「清除已存密码」。</p>
+      </div>
+      <div class="help-item">
+        <strong>恢复原厂后，本机私钥还有用吗？重新刷时会重新生成吗？</strong>
+        <p class="muted">恢复原厂会清空路由器上的公钥，此时本机旧私钥已无法登录路由器，没有安全风险。再次开启 SSH 时，工具会默认沿用这把已有私钥并重新写入公钥；如需换新密钥，在「高级工具 → SSH 管理」勾选「重新生成新私钥」即可（旧密钥会自动改名备份）。</p>
+      </div>
+      <div class="help-item">
+        <strong>仅开启 SSH 与一键安装 ZTEPlus 有何区别？</strong>
+        <p class="muted">「仅开启 SSH」只部署局域网公钥 SSH 并关闭原厂自动升级，不安装网页控制台，适合习惯命令行自主管理的用户；「一键安装 ZTEPlus 全套」在此基础上额外在路由器扩展空间安装增强控制台（:9099）。</p>
+      </div>
+      <div class="help-item">
+        <strong>安全保护机制</strong>
+        <p class="muted">所有写入操作前均自动备份并校验原厂配置备份，不改动原厂系统分区与内置加速插件；默认卸载或恢复原厂均保留宽带拨号与 Wi-Fi 配置。</p>
+      </div>
+    </div>
+    <div class="row end">
+      <button value="close" class="primary small" type="submit">关闭</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="diag-dialog">
+  <form method="dialog" class="dialog-body help-body">
+    <div class="card-head">
+      <h2>脱敏排障报告</h2>
+      <button value="close" class="ghost tiny" type="submit">关闭</button>
+    </div>
+    <p class="muted">仅列出必要的版本、状态和统计信息。请先预览，再自行决定是否复制给他人。</p>
+    <pre id="diag-preview" class="diag-preview">正在生成脱敏排障报告…</pre>
+    <div class="row end">
+      <button id="btn-copy-diag" type="button" class="primary small">复制报告</button>
+      <a id="btn-download-diag" class="btn-link ghost small" href="/api/diagnostics?download=1" download>下载 .md</a>
+      <button value="close" class="ghost small" type="submit">关闭</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="about-dialog">
+  <form method="dialog" class="dialog-body help-body">
+    <div class="card-head">
+      <h2>关于 ZTEPlus 工具箱</h2>
+      <button value="close" class="ghost tiny" type="submit">关闭</button>
+    </div>
+
+    <div class="about-hero">
+      <div class="gate-mark" aria-hidden="true">
+        <img src="/icon.svg" alt="" width="34" height="34">
+      </div>
+      <div class="about-hero-meta">
+        <div class="row tight">
+          <strong id="about-app-name">ZTEPlus 工具箱</strong>
+          <span id="about-version" class="tag info">v2.0.0</span>
+          <span id="about-license" class="tag ok">GNU GPL v3.0</span>
+        </div>
+        <div id="about-platform" class="muted">面向中兴原厂固件路由器的零刷机开源增强工具箱</div>
+      </div>
+    </div>
+
+    <div class="about-section">
+      <div class="about-section-head">
+        <strong>自动更新与版本校验</strong>
+        <span id="about-update-badge" class="tag neutral">未检查</span>
+      </div>
+      <p id="about-update-text" class="muted">点击「立即检查更新」可向云端获取经官方数字签名校验的最新版本信息。</p>
+      <label class="check">
+        <input id="aboutAutoCheckUpdate" type="checkbox" checked>
+        <span>启动时自动检查新版本（仅提示，更新需手动确认）</span>
+      </label>
+      <div class="row tight about-update-actions">
+        <button id="btn-about-check-update" type="button" class="ghost small">立即检查更新</button>
+        <button id="btn-about-self-update" type="button" class="primary small" hidden>一键更新工具箱</button>
+        <button id="btn-about-upgrade-router" type="button" class="ghost small" hidden>平滑升级路由器端</button>
+      </div>
+      <div id="about-verify-note" class="muted about-verify-note"></div>
+    </div>
+
+    <div class="about-section">
+      <div class="about-section-head">
+        <strong>项目与作者主页</strong>
+        <span id="about-author-tag" class="tag neutral">MiohalationM</span>
+      </div>
+      <div class="about-links-grid">
+        <a id="link-about-github" class="about-link-card" href="#" target="_blank" rel="noreferrer">
+          <strong>GitHub 主页 ↗</strong>
+          <span class="muted">源码仓库、提交记录与开源合规文档</span>
+        </a>
+        <a id="link-about-author" class="about-link-card" href="#" target="_blank" rel="noreferrer">
+          <strong>作者主页 ↗</strong>
+          <span id="about-author-desc" class="muted">访问作者 GitHub 主页</span>
+        </a>
+        <a id="link-about-project" class="about-link-card" href="#" target="_blank" rel="noreferrer">
+          <strong>项目主页与教程 ↗</strong>
+          <span class="muted">功能总览、安装恢复指南与新机型适配说明</span>
+        </a>
+        <a id="link-about-releases" class="about-link-card" href="#" target="_blank" rel="noreferrer">
+          <strong>发行版与更新日志 ↗</strong>
+          <span class="muted">四端安装包与版本更新日志</span>
+        </a>
+        <a id="link-about-issues" class="about-link-card" href="#" target="_blank" rel="noreferrer">
+          <strong>问题反馈 / 机型适配 ↗</strong>
+          <span class="muted">提交脱敏排障报告或申请适配新机型</span>
+        </a>
+      </div>
+    </div>
+
+    <div class="about-section about-disclaimer">
+      <strong>社区声明与合规边界</strong>
+      <ul class="muted about-footnote">
+        <li>本项目为独立开源社区项目，<strong>非中兴（ZTE）官方软件</strong>，仅聚焦已验证的 6 款中兴原厂固件零售机型（零刷机可逆）。</li>
+        <li>仅适用于用户合法拥有的自有设备；全部配置与维护均由用户在局域网本机提供原厂管理员密码完成（不做免密未授权利用）。</li>
+        <li>不分发任何原厂固件镜像、闭源二进制或第三方转发核心，不挂载任何返利链接。</li>
+        <li>静态官网 <code>zteplus.org</code> 仅作文档与下载引导，更新清单与官方数字签名校验基于 GitHub Releases。</li>
+      </ul>
+    </div>
+
+    <div class="row end">
+      <button value="close" class="primary small" type="submit">关闭</button>
+    </div>
+  </form>
+</dialog>
+
+<input id="file-upload-input" type="file" hidden>
+<input id="migration-upload-input" type="file" accept=".zip" hidden>
+<script src="/app.js"></script>
+</body>
+</html>

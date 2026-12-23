@@ -1,0 +1,486 @@
+// Package rpkg defines the Router Package (.rpkg) v1 format: manifest,
+// declarative UI schema, template rendering, archive packing/extraction,
+// and optional Ed25519 signature verification.
+package rpkg
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	FormatVersion   = 1
+	PublicKeyPrefix = "rpkg-v1-public "
+	SignDomain      = "rpkg-v1\n"
+
+	ArchARM64 = "arm64"
+	ArchARMv5 = "armv5"
+	ArchAny   = "any"
+
+	KindService = "service"
+	KindTask    = "task"
+	KindPage    = "page"
+
+	MaxPackage      = 32 << 20 // 32 MiB full host upload cap
+	MaxExpanded     = 64 << 20 // 64 MiB full host extracted cap
+	LiteMaxPackage  = 4 << 20  // 4 MiB Lite slot upload cap
+	LiteMaxExpanded = 8 << 20  // 8 MiB Lite slot extracted cap
+	MaxManifestSize = 64 << 10
+	MaxSchemaSize   = 128 << 10
+	MaxIconSize     = 64 << 10
+)
+
+var (
+	idRE      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,31}$`)
+	versionRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,63}$`)
+	lanPortRE = regexp.MustCompile(`^([1-9][0-9]{0,4})/(tcp|udp)$`)
+)
+
+// Manifest is the package descriptor stored as manifest.json at the root of an .rpkg archive.
+type Manifest struct {
+	Format      int               `json:"format"`
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Version     string            `json:"version"`
+	Revision    int64             `json:"revision,omitempty"`
+	Description string            `json:"description,omitempty"`
+	Icon        string            `json:"icon,omitempty"`
+	Author      string            `json:"author,omitempty"`
+	Homepage    string            `json:"homepage,omitempty"`
+	Publisher   string            `json:"publisher,omitempty"`
+	Arch        string            `json:"arch"`
+	Kind        string            `json:"kind"`
+	Entry       string            `json:"entry,omitempty"`
+	Stop        string            `json:"stop,omitempty"`
+	ConfigFile  string            `json:"config_file,omitempty"`
+	Files       map[string]string `json:"files,omitempty"`
+	Args        []string          `json:"args,omitempty"`
+	Restart     string            `json:"restart,omitempty"`
+	MemoryMB    int               `json:"memory_mb,omitempty"`
+	CPUAffinity string            `json:"cpu_affinity,omitempty"`
+	Privileged  bool              `json:"privileged,omitempty"`
+	ConfigFiles []ConfigFile      `json:"config_files,omitempty"`
+	Network     *NetworkSpec      `json:"network,omitempty"`
+	WebUI       *WebUISpec        `json:"web_ui,omitempty"`
+	Actions     []ActionSpec      `json:"actions,omitempty"`
+	MCP         *MCPSpec          `json:"mcp,omitempty"`
+}
+
+// ConfigFile declares a raw editable config file placed in RPKG_CONFIG_DIR.
+type ConfigFile struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Default     string `json:"default,omitempty"`
+}
+
+// NetworkSpec declares optional composable, reboot-persistent network hooks.
+type NetworkSpec struct {
+	DNSPort         int      `json:"dns_port,omitempty"`
+	RedirectTCPPort int      `json:"redirect_tcp_port,omitempty"`
+	RedirectUDPPort int      `json:"redirect_udp_port,omitempty"`
+	LANPorts        []string `json:"lan_ports,omitempty"`
+	NetUp           string   `json:"net_up,omitempty"`
+	NetDown         string   `json:"net_down,omitempty"`
+}
+
+// WebUISpec declares an optional plugin Web UI (reverse-proxied HTTP server or static dir).
+type WebUISpec struct {
+	Port      int    `json:"port,omitempty"`
+	Path      string `json:"path,omitempty"`
+	StaticDir string `json:"static_dir,omitempty"`
+	Mount     string `json:"mount,omitempty"` // panel | menu | standalone
+	Title     string `json:"title,omitempty"`
+}
+
+// ActionSpec declares an operator-triggered custom command button.
+type ActionSpec struct {
+	ID      string   `json:"id"`
+	Label   string   `json:"label"`
+	Command string   `json:"command"`
+	Args    []string `json:"args,omitempty"`
+	Timeout int      `json:"timeout_s,omitempty"`
+}
+
+// MCPSpec declares optional read-only MCP status/tool exposure (defaults to enabled
+// on fresh install when expose_status is true, gated by the global AI switch and per-plugin toggle).
+type MCPSpec struct {
+	ExposeStatus bool   `json:"expose_status,omitempty"`
+	Socket       string `json:"socket,omitempty"`
+}
+
+// UISchema defines declarative configuration form fields rendered by the Web console.
+type UISchema struct {
+	Version  int         `json:"version,omitempty"`
+	Sections []UISection `json:"sections,omitempty"`
+	Fields   []UIField   `json:"fields,omitempty"`
+}
+
+type UISection struct {
+	ID     string    `json:"id"`
+	Title  string    `json:"title"`
+	Fields []UIField `json:"fields"`
+}
+
+type UIField struct {
+	Key         string     `json:"key"`
+	Label       string     `json:"label"`
+	Type        string     `json:"type"` // text | number | bool | select | secret | textarea | address | port
+	Default     any        `json:"default,omitempty"`
+	Required    bool       `json:"required,omitempty"`
+	Secret      bool       `json:"secret,omitempty"`
+	Placeholder string     `json:"placeholder,omitempty"`
+	Help        string     `json:"help,omitempty"`
+	Min         *int64     `json:"min,omitempty"`
+	Max         *int64     `json:"max,omitempty"`
+	Options     []UIOption `json:"options,omitempty"`
+}
+
+type UIOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
+// AllFields returns every field across top-level Fields and Sections.
+func (s *UISchema) AllFields() []UIField {
+	if s == nil {
+		return nil
+	}
+	var out []UIField
+	out = append(out, s.Fields...)
+	for _, sec := range s.Sections {
+		out = append(out, sec.Fields...)
+	}
+	return out
+}
+
+// Digest returns the lowercase hex SHA-256 of data.
+func Digest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// NormalizeArch maps legacy/verbose arch names to canonical arm64, armv5, or any.
+func NormalizeArch(a string) string {
+	switch strings.ToLower(strings.TrimSpace(a)) {
+	case "arm64", "aarch64", "linux-arm64":
+		return ArchARM64
+	case "armv5", "arm5", "arm", "linux-armv5-soft":
+		return ArchARMv5
+	case "any", "all", "noarch":
+		return ArchAny
+	default:
+		return strings.ToLower(strings.TrimSpace(a))
+	}
+}
+
+// ValidID reports whether s is a valid plugin slug ID.
+func ValidID(s string) bool {
+	return idRE.MatchString(s)
+}
+
+// SafeRelPath validates that p is a clean, relative, non-escaping POSIX path.
+func SafeRelPath(p string) (string, error) {
+	if p == "" || strings.ContainsRune(p, 0) || strings.Contains(p, "\\") || strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("rpkg: invalid path %q", p)
+	}
+	clean := path.Clean(p)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("rpkg: escaping path %q", p)
+	}
+	return clean, nil
+}
+
+// ValidIconPath validates a relative icon path inside an .rpkg archive.
+func ValidIconPath(p string) (string, error) {
+	clean, err := SafeRelPath(p)
+	if err != nil {
+		return "", err
+	}
+	switch strings.ToLower(path.Ext(clean)) {
+	case ".png", ".webp", ".jpg", ".jpeg", ".svg":
+		return clean, nil
+	default:
+		return "", fmt.Errorf("rpkg: unsupported icon extension %q", path.Ext(clean))
+	}
+}
+
+// DetectIconMIME validates icon size, extension, and file header magic bytes.
+// It returns a canonical extension (.png/.webp/.jpg/.svg) and safe MIME type.
+func DetectIconMIME(filename string, raw []byte) (ext string, mimeType string, err error) {
+	if len(raw) == 0 {
+		return "", "", errors.New("图标文件不能为空")
+	}
+	if len(raw) > MaxIconSize {
+		return "", "", errors.New("图标文件超过 64 KiB 限制")
+	}
+	switch strings.ToLower(path.Ext(strings.TrimSpace(filename))) {
+	case ".png":
+		if len(raw) < 8 || !bytes.Equal(raw[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+			return "", "", errors.New("PNG 图标文件头无效")
+		}
+		return ".png", "image/png", nil
+	case ".webp":
+		if len(raw) < 12 || !bytes.Equal(raw[:4], []byte("RIFF")) || !bytes.Equal(raw[8:12], []byte("WEBP")) {
+			return "", "", errors.New("WebP 图标文件头无效")
+		}
+		return ".webp", "image/webp", nil
+	case ".jpg", ".jpeg":
+		if len(raw) < 3 || raw[0] != 0xff || raw[1] != 0xd8 || raw[2] != 0xff {
+			return "", "", errors.New("JPEG 图标文件头无效")
+		}
+		return ".jpg", "image/jpeg", nil
+	case ".svg":
+		if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+			return "", "", errors.New("SVG 图标不是有效的 UTF-8 文本")
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff")))
+		if (!strings.HasPrefix(trimmed, "<svg") && !strings.HasPrefix(trimmed, "<?xml")) || !strings.Contains(trimmed, "<svg") {
+			return "", "", errors.New("SVG 图标缺少有效的 <svg> 根节点")
+		}
+		return ".svg", "image/svg+xml", nil
+	default:
+		return "", "", errors.New("图标仅支持 PNG、WebP、JPG 或 SVG 格式")
+	}
+}
+
+// ParseManifest parses and normalizes a manifest.json payload.
+func ParseManifest(raw []byte) (Manifest, error) {
+	if len(raw) == 0 || len(raw) > MaxManifestSize {
+		return Manifest{}, errors.New("rpkg: manifest size out of range")
+	}
+	var m Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return Manifest{}, fmt.Errorf("rpkg: parse manifest: %w", err)
+	}
+	if err := m.NormalizeAndValidate(); err != nil {
+		return Manifest{}, err
+	}
+	return m, nil
+}
+
+// NormalizeAndValidate applies sensible defaults and validates Manifest fields.
+func (m *Manifest) NormalizeAndValidate() error {
+	if m.Format == 0 {
+		m.Format = FormatVersion
+	}
+	if m.Format != FormatVersion {
+		return fmt.Errorf("rpkg: unsupported format version %d", m.Format)
+	}
+	m.ID = strings.TrimSpace(m.ID)
+	if !ValidID(m.ID) {
+		return fmt.Errorf("rpkg: invalid plugin id %q", m.ID)
+	}
+	m.Name = strings.TrimSpace(m.Name)
+	if m.Name == "" || len([]rune(m.Name)) > 64 {
+		return errors.New("rpkg: invalid plugin name")
+	}
+	m.Version = strings.TrimSpace(m.Version)
+	if !versionRE.MatchString(m.Version) {
+		return fmt.Errorf("rpkg: invalid version %q", m.Version)
+	}
+	if m.Revision < 1 {
+		m.Revision = 1
+	}
+	if m.Icon = strings.TrimSpace(m.Icon); m.Icon != "" {
+		cleanIcon, err := ValidIconPath(m.Icon)
+		if err != nil {
+			return fmt.Errorf("rpkg: invalid icon: %w", err)
+		}
+		m.Icon = cleanIcon
+	}
+	m.Arch = NormalizeArch(m.Arch)
+	switch m.Arch {
+	case ArchARM64, ArchARMv5, ArchAny:
+	default:
+		return fmt.Errorf("rpkg: unsupported arch %q", m.Arch)
+	}
+	if m.Kind == "" {
+		m.Kind = KindService
+	}
+	switch m.Kind {
+	case KindService, KindTask, KindPage:
+	default:
+		return fmt.Errorf("rpkg: unsupported kind %q", m.Kind)
+	}
+	if m.Kind == KindPage {
+		if m.Entry != "" {
+			return errors.New("rpkg: page plugin cannot set entry")
+		}
+		if m.WebUI == nil || (m.WebUI.StaticDir == "" && m.WebUI.Port == 0) {
+			return errors.New("rpkg: page plugin requires web_ui.static_dir")
+		}
+	} else {
+		cleanEntry, err := SafeRelPath(m.Entry)
+		if err != nil {
+			return fmt.Errorf("rpkg: invalid entry: %w", err)
+		}
+		m.Entry = cleanEntry
+	}
+	if m.Restart == "" {
+		if m.Kind == KindService {
+			m.Restart = "on_failure"
+		} else {
+			m.Restart = "never"
+		}
+	}
+	if m.Restart != "on_failure" && m.Restart != "never" {
+		return fmt.Errorf("rpkg: invalid restart policy %q", m.Restart)
+	}
+	if m.MemoryMB < 0 || m.MemoryMB > 512 {
+		return fmt.Errorf("rpkg: memory_mb %d out of range (0..512)", m.MemoryMB)
+	}
+	if m.MemoryMB == 0 && m.Kind != KindPage {
+		if m.Arch == ArchARMv5 {
+			m.MemoryMB = 16
+		} else {
+			m.MemoryMB = 32
+		}
+	}
+	m.CPUAffinity = strings.ToLower(strings.TrimSpace(m.CPUAffinity))
+	switch m.CPUAffinity {
+	case "", "auto", "non_cpu0":
+	default:
+		cpu, err := strconv.Atoi(m.CPUAffinity)
+		if err != nil || cpu < 0 || cpu > 15 || strconv.Itoa(cpu) != m.CPUAffinity {
+			return fmt.Errorf("rpkg: invalid cpu_affinity %q", m.CPUAffinity)
+		}
+	}
+	seenFiles := map[string]bool{}
+	for i := range m.ConfigFiles {
+		name, err := SafeRelPath(m.ConfigFiles[i].Name)
+		if err != nil {
+			return fmt.Errorf("rpkg: invalid config_file: %w", err)
+		}
+		if seenFiles[name] {
+			return fmt.Errorf("rpkg: duplicate config_file %q", name)
+		}
+		seenFiles[name] = true
+		m.ConfigFiles[i].Name = name
+	}
+	if n := m.Network; n != nil {
+		if n.DNSPort != 0 && (n.DNSPort < 1024 || n.DNSPort > 65535) {
+			return fmt.Errorf("rpkg: invalid network.dns_port %d", n.DNSPort)
+		}
+		if n.RedirectTCPPort != 0 && (n.RedirectTCPPort < 1024 || n.RedirectTCPPort > 65535) {
+			return fmt.Errorf("rpkg: invalid network.redirect_tcp_port %d", n.RedirectTCPPort)
+		}
+		if n.RedirectUDPPort != 0 && (n.RedirectUDPPort < 1024 || n.RedirectUDPPort > 65535) {
+			return fmt.Errorf("rpkg: invalid network.redirect_udp_port %d", n.RedirectUDPPort)
+		}
+		for _, spec := range n.LANPorts {
+			matches := lanPortRE.FindStringSubmatch(strings.ToLower(strings.TrimSpace(spec)))
+			if len(matches) != 3 {
+				return fmt.Errorf("rpkg: invalid lan_port %q", spec)
+			}
+			portNum, _ := strconv.Atoi(matches[1])
+			if portNum < 1 || portNum > 65535 {
+				return fmt.Errorf("rpkg: invalid lan_port %q", spec)
+			}
+		}
+		if n.NetUp != "" {
+			if !m.Privileged {
+				return errors.New("rpkg: network.net_up requires privileged=true")
+			}
+			clean, err := SafeRelPath(n.NetUp)
+			if err != nil {
+				return fmt.Errorf("rpkg: invalid network.net_up: %w", err)
+			}
+			n.NetUp = clean
+		}
+		if n.NetDown != "" {
+			if !m.Privileged {
+				return errors.New("rpkg: network.net_down requires privileged=true")
+			}
+			clean, err := SafeRelPath(n.NetDown)
+			if err != nil {
+				return fmt.Errorf("rpkg: invalid network.net_down: %w", err)
+			}
+			n.NetDown = clean
+		}
+	}
+	if u := m.WebUI; u != nil {
+		if u.Port != 0 && (u.Port < 1024 || u.Port > 65535 || u.Port == 9099) {
+			return fmt.Errorf("rpkg: invalid web_ui.port %d", u.Port)
+		}
+		if u.StaticDir != "" {
+			clean, err := SafeRelPath(u.StaticDir)
+			if err != nil {
+				return fmt.Errorf("rpkg: invalid web_ui.static_dir: %w", err)
+			}
+			u.StaticDir = clean
+		}
+		if u.Path == "" {
+			u.Path = "/"
+		}
+		if !strings.HasPrefix(u.Path, "/") {
+			u.Path = "/" + u.Path
+		}
+		if u.Mount == "" {
+			u.Mount = "panel"
+		}
+		switch u.Mount {
+		case "panel", "menu", "standalone":
+		default:
+			return fmt.Errorf("rpkg: invalid web_ui.mount %q", u.Mount)
+		}
+	}
+	seenAct := map[string]bool{}
+	for i := range m.Actions {
+		a := &m.Actions[i]
+		if !ValidID(a.ID) || seenAct[a.ID] {
+			return fmt.Errorf("rpkg: invalid or duplicate action id %q", a.ID)
+		}
+		seenAct[a.ID] = true
+		if strings.TrimSpace(a.Label) == "" {
+			return fmt.Errorf("rpkg: action %q requires label", a.ID)
+		}
+		clean, err := SafeRelPath(a.Command)
+		if err != nil {
+			return fmt.Errorf("rpkg: invalid action command: %w", err)
+		}
+		a.Command = clean
+		if a.Timeout <= 0 {
+			a.Timeout = 15
+		}
+		if a.Timeout > 60 {
+			a.Timeout = 60
+		}
+	}
+	return nil
+}
+
+// ParseUISchema decodes and validates an optional ui-schema.json payload.
+func ParseUISchema(raw []byte) (*UISchema, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > MaxSchemaSize {
+		return nil, errors.New("rpkg: ui-schema.json too large")
+	}
+	var s UISchema
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return nil, fmt.Errorf("rpkg: parse ui-schema.json: %w", err)
+	}
+	seen := map[string]bool{}
+	for _, f := range s.AllFields() {
+		if strings.TrimSpace(f.Key) == "" || seen[f.Key] {
+			return nil, fmt.Errorf("rpkg: invalid or duplicate field key %q", f.Key)
+		}
+		seen[f.Key] = true
+		switch f.Type {
+		case "", "text", "number", "integer", "bool", "boolean", "select", "secret", "password", "textarea", "address", "port":
+		default:
+			return nil, fmt.Errorf("rpkg: unsupported field type %q", f.Type)
+		}
+	}
+	return &s, nil
+}

@@ -1,0 +1,2745 @@
+package rpkghost
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"zteplus/internal/core"
+	"zteplus/internal/model"
+	"zteplus/internal/rpkg"
+	"zteplus/internal/util"
+)
+
+const (
+	registrySchemaVersion    = 2
+	maxCrashWindow           = 5 * time.Minute
+	maxCrashesBeforeBreak    = 5
+	healthyResetDuration     = 60 * time.Second
+	maxRunScriptBytes        = 32 << 10
+	maxStopScriptBytes       = 16 << 10
+	maxConfigRawBytes        = 64 << 10
+	defaultLogTailLines      = 30
+	defaultLogTailBytes      = 4096
+	autoReclaimPrevMinBytes  = int64(1 << 20) // 1 MiB
+	autoReclaimHeadroomBytes = int64(4 << 20) // 4 MiB
+)
+
+type registryDoc struct {
+	SchemaVersion int             `json:"schema_version"`
+	Plugins       []*pluginRecord `json:"plugins"`
+}
+
+type packageSource struct {
+	SignatureStatus string            `json:"signature_status"`
+	Publisher       string            `json:"publisher,omitempty"`
+	MarketRepo      string            `json:"market_repo,omitempty"`
+	MarketAssetID   int64             `json:"market_asset_id,omitempty"`
+	AutoUpdate      bool              `json:"auto_update,omitempty"`
+	PublisherPubKey ed25519.PublicKey `json:"publisher_pub_key,omitempty"`
+	InlineScript    bool              `json:"inline_script,omitempty"`
+}
+
+type pluginRecord struct {
+	packageSource
+	PreviousSource  packageSource `json:"previous_source,omitempty"`
+	ID              string        `json:"id"`
+	Manifest        rpkg.Manifest `json:"manifest"`
+	PackageSHA256   string        `json:"package_sha256"`
+	Autostart       bool          `json:"autostart"`
+	Network         NetworkConfig `json:"network"`
+	MCPEnabled      bool          `json:"mcp_enabled,omitempty"`
+	CustomIcon      string        `json:"custom_icon,omitempty"`
+	CustomIconHash  string        `json:"custom_icon_hash,omitempty"`
+	PreviousVersion string        `json:"previous_version,omitempty"`
+	PreviousSHA     string        `json:"previous_sha256,omitempty"`
+	InstalledAt     string        `json:"installed_at"`
+}
+
+type managedPlugin struct {
+	rec          *pluginRecord
+	schema       *rpkg.UISchema
+	values       map[string]any
+	proc         *runningProc
+	startDone    chan bool
+	cancelStart  context.CancelFunc
+	netUpRan     bool
+	logs         *logRing
+	state        string // stopped | starting | running | backoff | failed
+	lastErr      string
+	crashes      []time.Time
+	retryAt      time.Time
+	updateStatus string
+	etag         string
+}
+
+// Manager supervises installed .rpkg plugins on disk and in memory.
+type Manager struct {
+	mu          sync.Mutex
+	o           Options
+	plugins     map[string]*managedPlugin
+	order       []string
+	quarantined int
+	snapshot    atomic.Pointer[model.PluginSummary]
+	adminHosts  atomic.Pointer[[]string]
+}
+
+// New initializes a Manager rooted at opts.Root with ephemeral runtime under opts.Runtime.
+func New(o Options) (*Manager, error) {
+	if o.Root == "" || o.Runtime == "" {
+		return nil, ErrUnavailable
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.Free == nil {
+		o.Free = util.FreeSpace
+	}
+	if o.Floor < 2621440 {
+		o.Floor = 2621440
+	}
+	if o.MemoryCapMB <= 0 {
+		o.MemoryCapMB = 32
+	}
+	if o.LANBridge = strings.TrimSpace(o.LANBridge); o.LANBridge == "" {
+		o.LANBridge = "br0"
+	}
+	if o.DNSPort <= 0 {
+		o.DNSPort = 1054
+	}
+	if err := os.MkdirAll(o.Root, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(o.Runtime, 0o755); err != nil {
+		return nil, err
+	}
+	m := &Manager{
+		o:       o,
+		plugins: map[string]*managedPlugin{},
+	}
+	if err := m.load(); err != nil {
+		return nil, err
+	}
+	m.publishLocked()
+	return m, nil
+}
+
+func newNonce() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (m *Manager) registryPath() string        { return filepath.Join(m.o.Root, "registry.json") }
+func (m *Manager) pluginRoot(id string) string { return filepath.Join(m.o.Root, id) }
+func (m *Manager) pkgDir(id string) string     { return filepath.Join(m.o.Root, id, "pkg") }
+func (m *Manager) prevPkgDir(id string) string { return filepath.Join(m.o.Root, id, "pkg.prev") }
+func (m *Manager) configDir(id string) string  { return filepath.Join(m.o.Root, id, "config") }
+func (m *Manager) dataDir(id string) string    { return filepath.Join(m.o.Root, id, "data") }
+func (m *Manager) runtimeDir(id string) string { return filepath.Join(m.o.Runtime, id) }
+func (m *Manager) valuesPath(id string) string { return filepath.Join(m.o.Root, id, "values.json") }
+func (m *Manager) reclaimableBytesLocked(id string) int64 {
+	if m.o.Root == "" {
+		return 0
+	}
+	return util.DirSizeBytes(m.pkgDir(id)) + util.DirSizeBytes(m.prevPkgDir(id))
+}
+
+func (m *Manager) load() error {
+	raw, err := os.ReadFile(m.registryPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var doc registryDoc
+	if err := json.Unmarshal(raw, &doc); err != nil || doc.SchemaVersion != registrySchemaVersion {
+		// Quarantine unreadable registry without destroying it so core stays alive.
+		m.quarantined = 1
+		return nil
+	}
+	for _, rec := range doc.Plugins {
+		if rec == nil || !rpkg.ValidID(rec.ID) {
+			m.quarantined++
+			continue
+		}
+		if err := rec.Manifest.NormalizeAndValidate(); err != nil {
+			m.quarantined++
+			continue
+		}
+		schemaRaw, _ := os.ReadFile(filepath.Join(m.pkgDir(rec.ID), "ui-schema.json"))
+		schema, _ := rpkg.ParseUISchema(schemaRaw)
+		vals := map[string]any{}
+		if vb, err := os.ReadFile(m.valuesPath(rec.ID)); err == nil {
+			_ = json.Unmarshal(vb, &vals)
+		}
+		if len(vals) == 0 && schema != nil {
+			vals = rpkg.Defaults(schema)
+		}
+		p := &managedPlugin{
+			rec:    rec,
+			schema: schema,
+			values: vals,
+			logs:   newLogRing(logBufferBytes),
+			state:  "stopped",
+			etag:   newNonce(),
+		}
+		m.plugins[rec.ID] = p
+		m.order = append(m.order, rec.ID)
+	}
+	sort.Strings(m.order)
+	return nil
+}
+
+func (m *Manager) saveLocked() error {
+	doc := registryDoc{SchemaVersion: registrySchemaVersion}
+	for _, id := range m.order {
+		if p := m.plugins[id]; p != nil {
+			doc.Plugins = append(doc.Plugins, p.rec)
+		}
+	}
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := m.checkFlashLocked(int64(len(raw)) + 8192); err != nil {
+		return err
+	}
+	return util.AtomicWriteFile(m.registryPath(), raw, 0o600)
+}
+
+func (m *Manager) checkFlashLocked(needBytes int64) error {
+	free, err := m.o.Free(m.o.Root)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSpace, err)
+	}
+	if free-needBytes < m.o.Floor {
+		return ErrSpace
+	}
+	return nil
+}
+
+func (m *Manager) guardErr() error {
+	if m.o.Guard != nil {
+		return m.o.Guard()
+	}
+	return nil
+}
+
+func (m *Manager) emitEvent(kind, result string) {
+	if m.o.Event != nil {
+		m.o.Event(kind, result)
+	}
+}
+
+func (m *Manager) publishLocked() {
+	sum := model.PluginSummary{
+		Installed:       len(m.plugins),
+		MemoryCapMB:     m.o.MemoryCapMB,
+		FlashFloorBytes: m.o.Floor,
+	}
+	var hosts []string
+	for _, id := range m.order {
+		p := m.plugins[id]
+		if p == nil {
+			continue
+		}
+		if p.proc != nil && p.proc.alive() {
+			sum.Running++
+			sum.MemoryUsedMB += p.rec.Manifest.MemoryMB
+			if p.rec.Manifest.WebUI != nil && p.rec.Manifest.WebUI.Port > 0 {
+				hosts = append(hosts, id)
+			}
+			if m.o.Network != nil {
+				dnsActive, _, _ := m.o.Network.PluginDNSStats(id)
+				redirActive, _, _ := m.o.Network.PluginRedirectState(id)
+				if dnsActive || redirActive {
+					var dnsScope, redirScope string
+					if dnsActive {
+						dnsScope = p.rec.Network.DNSScope
+					}
+					if redirActive {
+						redirScope = p.rec.Network.RedirectScope
+					}
+					scope := "devices"
+					if dnsScope == "lan" || redirScope == "lan" {
+						scope = "lan"
+					}
+					var devs []string
+					if (dnsScope == "devices" || redirScope == "devices") && len(p.rec.Network.Devices) > 0 {
+						devs = append([]string(nil), p.rec.Network.Devices...)
+					}
+					sum.ActiveHooks = append(sum.ActiveHooks, model.PluginHookBadge{
+						ID:            id,
+						Name:          p.rec.Manifest.Name,
+						DNS:           dnsActive,
+						Redirect:      redirActive,
+						Scope:         scope,
+						DNSScope:      dnsScope,
+						RedirectScope: redirScope,
+						Devices:       devs,
+					})
+				}
+			}
+		}
+	}
+	if free, err := m.o.Free(m.o.Root); err == nil {
+		sum.FlashFreeBytes = free
+	}
+	m.snapshot.Store(&sum)
+	m.adminHosts.Store(&hosts)
+}
+
+// Summary returns a lock-free snapshot of plugin counts & resource caps.
+func (m *Manager) Summary() model.PluginSummary {
+	if s := m.snapshot.Load(); s != nil {
+		return *s
+	}
+	return model.PluginSummary{MemoryCapMB: m.o.MemoryCapMB, FlashFloorBytes: m.o.Floor}
+}
+
+// AdminHost reports whether <id>.rpkg.home.arpa should resolve to the router LAN IP.
+func (m *Manager) AdminHost(id string) bool {
+	hosts := m.adminHosts.Load()
+	if hosts == nil {
+		return false
+	}
+	for _, h := range *hosts {
+		if h == id {
+			return true
+		}
+	}
+	return false
+}
+
+// List returns the full inventory of installed plugins.
+func (m *Manager) List() Inventory {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	items := make([]Item, 0, len(m.order))
+	for _, id := range m.order {
+		if p := m.plugins[id]; p != nil {
+			items = append(items, m.itemLocked(p))
+		}
+	}
+	avail := true
+	reason := ""
+	if err := m.guardErr(); err != nil {
+		avail = false
+		reason = err.Error()
+	}
+	return Inventory{
+		Items:       items,
+		Available:   avail,
+		Reason:      reason,
+		Quarantined: m.quarantined,
+	}
+}
+
+// PeekInventory reads the persisted plugin registry strictly read-only without
+// creating directories, starting processes, or mutating disk state. Used to
+// report installed plugins accurately while the host waits for OTA confirmation.
+func PeekInventory(root string, reason string) Inventory {
+	inv := Inventory{Items: []Item{}, Available: false, Reason: reason}
+	if root == "" {
+		return inv
+	}
+	m := &Manager{
+		o:       Options{Root: root},
+		plugins: map[string]*managedPlugin{},
+	}
+	if err := m.load(); err != nil {
+		return inv
+	}
+	inv.Quarantined = m.quarantined
+	items := make([]Item, 0, len(m.order))
+	for _, id := range m.order {
+		if p := m.plugins[id]; p != nil {
+			item := m.itemLocked(p)
+			item.Config = nil
+			item.SecretSet = nil
+			items = append(items, item)
+		}
+	}
+	inv.Items = items
+	return inv
+}
+
+func (m *Manager) ConfigFiles(id string) (map[string]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil {
+		return nil, ErrNotFound
+	}
+	out := make(map[string]string)
+	for _, cf := range p.rec.Manifest.ConfigFiles {
+		b, err := os.ReadFile(filepath.Join(m.configDir(id), cf.Name))
+		if err != nil {
+			return nil, err
+		}
+		out[cf.Name] = string(b)
+	}
+	return out, nil
+}
+
+// ConfigBundle returns editable config files plus run/stop scripts when they are inline shell scripts.
+func (m *Manager) ConfigBundle(id string) (ConfigBundle, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil {
+		return ConfigBundle{}, ErrNotFound
+	}
+	bundle := ConfigBundle{ConfigFiles: make(map[string]string)}
+	for _, cf := range p.rec.Manifest.ConfigFiles {
+		b, err := os.ReadFile(filepath.Join(m.configDir(id), filepath.FromSlash(cf.Name)))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return ConfigBundle{}, err
+		}
+		bundle.ConfigFiles[cf.Name] = string(b)
+	}
+	if p.rec.InlineScript {
+		if entry := p.rec.Manifest.Entry; entry != "" {
+			if clean, err := rpkg.SafeRelPath(entry); err == nil {
+				if s, ok := readEditableScript(filepath.Join(m.pkgDir(id), filepath.FromSlash(clean)), maxRunScriptBytes); ok {
+					bundle.RunScript = s
+				}
+			}
+		}
+		if stop := p.rec.Manifest.Stop; stop != "" {
+			if clean, err := rpkg.SafeRelPath(stop); err == nil {
+				if s, ok := readEditableScript(filepath.Join(m.pkgDir(id), filepath.FromSlash(clean)), maxStopScriptBytes); ok {
+					bundle.StopScript = s
+				}
+			}
+		}
+	}
+	return bundle, nil
+}
+
+func readEditableScript(path string, maxBytes int) (string, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > int64(maxBytes) {
+		return "", false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || !bytes.HasPrefix(b, []byte("#!")) || bytes.IndexByte(b, 0) >= 0 {
+		return "", false
+	}
+	return string(b), true
+}
+
+func (m *Manager) itemLocked(p *managedPlugin) Item {
+	rec := p.rec
+	running := p.state == "running" && p.proc != nil && p.proc.alive()
+	if rec.Manifest.Kind == rpkg.KindPage && p.state == "running" {
+		running = true
+	}
+	var pid int
+	var rss int64
+	var cg bool
+	var startedAt string
+	if p.proc != nil && p.proc.alive() {
+		pid = p.proc.pid
+		rss = int64(core.ProcessRSS(pid))
+		cg = p.proc.cgActive
+		startedAt = p.proc.started.UTC().Format(time.RFC3339)
+	}
+	masked, secretSet := rpkg.MaskSecrets(p.schema, p.values)
+	manifest := rec.Manifest
+	manifest.ConfigFiles = append([]rpkg.ConfigFile(nil), manifest.ConfigFiles...)
+	var names []string
+	for i, cf := range manifest.ConfigFiles {
+		names = append(names, cf.Name)
+		manifest.ConfigFiles[i].Default = ""
+	}
+	var netStatus NetworkStatus
+	if m.o.Network != nil {
+		netStatus.DNSActive, netStatus.DNSAnswered, netStatus.DNSFallback = m.o.Network.PluginDNSStats(rec.ID)
+		netStatus.RedirectActive, netStatus.RedirectChain, netStatus.IPv6NAT = m.o.Network.PluginRedirectState(rec.ID)
+	}
+	var webUIPath, directURL string
+	if ui := rec.Manifest.WebUI; ui != nil {
+		webUIPath = "/api/v1/rpkg-ui/" + rec.ID + "/"
+		if ui.Port > 0 && m.o.LANIP.IsValid() && exposesLANPort(rec.Manifest.Network, ui.Port) {
+			directURL = fmt.Sprintf("http://%s:%d%s", m.o.LANIP.String(), ui.Port, ui.Path)
+		}
+	}
+	editable := false
+	if rec.InlineScript && rec.Manifest.Entry != "" {
+		if clean, err := rpkg.SafeRelPath(rec.Manifest.Entry); err == nil {
+			_, editable = readEditableScript(filepath.Join(m.pkgDir(rec.ID), filepath.FromSlash(clean)), maxRunScriptBytes)
+		}
+	}
+	_, prevErr := os.Stat(m.prevPkgDir(rec.ID))
+	_, _, iconURL, hasCustomIcon := m.iconMetaLocked(p)
+	return Item{
+		ID:                rec.ID,
+		Manifest:          manifest,
+		Schema:            p.schema,
+		SignatureStatus:   rec.SignatureStatus,
+		Publisher:         rec.Publisher,
+		PackageSHA256:     rec.PackageSHA256,
+		State:             p.state,
+		Running:           running,
+		Autostart:         rec.Autostart,
+		PID:               pid,
+		RSSBytes:          rss,
+		CgroupActive:      cg,
+		StartedAt:         startedAt,
+		LastError:         p.lastErr,
+		CrashCount:        len(p.crashes),
+		Config:            masked,
+		SecretSet:         secretSet,
+		ConfigFileNames:   names,
+		EditableScript:    editable,
+		CanAutoUpdate:     rec.trustedMarket(),
+		NetworkConfig:     rec.Network,
+		NetworkStatus:     netStatus,
+		WebUIPath:         webUIPath,
+		DirectUIURL:       directURL,
+		IconURL:           iconURL,
+		CustomIcon:        hasCustomIcon,
+		MCPEnabled:        rec.MCPEnabled,
+		MarketRepo:        rec.MarketRepo,
+		AutoUpdate:        rec.AutoUpdate,
+		UpdateStatus:      p.updateStatus,
+		DiskBytes:         m.reclaimableBytesLocked(rec.ID),
+		RollbackAvailable: prevErr == nil && rec.PreviousVersion != "",
+		PreviousVersion:   rec.PreviousVersion,
+		InstalledAt:       rec.InstalledAt,
+		ETag:              p.etag,
+	}
+}
+
+// Install extracts and installs (or upgrades) an .rpkg archive.
+// Public key is optional: signed packages verify when pubKey is given; unsigned
+// packages install cleanly with SignatureStatus == "unsigned".
+func (m *Manager) Install(ctx context.Context, r io.ReaderAt, size int64, pubKey ed25519.PublicKey, marketRepo string, marketAsset int64) (Item, error) {
+	return m.install(ctx, r, size, pubKey, marketRepo, marketAsset, nil)
+}
+
+func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey ed25519.PublicKey, marketRepo string, marketAsset int64, auto *UpdateTarget) (Item, error) {
+	if err := m.guardErr(); err != nil {
+		return Item{}, err
+	}
+	rep, err := rpkg.Inspect(ctx, r, size, pubKey)
+	if err != nil {
+		return Item{}, err
+	}
+	if rep.Manifest.Arch == rpkg.ArchARMv5 {
+		return Item{}, errors.New("该安装包仅适用于 Lite (ARMv5) 机型")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := rep.Manifest.ID
+	existing := m.plugins[id]
+	if existing != nil && existing.startDone != nil {
+		return Item{}, ErrBusy
+	}
+	if auto != nil && (existing == nil || id != auto.ID || !existing.rec.AutoUpdate || existing.rec.MarketRepo != auto.Repo || existing.rec.MarketAssetID != auto.AssetID || !existing.rec.trustedMarket() || existing.rec.Publisher != rep.Publisher || rep.SignatureStatus != rpkg.SigVerified || rep.Manifest.Files == nil) {
+		return Item{}, rpkg.ErrInvalidSignature
+	}
+	// The extracted entry may coexist with its compressed file. Limit the
+	// actual decompressor output to the free budget as well as preflighting it.
+	root := m.pluginRoot(id)
+	free, err := m.o.Free(m.o.Root)
+	budget := free - m.o.Floor - 64*1024
+	peak := rep.ExpandedBytes
+	var xzSize int64
+	for _, f := range rep.Files {
+		if f.Path == rep.Manifest.Entry {
+			xzSize = 0
+			break
+		}
+		if f.Path == rep.Manifest.Entry+".xz" {
+			xzSize = f.Size
+		}
+	}
+	needed := peak + xzSize
+	inPlace := false
+	if err != nil {
+		return Item{}, ErrSpace
+	}
+	if budget < needed && existing != nil {
+		prevBytes := util.DirSizeBytes(filepath.Join(root, "pkg.prev")) +
+			util.DirSizeBytes(filepath.Join(root, "config.prev")) +
+			util.DirSizeBytes(filepath.Join(root, "values.json.prev"))
+		livePkgBytes := util.DirSizeBytes(filepath.Join(root, "pkg"))
+		if budget+prevBytes >= needed {
+			// Reclaiming stale rollback backup frees enough flash for a full staged upgrade.
+			_ = os.RemoveAll(filepath.Join(root, "pkg.prev"))
+			_ = os.RemoveAll(filepath.Join(root, "config.prev"))
+			_ = os.RemoveAll(filepath.Join(root, "values.json.prev"))
+			if f2, e2 := m.o.Free(m.o.Root); e2 == nil {
+				free = f2
+				budget = free - m.o.Floor - 64*1024
+			}
+		} else if budget+prevBytes+livePkgBytes >= needed {
+			// Tight-flash same-ID upgrade: reclaim old pkg/ after stopping while keeping config/ & data/ intact.
+			inPlace = true
+		}
+	}
+	// Reserve at least the compressed size for a staged raw executable.
+	// ExtractLimited enforces the real expansion against the remaining budget.
+	if !inPlace && budget < needed {
+		return Item{}, formatSpaceError(free, needed, m.o.Floor)
+	}
+	if err := os.MkdirAll(root, 0755); err != nil {
+		return Item{}, err
+	}
+	wasRunning := existing != nil && existing.proc.alive()
+	oldVer := ""
+	if existing != nil {
+		oldVer = existing.rec.Manifest.Version
+	}
+	livePkg := filepath.Join(root, "pkg")
+	liveConfig := m.configDir(id)
+	liveValues := m.valuesPath(id)
+	var ramBak string
+	var stage string
+	var hasPkgBackup, hasConfigBackup, hasValuesBackup bool
+	var pkgBytes, configBytes, valuesBytes int64
+	keepRAMBackup := false
+	restoreFromRAM := func(rbCtx context.Context) error {
+		if ramBak == "" {
+			return errors.New("无内存备份可用")
+		}
+		// Until recovery (including restart) succeeds, this may be the only copy.
+		keepRAMBackup = true
+		if stage != "" {
+			if err := os.RemoveAll(stage); err != nil {
+				return fmt.Errorf("清理升级暂存目录失败: %w", err)
+			}
+		}
+		// Recheck after reclaiming each destination. Leave live configuration
+		// untouched if even the old package no longer fits.
+		if hasPkgBackup {
+			if err := os.RemoveAll(livePkg); err != nil {
+				return err
+			}
+			if err := m.checkFlashLocked(pkgBytes); err != nil {
+				return err
+			}
+			if err := copyDirRegular(filepath.Join(ramBak, "pkg"), livePkg); err != nil {
+				return err
+			}
+		}
+		if err := os.RemoveAll(liveConfig); err != nil {
+			return err
+		}
+		if hasConfigBackup {
+			if err := m.checkFlashLocked(configBytes); err != nil {
+				return err
+			}
+			if err := copyDirRegular(filepath.Join(ramBak, "config"), liveConfig); err != nil {
+				return err
+			}
+		}
+		if hasValuesBackup {
+			if err := m.checkFlashLocked(valuesBytes); err != nil {
+				return err
+			}
+			if err := copyFileRegular(filepath.Join(ramBak, "values.json"), liveValues, 0o600); err != nil {
+				return err
+			}
+		} else if err := os.Remove(liveValues); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		existing.rec.PreviousVersion = ""
+		existing.rec.PreviousSHA = ""
+		existing.rec.PreviousSource = packageSource{}
+		m.plugins[id] = existing
+		saveErr := m.saveLocked()
+		var startErr error
+		if wasRunning {
+			startErr = m.startLocked(rbCtx, existing)
+		}
+		restoreErr := errors.Join(saveErr, startErr)
+		keepRAMBackup = restoreErr != nil
+		return restoreErr
+	}
+	failInPlace := func(cause error) (Item, error) {
+		if inPlace && existing != nil {
+			if ramBak != "" {
+				rbCtx, rbCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer rbCancel()
+				if rbErr := restoreFromRAM(rbCtx); rbErr != nil {
+					m.publishLocked()
+					return m.itemLocked(m.plugins[id]), fmt.Errorf("%w（从内存备份恢复旧版 v%s 失败: %v）", cause, oldVer, rbErr)
+				}
+				m.publishLocked()
+				return m.itemLocked(existing), fmt.Errorf("%w（已自动从内存备份恢复旧版 v%s）", cause, oldVer)
+			}
+			m.publishLocked()
+		}
+		return Item{}, cause
+	}
+	if inPlace && existing != nil {
+		if existing.proc != nil {
+			if err := m.stopLocked(ctx, existing); err != nil {
+				return Item{}, err
+			}
+		}
+		abortBeforeDelete := func(cause error) (Item, error) {
+			if wasRunning {
+				rbCtx, rbCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = m.startLocked(rbCtx, existing)
+				rbCancel()
+			}
+			m.publishLocked()
+			return Item{}, cause
+		}
+		if m.o.Runtime == "" {
+			return abortBeforeDelete(fmt.Errorf("%w: 无法创建内存备份（临时目录未配置），已中止就地升级", ErrSpace))
+		}
+		_, pkgStatErr := os.Stat(livePkg)
+		if pkgStatErr == nil {
+			hasPkgBackup = true
+			pkgBytes = util.DirSizeBytes(livePkg)
+		} else if !errors.Is(pkgStatErr, os.ErrNotExist) {
+			return abortBeforeDelete(fmt.Errorf("%w: 无法读取旧版插件目录，已中止就地升级: %v", ErrSpace, pkgStatErr))
+		}
+		cfgInfo, cfgStatErr := os.Stat(liveConfig)
+		if cfgStatErr == nil && cfgInfo.IsDir() {
+			hasConfigBackup = true
+			configBytes = util.DirSizeBytes(liveConfig)
+		} else if cfgStatErr != nil && !errors.Is(cfgStatErr, os.ErrNotExist) {
+			return abortBeforeDelete(fmt.Errorf("%w: 无法读取旧版配置目录，已中止就地升级: %v", ErrSpace, cfgStatErr))
+		}
+		valInfo, valStatErr := os.Stat(liveValues)
+		if valStatErr == nil && valInfo.Mode().IsRegular() {
+			hasValuesBackup = true
+			valuesBytes = valInfo.Size()
+		} else if valStatErr != nil && !errors.Is(valStatErr, os.ErrNotExist) {
+			return abortBeforeDelete(fmt.Errorf("%w: 无法读取旧版配置值，已中止就地升级: %v", ErrSpace, valStatErr))
+		}
+		liveTotalBytes := pkgBytes + configBytes + valuesBytes
+		tmpFree, tmpErr := m.o.Free(m.o.Runtime)
+		if tmpErr != nil {
+			return abortBeforeDelete(fmt.Errorf("%w: 无法读取内存备份目录可用空间，已中止就地升级: %v", ErrSpace, tmpErr))
+		}
+		if tmpFree < liveTotalBytes+4<<20 {
+			return abortBeforeDelete(formatSpaceError(tmpFree, liveTotalBytes, 4<<20))
+		}
+		bakDir, bakErr := os.MkdirTemp(m.o.Runtime, ".rpkg-upgrade-bak-*")
+		if bakErr != nil {
+			return abortBeforeDelete(fmt.Errorf("%w: 无法创建内存备份目录，已中止就地升级: %v", ErrSpace, bakErr))
+		}
+		if hasPkgBackup {
+			if copyErr := copyDirRegular(livePkg, filepath.Join(bakDir, "pkg")); copyErr != nil {
+				_ = os.RemoveAll(bakDir)
+				return abortBeforeDelete(fmt.Errorf("%w: 内存备份旧版程序失败，已中止就地升级: %v", ErrSpace, copyErr))
+			}
+		}
+		if hasConfigBackup {
+			if copyErr := copyDirRegular(liveConfig, filepath.Join(bakDir, "config")); copyErr != nil {
+				_ = os.RemoveAll(bakDir)
+				return abortBeforeDelete(fmt.Errorf("%w: 内存备份旧版配置目录失败，已中止就地升级: %v", ErrSpace, copyErr))
+			}
+		}
+		if hasValuesBackup {
+			if copyErr := copyFileRegular(liveValues, filepath.Join(bakDir, "values.json"), 0o600); copyErr != nil {
+				_ = os.RemoveAll(bakDir)
+				return abortBeforeDelete(fmt.Errorf("%w: 内存备份旧版配置值失败，已中止就地升级: %v", ErrSpace, copyErr))
+			}
+		}
+		ramBak = bakDir
+		defer func() {
+			if !keepRAMBackup {
+				_ = os.RemoveAll(ramBak)
+			}
+		}()
+		_ = os.RemoveAll(filepath.Join(root, "pkg.prev"))
+		_ = os.RemoveAll(filepath.Join(root, "config.prev"))
+		_ = os.RemoveAll(filepath.Join(root, "values.json.prev"))
+		_ = os.RemoveAll(livePkg)
+		if f2, e2 := m.o.Free(m.o.Root); e2 != nil {
+			return failInPlace(ErrSpace)
+		} else {
+			free = f2
+			budget = free - m.o.Floor - 64*1024
+		}
+		if budget < needed {
+			return failInPlace(formatSpaceError(free, needed, m.o.Floor))
+		}
+	}
+	stage, err = os.MkdirTemp(root, ".stage-*")
+	if err != nil {
+		return failInPlace(err)
+	}
+	defer os.RemoveAll(stage)
+	pkg, config := filepath.Join(stage, "pkg"), filepath.Join(stage, "config")
+	report, err := rpkg.ExtractLimited(ctx, r, size, pkg, pubKey, budget)
+	if err != nil {
+		return failInPlace(err)
+	}
+	if report.SHA256 != rep.SHA256 {
+		return failInPlace(errors.New("安装包内容已变更"))
+	}
+	if err := os.MkdirAll(m.dataDir(id), 0755); err != nil {
+		return failInPlace(err)
+	}
+	if err := os.Mkdir(config, 0700); err != nil {
+		return failInPlace(err)
+	}
+	if existing != nil {
+		if err := m.copyConfigLocked(m.configDir(id), config); err != nil {
+			return failInPlace(err)
+		}
+	}
+	for _, cf := range rep.Manifest.ConfigFiles {
+		dst := filepath.Join(config, cf.Name)
+		if _, err := os.Stat(dst); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return failInPlace(err)
+		}
+		seed := []byte(cf.Default)
+		if len(seed) == 0 {
+			seed, err = os.ReadFile(filepath.Join(pkg, "defaults", cf.Name))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return failInPlace(err)
+			}
+		}
+		if err := m.checkFlashLocked(int64(len(seed)) + 8192); err != nil {
+			return failInPlace(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+			return failInPlace(err)
+		}
+		if err := os.WriteFile(dst, seed, 0600); err != nil {
+			return failInPlace(err)
+		}
+	}
+
+	rec := &pluginRecord{
+		ID:            id,
+		Manifest:      rep.Manifest,
+		packageSource: packageSource{SignatureStatus: rep.SignatureStatus, Publisher: rep.Publisher, MarketRepo: marketRepo, MarketAssetID: marketAsset},
+		PackageSHA256: rep.SHA256,
+		InstalledAt:   m.o.Now().UTC().Format(time.RFC3339),
+	}
+	if rep.SignatureStatus == rpkg.SigVerified && rep.Manifest.Files != nil {
+		rec.PublisherPubKey = append(ed25519.PublicKey(nil), pubKey...)
+	}
+	vals := rpkg.Defaults(rep.Schema)
+	if existing != nil {
+		rec.Autostart = existing.rec.Autostart
+		rec.Network = existing.rec.Network
+		rec.MCPEnabled = existing.rec.MCPEnabled
+		rec.CustomIcon = existing.rec.CustomIcon
+		rec.CustomIconHash = existing.rec.CustomIconHash
+		rec.AutoUpdate = existing.rec.AutoUpdate && rec.trustedMarket() && existing.rec.Publisher == rec.Publisher && rec.MarketRepo == existing.rec.MarketRepo
+		if !inPlace {
+			rec.PreviousSource = existing.rec.packageSource
+			rec.PreviousVersion = existing.rec.Manifest.Version
+			rec.PreviousSHA = existing.rec.PackageSHA256
+		}
+		vals = existing.values
+	} else {
+		rec.MCPEnabled = rep.Manifest.MCP != nil && rep.Manifest.MCP.ExposeStatus
+		if ns := rep.Manifest.Network; ns != nil {
+			dnsTaken, redirTaken := false, false
+			for _, other := range m.plugins {
+				if other == nil || other.rec == nil {
+					continue
+				}
+				if !(other.proc.alive() || other.rec.Autostart) {
+					continue
+				}
+				norm := normalizeNetworkConfig(other.rec.Network)
+				if norm.DNSScope == "lan" {
+					dnsTaken = true
+				}
+				if norm.RedirectScope == "lan" {
+					redirTaken = true
+				}
+			}
+			wantDNS := ns.DNSPort > 0
+			wantRedir := ns.RedirectTCPPort > 0 || ns.RedirectUDPPort > 0
+			if wantDNS && wantRedir {
+				if !dnsTaken && !redirTaken {
+					rec.Network.DNSScope = "lan"
+					rec.Network.RedirectScope = "lan"
+				} else {
+					rec.Network.DNSScope = "off"
+					rec.Network.RedirectScope = "off"
+				}
+			} else {
+				if wantDNS {
+					if !dnsTaken {
+						rec.Network.DNSScope = "lan"
+					} else {
+						rec.Network.DNSScope = "off"
+					}
+				}
+				if wantRedir {
+					if !redirTaken {
+						rec.Network.RedirectScope = "lan"
+					} else {
+						rec.Network.RedirectScope = "off"
+					}
+				}
+			}
+		}
+	}
+	if err := m.saveValuesLocked(filepath.Join(stage, "values.json"), vals); err != nil {
+		return failInPlace(err)
+	}
+	if !inPlace && existing != nil && existing.proc != nil {
+		if err := m.stopLocked(ctx, existing); err != nil {
+			return Item{}, err
+		}
+	}
+	mp := &managedPlugin{
+		rec:    rec,
+		schema: rep.Schema,
+		values: vals,
+		logs:   newLogRing(logBufferBytes),
+		state:  "stopped",
+		etag:   newNonce(),
+	}
+	if existing != nil {
+		mp.logs = existing.logs
+	}
+	if err := m.switchVersionLocked(mp, stage, false, inPlace); err != nil {
+		return failInPlace(err)
+	}
+	m.emitEvent("plugin.install", "success")
+
+	// Auto-restart if previously running; rollback automatically on immediate failure.
+	if wasRunning {
+		if err := m.startLocked(ctx, mp); err != nil {
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer rbCancel()
+			if inPlace {
+				if ramBak != "" {
+					rbErr := restoreFromRAM(rbCtx)
+					m.publishLocked()
+					if rbErr != nil {
+						return m.itemLocked(m.plugins[id]), fmt.Errorf("新版本启动失败，且从内存备份恢复旧版 v%s 失败: %w", oldVer, errors.Join(err, rbErr))
+					}
+					return m.itemLocked(existing), fmt.Errorf("新版本启动失败，已自动从内存备份恢复旧版 v%s: %w", oldVer, err)
+				}
+				m.publishLocked()
+				return m.itemLocked(mp), fmt.Errorf("新版本已就地替换，但启动失败（请查看日志）: %w", err)
+			}
+			rbErr := m.rollbackLocked(rbCtx, mp, false)
+			if rbErr == nil {
+				rbErr = m.startLocked(rbCtx, mp)
+			}
+			m.publishLocked()
+			if rbErr != nil {
+				return m.itemLocked(mp), fmt.Errorf("升级失败，旧版恢复失败: %w", errors.Join(err, rbErr))
+			}
+			return m.itemLocked(mp), fmt.Errorf("新版本启动失败，已自动回退至 %s: %w", mp.rec.Manifest.Version, err)
+		}
+	}
+	// After a healthy dual-slot upgrade, reclaim large or low-headroom rollback snapshots automatically.
+	if !inPlace && existing != nil {
+		prevPkgBytes := util.DirSizeBytes(filepath.Join(root, "pkg.prev"))
+		freeNow, freeErr := m.o.Free(m.o.Root)
+		if prevPkgBytes >= autoReclaimPrevMinBytes || (freeErr == nil && freeNow < m.o.Floor+autoReclaimHeadroomBytes) {
+			_ = os.RemoveAll(filepath.Join(root, "pkg.prev"))
+			_ = os.RemoveAll(filepath.Join(root, "config.prev"))
+			_ = os.RemoveAll(filepath.Join(root, "values.json.prev"))
+			mp.rec.PreviousVersion = ""
+			mp.rec.PreviousSHA = ""
+			mp.rec.PreviousSource = packageSource{}
+			_ = m.saveLocked()
+		}
+	}
+	m.publishLocked()
+	return m.itemLocked(mp), nil
+}
+
+// InstallScript creates or updates an inline shell-script service plugin.
+func (m *Manager) InstallScript(ctx context.Context, spec ScriptSpec) (Item, error) {
+	if err := m.guardErr(); err != nil {
+		return Item{}, err
+	}
+	id := strings.TrimSpace(spec.ID)
+	if id == "" {
+		id = "custom-script"
+	}
+	if !rpkg.ValidID(id) {
+		return Item{}, fmt.Errorf("rpkg: invalid plugin id %q", id)
+	}
+	name := strings.TrimSpace(spec.Name)
+	if name == "" {
+		name = id
+	}
+	if r := []rune(name); len(r) > 64 {
+		name = string(r[:64])
+	}
+	runScript := strings.ReplaceAll(spec.RunScript, "\r\n", "\n")
+	if strings.TrimSpace(runScript) == "" {
+		return Item{}, errors.New("启动脚本不能为空")
+	}
+	if strings.ContainsRune(runScript, 0) {
+		return Item{}, errors.New("启动脚本包含非法空字节")
+	}
+	if !strings.HasPrefix(runScript, "#!") {
+		runScript = "#!/bin/sh\n" + runScript
+	}
+	if len(runScript) > maxRunScriptBytes {
+		return Item{}, errors.New("启动脚本超过 32 KiB 限制")
+	}
+	stopScript := strings.ReplaceAll(spec.StopScript, "\r\n", "\n")
+	if strings.TrimSpace(stopScript) == "" {
+		stopScript = ""
+	} else {
+		if strings.ContainsRune(stopScript, 0) {
+			return Item{}, errors.New("停止脚本包含非法空字节")
+		}
+		if !strings.HasPrefix(stopScript, "#!") {
+			stopScript = "#!/bin/sh\n" + stopScript
+		}
+		if len(stopScript) > maxStopScriptBytes {
+			return Item{}, errors.New("停止脚本超过 16 KiB 限制")
+		}
+	}
+	configRaw := strings.ReplaceAll(spec.ConfigRaw, "\r\n", "\n")
+	if strings.ContainsRune(configRaw, 0) {
+		return Item{}, errors.New("配置内容包含非法空字节")
+	}
+	if len(configRaw) > maxConfigRawBytes {
+		return Item{}, errors.New("配置内容超过 64 KiB 限制")
+	}
+	configFile := strings.TrimSpace(spec.ConfigFile)
+	if configFile == "" && configRaw != "" {
+		configFile = "config.conf"
+	}
+	if configFile != "" {
+		clean, err := rpkg.SafeRelPath(configFile)
+		if err != nil {
+			return Item{}, fmt.Errorf("配置文件路径无效: %w", err)
+		}
+		configFile = clean
+	}
+	memMB := spec.MemoryMB
+	if memMB == 0 {
+		memMB = 32
+	}
+	if memMB < 0 || memMB > 512 {
+		return Item{}, fmt.Errorf("内存上限 %d MiB 超出范围 (0..512)", memMB)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing := m.plugins[id]
+	if spec.CreateOnly && existing != nil {
+		return Item{}, fmt.Errorf("插件 ID %q 已存在，请更换 ID 或编辑现有脚本", id)
+	}
+	if existing != nil && existing.startDone != nil {
+		return Item{}, ErrBusy
+	}
+	if existing != nil && !existing.rec.InlineScript {
+		return Item{}, errors.New("该 ID 已由 .rpkg 插件包占用，请通过上传新包升级或先卸载")
+	}
+	rev := int64(1)
+	if existing != nil {
+		rev = existing.rec.Manifest.Revision + 1
+	}
+	manifest := rpkg.Manifest{
+		Format:      rpkg.FormatVersion,
+		ID:          id,
+		Name:        name,
+		Version:     "1.0.0",
+		Revision:    rev,
+		Arch:        rpkg.ArchAny,
+		Kind:        rpkg.KindService,
+		Entry:       "bin/run.sh",
+		ConfigFile:  configFile,
+		MemoryMB:    memMB,
+		CPUAffinity: spec.CPUAffinity,
+		Restart:     "on_failure",
+	}
+	if stopScript != "" {
+		manifest.Stop = "bin/stop.sh"
+	}
+	if configFile != "" {
+		manifest.ConfigFiles = []rpkg.ConfigFile{{Name: configFile}}
+	}
+	if err := manifest.NormalizeAndValidate(); err != nil {
+		return Item{}, err
+	}
+	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return Item{}, err
+	}
+	totalBytes := int64(len(manifestJSON)) + int64(len(runScript)) + int64(len(stopScript)) + int64(len(configRaw))
+	if err := m.checkFlashLocked(totalBytes + 64*1024); err != nil {
+		return Item{}, err
+	}
+
+	root := m.pluginRoot(id)
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return Item{}, err
+	}
+	stage, err := os.MkdirTemp(root, ".stage-*")
+	if err != nil {
+		return Item{}, err
+	}
+	defer os.RemoveAll(stage)
+	pkg, cfg := filepath.Join(stage, "pkg"), filepath.Join(stage, "config")
+	if err := os.MkdirAll(filepath.Join(pkg, "bin"), 0o755); err != nil {
+		return Item{}, err
+	}
+	if err := os.WriteFile(filepath.Join(pkg, "manifest.json"), manifestJSON, 0o600); err != nil {
+		return Item{}, err
+	}
+	if err := os.WriteFile(filepath.Join(pkg, "bin", "run.sh"), []byte(runScript), 0o755); err != nil {
+		return Item{}, err
+	}
+	if stopScript != "" {
+		if err := os.WriteFile(filepath.Join(pkg, "bin", "stop.sh"), []byte(stopScript), 0o755); err != nil {
+			return Item{}, err
+		}
+	}
+	if err := os.MkdirAll(m.dataDir(id), 0o755); err != nil {
+		return Item{}, err
+	}
+	if err := os.Mkdir(cfg, 0o700); err != nil {
+		return Item{}, err
+	}
+	if existing != nil {
+		if err := m.copyConfigLocked(m.configDir(id), cfg); err != nil {
+			return Item{}, err
+		}
+	}
+	if existing != nil && configFile == "" && existing.rec.Manifest.ConfigFile != "" {
+		if oldCfg, err := rpkg.SafeRelPath(existing.rec.Manifest.ConfigFile); err == nil {
+			_ = os.Remove(filepath.Join(cfg, filepath.FromSlash(oldCfg)))
+		}
+	}
+	if configFile != "" {
+		dst := filepath.Join(cfg, filepath.FromSlash(configFile))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return Item{}, err
+		}
+		if err := os.WriteFile(dst, []byte(configRaw), 0o600); err != nil {
+			return Item{}, err
+		}
+	}
+
+	sumBuf := make([]byte, 0, len(manifestJSON)+len(runScript)+len(stopScript))
+	sumBuf = append(sumBuf, manifestJSON...)
+	sumBuf = append(sumBuf, runScript...)
+	sumBuf = append(sumBuf, stopScript...)
+	rec := &pluginRecord{
+		ID:            id,
+		Manifest:      manifest,
+		packageSource: packageSource{SignatureStatus: rpkg.SigUnsigned, InlineScript: true},
+		PackageSHA256: rpkg.Digest(sumBuf),
+		Autostart:     spec.Autostart,
+		InstalledAt:   m.o.Now().UTC().Format(time.RFC3339),
+	}
+	vals := map[string]any{}
+	wasRunning := existing != nil && existing.proc.alive()
+	prevAutostart := false
+	if existing != nil {
+		prevAutostart = existing.rec.Autostart
+		rec.Network = existing.rec.Network
+		rec.MCPEnabled = existing.rec.MCPEnabled
+		rec.CustomIcon = existing.rec.CustomIcon
+		rec.CustomIconHash = existing.rec.CustomIconHash
+		rec.PreviousSource = existing.rec.packageSource
+		rec.PreviousVersion = existing.rec.Manifest.Version
+		rec.PreviousSHA = existing.rec.PackageSHA256
+		vals = existing.values
+	}
+	if err := m.saveValuesLocked(filepath.Join(stage, "values.json"), vals); err != nil {
+		return Item{}, err
+	}
+	if existing != nil && existing.proc != nil {
+		if err := m.stopLocked(ctx, existing); err != nil {
+			return Item{}, err
+		}
+	}
+	mp := &managedPlugin{
+		rec:    rec,
+		values: vals,
+		logs:   newLogRing(logBufferBytes),
+		state:  "stopped",
+		etag:   newNonce(),
+	}
+	if existing != nil {
+		mp.logs = existing.logs
+	}
+	if err := m.switchVersionLocked(mp, stage, false, false); err != nil {
+		return Item{}, err
+	}
+	m.emitEvent("plugin.install", "success")
+
+	if wasRunning {
+		if err := m.startLocked(ctx, mp); err != nil {
+			if err == context.Canceled {
+				return m.itemLocked(mp), err
+			}
+			rbErr := m.rollbackLocked(ctx, mp, false)
+			if rbErr == nil {
+				mp.rec.Autostart = prevAutostart
+				rbErr = m.saveLocked()
+			}
+			if rbErr == nil {
+				rbErr = m.startLocked(ctx, mp)
+			}
+			m.publishLocked()
+			if rbErr != nil {
+				return m.itemLocked(mp), fmt.Errorf("脚本重启失败，旧版恢复失败: %w", errors.Join(err, rbErr))
+			}
+			return m.itemLocked(mp), fmt.Errorf("新脚本启动失败，已自动回退至旧版本: %w", err)
+		}
+	}
+	m.publishLocked()
+	return m.itemLocked(mp), nil
+}
+
+func (m *Manager) saveValuesLocked(path string, vals map[string]any) error {
+	if vals == nil {
+		vals = map[string]any{}
+	}
+	b, err := json.MarshalIndent(vals, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := m.checkFlashLocked(int64(len(b)) + 8192); err != nil {
+		return err
+	}
+	return util.AtomicWriteFile(path, b, 0600)
+}
+
+// Configure updates plugin form values, raw config files, network hooks, and flags.
+func (m *Manager) Configure(ctx context.Context, id string, patch ConfigPatch) (Item, error) {
+	if err := m.guardErr(); err != nil {
+		return Item{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil {
+		return Item{}, ErrNotFound
+	}
+	if p.startDone != nil {
+		return Item{}, ErrBusy
+	}
+	var writeSize int64
+	for _, content := range patch.Files {
+		writeSize += int64(len(content)) + 4096
+	}
+	if err := m.checkFlashLocked(writeSize + 8192); err != nil {
+		return Item{}, err
+	}
+	prevRec := *p.rec
+	prevRec.Network.Devices = append([]string(nil), p.rec.Network.Devices...)
+	prevVals := maps.Clone(p.values)
+	prevETag := p.etag
+	configChanged := patch.Values != nil || len(patch.Files) > 0
+	netChanged := false
+
+	if patch.Values != nil {
+		validated, err := rpkg.ValidateValues(p.schema, patch.Values, p.values)
+		if err != nil {
+			return Item{}, err
+		}
+		if err := m.saveValuesLocked(m.valuesPath(id), validated); err != nil {
+			return Item{}, err
+		}
+		p.values = validated
+	}
+	if len(patch.Files) > 0 {
+		allowed := map[string]bool{}
+		for _, cf := range p.rec.Manifest.ConfigFiles {
+			allowed[cf.Name] = true
+		}
+		for name, content := range patch.Files {
+			clean, err := rpkg.SafeRelPath(name)
+			if err != nil {
+				return Item{}, err
+			}
+			if len(allowed) > 0 && !allowed[clean] {
+				return Item{}, fmt.Errorf("未声明的配置文件 %q", clean)
+			}
+			if len(content) > 2<<20 {
+				return Item{}, errors.New("配置文件超过 2 MiB 限制")
+			}
+			if err := m.checkFlashLocked(int64(len(content)) + 8192); err != nil {
+				return Item{}, err
+			}
+			dst := filepath.Join(m.configDir(id), filepath.FromSlash(clean))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return Item{}, err
+			}
+			if err := util.AtomicWriteFile(dst, []byte(content), 0o600); err != nil {
+				return Item{}, err
+			}
+		}
+	}
+	if patch.Autostart != nil {
+		p.rec.Autostart = *patch.Autostart
+	}
+	if patch.MCPEnabled != nil {
+		p.rec.MCPEnabled = *patch.MCPEnabled
+	}
+	if patch.AutoUpdate != nil {
+		p.rec.AutoUpdate = *patch.AutoUpdate && p.rec.trustedMarket()
+	}
+	if patch.Network != nil {
+		prevNet := normalizeNetworkConfig(prevRec.Network)
+		nc := normalizeNetworkConfig(*patch.Network)
+		netChanged = nc.DNSScope != prevNet.DNSScope ||
+			nc.RedirectScope != prevNet.RedirectScope ||
+			!slices.Equal(nc.Devices, prevNet.Devices)
+		p.rec.Network = nc
+	}
+	p.etag = newNonce()
+	if err := m.saveLocked(); err != nil {
+		*p.rec = prevRec
+		p.values = prevVals
+		p.etag = prevETag
+		return Item{}, err
+	}
+
+	// Re-render templates only when values/files changed & reconcile live state.
+	if configChanged {
+		if err := m.renderConfigLocked(p); err != nil {
+			return Item{}, err
+		}
+	}
+	running := p.state == "running" && p.proc != nil && p.proc.alive()
+	if running {
+		if patch.Restart {
+			if err := m.stopLocked(ctx, p); err != nil {
+				return m.itemLocked(p), err
+			}
+			p.crashes = nil
+			p.retryAt = time.Time{}
+			if err := m.startLocked(ctx, p); err != nil {
+				m.publishLocked()
+				return m.itemLocked(p), err
+			}
+		} else if netChanged {
+			if err := m.syncNetworkLocked(ctx, p); err != nil {
+				p.lastErr = err.Error()
+				m.publishLocked()
+				return m.itemLocked(p), err
+			}
+		}
+	} else if patch.Restart && p.rec.Manifest.Kind != rpkg.KindPage {
+		p.crashes = nil
+		p.retryAt = time.Time{}
+		if err := m.startLocked(ctx, p); err != nil {
+			m.publishLocked()
+			return m.itemLocked(p), err
+		}
+	}
+	m.publishLocked()
+	return m.itemLocked(p), nil
+}
+
+func normalizeNetworkConfig(nc NetworkConfig) NetworkConfig {
+	switch strings.ToLower(strings.TrimSpace(nc.DNSScope)) {
+	case "lan", "devices":
+		nc.DNSScope = strings.ToLower(strings.TrimSpace(nc.DNSScope))
+	default:
+		nc.DNSScope = "off"
+	}
+	switch strings.ToLower(strings.TrimSpace(nc.RedirectScope)) {
+	case "lan", "devices":
+		nc.RedirectScope = strings.ToLower(strings.TrimSpace(nc.RedirectScope))
+	default:
+		nc.RedirectScope = "off"
+	}
+	var clean []string
+	seen := map[string]bool{}
+	for _, d := range nc.Devices {
+		d = strings.TrimSpace(d)
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		clean = append(clean, d)
+	}
+	nc.Devices = clean
+	return nc
+}
+
+func (m *Manager) renderConfigLocked(p *managedPlugin) error {
+	extra := map[string]string{
+		"RPKG_ID":          p.rec.ID,
+		"RPKG_DATA_DIR":    m.dataDir(p.rec.ID),
+		"RPKG_RUNTIME_DIR": m.runtimeDir(p.rec.ID),
+		"RPKG_LAN_IP":      m.o.LANIP.String(),
+	}
+	opts := rpkg.RenderOptions{CheckSpace: m.checkFlashLocked}
+	for _, cf := range p.rec.Manifest.ConfigFiles {
+		if cf.Name == "main.json" && p.schema == nil {
+			opts.PreserveMain = true
+		}
+	}
+	return rpkg.RenderTemplates(m.pkgDir(p.rec.ID), m.configDir(p.rec.ID), p.values, extra, opts)
+}
+
+// Start starts a plugin, runs net_up (if privileged), and attaches DNS/REDIRECT hooks.
+// Starting a non-page plugin uses unless-stopped semantics and persists autostart=true
+// unless later disabled via Configure or stopped with clearAutostart=true.
+func (m *Manager) Start(ctx context.Context, id string) (Item, error) {
+	if err := m.guardErr(); err != nil {
+		return Item{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil {
+		return Item{}, ErrNotFound
+	}
+	p.crashes = nil
+	p.retryAt = time.Time{}
+	err := m.startLocked(ctx, p)
+	if err == nil && p.rec.Manifest.Kind != rpkg.KindPage && !p.rec.Autostart {
+		p.rec.Autostart = true
+		if saveErr := m.saveLocked(); saveErr != nil {
+			p.rec.Autostart = false
+		} else {
+			p.etag = newNonce()
+		}
+	}
+	m.publishLocked()
+	if err != nil {
+		m.emitEvent("plugin.start", "failed")
+		return m.itemLocked(p), err
+	}
+	m.emitEvent("plugin.start", "success")
+	return m.itemLocked(p), nil
+}
+
+func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
+	if p.rec.Manifest.Kind == rpkg.KindPage {
+		p.state = "running"
+		p.lastErr = ""
+		p.etag = newNonce()
+		return nil
+	}
+	if p.startDone != nil {
+		return ErrBusy
+	}
+	if p.proc != nil {
+		if p.proc.alive() {
+			return nil
+		}
+		// An explicit start may beat the next crash-monitor tick.
+		if err := m.stopLocked(ctx, p); err != nil {
+			return err
+		}
+	}
+	if err := m.renderConfigLocked(p); err != nil {
+		p.state = "failed"
+		p.lastErr = "配置模板渲染失败: " + err.Error()
+		return err
+	}
+	vars := m.pluginVars(p.rec.Manifest)
+	targets := pluginListeners(p.rec.Manifest, vars["RPKG_LAN_IP"])
+	for _, target := range targets {
+		if err := target.checkAvailable(); err != nil {
+			p.state, p.lastErr = "failed", err.Error()
+			return fmt.Errorf("插件监听端口不可用: %w", err)
+		}
+	}
+	rp, err := startProcess(p.rec.Manifest, vars, p.logs, m.o.DisableCgroup)
+	if err != nil {
+		p.state = "failed"
+		p.lastErr = err.Error()
+		return err
+	}
+	p.proc, p.state, p.lastErr, p.etag = rp, "starting", "", newNonce()
+	manifest := p.rec.Manifest
+	boot, cancel := context.WithCancel(ctx)
+	done := make(chan bool, 1)
+	p.startDone, p.cancelStart = done, cancel
+	logs := p.logs
+	m.mu.Unlock()
+	err = rp.waitReady(boot, manifest.Kind, targets)
+	ran := false
+	if ns := manifest.Network; err == nil && rp.alive() && manifest.Privileged && ns != nil && ns.NetUp != "" {
+		res := runOneShot(boot, manifest, ns.NetUp, nil, m.pluginVars(manifest), 15*time.Second)
+		ran = res.started
+		if res.Output != "" {
+			_, _ = logs.Write([]byte(res.Output))
+		}
+		if !res.OK {
+			err = fmt.Errorf("net_up 钩子执行失败 (exit %d)", res.ExitCode)
+		}
+	}
+	done <- ran
+	m.mu.Lock()
+	cancel()
+	if p.startDone != done {
+		return context.Canceled
+	} // Stop already took ownership.
+	p.netUpRan, p.startDone, p.cancelStart = <-done, nil, nil
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil && !rp.alive() {
+		if manifest.Kind == rpkg.KindTask && rp.exitErr == nil {
+			return m.stopLocked(ctx, p)
+		}
+		err = errors.New("进程在接入网络前退出")
+	}
+	if err == nil {
+		err = m.syncNetworkLocked(ctx, p)
+	}
+	if err != nil {
+		err = errors.Join(err, m.stopLocked(ctx, p))
+		p.state, p.lastErr = "failed", err.Error()
+		return err
+	}
+	p.state, p.etag = "running", newNonce()
+	return nil
+}
+
+func (m *Manager) syncNetworkLocked(ctx context.Context, p *managedPlugin) error {
+	n := m.o.Network
+	if n == nil {
+		return nil
+	}
+	id, s, c := p.rec.ID, p.rec.Manifest.Network, p.rec.Network
+	enabled := func(scope string) bool { return scope == "lan" || scope == "devices" }
+	// Never serve new DNS answers while rebuilding the forwarding path.
+	if active, _, _ := n.PluginDNSStats(id); active {
+		n.DetachPluginDNS(id)
+	}
+	var err error
+	if s != nil && (s.RedirectTCPPort > 0 || s.RedirectUDPPort > 0) && enabled(c.RedirectScope) {
+		_, _, err = n.AttachPluginRedirect(ctx, id, s.RedirectTCPPort, s.RedirectUDPPort, c.RedirectScope, c.Devices)
+	} else if active, _, _ := n.PluginRedirectState(id); active {
+		err = n.DetachPluginRedirect(ctx, id)
+	}
+	if err == nil && s != nil && s.DNSPort > 0 && enabled(c.DNSScope) {
+		err = n.AttachPluginDNS(id, s.DNSPort, c.DNSScope, c.Devices)
+	}
+	if err != nil {
+		return fmt.Errorf("插件网络接入失败: %w", errors.Join(err, m.detachNetworkLocked(ctx, id)))
+	}
+	return nil
+}
+
+func (m *Manager) detachNetworkLocked(ctx context.Context, id string) error {
+	if m.o.Network == nil {
+		return nil
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	m.o.Network.DetachPluginDNS(id)
+	return m.o.Network.DetachPluginRedirect(cleanup, id)
+}
+
+// Stop stops a running plugin, tears down network hooks, and clears autostart if requested.
+func (m *Manager) Stop(ctx context.Context, id string, clearAutostart bool) (Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil {
+		return Item{}, ErrNotFound
+	}
+	p.retryAt = time.Time{}
+	var saveErr error
+	if clearAutostart && p.rec.Autostart {
+		p.rec.Autostart = false
+		saveErr = m.saveLocked()
+	}
+	err := errors.Join(saveErr, m.stopLocked(ctx, p))
+	m.publishLocked()
+	m.emitEvent("plugin.stop", outcomeStr(err))
+	return m.itemLocked(p), err
+}
+
+func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
+	id := p.rec.ID
+	if p.startDone != nil {
+		p.cancelStart()
+		p.netUpRan, p.startDone, p.cancelStart = <-p.startDone, nil, nil
+	}
+	err := m.detachNetworkLocked(ctx, id)
+	if p.netUpRan {
+		p.netUpRan = false
+		if net := p.rec.Manifest.Network; net != nil && net.NetDown != "" {
+			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, net.NetDown, nil, m.pluginVars(p.rec.Manifest), 15*time.Second)
+			if res.Output != "" {
+				_, _ = p.logs.Write([]byte(res.Output))
+			}
+			if !res.OK {
+				err = errors.Join(err, fmt.Errorf("net_down 钩子执行失败 (exit %d)", res.ExitCode))
+			}
+		}
+	}
+	hadProc := p.proc != nil
+	if p.proc != nil {
+		if stopErr := p.proc.stop(context.WithoutCancel(ctx)); stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
+		p.proc = nil
+	}
+	if hadProc && p.rec.Manifest.Stop != "" {
+		if clean, pathErr := rpkg.SafeRelPath(p.rec.Manifest.Stop); pathErr != nil {
+			err = errors.Join(err, errors.New("stop 钩子路径无效"))
+		} else {
+			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, clean, nil, m.pluginVars(p.rec.Manifest), 5*time.Second)
+			if res.Output != "" {
+				_, _ = p.logs.Write([]byte(res.Output))
+			}
+			if !res.OK {
+				err = errors.Join(err, fmt.Errorf("stop 钩子执行失败 (exit %d)", res.ExitCode))
+			}
+		}
+	}
+	dir := m.runtimeDir(id)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.Name() != "cache" || !e.IsDir() {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(dir, e.Name())))
+		}
+	}
+	p.state, p.etag = "stopped", newNonce()
+	if err != nil {
+		p.state, p.lastErr = "failed", err.Error()
+	}
+	return err
+}
+
+// Restart stops and starts a plugin cleanly.
+func (m *Manager) Restart(ctx context.Context, id string) (Item, error) {
+	if err := m.guardErr(); err != nil {
+		return Item{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil {
+		return Item{}, ErrNotFound
+	}
+	if err := m.stopLocked(ctx, p); err != nil {
+		return m.itemLocked(p), err
+	}
+	p.crashes = nil
+	p.retryAt = time.Time{}
+	err := m.startLocked(ctx, p)
+	m.publishLocked()
+	return m.itemLocked(p), err
+}
+
+// Rollback restores pkg.prev and config.prev for a plugin.
+func (m *Manager) Rollback(ctx context.Context, id string) (Item, error) {
+	if err := m.guardErr(); err != nil {
+		return Item{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil {
+		return Item{}, ErrNotFound
+	}
+	if err := m.rollbackLocked(ctx, p, true); err != nil {
+		return Item{}, err
+	}
+	m.publishLocked()
+	m.emitEvent("plugin.rollback", "success")
+	return m.itemLocked(p), nil
+}
+
+func (m *Manager) rollbackLocked(ctx context.Context, p *managedPlugin, clearAutostart bool) error {
+	id := p.rec.ID
+	prevDir := m.prevPkgDir(id)
+	if _, err := os.Stat(prevDir); err != nil {
+		return errors.New("没有可回退的旧版本")
+	}
+	manifestRaw, err := os.ReadFile(filepath.Join(prevDir, "manifest.json"))
+	if err != nil {
+		return err
+	}
+	prevManifest, err := rpkg.ParseManifest(manifestRaw)
+	if err != nil {
+		return err
+	}
+	schemaRaw, err := os.ReadFile(filepath.Join(prevDir, "ui-schema.json"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	prevSchema, err := rpkg.ParseUISchema(schemaRaw)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(m.valuesPath(id) + ".prev")
+	if err != nil {
+		return err
+	}
+	var vals map[string]any
+	if err = json.Unmarshal(raw, &vals); err != nil {
+		return err
+	}
+	if err = m.stopLocked(ctx, p); err != nil {
+		return err
+	}
+	rec := *p.rec
+	rec.Manifest, rec.PackageSHA256, rec.packageSource = prevManifest, rec.PreviousSHA, rec.PreviousSource
+	rec.PreviousVersion, rec.PreviousSHA, rec.PreviousSource = "", "", packageSource{}
+	if clearAutostart {
+		rec.Autostart = false
+	}
+	staged := *p
+	staged.rec, staged.schema, staged.values, staged.etag = &rec, prevSchema, vals, newNonce()
+	if err = m.switchVersionLocked(&staged, "", true, false); err != nil {
+		return err
+	}
+	*p = staged
+	m.plugins[id] = p
+	return nil
+}
+
+// Remove stops and uninstalls a plugin, clearing its own pkg, config, data, and runtime directories.
+func (m *Manager) Remove(ctx context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil {
+		return ErrNotFound
+	}
+	if err := m.stopLocked(ctx, p); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(m.runtimeDir(id)); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(m.pluginRoot(id)); err != nil {
+		return err
+	}
+	delete(m.plugins, id)
+	kept := m.order[:0]
+	for _, x := range m.order {
+		if x != id {
+			kept = append(kept, x)
+		}
+	}
+	m.order = kept
+	err := m.saveLocked()
+	m.publishLocked()
+	m.emitEvent("plugin.uninstall", outcomeStr(err))
+	return err
+}
+
+// Autostart launches every plugin marked autostart=true and restores its network/DNS hooks.
+func (m *Manager) Autostart(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, id := range m.order {
+		if ctx.Err() != nil {
+			return
+		}
+		p := m.plugins[id]
+		if p == nil || !p.rec.Autostart {
+			continue
+		}
+		_ = m.startLocked(ctx, p)
+	}
+	m.publishLocked()
+}
+
+// Tick monitors running processes, handles crash backoff & circuit breaking, and refreshes summaries.
+func (m *Manager) Tick(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.o.Now()
+	changed := false
+	for _, id := range m.order {
+		p := m.plugins[id]
+		if p == nil || p.rec.Manifest.Kind == rpkg.KindPage {
+			continue
+		}
+		if p.state == "running" && p.proc != nil && !p.proc.alive() {
+			changed = true
+			p.proc.mu.Lock()
+			exitErr := p.proc.exitErr
+			started := p.proc.started
+			p.proc.mu.Unlock()
+			if err := m.stopLocked(ctx, p); err != nil {
+				continue
+			}
+			if exitErr == nil && p.rec.Manifest.Kind == rpkg.KindTask {
+				continue
+			}
+
+			if now.Sub(started) >= healthyResetDuration {
+				p.crashes = nil
+			}
+			// Prune old crash timestamps outside the 5-minute window.
+			recent := p.crashes[:0]
+			for _, ts := range p.crashes {
+				if now.Sub(ts) <= maxCrashWindow {
+					recent = append(recent, ts)
+				}
+			}
+			recent = append(recent, now)
+			p.crashes = recent
+
+			if exitErr != nil {
+				p.lastErr = "进程意外退出: " + exitErr.Error()
+			} else {
+				p.lastErr = "进程意外退出"
+			}
+			m.emitEvent("plugin.exit", "failed")
+
+			if p.rec.Manifest.Restart != "on_failure" || len(p.crashes) >= maxCrashesBeforeBreak {
+				p.state = "failed"
+				if len(p.crashes) >= maxCrashesBeforeBreak {
+					p.lastErr = "5 分钟内连续异常退出，已触发熔断保护"
+				}
+				p.etag = newNonce()
+			} else {
+				delay := time.Duration(1<<min(len(p.crashes), 4)) * time.Second
+				p.retryAt = now.Add(delay)
+				p.state = "backoff"
+				p.etag = newNonce()
+			}
+		} else if p.state == "backoff" && !p.retryAt.IsZero() && !now.Before(p.retryAt) {
+			changed = true
+			p.retryAt = time.Time{}
+			// A slow restart must not stall crash cleanup for other plugins.
+			go func() {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				if m.plugins[id] == p && p.state == "backoff" && ctx.Err() == nil && m.guardErr() == nil {
+					_ = m.startLocked(ctx, p)
+					m.publishLocked()
+				}
+			}()
+		}
+	}
+	if changed {
+		m.publishLocked()
+	}
+}
+
+// Logs returns the ring-buffered stdout/stderr output for plugin id.
+func (m *Manager) Logs(id string) (string, error) {
+	m.mu.Lock()
+	p := m.plugins[id]
+	m.mu.Unlock()
+	if p == nil {
+		return "", ErrNotFound
+	}
+	return p.logs.String(), nil
+}
+
+// RedactedLogTail returns the last maxLines lines (capped at maxBytes) of plugin logs
+// with common credential patterns scrubbed.
+func (m *Manager) RedactedLogTail(id string, maxLines, maxBytes int) (string, error) {
+	if maxLines <= 0 {
+		maxLines = defaultLogTailLines
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultLogTailBytes
+	}
+	raw, err := m.Logs(id)
+	if err != nil || raw == "" {
+		return raw, err
+	}
+	for len(raw) > 0 && !utf8.RuneStart(raw[0]) {
+		raw = raw[1:]
+	}
+	trimmed := strings.TrimSuffix(raw, "\n")
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	for i, line := range lines {
+		lines[i] = scrubLogLine(line)
+	}
+	out := strings.Join(lines, "\n")
+	if len(out) > maxBytes {
+		start := len(out) - maxBytes
+		for start < len(out) && !utf8.RuneStart(out[start]) {
+			start++
+		}
+		out = out[start:]
+	}
+	return out, nil
+}
+
+const maxMCPErrorBytes = 200
+
+// SanitizeMCPError returns a single-line, redacted, UTF-8-safe error summary
+// suitable for exposing over MCP tools.
+func SanitizeMCPError(msg string) string {
+	msg = strings.ReplaceAll(msg, "\r\n", " ")
+	msg = strings.ReplaceAll(msg, "\r", " ")
+	msg = strings.ReplaceAll(msg, "\n", " ")
+	msg = strings.TrimSpace(scrubLogLine(msg))
+	if len(msg) <= maxMCPErrorBytes {
+		return msg
+	}
+	const ellipsis = "…"
+	cut := maxMCPErrorBytes - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + ellipsis
+}
+
+var secretLogKeys = []string{
+	"authorization",
+	"client_secret",
+	"access_token",
+	"private_key",
+	"auth_token",
+	"passphrase",
+	"access_key",
+	"set-cookie",
+	"x-api-key",
+	"password",
+	"api_key",
+	"api-key",
+	"apikey",
+	"passwd",
+	"secret",
+	"cookie",
+	"bearer",
+	"token",
+}
+
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasASCIIPrefixFold(s string, idx int, prefix string) bool {
+	if idx+len(prefix) > len(s) {
+		return false
+	}
+	for k := 0; k < len(prefix); k++ {
+		if asciiLower(s[idx+k]) != prefix[k] {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isSecretValueEnd(b byte) bool {
+	switch b {
+	case ' ', '\t', ',', ';', '&', '"', '\'', '}', ')', ']', '\r', '\n':
+		return true
+	}
+	return false
+}
+
+func isURLAuthDelim(b byte) bool {
+	switch b {
+	case '/', '?', '#', ' ', '\t', '\r', '\n':
+		return true
+	}
+	return false
+}
+
+func scrubLogLine(line string) string {
+	var b strings.Builder
+	i := 0
+	for i < len(line) {
+		// Embedded URL credentials: scheme://user:pass@host -> scheme://[REDACTED]@host
+		if strings.HasPrefix(line[i:], "://") {
+			authStart := i + 3
+			atIdx := -1
+			k := authStart
+			for k < len(line) && !isURLAuthDelim(line[k]) {
+				if line[k] == '@' {
+					atIdx = k
+				}
+				k++
+			}
+			if atIdx > authStart && strings.IndexByte(line[authStart:atIdx], ':') >= 0 {
+				b.WriteString("://[REDACTED]")
+				i = atIdx
+				continue
+			}
+		}
+		matched := false
+		if i == 0 || !isASCIIAlphaNum(line[i-1]) {
+			for _, key := range secretLogKeys {
+				if !hasASCIIPrefixFold(line, i, key) {
+					continue
+				}
+				j := i + len(key)
+				// Optional closing quote around JSON key before separator.
+				if j < len(line) && (line[j] == '"' || line[j] == '\'') {
+					j++
+				}
+				for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+					j++
+				}
+				isSep := j < len(line) && (line[j] == '=' || line[j] == ':')
+				if key == "bearer" && !isSep {
+					// Standalone "Bearer <token>" separated by whitespace.
+					wsStart := i + len(key)
+					if wsStart >= len(line) || (line[wsStart] != ' ' && line[wsStart] != '\t') {
+						continue
+					}
+					j = wsStart
+					for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+						j++
+					}
+				} else {
+					if !isSep {
+						continue
+					}
+					j++
+					for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+						j++
+					}
+				}
+				var quote byte
+				if j < len(line) && (line[j] == '"' || line[j] == '\'') {
+					quote = line[j]
+					j++
+				}
+				if key == "authorization" {
+					if hasASCIIPrefixFold(line, j, "bearer ") {
+						j += len("bearer ")
+					} else if hasASCIIPrefixFold(line, j, "basic ") {
+						j += len("basic ")
+					}
+					for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+						j++
+					}
+				}
+				valStart := j
+				if quote != 0 {
+					for j < len(line) && line[j] != quote {
+						if line[j] == '\\' && j+1 < len(line) {
+							j += 2
+							continue
+						}
+						j++
+					}
+				} else if key == "cookie" || key == "set-cookie" {
+					for j < len(line) && line[j] != '\n' && line[j] != '\r' {
+						j++
+					}
+				} else {
+					for j < len(line) && !isSecretValueEnd(line[j]) {
+						j++
+					}
+				}
+				if j > valStart {
+					b.WriteString(line[i:valStart])
+					b.WriteString("[REDACTED]")
+					i = j
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			b.WriteByte(line[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
+// RunAction executes a manifest-declared custom action button.
+func (m *Manager) RunAction(ctx context.Context, id, actionID string) (ActionResult, error) {
+	if err := m.guardErr(); err != nil {
+		return ActionResult{}, err
+	}
+	m.mu.Lock()
+	p := m.plugins[id]
+	if p == nil {
+		m.mu.Unlock()
+		return ActionResult{}, ErrNotFound
+	}
+	var spec *rpkg.ActionSpec
+	for i := range p.rec.Manifest.Actions {
+		if p.rec.Manifest.Actions[i].ID == actionID {
+			cp := p.rec.Manifest.Actions[i]
+			spec = &cp
+			break
+		}
+	}
+	manifest := p.rec.Manifest
+	m.mu.Unlock()
+	if spec == nil {
+		return ActionResult{}, errors.New("未找到指定的插件动作")
+	}
+	res := runOneShot(ctx, manifest, spec.Command, spec.Args,
+		m.pluginVars(manifest),
+		time.Duration(spec.Timeout)*time.Second)
+	return res, nil
+}
+
+// Placements returns all installed plugins that declare a Web UI mount.
+func (m *Manager) Placements() []Placement {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []Placement{}
+	for _, id := range m.order {
+		p := m.plugins[id]
+		if p == nil || p.rec.Manifest.WebUI == nil {
+			continue
+		}
+		ui := p.rec.Manifest.WebUI
+		running := p.rec.Manifest.Kind == rpkg.KindPage || (p.proc != nil && p.proc.alive())
+		title := ui.Title
+		if title == "" {
+			title = p.rec.Manifest.Name
+		}
+		direct := ""
+		if ui.Port > 0 && m.o.LANIP.IsValid() && exposesLANPort(p.rec.Manifest.Network, ui.Port) {
+			direct = fmt.Sprintf("http://%s:%d%s", m.o.LANIP.String(), ui.Port, ui.Path)
+		}
+		_, _, iconURL, _ := m.iconMetaLocked(p)
+		out = append(out, Placement{
+			ID:          id,
+			Title:       title,
+			Mount:       ui.Mount,
+			WebUIPath:   "/api/v1/rpkg-ui/" + id + "/",
+			DirectUIURL: direct,
+			IconURL:     iconURL,
+			Running:     running,
+			Kind:        p.rec.Manifest.Kind,
+		})
+	}
+	return out
+}
+
+func isSafeCustomIconName(name string) bool {
+	switch name {
+	case "icon.png", "icon.webp", "icon.jpg", "icon.svg":
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Manager) iconMetaLocked(p *managedPlugin) (filePath, filename, url string, hasCustom bool) {
+	if p == nil || p.rec == nil {
+		return "", "", "", false
+	}
+	id := p.rec.ID
+	if name := p.rec.CustomIcon; isSafeCustomIconName(name) {
+		full := filepath.Join(m.pluginRoot(id), name)
+		if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= rpkg.MaxIconSize {
+			tag := p.rec.CustomIconHash
+			if tag == "" && len(p.etag) >= 8 {
+				tag = p.etag[:8]
+			}
+			return full, name, "/api/v1/rpkg/" + id + "/icon?v=" + tag, true
+		}
+	}
+	if rel := p.rec.Manifest.Icon; rel != "" {
+		if clean, err := rpkg.ValidIconPath(rel); err == nil {
+			full := filepath.Join(m.pkgDir(id), filepath.FromSlash(clean))
+			if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= rpkg.MaxIconSize {
+				tag := p.rec.PackageSHA256
+				if len(tag) > 12 {
+					tag = tag[:12]
+				}
+				if tag == "" && len(p.etag) >= 8 {
+					tag = p.etag[:8]
+				}
+				return full, clean, "/api/v1/rpkg/" + id + "/icon?v=" + tag, false
+			}
+		}
+	}
+	return "", "", "", false
+}
+
+// Icon reads the active custom or package-bundled icon for a plugin.
+func (m *Manager) Icon(id string) ([]byte, string, error) {
+	m.mu.Lock()
+	p := m.plugins[id]
+	if p == nil {
+		m.mu.Unlock()
+		return nil, "", ErrNotFound
+	}
+	fullPath, filename, _, _ := m.iconMetaLocked(p)
+	m.mu.Unlock()
+	if fullPath == "" {
+		return nil, "", ErrNotFound
+	}
+	info, err := os.Lstat(fullPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > rpkg.MaxIconSize {
+		return nil, "", ErrNotFound
+	}
+	raw, err := os.ReadFile(fullPath)
+	if err != nil {
+		return nil, "", ErrNotFound
+	}
+	_, mimeType, err := rpkg.DetectIconMIME(filename, raw)
+	if err != nil {
+		return nil, "", ErrNotFound
+	}
+	return raw, mimeType, nil
+}
+
+// SetIcon saves a validated user-uploaded custom icon for an installed plugin.
+func (m *Manager) SetIcon(id, filename string, raw []byte) (Item, error) {
+	if err := m.guardErr(); err != nil {
+		return Item{}, err
+	}
+	ext, _, err := rpkg.DetectIconMIME(filename, raw)
+	if err != nil {
+		return Item{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil {
+		return Item{}, ErrNotFound
+	}
+	if p.startDone != nil {
+		return Item{}, ErrBusy
+	}
+	if err := m.checkFlashLocked(int64(len(raw)) + 16384); err != nil {
+		return Item{}, err
+	}
+	newName := "icon" + ext
+	dst := filepath.Join(m.pluginRoot(id), newName)
+	oldName := p.rec.CustomIcon
+	oldHash := p.rec.CustomIconHash
+	oldETag := p.etag
+	var prevSameBytes []byte
+	hadPrevSame := false
+	if oldName == newName {
+		if b, err := os.ReadFile(dst); err == nil {
+			prevSameBytes = b
+			hadPrevSame = true
+		}
+	}
+	if err := util.AtomicWriteFile(dst, raw, 0o644); err != nil {
+		return Item{}, err
+	}
+	p.rec.CustomIcon = newName
+	p.rec.CustomIconHash = rpkg.Digest(raw)[:12]
+	p.etag = newNonce()
+	if err := m.saveLocked(); err != nil {
+		p.rec.CustomIcon = oldName
+		p.rec.CustomIconHash = oldHash
+		p.etag = oldETag
+		if hadPrevSame {
+			_ = util.AtomicWriteFile(dst, prevSameBytes, 0o644)
+		} else {
+			_ = os.Remove(dst)
+		}
+		return Item{}, err
+	}
+	if oldName != "" && oldName != newName && isSafeCustomIconName(oldName) {
+		_ = os.Remove(filepath.Join(m.pluginRoot(id), oldName))
+	}
+	m.publishLocked()
+	return m.itemLocked(p), nil
+}
+
+// ClearIcon removes any user-uploaded custom icon, reverting to the package icon or default.
+func (m *Manager) ClearIcon(id string) (Item, error) {
+	if err := m.guardErr(); err != nil {
+		return Item{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil {
+		return Item{}, ErrNotFound
+	}
+	if p.startDone != nil {
+		return Item{}, ErrBusy
+	}
+	oldName := p.rec.CustomIcon
+	if oldName == "" {
+		return m.itemLocked(p), nil
+	}
+	oldHash := p.rec.CustomIconHash
+	oldETag := p.etag
+	p.rec.CustomIcon = ""
+	p.rec.CustomIconHash = ""
+	p.etag = newNonce()
+	if err := m.saveLocked(); err != nil {
+		p.rec.CustomIcon = oldName
+		p.rec.CustomIconHash = oldHash
+		p.etag = oldETag
+		return Item{}, err
+	}
+	if isSafeCustomIconName(oldName) {
+		_ = os.Remove(filepath.Join(m.pluginRoot(id), oldName))
+	}
+	m.publishLocked()
+	return m.itemLocked(p), nil
+}
+
+// MCPStatus returns opt-in MCP read-only status tools for installed plugins.
+func (m *Manager) MCPStatus() []MCPStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []MCPStatus
+	for _, id := range m.order {
+		p := m.plugins[id]
+		if p == nil || p.rec.Manifest.Kind == rpkg.KindPage {
+			continue
+		}
+		running := p.state == "running" && p.proc != nil && p.proc.alive()
+		var rss int64
+		var cg bool
+		if running {
+			rss = int64(core.ProcessRSS(p.proc.pid))
+			cg = p.proc.cgActive
+		}
+		var netStatus NetworkStatus
+		if m.o.Network != nil {
+			netStatus.DNSActive, netStatus.DNSAnswered, netStatus.DNSFallback = m.o.Network.PluginDNSStats(id)
+			netStatus.RedirectActive, netStatus.RedirectChain, netStatus.IPv6NAT = m.o.Network.PluginRedirectState(id)
+		}
+		toolName := "plugin_status_" + strings.ReplaceAll(id, "-", "_")
+		out = append(out, MCPStatus{
+			ID:           id,
+			Name:         p.rec.Manifest.Name,
+			Revision:     p.rec.Manifest.Revision,
+			Publisher:    p.rec.Publisher,
+			Tool:         toolName,
+			Enabled:      p.rec.MCPEnabled,
+			Available:    running,
+			State:        p.state,
+			RSSBytes:     rss,
+			CgroupActive: cg,
+			CPUAffinity:  p.rec.Manifest.CPUAffinity,
+			CrashCount:   len(p.crashes),
+			LastError:    SanitizeMCPError(p.lastErr),
+			Network:      netStatus,
+		})
+	}
+	return out
+}
+
+// StopAll stops every running plugin and tears down all plugin network hooks.
+func (m *Manager) StopAll(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var firstErr error
+	for _, id := range m.order {
+		if p := m.plugins[id]; p != nil {
+			p.retryAt = time.Time{}
+			if err := m.stopLocked(ctx, p); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	m.publishLocked()
+	return firstErr
+}
+
+// DisableAll clears autostart on every plugin and persists registry.json.
+func (m *Manager) DisableAll() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.quarantined > 0 {
+		return errors.New("插件登记存在隔离记录，请先核查原件后再恢复管理")
+	}
+	for _, id := range m.order {
+		if p := m.plugins[id]; p != nil {
+			p.rec.Autostart = false
+		}
+	}
+	err := m.saveLocked()
+	m.publishLocked()
+	return err
+}
+
+// RescueItems returns Companion-compatible rescue records.
+func (m *Manager) RescueItems() ([]RescueItem, int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	items := make([]RescueItem, 0, len(m.order))
+	for _, id := range m.order {
+		p := m.plugins[id]
+		if p == nil {
+			continue
+		}
+		running := p.state == "running" && p.proc != nil && p.proc.alive()
+		business := "unknown"
+		if running {
+			business = "ok"
+		} else if p.state == "failed" {
+			business = "degraded"
+		}
+		items = append(items, RescueItem{
+			ID:         id,
+			Package:    id,
+			Version:    p.rec.Manifest.Version,
+			ETag:       p.etag,
+			Authorized: p.rec.Autostart,
+			Autostart:  p.rec.Autostart,
+			Running:    running,
+			Previous:   p.rec.PreviousVersion,
+			Failures:   len(p.crashes),
+			Business:   business,
+		})
+	}
+	return items, m.quarantined, m.guardErr()
+}
+
+// RescueAction handles stop / revoke / remove / rollback from local ctl rescue.
+func (m *Manager) RescueAction(ctx context.Context, op, id, etag string) error {
+	m.mu.Lock()
+	p := m.plugins[id]
+	if p == nil || (etag != "" && p.etag != etag) {
+		m.mu.Unlock()
+		return errors.New("插件状态已变化或未找到")
+	}
+	m.mu.Unlock()
+	switch op {
+	case "stop", "revoke":
+		_, err := m.Stop(ctx, id, true)
+		return err
+	case "remove":
+		return m.Remove(ctx, id)
+	case "rollback":
+		_, err := m.Rollback(ctx, id)
+		return err
+	default:
+		return errors.New("未知的救援操作")
+	}
+}
+
+// UpdateTargets returns plugins installed from GitHub marketplace repos.
+func (m *Manager) UpdateTargets() []UpdateTarget {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []UpdateTarget
+	for _, id := range m.order {
+		p := m.plugins[id]
+		if p == nil || p.rec.MarketRepo == "" {
+			continue
+		}
+		out = append(out, UpdateTarget{
+			ID:        id,
+			Repo:      p.rec.MarketRepo,
+			AssetID:   p.rec.MarketAssetID,
+			Auto:      p.rec.AutoUpdate && p.rec.trustedMarket(),
+			Verified:  p.rec.trustedMarket(),
+			DiskBytes: m.reclaimableBytesLocked(id),
+		})
+	}
+	return out
+}
+
+// UpdateStatus records the latest in-RAM marketplace update check status.
+func (m *Manager) UpdateStatus(t UpdateTarget, status string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p := m.plugins[t.ID]; p != nil {
+		p.updateStatus = status
+	}
+}
+
+// AutoInstall upgrades a marketplace-tracked plugin when auto_update is enabled.
+func (m *Manager) AutoInstall(ctx context.Context, t UpdateTarget, assetID int64, r io.ReaderAt, size int64) error {
+	m.mu.Lock()
+	p := m.plugins[t.ID]
+	if p == nil || !p.rec.trustedMarket() || !t.Auto || !p.rec.AutoUpdate {
+		m.mu.Unlock()
+		return rpkg.ErrInvalidSignature
+	}
+	key := p.rec.PublisherPubKey
+	m.mu.Unlock()
+	_, err := m.install(ctx, r, size, key, t.Repo, assetID, &t)
+	return err
+}
+
+// EventTargets returns running plugins for automation views.
+func (m *Manager) EventTargets() []EventTarget {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []EventTarget
+	for _, id := range m.order {
+		p := m.plugins[id]
+		if p != nil && p.proc != nil && p.proc.alive() {
+			out = append(out, EventTarget{Target: "plugin:" + id, ID: id, Name: p.rec.Manifest.Name})
+		}
+	}
+	return out
+}
+
+// Deliver writes a lightweight event line into the plugin's runtime events file.
+func (m *Manager) Deliver(target, trigger string) error {
+	id, ok := strings.CutPrefix(target, "plugin:")
+	if !ok {
+		return ErrNotFound
+	}
+	m.mu.Lock()
+	p := m.plugins[id]
+	running := p != nil && p.proc != nil && p.proc.alive()
+	m.mu.Unlock()
+	if !running {
+		return ErrNotFound
+	}
+	dir := m.runtimeDir(id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	line := fmt.Sprintf(`{"time":%d,"trigger":%q}`+"\n", m.o.Now().Unix(), trigger)
+	f, err := os.OpenFile(filepath.Join(dir, "events.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(line)
+	cerr := f.Close()
+	return errors.Join(werr, cerr)
+}
+
+func outcomeStr(err error) string {
+	if err != nil {
+		return "failed"
+	}
+	return "success"
+}
+
+func (r *pluginRecord) trustedMarket() bool {
+	return r.MarketRepo != "" && r.MarketAssetID > 0 && r.SignatureStatus == rpkg.SigVerified && len(r.PublisherPubKey) == ed25519.PublicKeySize && rpkg.Digest(r.PublisherPubKey) == r.Publisher
+}
+
+// Keep the original tree intact until the new package, config and values are ready.
+func (m *Manager) copyConfigLocked(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0700)
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("不支持的配置文件: %s", rel)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if err = m.checkFlashLocked(info.Size() + 8192); err != nil {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0600)
+	})
+}
+
+// Switch all three paths together. Undo successful renames if any later
+// rename or the atomic registry write fails.
+func exposesLANPort(netSpec *rpkg.NetworkSpec, port int) bool {
+	if netSpec == nil || port <= 0 {
+		return false
+	}
+	wantNum := strconv.Itoa(port)
+	wantTCP := wantNum + "/tcp"
+	for _, spec := range netSpec.LANPorts {
+		norm := strings.ToLower(strings.TrimSpace(spec))
+		if norm == wantNum || norm == wantTCP {
+			return true
+		}
+	}
+	return false
+}
+
+func copyFileRegular(src, dst string, perm os.FileMode) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("不支持的非普通文件: %s", filepath.Base(src))
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return util.AtomicWriteFile(dst, data, perm)
+}
+
+func copyDirRegular(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			info, infoErr := d.Info()
+			mode := os.FileMode(0o755)
+			if infoErr == nil {
+				mode = info.Mode().Perm() | 0o700
+			}
+			return os.MkdirAll(target, mode)
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			link, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			if filepath.IsAbs(link) {
+				return fmt.Errorf("不支持绝对符号链接: %s", rel)
+			}
+			resolved := filepath.Clean(filepath.Join(filepath.Dir(rel), link))
+			if resolved == ".." || strings.HasPrefix(resolved, ".."+string(os.PathSeparator)) {
+				return fmt.Errorf("符号链接越界: %s", rel)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			return os.Symlink(link, target)
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("不支持的插件文件类型: %s", rel)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = out.Close()
+			return err
+		}
+		return out.Close()
+	})
+}
+
+func formatSpaceError(free, need, floor int64) error {
+	mib := func(b int64) string {
+		if b < 0 {
+			b = 0
+		}
+		return fmt.Sprintf("%.1f MiB", float64(b)/(1024*1024))
+	}
+	return fmt.Errorf("%w（当前可用 %s，本次需约 %s，安全底线 %s；可先在「系统与维护 → 版本更新」清理旧版备份或卸载不用的插件）",
+		ErrSpace, mib(free), mib(need), mib(floor))
+}
+
+func (m *Manager) switchVersionLocked(next *managedPlugin, stage string, rollback, inPlace bool) (err error) {
+	id := next.rec.ID
+	old := m.plugins[id]
+	root := m.pluginRoot(id)
+	var moved [][2]string
+	move := func(from, to string) error {
+		if e := os.Rename(from, to); e != nil {
+			return e
+		}
+		moved = append(moved, [2]string{from, to})
+		return nil
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		for i := len(moved) - 1; i >= 0; i-- {
+			err = errors.Join(err, os.Rename(moved[i][1], moved[i][0]))
+		}
+	}()
+	for _, name := range []string{"pkg", "config", "values.json"} {
+		live := filepath.Join(root, name)
+		from, to := filepath.Join(stage, name), live+".prev"
+		if rollback {
+			from, to = to, live+".old"
+		}
+		if old != nil {
+			if rollback {
+				if err = os.RemoveAll(to); err != nil {
+					return err
+				}
+				if err = move(live, to); err != nil {
+					return err
+				}
+			} else if inPlace {
+				if err = move(live, filepath.Join(stage, name+".discard")); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			} else {
+				if err = move(to, filepath.Join(stage, name+".discard")); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+				if err = move(live, to); err != nil {
+					return err
+				}
+			}
+		}
+		if err = move(from, live); err != nil {
+			return err
+		}
+	}
+	m.plugins[id] = next
+	if old == nil {
+		m.order = append(m.order, id)
+		sort.Strings(m.order)
+	}
+	if err = m.saveLocked(); err != nil {
+		if old != nil {
+			m.plugins[id] = old
+		} else {
+			delete(m.plugins, id)
+			i := sort.SearchStrings(m.order, id)
+			m.order = append(m.order[:i], m.order[i+1:]...)
+		}
+		return err
+	}
+	if rollback {
+		for _, p := range moved {
+			if strings.HasSuffix(p[1], ".old") {
+				_ = os.RemoveAll(p[1])
+			}
+		}
+	}
+	return nil
+}

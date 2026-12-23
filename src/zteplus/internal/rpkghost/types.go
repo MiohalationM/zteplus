@@ -1,0 +1,216 @@
+// Package rpkghost manages installed .rpkg plugins on the full ZTEPlus router:
+// installation, configuration, process supervision, live logs, native DNS and
+// iptables REDIRECT hooks, Web UI proxy/static serving, rollback, and rescue.
+package rpkghost
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"time"
+
+	"zteplus/internal/rpkg"
+)
+
+var (
+	ErrNotFound    = errors.New("未找到指定插件")
+	ErrUnavailable = errors.New("插件宿主尚未就绪")
+	ErrSpace       = errors.New("可用闪存空间不足，已拒绝写入以保护安全底线")
+	ErrBusy        = errors.New("插件正在操作中，请稍后重试")
+)
+
+// NetworkHook wires plugin DNS upstream and native iptables REDIRECT chains
+// into ZTEPlus's dnsguard and dataplane managers.
+type NetworkHook interface {
+	AttachPluginDNS(pluginID string, port int, scope string, devices []string) error
+	DetachPluginDNS(pluginID string)
+	PluginDNSStats(pluginID string) (active bool, answered, fallback uint64)
+	AttachPluginRedirect(ctx context.Context, pluginID string, tcpPort, udpPort int, scope string, macs []string) (chain string, ipv6NAT bool, err error)
+	DetachPluginRedirect(ctx context.Context, pluginID string) error
+	PluginRedirectState(pluginID string) (active bool, chain string, ipv6NAT bool)
+}
+
+// Options configures a Manager.
+type Options struct {
+	Root          string
+	Runtime       string
+	Floor         int64
+	MemoryCapMB   int
+	LANIP         netip.Addr
+	LANBridge     string
+	DNSPort       int
+	Free          func(string) (int64, error)
+	Guard         func() error
+	Now           func() time.Time
+	Network       NetworkHook
+	Event         func(kind, result string)
+	DisableCgroup bool
+}
+
+// NetworkConfig is the persisted per-plugin network integration config.
+// Both DNS and Redirect can be enabled simultaneously and survive reboot.
+type NetworkConfig struct {
+	DNSScope      string   `json:"dns_scope,omitempty"`      // off | lan | devices
+	RedirectScope string   `json:"redirect_scope,omitempty"` // off | lan | devices
+	Devices       []string `json:"devices,omitempty"`        // MACs (or IPs for DNS) when scope == devices
+}
+
+// NetworkStatus reports live network hook states and counters.
+type NetworkStatus struct {
+	DNSActive      bool   `json:"dns_active"`
+	DNSAnswered    uint64 `json:"dns_answered"`
+	DNSFallback    uint64 `json:"dns_fallback"`
+	RedirectActive bool   `json:"redirect_active"`
+	RedirectChain  string `json:"redirect_chain,omitempty"`
+	IPv6NAT        bool   `json:"ipv6_nat"`
+}
+
+// ConfigPatch updates a plugin's form values, raw config files, network hooks, and flags.
+type ConfigPatch struct {
+	Values     map[string]any    `json:"values,omitempty"`
+	Files      map[string]string `json:"files,omitempty"`
+	Autostart  *bool             `json:"autostart,omitempty"`
+	Network    *NetworkConfig    `json:"network,omitempty"`
+	MCPEnabled *bool             `json:"mcp_enabled,omitempty"`
+	AutoUpdate *bool             `json:"auto_update,omitempty"`
+	Restart    bool              `json:"restart,omitempty"`
+}
+
+// ScriptSpec defines an inline shell script plugin created or updated from the console.
+type ScriptSpec struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	RunScript   string `json:"run_script"`
+	StopScript  string `json:"stop_script,omitempty"`
+	ConfigFile  string `json:"config_file,omitempty"`
+	ConfigRaw   string `json:"config_raw,omitempty"`
+	MemoryMB    int    `json:"memory_mb,omitempty"`
+	CPUAffinity string `json:"cpu_affinity,omitempty"`
+	Autostart   bool   `json:"autostart,omitempty"`
+	CreateOnly  bool   `json:"create_only,omitempty"`
+}
+
+// ConfigBundle returns a plugin's editable config files and optional inline shell scripts.
+type ConfigBundle struct {
+	ConfigFiles map[string]string `json:"config_files"`
+	RunScript   string            `json:"run_script,omitempty"`
+	StopScript  string            `json:"stop_script,omitempty"`
+}
+
+// Item is the public API representation of an installed plugin.
+type Item struct {
+	ID                string            `json:"id"`
+	Manifest          rpkg.Manifest     `json:"manifest"`
+	Schema            *rpkg.UISchema    `json:"schema,omitempty"`
+	SignatureStatus   string            `json:"signature_status"`
+	Publisher         string            `json:"publisher,omitempty"`
+	PackageSHA256     string            `json:"package_sha256"`
+	State             string            `json:"state"` // stopped | running | backoff | failed
+	Running           bool              `json:"running"`
+	Autostart         bool              `json:"autostart"`
+	PID               int               `json:"pid,omitempty"`
+	RSSBytes          int64             `json:"rss_bytes,omitempty"`
+	CgroupActive      bool              `json:"cgroup_active,omitempty"`
+	StartedAt         string            `json:"started_at,omitempty"`
+	LastError         string            `json:"last_error,omitempty"`
+	CrashCount        int               `json:"crash_count,omitempty"`
+	Config            map[string]any    `json:"config,omitempty"`
+	SecretSet         []string          `json:"secret_set,omitempty"`
+	ConfigFileNames   []string          `json:"config_file_names,omitempty"`
+	EditableScript    bool              `json:"editable_script,omitempty"`
+	CanAutoUpdate     bool              `json:"can_auto_update,omitempty"`
+	ConfigFiles       map[string]string `json:"config_files,omitempty"`
+	NetworkConfig     NetworkConfig     `json:"network_config"`
+	NetworkStatus     NetworkStatus     `json:"network_status"`
+	WebUIPath         string            `json:"web_ui_path,omitempty"`
+	DirectUIURL       string            `json:"direct_ui_url,omitempty"`
+	IconURL           string            `json:"icon_url,omitempty"`
+	CustomIcon        bool              `json:"custom_icon,omitempty"`
+	MCPEnabled        bool              `json:"mcp_enabled"`
+	MarketRepo        string            `json:"market_repo,omitempty"`
+	AutoUpdate        bool              `json:"auto_update,omitempty"`
+	UpdateStatus      string            `json:"update_status,omitempty"`
+	DiskBytes         int64             `json:"disk_bytes,omitempty"`
+	RollbackAvailable bool              `json:"rollback_available"`
+	PreviousVersion   string            `json:"previous_version,omitempty"`
+	InstalledAt       string            `json:"installed_at,omitempty"`
+	ETag              string            `json:"etag"`
+}
+
+// Inventory is returned by GET /api/v1/rpkg.
+type Inventory struct {
+	Items       []Item `json:"items"`
+	Available   bool   `json:"available"`
+	Reason      string `json:"reason,omitempty"`
+	Quarantined int    `json:"quarantined"`
+}
+
+// ActionResult is returned by POST /api/v1/rpkg/{id}/action/{action}.
+type ActionResult struct {
+	started  bool   // the hook actually ran, even if it later failed
+	OK       bool   `json:"ok"`
+	ExitCode int    `json:"exit_code"`
+	Output   string `json:"output"`
+}
+
+// Placement describes a plugin Web UI mount for the console navigation.
+type Placement struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Mount       string `json:"mount"`
+	WebUIPath   string `json:"web_ui_path"`
+	DirectUIURL string `json:"direct_ui_url,omitempty"`
+	IconURL     string `json:"icon_url,omitempty"`
+	Running     bool   `json:"running"`
+	Kind        string `json:"kind"`
+}
+
+// RescueItem matches companion/core/workflow/plugin_rescue_item.go.
+type RescueItem struct {
+	ID         string `json:"id"`
+	Package    string `json:"package,omitempty"`
+	Version    string `json:"version"`
+	ETag       string `json:"etag"`
+	Authorized bool   `json:"authorized"`
+	Autostart  bool   `json:"autostart"`
+	Running    bool   `json:"running"`
+	Trial      bool   `json:"trial"`
+	Previous   string `json:"previous,omitempty"`
+	Failures   int    `json:"failures"`
+	Business   string `json:"business,omitempty"`
+}
+
+// MCPStatus describes one plugin's opt-in MCP read-only status tool.
+type MCPStatus struct {
+	ID           string        `json:"id"`
+	Name         string        `json:"name,omitempty"`
+	Revision     int64         `json:"revision"`
+	Publisher    string        `json:"publisher"`
+	Tool         string        `json:"tool,omitempty"`
+	Enabled      bool          `json:"enabled"`
+	Available    bool          `json:"available"`
+	State        string        `json:"state,omitempty"`
+	RSSBytes     int64         `json:"rss_bytes,omitempty"`
+	CgroupActive bool          `json:"cgroup_active,omitempty"`
+	CPUAffinity  string        `json:"cpu_affinity,omitempty"`
+	CrashCount   int           `json:"crash_count,omitempty"`
+	LastError    string        `json:"last_error,omitempty"`
+	Network      NetworkStatus `json:"network"`
+}
+
+// UpdateTarget identifies a marketplace-installed plugin eligible for update checks.
+type UpdateTarget struct {
+	ID        string
+	Repo      string
+	AssetID   int64
+	Auto      bool
+	Verified  bool
+	DiskBytes int64
+}
+
+// EventTarget identifies a running plugin for automation summaries.
+type EventTarget struct {
+	Target string `json:"target"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+}

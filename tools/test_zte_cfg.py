@@ -1,0 +1,525 @@
+"""Offline unit tests for tools/zte_cfg.py (multi-model BE5100 + SR7410 BE7200 Pro+)."""
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zte_cfg  # noqa: E402
+
+
+SYNTHETIC_STOCK_XML = (
+    b"<DB>\n"
+    b"  <Tbl name=\"PortControl\" RowCount=\"1\">\n"
+    b"    <Row No=\"0\">\n"
+    b"      <DM name=\"ServName\" val=\"TELNET\"/>\n"
+    b"      <DM name=\"ServIPMode\" val=\"0\"/>\n"
+    b"    </Row>\n"
+    b"  </Tbl>\n"
+    b"  <Tbl name=\"TelnetCfg\" RowCount=\"1\">\n"
+    b"    <Row No=\"0\">\n"
+    b"      <DM name=\"TS_Enable\" val=\"0\"/>\n"
+    b"      <DM name=\"Lan_Enable\" val=\"0\"/>\n"
+    b"      <DM name=\"Wan_Enable\" val=\"0\"/>\n"
+    b"      <DM name=\"TS_Port\" val=\"23\"/>\n"
+    b"      <DM name=\"TS_UName\" val=\"root\"/>\n"
+    b"      <DM name=\"TS_UPwd\" val=\"\"/>\n"
+    b"    </Row>\n"
+    b"  </Tbl>\n"
+    b"</DB>\n"
+)
+
+
+class DeviceProfileRegistryTests(unittest.TestCase):
+    def test_be5100_is_first_and_sr7410_is_registered(self):
+        profiles = zte_cfg.default_profiles()
+        self.assertGreaterEqual(len(profiles), 2)
+        self.assertEqual(profiles[0]["id"], "be5100")
+        self.assertEqual(profiles[0]["board_type"], "SR7100")
+        self.assertEqual(profiles[0]["firmware_min"], "V1.0.0.4B8.8000")
+
+        sr7410 = zte_cfg.profile_by_id("sr7410")
+        self.assertIsNotNone(sr7410)
+        self.assertEqual(sr7410["id"], "sr7410")
+        self.assertEqual(sr7410["board_type"], "SR7410")
+        self.assertEqual(sr7410["firmware_min"], "V1.0.0.7B4.8000")
+        self.assertEqual(sr7410["chunk_size"], 65536)
+        self.assertEqual(
+            sr7410["keys"],
+            [("SR7410Key80748010", "SR7410Iv80748010")],
+        )
+        self.assertEqual(sr7410["telnet_table"], "TelnetCfg")
+        self.assertEqual(sr7410["port_control_table"], "PortControl")
+        self.assertEqual(sr7410["port_control_server"], "TELNET")
+
+        sr7310 = zte_cfg.profile_by_id("sr7310")
+        self.assertIsNotNone(sr7310)
+        self.assertEqual(sr7310["id"], "sr7310")
+        self.assertEqual(sr7310["board_type"], "SR7310")
+        self.assertEqual(sr7310["firmware_min"], "V1.0.0.4B8.8000")
+        self.assertEqual(sr7310["chunk_size"], 65536)
+        self.assertEqual(
+            sr7310["keys"],
+            [("SR7110Key80718010", "SR7110Iv80718010")],
+        )
+        self.assertEqual(sr7310["telnet_table"], "TelnetCfg")
+        self.assertEqual(sr7310["port_control_table"], "PortControl")
+        self.assertEqual(sr7310["port_control_server"], "TELNET")
+
+        sr7110 = zte_cfg.profile_by_id("sr7110")
+        self.assertIsNotNone(sr7110)
+        self.assertEqual(sr7110["id"], "sr7110")
+        self.assertEqual(sr7110["board_type"], "E3710P")
+        self.assertIn("SR7110", sr7110["aliases"])
+        self.assertEqual(sr7110["firmware_min"], "V1.0.0.4B8.8000")
+        self.assertEqual(sr7110["chunk_size"], 65536)
+        self.assertEqual(
+            sr7110["keys"],
+            [("SR7110Key80718010", "SR7110Iv80718010")],
+        )
+
+    def test_profile_by_board_or_model(self):
+        p = zte_cfg.profile_by_board_or_model("", "SR7410")
+        self.assertIsNotNone(p)
+        self.assertEqual(p["id"], "sr7410")
+
+        p2 = zte_cfg.profile_by_board_or_model("ZXSLC SR7410", "")
+        self.assertIsNotNone(p2)
+        self.assertEqual(p2["id"], "sr7410")
+
+        p3 = zte_cfg.profile_by_board_or_model("BE7200 Pro+", "")
+        self.assertIsNotNone(p3)
+        self.assertEqual(p3["id"], "sr7410")
+
+        p4 = zte_cfg.profile_by_board_or_model("ZXSLC SR7100", "")
+        self.assertIsNotNone(p4)
+        self.assertEqual(p4["id"], "be5100")
+
+        p5 = zte_cfg.profile_by_board_or_model("", "SR7310")
+        self.assertIsNotNone(p5)
+        self.assertEqual(p5["id"], "sr7310")
+
+        p6 = zte_cfg.profile_by_board_or_model("ZXSLC SR7310", "")
+        self.assertIsNotNone(p6)
+        self.assertEqual(p6["id"], "sr7310")
+
+        p7 = zte_cfg.profile_by_board_or_model("BE6800 Pro+", "")
+        self.assertIsNotNone(p7)
+        self.assertEqual(p7["id"], "sr7310")
+
+        # SR7110 (E3710P / BE5100 Pro+) must NOT be shadowed by be5100 ("BE5100").
+        for model, board, want in [
+            ("", "E3710P", "sr7110"),
+            ("", "SR7110", "sr7110"),
+            ("ZXSLC SR7110", "", "sr7110"),
+            ("ZXSLC SR7110-000000", "", "sr7110"),
+            ("BE5100 Pro+", "", "sr7110"),
+            ("中兴巡天 BE5100 Pro+", "", "sr7110"),
+            ("BE5100", "", "be5100"),
+            ("ZXSLC SR7100", "", "be5100"),
+        ]:
+            hit = zte_cfg.profile_by_board_or_model(model, board)
+            self.assertIsNotNone(hit, (model, board))
+            self.assertEqual(hit["id"], want, (model, board))
+
+        self.assertIsNone(zte_cfg.profile_by_board_or_model("UnknownModel", "UNKNOWN"))
+
+    def test_profile_by_key_separates_sr7410_from_be5100_and_unknown_families(self):
+        p_sr7410 = zte_cfg.profile_by_key("SR7410Key80748010")
+        self.assertIsNotNone(p_sr7410)
+        self.assertEqual(p_sr7410["id"], "sr7410")
+
+        p_be5100_primary = zte_cfg.profile_by_key("SR7110Key80718010")
+        self.assertIsNotNone(p_be5100_primary)
+        self.assertEqual(p_be5100_primary["id"], "be5100")
+
+        p_be5100_board = zte_cfg.profile_by_key("SR7100Key80718010")
+        self.assertIsNotNone(p_be5100_board)
+        self.assertEqual(p_be5100_board["id"], "be5100")
+
+        # Cross-family catch-all key must NOT masquerade as be5100.
+        self.assertIsNone(zte_cfg.profile_by_key("SR7420Key80748010"))
+        self.assertIsNone(zte_cfg.profile_by_key(""))
+
+    def test_unknown_variants_do_not_fall_back_to_shorter_tokens(self):
+        for model, board in (
+            ("BE5100Pro+", ""), ("SR7100A", ""), ("BE5100", "SR7115"),
+            ("BE5100 Pro+ / ZXSLC SR7115", ""), ("", "SR7100A"), ("XBE5100", ""),
+        ):
+            with self.subTest(model=model, board=board):
+                self.assertIsNone(zte_cfg.profile_by_board_or_model(model, board))
+
+    def test_firmware_supported_requires_two_valid_versions(self):
+        for bad in ("Vunknown", "V9.9.9.invalid", "V1.0.0.4B8.1073741825", "V９.0.0.4B8.8000"):
+            with self.subTest(bad=bad):
+                self.assertFalse(zte_cfg.firmware_supported(bad))
+                self.assertFalse(zte_cfg.firmware_supported(zte_cfg.FIRMWARE_MIN, bad))
+
+    def test_firmware_comparisons(self):
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.0.4B8.8000", "V1.0.0.4B8.8000"))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.3B7.8000", "V1.0.0.4B8.8000"))
+
+        sr7410 = zte_cfg.profile_by_id("sr7410")
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.0.7B4.8000", sr7410["firmware_min"]))
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.0.8B1.8000", sr7410["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.6B9.8000", sr7410["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.4B8.8000", sr7410["firmware_min"]))
+
+
+class SR7410ContainerRoundTripTests(unittest.TestCase):
+    def test_sr7410_encode_discover_decode_roundtrip(self):
+        sr7410 = zte_cfg.profile_by_id("sr7410")
+        key_str, iv_str = sr7410["keys"][0]
+        blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, key_str, iv_str, sr7410["chunk_size"])
+
+        # Auto discovery detects SR7410 key/iv and maps to profile_id="sr7410".
+        found_key, found_iv = zte_cfg.discover_key(blob)
+        self.assertEqual((found_key, found_iv), ("SR7410Key80748010", "SR7410Iv80748010"))
+
+        # Pinned profile discovery works identically.
+        self.assertEqual(
+            zte_cfg.discover_key(blob, profile_id="sr7410"),
+            ("SR7410Key80748010", "SR7410Iv80748010"),
+        )
+
+        report, xml = zte_cfg.roundtrip_report(blob)
+        self.assertTrue(report["byte_identical"])
+        self.assertEqual(report["profile_id"], "sr7410")
+        self.assertEqual(report["key"], "SR7410Key80748010")
+        self.assertEqual(report["iv"], "SR7410Iv80748010")
+        self.assertEqual(report["chunk_size"], 65536)
+        self.assertEqual(xml, SYNTHETIC_STOCK_XML)
+
+    def test_sr7410_multi_chunk_roundtrip(self):
+        sr7410 = zte_cfg.profile_by_id("sr7410")
+        key_str, iv_str = sr7410["keys"][0]
+        # Synthetic repetitive XML spanning 3 chunks (> 128 KiB).
+        body = b"<Row No=\"0\"><DM name=\"Placeholder\" val=\"synthetic_entry\"/></Row>\n" * 2500
+        large_xml = b"<DB><Tbl name=\"Synthetic\">\n" + body + b"</Tbl></DB>\n"
+        self.assertGreater(len(large_xml), 131072)
+
+        blob = zte_cfg.encode(large_xml, key_str, iv_str, sr7410["chunk_size"])
+        report, xml = zte_cfg.roundtrip_report(blob, profile_id="sr7410")
+        self.assertTrue(report["byte_identical"])
+        self.assertEqual(report["profile_id"], "sr7410")
+        self.assertEqual(xml, large_xml)
+
+    def test_be5100_container_rejected_when_pinned_to_sr7410(self):
+        be5100 = zte_cfg.profile_by_id("be5100")
+        key_str, iv_str = be5100["keys"][0]
+        blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, key_str, iv_str, be5100["chunk_size"])
+
+        report, _ = zte_cfg.roundtrip_report(blob)
+        self.assertTrue(report["byte_identical"])
+        self.assertEqual(report["profile_id"], "be5100")
+
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(blob, profile_id="sr7410")
+
+    def test_unknown_profile_and_corrupt_container_rejected(self):
+        with self.assertRaises(ValueError):
+            zte_cfg.keys_for_profile("nonexistent_model")
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(b"short")
+
+        sr7410 = zte_cfg.profile_by_id("sr7410")
+        key_str, iv_str = sr7410["keys"][0]
+        blob = bytearray(zte_cfg.encode(SYNTHETIC_STOCK_XML, key_str, iv_str, 65536))
+        blob[-1] ^= 0xFF
+        with self.assertRaises(ValueError):
+            zte_cfg.decode(bytes(blob), key_str, iv_str)
+
+    def test_cli_list_profiles_and_profile_flag(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = zte_cfg.main(["--list-profiles"])
+        self.assertEqual(rc, 0)
+        text = buf.getvalue()
+        self.assertIn("be5100\tSR7100\tV1.0.0.4B8.8000", text)
+        self.assertIn("sr7410\tSR7410\tV1.0.0.7B4.8000", text)
+        self.assertIn("sr7310\tSR7310\tV1.0.0.4B8.8000", text)
+        self.assertIn("sr7110\tE3710P\tV1.0.0.4B8.8000", text)
+        self.assertIn("sr7011\tSR7011\tV1.0.0.2B4.8000", text)
+        self.assertIn("e2631\tE1630\tV1.0.0.7B6.8000", text)
+        self.assertIn("e2631\tE1630\tV1.0.0.7B6.8000\tAX3000 / ZXHN E2631\tlite_beta", text)
+        self.assertIn("be5100\tSR7100\tV1.0.0.4B8.8000\tBE5100 / ZXSLC SR7100\tfull", text)
+
+        sr7310 = zte_cfg.profile_by_id("sr7310")
+        k73, iv73 = sr7310["keys"][0]
+        blob73 = zte_cfg.encode(SYNTHETIC_STOCK_XML, k73, iv73, 65536)
+        rep73, xml73 = zte_cfg.roundtrip_report(blob73, profile_id="sr7310")
+        self.assertTrue(rep73["byte_identical"])
+        self.assertEqual(rep73["profile_id"], "sr7310")
+        self.assertEqual(xml73, SYNTHETIC_STOCK_XML)
+
+        sr7410 = zte_cfg.profile_by_id("sr7410")
+        key_str, iv_str = sr7410["keys"][0]
+        blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, key_str, iv_str, 65536)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "config.bin")
+            with open(cfg_path, "wb") as fh:
+                fh.write(blob)
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc = zte_cfg.main(["--profile", "sr7410", cfg_path])
+            self.assertEqual(rc, 0)
+            self.assertIn("profile_id:    sr7410", out_buf.getvalue())
+            self.assertIn("byte_identical: True", out_buf.getvalue())
+            with open(cfg_path + ".xml", "rb") as fh:
+                self.assertEqual(fh.read(), SYNTHETIC_STOCK_XML)
+
+    def test_pinned_profile_rejects_shared_key_devinfo_conflict_before_export(self):
+        profile = zte_cfg.profile_by_id("sr7310")
+        xml = (b'<DB><Tbl name="DevInfo"><Row No="0">'
+               b'<DM name="ModelName" val="ZXSLC SR7310"/></Row></Tbl></DB>')
+        blob = zte_cfg.encode(xml, *profile["keys"][0], profile["chunk_size"])
+        with self.assertRaisesRegex(ValueError, "be5100.*DevInfo.*sr7310"):
+            zte_cfg.roundtrip_report(blob, profile_id="be5100")
+        report, _ = zte_cfg.roundtrip_report(blob, profile_id="sr7310")
+        self.assertTrue(report["byte_identical"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "fixture.bin")
+            with open(path, "wb") as fh:
+                fh.write(blob)
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exc:
+                zte_cfg.main(["--profile", "be5100", path])
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("profile conflict", err.getvalue())
+            self.assertFalse(os.path.exists(path + ".xml"))
+
+    def test_auto_roundtrip_distinguishes_shared_key_siblings_via_devinfo(self):
+        sr7310 = zte_cfg.profile_by_id("sr7310")
+        key_str, iv_str = sr7310["keys"][0]
+
+        # 1. ModelName with reversed attribute order identifies sr7310 over be5100.
+        xml_model = (
+            b'<DB><Tbl RowCount="1" name="DevInfo"><Row No="0">'
+            b'<DM val="ZXSLC SR7310" name="ModelName"/>'
+            b'<DM name="HostName" val="MyCustomRouter"/>'
+            b"</Row></Tbl></DB>\n"
+        )
+        blob_model = zte_cfg.encode(xml_model, key_str, iv_str, 65536)
+        rep, _ = zte_cfg.roundtrip_report(blob_model)
+        self.assertTrue(rep["byte_identical"])
+        self.assertEqual(rep["profile_id"], "sr7310")
+
+        # 2. ProductClass identifies sr7310 when ModelName is absent.
+        xml_pc = (
+            b'<DB><Tbl name="DevInfo" RowCount="1"><Row No="0">'
+            b'<DM val="BE6800 Pro+" name="ProductClass"/>'
+            b"</Row></Tbl></DB>\n"
+        )
+        rep_pc, _ = zte_cfg.roundtrip_report(zte_cfg.encode(xml_pc, key_str, iv_str, 65536))
+        self.assertEqual(rep_pc["profile_id"], "sr7310")
+
+        # 3. HostName identifies sr7310 when ModelName/ProductClass are absent.
+        xml_host = (
+            b'<DB><Tbl name="DevInfo" RowCount="1"><Row No="0">'
+            b'<DM name="HostName" val="ZXSLC SR7310-000000"/>'
+            b"</Row></Tbl></DB>\n"
+        )
+        rep_host, _ = zte_cfg.roundtrip_report(zte_cfg.encode(xml_host, key_str, iv_str, 65536))
+        self.assertEqual(rep_host["profile_id"], "sr7310")
+
+        # 4. Spoofed cross-family DevInfo (SR7410 inside SR7110-key container) fails AcceptsKey
+        #    and safely falls back to profile_by_key (be5100).
+        xml_spoof = (
+            b'<DB><Tbl name="DevInfo" RowCount="1"><Row No="0">'
+            b'<DM name="ModelName" val="ZXSLC SR7410"/>'
+            b"</Row></Tbl></DB>\n"
+        )
+        rep_spoof, _ = zte_cfg.roundtrip_report(zte_cfg.encode(xml_spoof, key_str, iv_str, 65536))
+        self.assertEqual(rep_spoof["profile_id"], "be5100")
+
+        # 5. Without DevInfo, shared key falls back to profile_by_key (be5100).
+        rep_fallback, _ = zte_cfg.roundtrip_report(zte_cfg.encode(SYNTHETIC_STOCK_XML, key_str, iv_str, 65536))
+        self.assertEqual(rep_fallback["profile_id"], "be5100")
+
+        # 6. SR7110 HostName and BE5100 Pro+ ModelName resolve to sr7110 (not shadowed by be5100).
+        xml_7110 = (
+            b'<DB><Tbl name="DevInfo" RowCount="1"><Row No="0">'
+            b'<DM name="HostName" val="ZXSLC SR7110-000000"/>'
+            b"</Row></Tbl></DB>\n"
+        )
+        rep_7110, _ = zte_cfg.roundtrip_report(zte_cfg.encode(xml_7110, key_str, iv_str, 65536))
+        self.assertEqual(rep_7110["profile_id"], "sr7110")
+
+        xml_7110_pro = (
+            b'<DB><Tbl name="DevInfo" RowCount="1"><Row No="0">'
+            b'<DM name="ModelName" val="BE5100 Pro+"/>'
+            b"</Row></Tbl></DB>\n"
+        )
+        rep_7110_pro, _ = zte_cfg.roundtrip_report(zte_cfg.encode(xml_7110_pro, key_str, iv_str, 65536))
+        self.assertEqual(rep_7110_pro["profile_id"], "sr7110")
+
+    def test_plain_size_multiple_of_16_adds_full_zero_block(self):
+        import struct
+        from aes_pure import cbc_decrypt
+
+        key_str, iv_str = "SR7110Key80718010", "SR7110Iv80718010"
+        found = None
+        for i in range(512):
+            xml = (
+                b'<DB><Tbl name="PadTest"><Row No="0"><DM name="V" val="'
+                + (b"ab" * (i % 17))
+                + bytes([ord("a") + (i % 26), ord("0") + ((i // 26) % 10)])
+                + b'"/></Row></Tbl></DB>'
+            )
+            blob = zte_cfg.encode(xml, key_str, iv_str, 65536)
+            ps, cs, _ = struct.unpack(">3I", blob[60:72])
+            if ps % 16 == 0:
+                found = (xml, blob, ps, cs)
+                break
+        self.assertIsNotNone(found, "failed to construct synthetic plain_size % 16 == 0 XML")
+        xml, blob, ps, cs = found
+        self.assertEqual(cs, ps + 16)
+        full_plain = cbc_decrypt(
+            zte_cfg.sha256(key_str.encode()),
+            zte_cfg.sha256(iv_str.encode())[:16],
+            blob[72:],
+        )
+        self.assertEqual(full_plain[ps:], bytes(16))
+        rep, dec_xml = zte_cfg.roundtrip_report(blob)
+        self.assertTrue(rep["byte_identical"])
+        self.assertEqual(dec_xml, xml)
+
+    def test_e2631_profile_auto_discover_and_roundtrip(self):
+        e2631 = zte_cfg.profile_by_id("e2631")
+        self.assertIsNotNone(e2631)
+        self.assertEqual(e2631["board_type"], "E1630")
+        self.assertEqual(e2631["firmware_min"], "V1.0.0.7B6.8000")
+        self.assertTrue(e2631.get("no_plugin_platform"))
+        self.assertTrue(e2631.get("lite_platform"))
+        self.assertEqual(zte_cfg.profile_by_board_or_model("ZXHN E2631", "")["id"], "e2631")
+        self.assertEqual(zte_cfg.profile_by_board_or_model("", "E1630")["id"], "e2631")
+        self.assertEqual(zte_cfg.profile_by_key("E2631Key13515211")["id"], "e2631")
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.0.7B6.8000", e2631["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.7B5.8000", e2631["firmware_min"]))
+
+        key_str, iv_str = e2631["keys"][0]
+        blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, key_str, iv_str, e2631["chunk_size"])
+        self.assertEqual(zte_cfg.discover_key(blob), (key_str, iv_str))
+        rep, dec_xml = zte_cfg.roundtrip_report(blob)
+        self.assertTrue(rep["byte_identical"])
+        self.assertEqual(rep["profile_id"], "e2631")
+        self.assertEqual(rep["support_tier"], "lite_beta")
+        self.assertTrue(rep["no_plugin_platform"])
+        self.assertTrue(rep["lite_platform"])
+        self.assertEqual(dec_xml, SYNTHETIC_STOCK_XML)
+
+        sr7410 = zte_cfg.profile_by_id("sr7410")
+        k74, iv74 = sr7410["keys"][0]
+        blob74 = zte_cfg.encode(SYNTHETIC_STOCK_XML, k74, iv74, sr7410["chunk_size"])
+        rep74, _ = zte_cfg.roundtrip_report(blob74)
+        self.assertEqual(rep74["support_tier"], "full")
+        self.assertFalse(rep74["no_plugin_platform"])
+        self.assertFalse(rep74["lite_platform"])
+
+        unknown_blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, "UNKNKey000000000", "UNKNKey000000000", 65536)
+        with self.assertRaisesRegex(ValueError, "DEVICE_PROFILES"):
+            zte_cfg.discover_key(unknown_blob)
+
+
+class SR7011ContainerRoundTripTests(unittest.TestCase):
+    def test_sr7011_profile_lookup_and_key_isolation(self):
+        sr7011 = zte_cfg.profile_by_id("sr7011")
+        self.assertIsNotNone(sr7011)
+        self.assertEqual(sr7011["board_type"], "SR7011")
+        self.assertEqual(sr7011["aliases"], ["SR7010", "BE3600Pro", "BE3600"])
+        self.assertEqual(sr7011["firmware_min"], "V1.0.0.2B4.8000")
+        self.assertEqual(sr7011["chunk_size"], 65536)
+        self.assertEqual(
+            sr7011["keys"],
+            [("SR7010Key80718010", "SR7010Iv80718010")],
+        )
+        self.assertTrue(sr7011.get("qd_boot_platform"))
+        self.assertEqual(sr7011.get("autostart_mode"), "qduu")
+        self.assertFalse(sr7011.get("no_plugin_platform"))
+        self.assertFalse(sr7011.get("lite_platform"))
+
+        be5100 = zte_cfg.profile_by_id("be5100")
+        self.assertNotIn(
+            ("SR7010Key80718010", "SR7010Iv80718010"),
+            be5100["keys"],
+        )
+        self.assertIn(
+            ("SR7010Key80718010", "SR7010Iv80718010"),
+            zte_cfg.KEY_CANDIDATES,
+        )
+
+        for model, board in [
+            ("", "SR7011"),
+            ("", "SR7010"),
+            ("", "BE3600Pro"),
+            ("", "BE3600"),
+            ("ZXSLC SR7011", ""),
+            ("ZXSLC SR7010", ""),
+            ("BE3600Pro", ""),
+            ("BE3600 Pro", ""),
+            ("中兴巡天 BE3600 Pro", ""),
+        ]:
+            hit = zte_cfg.profile_by_board_or_model(model, board)
+            self.assertIsNotNone(hit, (model, board))
+            self.assertEqual(hit["id"], "sr7011", (model, board))
+
+        self.assertEqual(zte_cfg.profile_by_key("SR7010Key80718010")["id"], "sr7011")
+        self.assertTrue(zte_cfg.profile_accepts_key(sr7011, "SR7010Key80718010"))
+        self.assertFalse(zte_cfg.profile_accepts_key(zte_cfg.profile_by_id("be5100"), "SR7010Key80718010"))
+        self.assertFalse(zte_cfg.profile_accepts_key(sr7011, "SR7110Key80718010"))
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.0.2B4.8000", sr7011["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.1B9.8000", sr7011["firmware_min"]))
+
+    def test_sr7011_encode_decode_enable_lan_telnet_byte_identical(self):
+        sr7011 = zte_cfg.profile_by_id("sr7011")
+        key_str, iv_str = sr7011["keys"][0]
+        self.assertIn((key_str, iv_str), zte_cfg.KEY_CANDIDATES)
+
+        blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, key_str, iv_str, sr7011["chunk_size"])
+        found_key, found_iv = zte_cfg.discover_key(blob)
+        self.assertEqual((found_key, found_iv), ("SR7010Key80718010", "SR7010Iv80718010"))
+
+        xml_bytes, chunk, _plain = zte_cfg.decode(blob, found_key, found_iv)
+        self.assertEqual(xml_bytes, SYNTHETIC_STOCK_XML)
+        self.assertEqual(chunk, 65536)
+
+        patched_str = (
+            xml_bytes.decode("utf-8")
+            .replace('name="ServIPMode" val="0"', 'name="ServIPMode" val="1"')
+            .replace('name="TS_Enable" val="0"', 'name="TS_Enable" val="1"')
+            .replace('name="Lan_Enable" val="0"', 'name="Lan_Enable" val="1"')
+            .replace('name="TS_UPwd" val=""', 'name="TS_UPwd" val="SynthPass123"')
+        )
+        patched_xml = patched_str.encode("utf-8")
+        self.assertIn(b'name="TS_Enable" val="1"', patched_xml)
+        self.assertIn(b'name="Lan_Enable" val="1"', patched_xml)
+        self.assertIn(b'name="Wan_Enable" val="0"', patched_xml)
+        self.assertIn(b'name="ServIPMode" val="1"', patched_xml)
+
+        patched_blob = zte_cfg.encode(patched_xml, found_key, found_iv, chunk)
+        report, decoded_xml = zte_cfg.roundtrip_report(patched_blob)
+        self.assertTrue(report["byte_identical"])
+        self.assertEqual(report["profile_id"], "sr7011")
+        self.assertEqual(report["support_tier"], "full")
+        self.assertTrue(report["qd_boot_platform"])
+        self.assertEqual(report["autostart_mode"], "qduu")
+        self.assertEqual(report["key"], "SR7010Key80718010")
+        self.assertEqual(report["iv"], "SR7010Iv80718010")
+        self.assertEqual(report["chunk_size"], 65536)
+        self.assertEqual(decoded_xml, patched_xml)
+
+        # Pinned be5100 rejects SR7011 container, and pinned sr7011 rejects BE5100 container.
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(patched_blob, profile_id="be5100")
+        be5100_key, be5100_iv = zte_cfg.profile_by_id("be5100")["keys"][0]
+        be5100_blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, be5100_key, be5100_iv, 65536)
+        be5100_report, _ = zte_cfg.roundtrip_report(be5100_blob, profile_id="be5100")
+        self.assertFalse(be5100_report["qd_boot_platform"])
+        self.assertEqual(be5100_report["autostart_mode"], "plugininfo")
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(be5100_blob, profile_id="sr7011")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,19 @@
+dnsconf:
+  - name: default
+    dns:
+      name: {{ .provider }}
+      id: "{{ .api_id }}"
+      secret: "{{ .api_secret }}"
+    ipv4:
+      enable: true
+      gettype: url
+      url: https://myip.ipip.net,https://ddns.oray.com/checkip
+      domains:
+        - {{ .domain }}
+    ipv6:
+      enable: {{ .ipv6_enable }}
+      gettype: netInterface
+      netinterface: br0
+      domains:
+        - {{ .domain }}
+notallowwanaccess: true

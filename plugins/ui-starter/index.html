@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>插件界面模板</title>
+  <link rel="stylesheet" href="/api/v1/rpkg-sdk/theme.css">
+  <script src="/api/v1/rpkg-sdk/bridge.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="stack">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h1>插件界面模板</h1>
+          <p class="muted">自动跟随亮暗主题、嵌入无双层边框、高度自适应。</p>
+        </div>
+        <span id="status-badge" class="badge muted">待读取</span>
+      </div>
+      <div class="metrics">
+        <div class="metric"><small>已安装插件</small><strong id="plugin-count">-</strong></div>
+        <div class="metric"><small>当前运行模式</small><strong id="run-mode">-</strong></div>
+      </div>
+      <div class="row wrap between" style="margin-top:14px">
+        <span id="api-base" class="badge muted">standalone</span>
+        <button id="refresh-btn" class="btn primary" type="button">刷新状态</button>
+      </div>
+    </section>
+    <p id="hint" class="hint blue">点击「刷新状态」测试 ZTEPlusSDK.api() 调用。</p>
+  </main>
+</body>
+</html>

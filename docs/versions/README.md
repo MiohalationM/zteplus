@@ -1,0 +1,13 @@
+# ZTEPlus 发行说明（`docs/versions/`）
+
+本目录记录 **ZTEPlus** 与独立四端工具箱 **`ZTEPlus-Tool`** 的公开发行说明。发布包、`manifest.json`（Ed25519 验签）与 `SHA256SUMS.txt` 请前往 [GitHub Releases](https://github.com/MiohalationM/zteplus/releases)，后续规划见 [`docs/ROADMAP.md`](../ROADMAP.md)。
+
+| 版本 | 类型 | 核心基线 | 状态 |
+| :--- | :--- | :--- | :--- |
+| **`v2.0.0`** | 正式版，插件功能同发标注 Beta | 零刷机控制面、全屋加密 DNS（DoT/DoH）与本地通用域名过滤、设备管控、家庭实用工具、全链路 AI（MCP）与原厂调优、独立全平台 `ZTEPlus-Tool` 与 RPKG v1 热加载插件平台 | [已发布](v2.0.0.md) |
+
+插件 Beta 采用 [RPKG v1](../design/RPKG-V1.md)。完整版支持多插件，Lite 支持单槽。官方 5 款独立插件均托管于各自开源仓库（MIT 协议）并接入社区插件市场，主程序升级不会自动安装或授权任何插件。参见[安装与救援手册](../PLUGIN-BETA.md)、[本版验收范围](../ROADMAP.md#当前开发进度)及[机主复验方案](../design/DEVICE-VALIDATION.md)。
+
+本版[发布前验证记录](v2.0.0-validation.md)逐项列出已覆盖的宿主、版本兼容、权限和页面故障，以及尚待实机核验的部分。
+
+> **合规与可复现构建**：每个版本的源码坐标、上游锁定提交与可复现构建命令均同步记录在 [`SOURCE-OFFER.md`](../../SOURCE-OFFER.md) 与 [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)。历史归档说明仅保留已脱敏且符合当前纯净发行定位的记录。

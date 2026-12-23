@@ -1,0 +1,610 @@
+package ztecfg
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// FirmwareMin is the oldest supported stock firmware for the reference device.
+const FirmwareMin = "V1.0.0.4B8.8000"
+
+// DeviceProfile is the extensibility point called out in the architecture doc
+// (§3 red line 7). Adding support for another ZTE 4B8+ model means appending a
+// profile here — the workflows and the UI never change.
+type DeviceProfile struct {
+	// ID is a stable, machine-readable identifier.
+	ID string
+	// DisplayName is shown in the UI.
+	DisplayName string
+	// Model is the stock model string, if known.
+	Model string
+	// BoardType is the value of /proc/capability/boardtype, if known.
+	BoardType string
+	// Aliases lists additional exact board/product identifiers (for example
+	// "SR7110" when /proc/capability/boardtype reports "E3710P").
+	Aliases []string
+	// Keys lists the candidate container keys in discovery order.
+	Keys []KeyPair
+	// ChunkSize is the preferred plaintext chunk size for fresh encodes.
+	ChunkSize uint32
+	// FirmwareMin is the oldest supported firmware version.
+	FirmwareMin string
+	// TelnetTable / TelnetPortControlTable name the XML tables patched by
+	// EnableLANTelnet. They default to the 4B8 names.
+	TelnetTable             string
+	TelnetPortControlTable  string
+	TelnetPortControlServer string
+	// NoPluginPlatform marks legacy stock-firmware models (such as 32-bit ARM
+	// soft-float ZX279128R/S routers like ZXHN E2631) that lack a dedicated
+	// writable /Plugin partition and PluginInfo autostart table. Such models
+	// never enter the ARM64 /Plugin + PluginInfo workflows; models that also
+	// set LitePlatform use the isolated /status/zteplus-lite Beta lifecycle.
+	NoPluginPlatform bool
+	// LitePlatform marks legacy models without /Plugin that support the
+	// isolated ZTEPlus-Lite (Beta) stack: persistent static ARMv5 Dropbear SSH
+	// and a lightweight :9099 DNS/Adblock/Hosts/WOL daemon stored under
+	// /status/zteplus-lite with an /owdptsplugin/bin/owdpts autostart hook.
+	LitePlatform bool
+	// AutostartMode selects the router-side persistence hook ("plugininfo" by
+	// default when empty, "qduu" for QDCfg.QdUUplugindEnable + /Plugin/uuplugin,
+	// "owdpts" for LitePlatform /owdptsplugin/bin/owdpts).
+	AutostartMode string
+	// StaticDropbearARM64 selects the embedded static aarch64-linux-musl
+	// Dropbear runtime (dropbear-arm64.xz) instead of the dynamically linked
+	// ARMv7 ld-linux.so.3 Dropbear binary. AutostartMode independently selects
+	// PluginInfo or QDUU registration.
+	StaticDropbearARM64 bool
+	// DirectFlashELF stores decompressed raw ELFs directly on /Plugin JFFS2
+	// instead of keeping compressed .xz packages and unpacking into tmpfs RAM
+	// (avoids pinning ~25 MiB of tmpfs on 256 MiB RAM models such as SR7011).
+	DirectFlashELF bool
+	// BusyBoxPath overrides the ROM BusyBox path (defaults to
+	// /lxc/lxclower/bin/busybox when empty; "/bin/busybox" on SR7011).
+	BusyBoxPath string
+}
+
+// EffectiveAutostartMode returns the normalized autostart mode ("owdpts" for
+// LitePlatform when unset, "plugininfo" otherwise, or lower-cased AutostartMode
+// such as "qduu").
+func (p DeviceProfile) EffectiveAutostartMode() string {
+	if m := strings.ToLower(strings.TrimSpace(p.AutostartMode)); m != "" {
+		return m
+	}
+	if p.LitePlatform {
+		return "owdpts"
+	}
+	return "plugininfo"
+}
+
+// UsesQDUUAutostart reports whether this model persists startup through
+// QDCfg.QdUUplugindEnable and /Plugin/uuplugin + /Plugin/uu.conf instead of
+// the PluginInfo table.
+func (p DeviceProfile) UsesQDUUAutostart() bool {
+	return p.EffectiveAutostartMode() == "qduu"
+}
+
+// EffectiveBusyBox returns the ROM BusyBox binary path for this profile.
+func (p DeviceProfile) EffectiveBusyBox() string {
+	if b := strings.TrimSpace(p.BusyBoxPath); b != "" {
+		return b
+	}
+	return "/lxc/lxclower/bin/busybox"
+}
+
+// SupportsPluginPlatform reports whether this model exposes a dedicated
+// /Plugin partition and PluginInfo autostart table for persistent Dropbear SSH
+// and full ZTEPlus deployment.
+func (p DeviceProfile) SupportsPluginPlatform() bool {
+	return !p.NoPluginPlatform
+}
+
+// SupportsLitePlatform reports whether this model supports the isolated
+// ZTEPlus-Lite (Beta) persistent SSH and lightweight daemon lifecycle.
+func (p DeviceProfile) SupportsLitePlatform() bool {
+	return p.LitePlatform
+}
+
+// ProfileCapabilities describes the concrete runtime feature contract derived
+// from a DeviceProfile so all front ends and workflows share one truth source.
+type ProfileCapabilities struct {
+	Tier                  string `json:"tier"`
+	CanSSH                bool   `json:"can_ssh"`
+	CanManageSSHKeys      bool   `json:"can_manage_ssh_keys"`
+	SSHAuthorizedKeysPath string `json:"ssh_authorized_keys_path,omitempty"`
+	CanInstall            bool   `json:"can_install"`
+	InstallProduct        string `json:"install_product,omitempty"`
+	CanResetPanelPassword bool   `json:"can_reset_panel_password"`
+	CanStockTuning        bool   `json:"can_stock_tuning"`
+	CanLockUpgrade        bool   `json:"can_lock_upgrade"`
+	CanRestoreStandard    bool   `json:"can_restore_standard"`
+}
+
+// Capabilities returns the derived feature contract for this profile.
+func (p DeviceProfile) Capabilities() ProfileCapabilities {
+	if p.LitePlatform {
+		return ProfileCapabilities{
+			Tier:                  "lite_beta",
+			CanSSH:                true,
+			CanManageSSHKeys:      true,
+			SSHAuthorizedKeysPath: "/status/zteplus-lite/ssh/authorized_keys",
+			CanInstall:            true,
+			InstallProduct:        "zteplus-lite",
+			CanResetPanelPassword: false,
+			CanStockTuning:        false,
+			CanLockUpgrade:        true,
+			CanRestoreStandard:    true,
+		}
+	}
+	if p.NoPluginPlatform {
+		return ProfileCapabilities{
+			Tier: "tier1_config",
+		}
+	}
+	return ProfileCapabilities{
+		Tier:                  "full",
+		CanSSH:                true,
+		CanManageSSHKeys:      true,
+		SSHAuthorizedKeysPath: "/Plugin/ssh32/dbd/authorized_keys",
+		CanInstall:            true,
+		InstallProduct:        "zteplus",
+		CanResetPanelPassword: true,
+		CanStockTuning:        true,
+		CanLockUpgrade:        true,
+		CanRestoreStandard:    true,
+	}
+}
+
+// Validate checks internal consistency of a DeviceProfile.
+func (p DeviceProfile) Validate() error {
+	if strings.TrimSpace(p.ID) == "" {
+		return fmt.Errorf("ztecfg: profile id must not be empty")
+	}
+	if len(p.Keys) == 0 {
+		return fmt.Errorf("ztecfg: profile %q must declare at least one key", p.ID)
+	}
+	if !p.NoPluginPlatform && p.LitePlatform {
+		return fmt.Errorf("ztecfg: profile %q cannot enable LitePlatform when NoPluginPlatform is false", p.ID)
+	}
+	return nil
+}
+
+// SupportTier returns a stable machine-readable capability tier string:
+// "full" for ARM64 /Plugin + PluginInfo models, "lite_beta" for isolated
+// /status/zteplus-lite Beta models, and "tier1_config" for config/Telnet-only
+// models.
+func (p DeviceProfile) SupportTier() string {
+	return p.Capabilities().Tier
+}
+
+// TelnetTableName returns the effective TelnetCfg table name.
+func (p DeviceProfile) TelnetTableName() string {
+	if p.TelnetTable != "" {
+		return p.TelnetTable
+	}
+	return "TelnetCfg"
+}
+
+// PortControlTableName returns the effective PortControl table name.
+func (p DeviceProfile) PortControlTableName() string {
+	if p.TelnetPortControlTable != "" {
+		return p.TelnetPortControlTable
+	}
+	return "PortControl"
+}
+
+// TelnetServerName returns the ServName value that identifies the Telnet row.
+func (p DeviceProfile) TelnetServerName() string {
+	if p.TelnetPortControlServer != "" {
+		return p.TelnetPortControlServer
+	}
+	return "TELNET"
+}
+
+// DefaultChunkSize returns the chunk size used for fresh encodes.
+func (p DeviceProfile) DefaultChunkSize() uint32 {
+	if p.ChunkSize != 0 {
+		return p.ChunkSize
+	}
+	return 64 * 1024
+}
+
+var defaultProfiles = []DeviceProfile{
+	{
+		ID:          "be5100",
+		DisplayName: "中兴巡天 BE5100（ZXSLC SR7100）",
+		Model:       "BE5100 / ZXSLC SR7100",
+		BoardType:   "SR7100",
+		Keys: []KeyPair{
+			{Key: "SR7110Key80718010", IV: "SR7110Iv80718010"},
+			{Key: "SR7110Key80748010", IV: "SR7110Iv80748010"},
+			{Key: "SR7100Key80718010", IV: "SR7100Iv80718010"},
+			{Key: "SR7100Key80748010", IV: "SR7100Iv80748010"},
+			{Key: "SR7115Key80718010", IV: "SR7115Iv80718010"},
+			{Key: "SR7410Key80748010", IV: "SR7410Iv80748010"},
+			{Key: "SR7420Key80748010", IV: "SR7420Iv80748010"},
+		},
+		ChunkSize:   64 * 1024,
+		FirmwareMin: FirmwareMin,
+	},
+	{
+		ID:          "sr7410",
+		DisplayName: "中兴问天 BE7200 Pro+（ZXSLC SR7410）",
+		Model:       "BE7200 Pro+ / ZXSLC SR7410",
+		BoardType:   "SR7410",
+		Keys: []KeyPair{
+			{Key: "SR7410Key80748010", IV: "SR7410Iv80748010"},
+		},
+		ChunkSize:   64 * 1024,
+		FirmwareMin: "V1.0.0.7B4.8000",
+	},
+	{
+		ID:          "sr7310",
+		DisplayName: "中兴问天 BE6800 Pro+（ZXSLC SR7310）",
+		Model:       "BE6800 Pro+ / ZXSLC SR7310",
+		BoardType:   "SR7310",
+		Keys: []KeyPair{
+			{Key: "SR7110Key80718010", IV: "SR7110Iv80718010"},
+		},
+		ChunkSize:   64 * 1024,
+		FirmwareMin: "V1.0.0.4B8.8000",
+	},
+	{
+		ID:          "sr7110",
+		DisplayName: "中兴巡天 BE5100 Pro+（ZXSLC SR7110）",
+		Model:       "BE5100 Pro+ / ZXSLC SR7110",
+		BoardType:   "E3710P",
+		Aliases:     []string{"SR7110"},
+		Keys: []KeyPair{
+			{Key: "SR7110Key80718010", IV: "SR7110Iv80718010"},
+		},
+		ChunkSize:   64 * 1024,
+		FirmwareMin: "V1.0.0.4B8.8000",
+	},
+	{
+		ID:          "e2631",
+		DisplayName: "中兴巡天 AX3000（ZXHN E2631）",
+		Model:       "AX3000 / ZXHN E2631",
+		BoardType:   "E1630",
+		Aliases:     []string{"E2631"},
+		Keys: []KeyPair{
+			{Key: "E2631Key13515211", IV: "E2631Iv13515211"},
+		},
+		ChunkSize:        64 * 1024,
+		FirmwareMin:      "V1.0.0.7B6.8000",
+		NoPluginPlatform: true,
+		LitePlatform:     true,
+		AutostartMode:    "owdpts",
+	},
+	{
+		ID:          "sr7011",
+		DisplayName: "中兴巡天 BE3600 Pro（ZXSLC SR7011）",
+		Model:       "BE3600 Pro / ZXSLC SR7011",
+		BoardType:   "SR7011",
+		Aliases:     []string{"SR7010", "BE3600Pro", "BE3600"},
+		Keys: []KeyPair{
+			{Key: "SR7010Key80718010", IV: "SR7010Iv80718010"},
+		},
+		ChunkSize:           64 * 1024,
+		FirmwareMin:         "V1.0.0.2B4.8000",
+		AutostartMode:       "qduu",
+		StaticDropbearARM64: true,
+		DirectFlashELF:      true,
+		BusyBoxPath:         "/bin/busybox",
+	},
+}
+
+// DefaultProfiles returns the built-in profile registry. The first entry is the
+// primary (reference) device and is the one the UI defaults to.
+func DefaultProfiles() []DeviceProfile {
+	out := make([]DeviceProfile, len(defaultProfiles))
+	copy(out, defaultProfiles)
+	return out
+}
+
+// ProfileByID looks a profile up by its stable identifier.
+func ProfileByID(id string) (DeviceProfile, bool) {
+	want := strings.ToLower(strings.TrimSpace(id))
+	for _, p := range DefaultProfiles() {
+		if strings.ToLower(p.ID) == want {
+			return p, true
+		}
+	}
+	return DeviceProfile{}, false
+}
+
+var explicitBoardCodeRE = regexp.MustCompile(`\b(?:SR|E)\d{4}[A-Z0-9]*\b`)
+
+func isTokenBoundaryChar(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// containsTokenBounded reports whether tok appears inside haystack as a
+// boundary-delimited identifier so sibling/variant names such as "BE5100Pro+"
+// or "SR7100A" never match shorter prefixes like "BE5100" or "SR7100".
+func containsTokenBounded(haystack, tok string) bool {
+	if tok == "" || len(tok) > len(haystack) {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], tok)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(tok)
+		leftOK := start == 0 || !isTokenBoundaryChar(haystack[start-1])
+		rightOK := end == len(haystack) || !isTokenBoundaryChar(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+// ProfileByBoardOrModel matches a registered profile from /proc/capability/boardtype
+// output or the stock Web UI model string (for example "ZXSLC SR7410", "E3710P",
+// or "BE5100 Pro+"). BoardType and Aliases are checked before loose model tokens
+// using boundary-aware matching, and within each tier the longest matching token
+// wins so sibling/unregistered models such as "BE5100 Pro+", "BE5100Pro+",
+// "SR7115", or "SR7100A" are never falsely shadowed by shorter prefixes.
+func ProfileByBoardOrModel(model, boardType string) (DeviceProfile, bool) {
+	boardUpper := strings.ToUpper(strings.TrimSpace(boardType))
+	modelUpper := strings.ToUpper(strings.TrimSpace(model))
+	profiles := DefaultProfiles()
+
+	matchLongest := func(haystack string, tokensFn func(DeviceProfile) []string) (DeviceProfile, bool) {
+		var (
+			best    DeviceProfile
+			bestLen int
+		)
+		for _, p := range profiles {
+			for _, rawTok := range tokensFn(p) {
+				tok := strings.ToUpper(strings.TrimSpace(rawTok))
+				if tok != "" && len(tok) > bestLen && containsTokenBounded(haystack, tok) {
+					best = p
+					bestLen = len(tok)
+				}
+			}
+		}
+		return best, bestLen > 0
+	}
+	boardTokens := func(p DeviceProfile) []string {
+		out := make([]string, 0, 1+len(p.Aliases))
+		if p.BoardType != "" {
+			out = append(out, p.BoardType)
+		}
+		out = append(out, p.Aliases...)
+		return out
+	}
+	modelTokens := func(p DeviceProfile) []string {
+		return strings.Split(p.Model, "/")
+	}
+
+	if boardUpper != "" {
+		if p, ok := matchLongest(boardUpper, boardTokens); ok {
+			return p, true
+		}
+		if explicitBoardCodeRE.MatchString(boardUpper) {
+			return DeviceProfile{}, false
+		}
+	}
+	if modelUpper != "" {
+		if p, ok := matchLongest(modelUpper, boardTokens); ok {
+			return p, true
+		}
+		if explicitBoardCodeRE.MatchString(modelUpper) {
+			return DeviceProfile{}, false
+		}
+		if p, ok := matchLongest(modelUpper, modelTokens); ok {
+			return p, true
+		}
+	}
+	return DeviceProfile{}, false
+}
+
+// AcceptsKey reports whether keyStr is a valid Type-4 container key for this
+// profile. It allows sibling models that legitimately share a primary key
+// (e.g. be5100 and sr7310 both use SR7110Key80718010) while still rejecting
+// cross-family fallback entries kept on the reference profile (such as
+// SR7410Key80748010 inside be5100.Keys).
+func (p DeviceProfile) AcceptsKey(keyStr string) bool {
+	want := strings.TrimSpace(keyStr)
+	if want == "" {
+		return false
+	}
+	wantUpper := strings.ToUpper(want)
+	if len(p.Keys) > 0 && strings.EqualFold(strings.TrimSpace(p.Keys[0].Key), want) {
+		return true
+	}
+	bt := strings.ToUpper(strings.TrimSpace(p.BoardType))
+	if bt != "" && strings.HasPrefix(wantUpper, bt) {
+		return true
+	}
+	for _, kp := range p.Keys {
+		if !strings.EqualFold(strings.TrimSpace(kp.Key), want) {
+			continue
+		}
+		if len(bt) >= 4 && len(wantUpper) >= 4 && strings.HasPrefix(bt, "SR") && strings.HasPrefix(wantUpper, "SR") {
+			if bt[:4] != wantUpper[:4] {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// ProfileByKey maps a discovered Type-4 container key string (for example
+// "SR7410Key80748010" or "SR7110Key80718010") back to the owning DeviceProfile.
+//
+// Primary keys (Keys[0]) and exact BoardType prefixes are checked before
+// secondary fallback keys so legacy compatibility keys listed on the reference
+// profile (such as SR7410Key80748010 inside be5100.Keys) never shadow the
+// dedicated sr7410 profile.
+func ProfileByKey(keyStr string) (DeviceProfile, bool) {
+	want := strings.TrimSpace(keyStr)
+	if want == "" {
+		return DeviceProfile{}, false
+	}
+	wantUpper := strings.ToUpper(want)
+	profiles := DefaultProfiles()
+
+	// 1) Primary key match (Keys[0] is authoritative for each profile).
+	for _, p := range profiles {
+		if len(p.Keys) > 0 && strings.EqualFold(strings.TrimSpace(p.Keys[0].Key), want) {
+			return p, true
+		}
+	}
+	// 2) Exact BoardType prefix match (e.g. SR7100Key* -> be5100, SR7410Key* -> sr7410).
+	for _, p := range profiles {
+		bt := strings.ToUpper(strings.TrimSpace(p.BoardType))
+		if bt != "" && strings.HasPrefix(wantUpper, bt) {
+			return p, true
+		}
+	}
+	// 3) Secondary key match, ignoring cross-family legacy fallback entries on
+	// the reference profile (e.g. SR7420Key* must not masquerade as be5100).
+	for _, p := range profiles {
+		if len(p.Keys) <= 1 {
+			continue
+		}
+		for _, kp := range p.Keys[1:] {
+			if !strings.EqualFold(strings.TrimSpace(kp.Key), want) {
+				continue
+			}
+			bt := strings.ToUpper(strings.TrimSpace(p.BoardType))
+			if len(bt) >= 4 && len(wantUpper) >= 4 && strings.HasPrefix(bt, "SR") && strings.HasPrefix(wantUpper, "SR") {
+				if bt[:4] != wantUpper[:4] {
+					continue
+				}
+			}
+			return p, true
+		}
+	}
+	return DeviceProfile{}, false
+}
+
+// RegisterProfile appends a profile to the registry. It is the documented
+// extension hook for new 4B8+ models; duplicate IDs and invalid capability
+// combinations are rejected.
+func RegisterProfile(p DeviceProfile) error {
+	if strings.TrimSpace(p.ID) == "" {
+		return fmt.Errorf("ztecfg: profile id must not be empty")
+	}
+	if _, ok := ProfileByID(p.ID); ok {
+		return fmt.Errorf("ztecfg: profile %q is already registered", p.ID)
+	}
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	defaultProfiles = append(defaultProfiles, p)
+	return nil
+}
+
+var firmwareRE = regexp.MustCompile(`^[vV]?(\d+)\.(\d+)\.(\d+)\.(\d+)([A-Za-z]*)(\d*)\.(\d+)$`)
+
+// ParseFirmware converts a stock version string into a comparable tuple.
+func ParseFirmware(value string) ([]int, bool) {
+	m := firmwareRE.FindStringSubmatch(strings.TrimSpace(value))
+	if m == nil {
+		return nil, false
+	}
+	out := make([]int, 0, 7)
+	for _, idx := range []int{1, 2, 3, 4} {
+		n, ok := atoi(m[idx])
+		if !ok {
+			return nil, false
+		}
+		out = append(out, n)
+	}
+	letter := 0
+	if m[5] != "" {
+		letter = int(strings.ToUpper(m[5])[0])
+	}
+	out = append(out, letter)
+	build, ok := atoi(m[6])
+	if !ok {
+		return nil, false
+	}
+	out = append(out, build)
+	patch, ok := atoi(m[7])
+	if !ok {
+		return nil, false
+	}
+	out = append(out, patch)
+	return out, true
+}
+
+// CompareFirmware returns -1, 0 or +1. Unparseable values fall back to a plain
+// case-insensitive string comparison so the caller never gets a silent "equal".
+func CompareFirmware(current, minimum string) int {
+	cur, okA := ParseFirmware(current)
+	req, okB := ParseFirmware(minimum)
+	if !okA || !okB {
+		a := strings.ToLower(strings.TrimSpace(current))
+		b := strings.ToLower(strings.TrimSpace(minimum))
+		switch {
+		case a < b:
+			return -1
+		case a > b:
+			return 1
+		default:
+			return 0
+		}
+	}
+	for i := range cur {
+		if cur[i] < req[i] {
+			return -1
+		}
+		if cur[i] > req[i] {
+			return 1
+		}
+	}
+	return 0
+}
+
+// FirmwareSupported reports whether version parses cleanly and is at or above
+// minimum (empty minimum defaults to FirmwareMin). Unparseable versions are
+// always rejected instead of falling back to lexicographic ordering.
+func FirmwareSupported(version, minimum string) bool {
+	if _, ok := ParseFirmware(version); !ok {
+		return false
+	}
+	if strings.TrimSpace(minimum) == "" {
+		minimum = FirmwareMin
+	}
+	if _, ok := ParseFirmware(minimum); !ok {
+		return false
+	}
+	return CompareFirmware(version, minimum) >= 0
+}
+
+func atoi(s string) (int, bool) {
+	if s == "" {
+		return 0, true
+	}
+	n := 0
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+		n = n*10 + int(r-'0')
+		if n > 1<<30 {
+			return 0, false
+		}
+	}
+	return n, true
+}
+
+// ProfileIDs returns the registered profile IDs in registry order.
+func ProfileIDs() []string {
+	out := make([]string, 0, len(defaultProfiles))
+	for _, p := range defaultProfiles {
+		out = append(out, p.ID)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return false })
+	return out
+}

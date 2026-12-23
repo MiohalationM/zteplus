@@ -1,0 +1,606 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Optional Git ref or commit SHA to check out (defaults to caller ref)'
+        required: false
+        type: string
+        default: ''
+      release_mode:
+        description: 'Run full core CI verification when invoked by the Release workflow'
+        required: false
+        type: boolean
+        default: false
+      skip_packaging_checks:
+        description: 'Skip desktop/android packaging jobs already performed by the Release workflow'
+        required: false
+        type: boolean
+        default: false
+      retain_debug_apk:
+        description: 'Opt-in temporary debug APK for the manual branch rehearsal only'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.release_mode }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      web: ${{ steps.detect.outputs.web || steps.diff.outputs.web }}
+      go: ${{ steps.detect.outputs.go || steps.diff.outputs.go }}
+      companion: ${{ steps.detect.outputs.companion || steps.diff.outputs.companion }}
+      companion_desktop: ${{ steps.detect.outputs.companion_desktop || steps.diff.outputs.companion_desktop }}
+      companion_android: ${{ steps.detect.outputs.companion_android || steps.diff.outputs.companion_android }}
+      tools: ${{ steps.detect.outputs.tools || steps.diff.outputs.tools }}
+    steps:
+      - name: Detect release_mode overrides
+        id: detect
+        if: ${{ inputs.release_mode == true }}
+        env:
+          SKIP_PACKAGING_CHECKS: ${{ inputs.skip_packaging_checks }}
+        run: |
+          echo "web=true" >> "$GITHUB_OUTPUT"
+          echo "go=true" >> "$GITHUB_OUTPUT"
+          echo "companion=true" >> "$GITHUB_OUTPUT"
+          echo "tools=true" >> "$GITHUB_OUTPUT"
+          if [ "${SKIP_PACKAGING_CHECKS}" = "true" ]; then
+            echo "companion_desktop=false" >> "$GITHUB_OUTPUT"
+            echo "companion_android=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "companion_desktop=true" >> "$GITHUB_OUTPUT"
+            echo "companion_android=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: ${{ inputs.release_mode != true }}
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate workflow YAML syntax
+        if: ${{ inputs.release_mode != true }}
+        run: ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |f| YAML.load_file(f) }; puts "Workflow YAML OK"'
+
+      - name: Compute affected jobs from git diff
+        id: diff
+        if: ${{ inputs.release_mode != true }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          BASE=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE="$PR_BASE"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            BASE="$PUSH_BEFORE"
+          fi
+
+          run_all() {
+            for k in web go companion companion_desktop companion_android tools; do
+              echo "${k}=true" >> "$GITHUB_OUTPUT"
+            done
+          }
+
+          if [ -z "$BASE" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "No valid base commit (${BASE}); running full CI matrix."
+            run_all
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only "${BASE}" "${HEAD_SHA}")"
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          # Workflow or Go toolchain changes trigger full verification.
+          if grep -qE '^(\.github/workflows/(ci|release|release-dry-run)\.yml|src/zteplus/go\.mod)$' <<< "$CHANGED"; then
+            echo "Core workflow or go.mod changed; running full CI matrix."
+            run_all
+            exit 0
+          fi
+
+          web=false
+          go=false
+          companion=false
+          companion_desktop=false
+          companion_android=false
+          tools=false
+
+          if grep -qE '^(web/|src/zteplus/web/dist/)' <<< "$CHANGED"; then
+            web=true
+            go=true
+          fi
+          if grep -qE '^(src/zteplus/|tools/(.*rpkg|ed25519_pure\.py$)|skills/zteplus-router/SKILL\.md$)' <<< "$CHANGED"; then
+            go=true
+          fi
+          if grep -qE '^(companion/|src/zteplus/scripts/|tools/build_dropbear_.*\.sh$|docs/devices/profiles-contract\.json$)' <<< "$CHANGED"; then
+            companion=true
+          fi
+          if grep -vE '^(companion/android/|companion/scripts/build-android\.sh$)' <<< "$CHANGED" | grep -qE '^companion/'; then
+            companion_desktop=true
+          fi
+          if grep -qE '^(companion/android/|companion/core/|companion/go\.(mod|sum)$|companion/scripts/build-android\.sh$)' <<< "$CHANGED"; then
+            companion_android=true
+          fi
+          if grep -qE '^(tools/|src/zteplus/(cmd/rpkg/|internal/rpkg)|docs/devices/profiles-contract\.json$)' <<< "$CHANGED"; then
+            tools=true
+          fi
+
+          echo "web=${web}" >> "$GITHUB_OUTPUT"
+          echo "go=${go}" >> "$GITHUB_OUTPUT"
+          echo "companion=${companion}" >> "$GITHUB_OUTPUT"
+          echo "companion_desktop=${companion_desktop}" >> "$GITHUB_OUTPUT"
+          echo "companion_android=${companion_android}" >> "$GITHUB_OUTPUT"
+          echo "tools=${tools}" >> "$GITHUB_OUTPUT"
+
+  web:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.web == 'true' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Verify embedded web dist is in sync
+        working-directory: .
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- src/zteplus/web/dist
+          UNTRACKED="$(git ls-files --others --exclude-standard -- src/zteplus/web/dist)"
+          if [ -n "$UNTRACKED" ]; then
+            echo "ERROR: untracked files generated in src/zteplus/web/dist:"
+            echo "$UNTRACKED"
+            exit 1
+          fi
+          echo "Embedded src/zteplus/web/dist matches committed artifacts."
+      - name: Check frontend size budgets
+        run: |
+          node -e '
+          const fs=require("fs"), path=require("path"), zlib=require("zlib");
+          const root="../src/zteplus/web/dist";
+          function walk(d){let r=[];for(const e of fs.readdirSync(d,{withFileTypes:true})){const p=path.join(d,e.name);r.push(...(e.isDirectory()?walk(p):[p]));}return r;}
+          let gz=0, maxJs=0;
+          for(const f of walk(root)){
+            const b=fs.readFileSync(f);
+            gz+=zlib.gzipSync(b,{level:9}).length;
+            if(f.endsWith(".js") && b.length>maxJs) maxJs=b.length;
+          }
+          console.log(`TOTAL_GZ=${gz} (${(gz/1024).toFixed(2)} KiB), MAX_JS=${maxJs} (${(maxJs/1024).toFixed(2)} KiB)`);
+          if(gz > 250*1024) throw new Error("TOTAL_GZ exceeded 250 KiB budget");
+          if(maxJs > 100*1024) throw new Error("MAX_JS exceeded 100 KiB budget");
+          '
+
+  go:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.go == 'true' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/zteplus
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+      - name: Verify stdlib-only go.mod
+        run: |
+          if grep -qE '^require\b' go.mod; then
+            echo "ERROR: third-party Go dependencies are forbidden in go.mod"
+            exit 1
+          fi
+      - name: Check formatting
+        run: |
+          unfmt=$(gofmt -l .)
+          if [ -n "$unfmt" ]; then
+            echo "Unformatted files:"
+            echo "$unfmt"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: CGO_ENABLED=1 go test -race -count=1 ./...
+      - name: Cross-compile static ARM64 binary
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o /tmp/zteplus .
+      - name: Verify unsigned ARM64 release layout
+        if: ${{ inputs.release_mode == true && !inputs.skip_packaging_checks }}
+        run: |
+          set -euo pipefail
+          readelf -h /tmp/zteplus | grep 'AArch64' >/dev/null
+          if readelf -l /tmp/zteplus | grep 'INTERP' >/dev/null; then
+            echo "::error::ARM64 executable must be static."
+            exit 1
+          fi
+          xz -9e --lzma2=dict=4MiB --check=crc32 -c /tmp/zteplus > /tmp/zteplus.xz
+          xz -t /tmp/zteplus.xz
+          wc -c /tmp/zteplus /tmp/zteplus.xz
+      - name: Verify zteplus-lite forbidden package gate
+        run: |
+          set -euo pipefail
+          DEPS="$(go list -f '{{join .Deps "\n"}}' ./cmd/zteplus-lite)"
+          if echo "${DEPS}" | grep -xE 'net/http|encoding/json|regexp|os/exec|compress/gzip|html/template'; then
+            echo "ERROR: zteplus-lite must not import forbidden heavy stdlib packages"
+            exit 1
+          fi
+          echo "zteplus-lite dependency gate OK"
+      - name: Syntax-check zteplus-lite UI script
+        run: node --check cmd/zteplus-lite/app.js
+      - name: Cross-compile and verify static ARMv5 soft-float zteplus-lite-arm5.xz
+        run: |
+          set -euo pipefail
+          LITE_VERSION="$(python3 - <<'PY'
+          import re
+          raw = open("cmd/zteplus-lite/VERSION", "r", encoding="utf-8").read()
+          lines = raw.splitlines()
+          if len(lines) != 1 or not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", lines[0]):
+              raise SystemExit(f"ERROR: invalid ZTEPlus-Lite VERSION content: {raw!r}")
+          print(lines[0])
+          PY
+          )"
+          echo "Building zteplus-lite-arm5 with VERSION=${LITE_VERSION}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 go build -trimpath \
+            -ldflags="-s -w -X main.Version=${LITE_VERSION}" \
+            -o /tmp/zteplus-lite-arm5 ./cmd/zteplus-lite
+          # Verify ELF32 ARM EABI5 non-hard-float static binary (Go's internal ARM
+          # linker emits e_flags=0x5000002 without EF_ARM_ABI_FLOAT_SOFT 0x200,
+          # unlike C/Zig toolchains which emit 0x5000200, so also assert GOARM=5).
+          BUILD_META="$(go version -m /tmp/zteplus-lite-arm5)"
+          echo "${BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+CGO_ENABLED=0$'
+          echo "${BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+GOARCH=arm$'
+          echo "${BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+GOARM=5$'
+          python3 - <<'PY'
+          import struct
+          raw = open("/tmp/zteplus-lite-arm5", "rb").read()
+          if raw[:4] != b"\x7fELF":
+              raise SystemExit("ERROR: missing ELF magic")
+          ei_class, ei_data = raw[4], raw[5]
+          e_type, e_machine, _, _, e_phoff, _, e_flags = struct.unpack_from("<HHIIIII", raw, 16)
+          e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 42)
+          if ei_class != 1 or ei_data != 1 or e_type != 2 or e_machine != 40:
+              raise SystemExit(f"ERROR: unexpected ELF header class={ei_class} data={ei_data} type={e_type} machine={e_machine}")
+          if (e_flags & 0xFF000000) != 0x05000000 or (e_flags & 0x400) != 0:
+              raise SystemExit(f"ERROR: unexpected e_flags={hex(e_flags)} (expected EABI5 without hard-float)")
+          for i in range(e_phnum):
+              p_type = struct.unpack_from("<I", raw, e_phoff + i * e_phentsize)[0]
+              if p_type == 3:
+                  raise SystemExit("ERROR: zteplus-lite-arm5 carries PT_INTERP (not static)")
+          print(f"Verified ELF32 ARM EABI5 static binary: raw={len(raw)} B, e_flags={hex(e_flags)}")
+          PY
+          ARM_ATTRS="$(readelf -A /tmp/zteplus-lite-arm5)"
+          if echo "${ARM_ATTRS}" | grep -E 'Tag_FP_arch|Tag_Advanced_SIMD_arch|VFP|NEON' >/dev/null; then
+            echo "ERROR: zteplus-lite-arm5 contains unexpected VFP/NEON attributes:"
+            echo "${ARM_ATTRS}"
+            exit 1
+          fi
+          xz -9 --lzma2=dict=2MiB --check=crc32 -c /tmp/zteplus-lite-arm5 > /tmp/zteplus-lite-arm5.xz
+          xz -t /tmp/zteplus-lite-arm5.xz
+          python3 - <<'PY'
+          import os
+          path = "/tmp/zteplus-lite-arm5.xz"
+          size = os.path.getsize(path)
+          # Reserve 80 bytes for the ZTEPSIG1 Ed25519 signature trailer appended in release.yml (1730150 - 80).
+          if size <= 0 or size > 1730070:
+              raise SystemExit(f"ERROR: zteplus-lite-arm5.xz size {size} bytes exceeds 1730070 B ceiling (1730150 - 80 B reserved for ZTEPSIG1 trailer)")
+          with open(path, "rb") as f:
+              hdr = f.read(12)
+          if len(hdr) < 8 or hdr[:6] != b"\xfd7zXZ\x00" or hdr[6] != 0x00 or hdr[7] != 0x01:
+              raise SystemExit(f"ERROR: zteplus-lite-arm5.xz is not a CRC32 XZ stream (header={hdr[:8].hex()})")
+          print(f"Verified zteplus-lite-arm5.xz: {size} bytes (<= 1730070 B; 80 B reserved for ZTEPSIG1), XZ CRC32 header ok (byte[7]=0x{hdr[7]:02x})")
+          PY
+
+  companion:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.companion == 'true' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: companion
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache-dependency-path: companion/go.sum
+      - name: Check formatting
+        run: |
+          unfmt=$(gofmt -l .)
+          if [ -n "$unfmt" ]; then
+            echo "Unformatted files:"
+            echo "$unfmt"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: CGO_ENABLED=1 go test -race -count=1 ./...
+      - name: Lint companion packaging & build scripts
+        working-directory: .
+        run: |
+          for s in companion/scripts/*.sh; do
+            bash -n "$s"
+            if command -v shellcheck >/dev/null 2>&1; then
+              shellcheck "$s"
+            fi
+          done
+      - name: Syntax-check companion local UI script
+        working-directory: .
+        run: node --check companion/core/localui/ui/app.js
+      - name: Verify embedded static Dropbear XZ assets
+        working-directory: .
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          check_dropbear() {
+            local xz_path="$1"
+            local want_machine="$2"
+            local base_name out_bin hdr phdrs
+            base_name="$(basename "$xz_path" .xz)"
+            out_bin="${tmp_dir}/${base_name}"
+            xz -t "$xz_path"
+            xzcat "$xz_path" > "$out_bin"
+            hdr="$(readelf -h "$out_bin")"
+            if ! grep -qE "Machine:[[:space:]]+${want_machine}$" <<< "$hdr"; then
+              echo "ERROR: ${xz_path} unexpected ELF Machine (expected ${want_machine}):"
+              echo "$hdr"
+              exit 1
+            fi
+            phdrs="$(readelf -l "$out_bin")"
+            if grep -qE '^[[:space:]]*INTERP\b' <<< "$phdrs"; then
+              echo "ERROR: ${xz_path} must be a static ELF without PT_INTERP:"
+              echo "$phdrs"
+              exit 1
+            fi
+            echo "Verified static ${want_machine} Dropbear: ${xz_path}"
+          }
+          check_dropbear companion/core/workflow/assets/dropbear-arm5.xz ARM
+          check_dropbear companion/core/workflow/assets/dropbear-arm64.xz AArch64
+
+  companion-desktop:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.companion_desktop == 'true' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+            artifact: ZTEPlus-Tool-windows-amd64.exe
+          - goos: darwin
+            goarch: arm64
+            artifact: ZTEPlus-Tool-darwin-arm64
+          - goos: darwin
+            goarch: amd64
+            artifact: ZTEPlus-Tool-darwin-amd64
+          - goos: linux
+            goarch: amd64
+            artifact: ZTEPlus-Tool-linux-amd64
+          - goos: linux
+            goarch: arm64
+            artifact: ZTEPlus-Tool-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache-dependency-path: companion/go.sum
+      - name: Cross-compile ${{ matrix.goos }}/${{ matrix.goarch }}
+        working-directory: companion
+        run: |
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath \
+            -ldflags "-s -w -X main.buildVersion=0.0.0-ci" \
+            -o "/tmp/${{ matrix.artifact }}" ./cmd/zteplus-tool
+          test -s "/tmp/${{ matrix.artifact }}"
+      - name: Package & verify macOS .zip (${{ matrix.goarch }})
+        if: matrix.goos == 'darwin'
+        run: |
+          bash companion/scripts/package-macos-app.sh \
+            "/tmp/${{ matrix.artifact }}" \
+            "/tmp/${{ matrix.artifact }}.zip" \
+            "0.0.0-ci" \
+            "${{ matrix.goarch }}"
+          test -s "/tmp/${{ matrix.artifact }}.zip"
+
+  companion-android:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.companion_android == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Identify Android sources and pinned preview
+        id: android
+        env:
+          BRANCH_REHEARSAL: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.workflow_ref == format('{0}/.github/workflows/release-dry-run.yml@{1}', github.repository, github.ref) && inputs.release_mode && !inputs.skip_packaging_checks }}
+          RETAIN_APK: ${{ inputs.retain_debug_apk == true }}
+          EXPECTED_SHA: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$BRANCH_REHEARSAL" == true ]]; then
+            if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$(git rev-parse HEAD)" != "$EXPECTED_SHA" ]]; then
+              echo "::error::Android job is not on the pinned commit."
+              exit 1
+            fi
+            if [[ ! -e companion/android && ! -L companion/android &&
+                  ! -e companion/core/mobile && ! -L companion/core/mobile &&
+                  ! -e companion/scripts/build-android.sh && ! -L companion/scripts/build-android.sh ]]; then
+              echo "This historical revision predates Android. No APK to build or retain." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [[ "$RETAIN_APK" == true ]]; then
+              echo "retain=true" >> "$GITHUB_OUTPUT"
+            fi
+          elif [[ "$RETAIN_APK" == true ]]; then
+            echo "::error::Only Release dry run can retain a debug APK."
+            exit 1
+          fi
+          test -d companion/core/mobile
+          test -s companion/android/app/build.gradle.kts
+          test -s companion/scripts/build-android.sh
+          echo "build=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v5
+        if: steps.android.outputs.build == 'true'
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache-dependency-path: companion/go.sum
+      - name: Cache gomobile/gobind tools
+        if: steps.android.outputs.build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin
+          key: ${{ runner.os }}-gomobile-ci-${{ hashFiles('src/zteplus/go.mod', 'companion/scripts/build-android.sh') }}
+      - name: Cache compiled Android AAR (gomobile)
+        if: steps.android.outputs.build == 'true' && steps.android.outputs.retain != 'true'
+        uses: actions/cache@v4
+        with:
+          path: companion/android/app/libs/zteplus.aar
+          key: ${{ runner.os }}-android-aar-ci-${{ hashFiles('companion/core/**', 'companion/go.mod', 'companion/go.sum', 'src/zteplus/go.mod', 'companion/scripts/build-android.sh') }}
+      - name: Set up JDK 17
+        if: steps.android.outputs.build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Gradle 8.11.1
+        if: steps.android.outputs.build == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - name: Build Android AAR (gomobile) and Debug APK
+        if: steps.android.outputs.build == 'true'
+        env:
+          ANDROID_BUILD_TYPE: debug
+          RETAIN_APK: ${{ steps.android.outputs.retain == 'true' }}
+          EXPECTED_SHA: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/android-ci"
+          mkdir -m 700 "$out"
+          apk="$out/ZTEPlus-Tool-android-arm64-debug.apk"
+          version=0.0.0-ci
+          export SKIP_GOMOBILE_IF_AAR_EXISTS=1
+          if [[ "$RETAIN_APK" == true ]]; then
+            for path in companion/android/app/build companion/android/app/libs/zteplus.aar; do
+              [[ ! -e "$path" && ! -L "$path" ]] || { echo "::error::Unexpected pre-existing Android output"; exit 1; }
+            done
+            export SKIP_GOMOBILE_IF_AAR_EXISTS=0
+            version="0.0.0-preview-$EXPECTED_SHA"
+          fi
+          bash companion/scripts/build-android.sh "$apk" "$version"
+          test -s "$apk"
+          test -s "$apk.sha256"
+          git diff --exit-code -- companion/go.mod companion/go.sum
+      - name: Verify and isolate this run's debug APK
+        if: steps.android.outputs.retain == 'true'
+        id: verify_apk
+        env:
+          EXPECTED_SHA: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$(git rev-parse HEAD)" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Android build changed the pinned commit."
+            exit 1
+          fi
+          python3 -I - <<'PY'
+          import hashlib, io, json, os, zipfile
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]).resolve()
+          apk = root / "android-ci/ZTEPlus-Tool-android-arm64-debug.apk"
+          checksum = apk.with_suffix(".apk.sha256")
+          debug = Path.cwd() / "companion/android/app/build/outputs/apk/debug"
+          source, metadata = debug / "app-debug.apk", debug / "output-metadata.json"
+          for file in (apk, checksum, source, metadata):
+              if file.resolve() != file or not file.is_file() or file.stat().st_nlink != 1:
+                  raise SystemExit("Expected a regular, unlinked Android build output")
+          info = json.loads(metadata.read_bytes())
+          sha = os.environ["EXPECTED_SHA"]
+          expected = [(source.name, "0.0.0-preview-" + sha)]
+          if (info.get("variantName") != "debug" or info.get("applicationId") != "io.zteplus.companion"
+                  or [(e.get("outputFile"), e.get("versionName")) for e in info.get("elements", [])] != expected):
+              raise SystemExit("Unexpected Android variant, application or version")
+          data = apk.read_bytes()
+          digest = hashlib.sha256(data).hexdigest()
+          if data != source.read_bytes() or checksum.read_bytes() != f"{digest}  {apk.name}\n".encode():
+              raise SystemExit("APK or checksum does not match the current build")
+          with zipfile.ZipFile(io.BytesIO(data)) as archive:
+              for name in ("AndroidManifest.xml", "classes.dex", "lib/arm64-v8a/libgojni.so"):
+                  if archive.getinfo(name).file_size == 0:
+                      raise SystemExit("Empty Android component")
+          stage = root / "android-preview"
+          stage.mkdir(mode=0o700)
+          name = "ZTEPlus-Tool-android-arm64-debug-" + sha + ".apk"
+          (stage / name).write_bytes(data)
+          (stage / (name + ".sha256")).write_text(f"{digest}  {name}\n", encoding="ascii")
+          PY
+      - name: Retain only the pinned Android debug preview and checksum
+        if: steps.android.outputs.retain == 'true' && steps.verify_apk.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-debug-preview-${{ inputs.ref }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/android-preview/ZTEPlus-Tool-android-arm64-debug-${{ inputs.ref }}.apk
+            ${{ runner.temp }}/android-preview/ZTEPlus-Tool-android-arm64-debug-${{ inputs.ref }}.apk.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  tools:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.tools == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        if: hashFiles('tools/test_rpkg_interop.py') != ''
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache: false
+      - run: python -m unittest discover -s tools -v
+        env:
+          REQUIRE_RPKG_INTEROP: '1'
+      - name: Lint tools shell scripts
+        run: |
+          for s in tools/*.sh; do
+            bash -n "$s"
+            if command -v shellcheck >/dev/null 2>&1; then
+              shellcheck -S warning "$s"
+            fi
+          done
