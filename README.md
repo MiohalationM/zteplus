@@ -77,7 +77,11 @@
 | [**异地组网 `tailscale`**](https://github.com/MiohalationM/zteplus-plugin-tailscale) | 免公网 IP 扫码绑定与子网路由，按闪存自动分发精简 / 完整版 | `~4.3` / `18.5 MiB` | ✅ 精简版 BE5100<br />🧪 完整版待验 |
 | [**内网域名 `home-dns`**](https://github.com/MiohalationM/zteplus-plugin-home-dns) | 给 NAS / 设备配好记的内网域名、通配符分流与家庭守护 | `~2.0 MiB` | ✅ BE5100 |
 
-> <sub>想自己开发插件？主仓 [`plugins/`](plugins/README.md) 提供无框架原生界面模板 [`ui-starter`](plugins/ui-starter/README.md) 与纯静态页模板 [`home-note`](plugins/home-note/README.md)，搭配 [`插件适配指南`](skills/zteplus-plugin-adapt/SKILL.md) 即可快速上手。</sub>
+**自己做插件很简单（非常欢迎用 AI 辅助开发）：**
+
+- **无固件 SDK 门槛**：无需复杂固件编译环境，只需 `manifest.json` + 静态程序（甚至纯 HTML / Shell 脚本），鉴权、Web 反代、主题同步、网络接入与 AI MCP 均由宿主自动托管。
+- **AI 开箱即用**：把 [`插件适配 Skill`](skills/zteplus-plugin-adapt/SKILL.md)、起步模板（[`ui-starter`](plugins/ui-starter/README.md) / [`home-note`](plugins/home-note/README.md)）和上面任意一款 MIT 官方插件喂给 AI 编程助手，即可快速封装现有开源工具并通过离线校验。
+- **独立发布分享**：在自己的 GitHub 仓库发布 Release，就能直接贴进面板插件市场安装更新，无需向主仓提审；也欢迎来 [Discussions](https://github.com/MiohalationM/zteplus/discussions) 分享作品。
 
 ---
 

@@ -79,7 +79,11 @@ All 5 official plugins are open-sourced in standalone repositories under the **M
 | [**`tailscale`**](https://github.com/MiohalationM/zteplus-plugin-tailscale) | Zero-public-IP mesh VPN & subnet router; auto-dispatches Slim / Full by flash space | `~4.3` / `18.5 MiB` | ✅ Slim BE5100<br />🧪 Full pending |
 | [**`home-dns`**](https://github.com/MiohalationM/zteplus-plugin-home-dns) | Custom LAN hostnames for NAS/homelab, wildcard split-DNS & family protection | `~2.0 MiB` | ✅ BE5100 |
 
-> <sub>Building your own plugin? Check [`plugins/README.md`](plugins/README.md) for the zero-framework [`ui-starter`](plugins/ui-starter/README.md) template, static-page [`home-note`](plugins/home-note/README.md) starter, and [`RPKG v1 spec`](docs/design/RPKG-V1.md).</sub>
+**Low-barrier plugin development (AI-assisted workflows warmly welcomed):**
+
+- **No firmware SDK required**: No heavy firmware buildroot needed — a plugin is just `manifest.json` + a static binary (or even plain HTML / shell). Auth, reverse proxy, theme sync, DNS/network hooks, and AI MCP exposure are all handled by the host.
+- **Ready for AI coding agents**: Feed [`skills/zteplus-plugin-adapt/SKILL.md`](skills/zteplus-plugin-adapt/SKILL.md), the starter templates ([`ui-starter`](plugins/ui-starter/README.md) / [`home-note`](plugins/home-note/README.md)), and any MIT official plugin above to your AI agent to wrap existing open-source tools and run offline verification automatically.
+- **Self-hosted distribution**: Publish `.rpkg` releases in your own GitHub repo and users can install/update straight from the Plugin Market — no central approval needed. Share what you build in [Discussions](https://github.com/MiohalationM/zteplus/discussions)!
 
 ---
 
