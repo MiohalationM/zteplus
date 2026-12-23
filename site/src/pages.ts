@@ -1,0 +1,376 @@
+import { router } from './router.ts'
+import { cta, devices, github, githubIcon, icon, shot, textLink } from './shared.ts'
+
+const features = [
+  [
+    'cpu',
+    '释放多核，保留原厂加速',
+    '不改只读固件分区，保留原厂 Wi-Fi 7 与 FFE / NPU 硬件转发；自动解除原厂启动器 CPU0 单核限制，让 DNS 与插件充分利用多核。',
+  ],
+  [
+    'database',
+    '日志和缓存不写闪存',
+    '日志、缓存和日常流量曲线留在内存中。安装后为扩展分区至少保留 2.5 MiB 空间。',
+  ],
+  ['undo-2', '两档一键还原', '标准卸载保留 SSH，彻底还原会一并移除。两种方式默认都保留宽带和 Wi-Fi 设置。'],
+]
+
+const previews = [
+  ['overview-light', '网络总览'],
+  ['devices-light', '联网设备'],
+  ['dns-adblock-light', 'DNS 与过滤'],
+  ['utilities-light', '实用工具'],
+  ['plugins-light', '插件中心'],
+  ['plugin-market-light', '社区市场'],
+  ['ai-mcp-light', 'AI 与 MCP'],
+  ['toolbox-desktop', '工具箱'],
+]
+const mobile = [
+  ['mobile-overview', '网络总览'],
+  ['mobile-devices', '联网设备'],
+  ['mobile-dns', 'DNS 与过滤'],
+  ['toolbox-mobile', '工具箱'],
+]
+
+function gallery() {
+  const modes = [
+    ['monitor', '桌面'],
+    ['smartphone', '手机'],
+    ['moon', '深色'],
+  ]
+  return `<section class="gallery wrap" id="preview" aria-label="界面预览">
+    <div class="gallery-bar"><div class="switcher" role="group" aria-label="预览模式">${modes
+      .map(
+        ([glyph, label], i) =>
+          `<button data-mode="${i}" aria-pressed="${!i}">${icon(glyph)}${label}</button>`,
+      )
+      .join('')}</div>
+      <button class="expand" data-zoom aria-label="放大当前截图">${icon('maximize-2')}</button></div>
+    ${[previews, mobile, [['overview-dark', '网络总览']]]
+      .map(
+        (shots, m) => `<div class="gallery-panel" ${m ? 'hidden' : ''}>
+      <div class="stage">${shots
+        .map(
+          ([file, title], i) =>
+            `<button class="screen" aria-label="放大${title}" data-zoom ${i ? 'hidden' : ''}><img ${m || i ? 'loading="lazy"' : ''} src="/assets/${file}.png" alt="${modes[m][1]} · ${title}"></button>`,
+        )
+        .join('')}</div>
+      ${shots.length > 1 ? `<div class="shot-tabs" role="group" aria-label="选择截图">${shots.map(([, label], i) => `<button aria-pressed="${!i}">${label}</button>`).join('')}</div>` : ''}
+    </div>`,
+      )
+      .join('')}
+  </section>`
+}
+
+const ai = [
+  [
+    'activity',
+    '日常排障',
+    '询问谁在占用带宽，查看 DNS 延迟和过滤命中。默认只读，写入逐项授权，修改前自动快照，可一键回滚。',
+    '/docs/skills/zteplus-router/',
+  ],
+  [
+    'sliders-horizontal',
+    '原厂调优',
+    '调整无线信道、硬件加速或 DHCP 前，由工具箱核验同固件冷备，再由你二次确认。超时未确认会自动回退。',
+    '/docs/design/mcp-stock-tuning-design/',
+  ],
+  [
+    'blocks',
+    '封装插件',
+    '声明支持的插件默认接入只读 MCP，受全局开关控制。借助技能手册，让 AI 协助打包和验证新服务。',
+    '/docs/skills/zteplus-plugin-adapt/',
+  ],
+  [
+    'router',
+    '适配新机型',
+    '从脱敏后的硬件信息出发，让 AI 按三层架构定位差异、补齐适配代码，再用真机验收。',
+    '/docs/skills/zteplus-device-adapt/',
+  ],
+]
+export const plugins = [
+  [
+    'gauge',
+    '内网测速',
+    'lan-speed',
+    '在浏览器测 Wi-Fi 上下行、延迟和抖动，比较不同房间的网络表现。',
+    '2.1 MiB',
+  ],
+  [
+    'globe',
+    '动态域名',
+    'ddns',
+    '公网地址变化时同步更新域名记录，支持 IPv6 动态前缀与设备后缀拼接。',
+    '2.1 MiB',
+  ],
+  [
+    'shield-check',
+    '回家组网',
+    'wireguard',
+    '使用 WireGuard，手机扫码连回家中内网，保留原厂 FFE 硬件加速。',
+    '2.3 MiB',
+  ],
+  [
+    'network',
+    '异地组网',
+    'tailscale',
+    '通过 Tailscale 连接异地设备，无需公网 IP。按空间匹配精简版或完整版。',
+    '4.3 / 18.5 MiB',
+  ],
+  [
+    'house',
+    '内网域名',
+    'home-dns',
+    '给 NAS 和家中设备设置好记的域名，支持通配符、内网解析和家庭守护。',
+    '2.0 MiB',
+  ],
+]
+
+function pluginCards(full = false) {
+  return `<div class="plugin-grid ${full ? 'complete' : ''}">${plugins
+    .map(
+      ([glyph, name, id, text, size]) =>
+        `<a href="${github}-plugin-${id}" class="plugin-card"><span class="glyph">${icon(glyph)}</span><div><h3>${name}</h3><small>${id}</small></div>
+    ${full ? `<p>${text}</p><div class="row meta"><span class="pkg">ARM64　约 ${size}</span><span class="repo">${githubIcon}GitHub ${icon('arrow-up-right')}</span></div>` : ''}</a>`,
+    )
+    .join('')}
+    ${full ? `<a class="author" href="/docs/plugins/"><span class="glyph">${icon('code-xml')}</span><h3>发布你的插件</h3><p>使用 RPKG v1 打包，在独立仓库添加 zteplus-plugin 话题，上传 Release 后即可被市场发现。</p><span>查看上架指南 →</span></a>` : ''}</div>`
+}
+
+const benchmarks: {
+  model: string
+  title: string
+  badge: string
+  bars: [string, string, number, 'base' | 'accent' | 'soft'][]
+  note: string
+}[] = [
+  {
+    model: 'SR7310 · 问天 BE6800 Pro+',
+    title: '解除 CPU0 限制 · 本机慢路径吞吐',
+    badge: '+34%',
+    bars: [
+      ['原厂默认 CPU0', '541.8 Mbps', 74.4, 'base'],
+      ['释放至空闲 CPU1', '728.4 Mbps', 100, 'accent'],
+    ],
+    note: '有线本机 TCP 4 流慢路径对照，避开与 CPU0 网卡中断争抢。',
+  },
+  {
+    model: 'E2631 · 巡天 AX3000 Lite',
+    title: '解除 CPU0 限制 · 3.5 万条过滤 DNS',
+    badge: '2.07×',
+    bars: [
+      ['单核阶段', '1,893.6 QPS', 48.3, 'base'],
+      ['双核调度', '3,923.0 QPS', 100, 'accent'],
+    ],
+    note: '满载 3.5 万条过滤规则，双核调度吞吐翻倍。',
+  },
+  {
+    model: 'SR7110 · 巡天 BE5100 Pro+',
+    title: '高并发零指针 DNS 过滤引擎',
+    badge: '32 并发',
+    bars: [
+      ['本地过滤命中', '7,369.3 QPS', 100, 'accent'],
+      ['上游解析吞吐', '3,256.8 QPS', 44.2, 'soft'],
+    ],
+    note: '规则常驻内存、日常零闪存磨损。',
+  },
+  {
+    model: 'SR7011 · 巡天 BE3600 Pro (256M)',
+    title: '小内存紧凑档稳健运行',
+    badge: '余 60+ MiB',
+    bars: [
+      ['8 并发 DNS · P99 11.15 ms', '1,154.7 QPS', 78, 'accent'],
+      ['带载运行态剩余内存', '60.5–72.5 MiB', 62, 'soft'],
+    ],
+    note: '面向 256 MiB 机型独立调优，保持充裕安全余量。',
+  },
+]
+
+function benchmarkSection() {
+  return `<div class="bench-block">
+    <div class="row bench-head"><div><h3>底层优化与真机实测参考</h3><p>启动时自动解除原厂启动器遗留的 CPU0 单核限制，释放多核服务 DNS 过滤与路由器本机插件。</p></div>${textLink('/docs/design/device-validation/', '完整测试与复测口径')}</div>
+    <div class="bench-grid">${benchmarks
+      .map(
+        (b) => `<article class="bench-card">
+      <div class="row bench-top"><span class="bench-model">${b.model}</span><small>${b.badge}</small></div>
+      <h4>${b.title}</h4>
+      <div class="bench-bars">${b.bars
+        .map(
+          ([label, value, pct, tone]) => `<div class="bench-bar">
+        <div class="bench-bar-meta"><span>${label}</span><strong class="${tone}">${value}</strong></div>
+        <div class="bench-track"><span class="bench-fill ${tone}" style="width:${pct}%"></span></div>
+      </div>`,
+        )
+        .join('')}</div>
+      <p class="bench-note">${b.note}</p>
+    </article>`,
+      )
+      .join('')}</div>
+    <p class="bench-foot">注：以上为对应固件历史真机基线，仅解除启动器进程亲和性限制，不超频、不修改原厂频率 / 中断 / FFE 硬件转发参数（不代表原厂硬件转发上限）。</p>
+  </div>`
+}
+
+const pluginDevPillars: [string, string, string][] = [
+  [
+    'box',
+    '无固件 SDK 门槛',
+    '无需配置复杂固件编译环境，只需 manifest.json + 静态程序（甚至纯 HTML 页面或 Shell 脚本），鉴权、Web 反代、亮暗主题同步、网络接管与只读 MCP 暴露全由宿主托管。',
+  ],
+  [
+    'sparkles',
+    'AI 辅助开发开箱即用',
+    '仓库配齐插件适配 Skill、起步模板、5 款 MIT 官方插件源码范本与离线校验脚本，直接交给 AI 编程助手即可快速封装现有开源工具并验证。',
+  ],
+  [
+    'share-2',
+    '独立仓库发布，直达社区市场',
+    '在自己的 GitHub 仓库添加 zteplus-plugin 话题并发布 Release，无需向主仓提审即可被市场检索安装；也可先在在线体验页拖入本地 .rpkg 预览。',
+  ],
+]
+
+function steps() {
+  return `<div class="trio steps">
+    <div><b>01</b><h3>连接自家 Wi-Fi</h3><p>先<a href="/devices/">核对机型和固件</a>，下载并校验 ZTEPlus 工具箱。用 Android 手机或电脑连接路由器。</p></div>
+    <div><b>02</b><h3>完成原厂冷备</h3><p>在工具箱内核对网关，输入原厂管理员密码。工具箱会检查机型，导出配置并逐字节校验。</p></div>
+    <div><b>03</b><h3>选择安装方式</h3><p>一键安装全套，或仅开启永久公钥 SSH。安装全套后，在浏览器访问网关的 9099 端口。</p></div>
+  </div>`
+}
+
+export function home() {
+  return `<div class="hero-bg"><section class="wrap hero">
+    <div class="hero-copy"><a class="release" href="/docs/versions/v2.0.0/"><i></i>ZTEPlus v2.0.0<span></span>版本说明 ${icon('chevron-right')}</a>
+      <h1>不刷机，<br><em>只加能力。</em></h1>
+      <p>为中兴原厂路由器打造的开源增强套件。<br>一部手机，搞定安装、管理与还原。</p>
+      <div class="actions">${cta}<a class="btn" href="/demo/">${icon('circle-play')}在线体验</a></div>
+    </div>${router()}</section>${gallery()}</div>
+    <div class="trio wrap features">${features.map(([glyph, title, text]) => `<div>${icon(glyph)}<h3>${title}</h3><p>${text}</p></div>`).join('')}</div>
+    <section class="band"><div class="wrap split"><div>
+      <div class="eyebrow">${icon('smartphone')}ZTEPlus 工具箱</div>
+      <h2>连上 Wi-Fi，<br>从手机开始。</h2>
+      <p>Android 手机连上路由器就能安装，不需要电脑和网线。用浏览器看网速、管理设备，设置全屋加密 DNS（DoT / DoH），过滤恶意和追踪域名。</p>
+      <p>工具箱也可以独立使用。即使不装控制台，也能冷备配置、开关 Telnet、固化公钥 SSH、关闭静默升级或还原原厂。</p>
+      ${textLink('/download/', '获取手机与桌面版工具箱')}</div>
+      <div class="devices-art">${shot('toolbox-desktop', 'ZTEPlus 工具箱桌面端')}${shot('toolbox-mobile', 'ZTEPlus 工具箱 Android 端', 'phone')}</div>
+    </div></section>
+    <section class="wrap space"><div class="eyebrow">${icon('sparkles')}AI 与 MCP · 完整版</div>
+      <h2>用对话管理家庭网络</h2><div class="split ai"><div class="use-cases">${ai
+        .map(
+          ([glyph, title, text, href]) =>
+            `<a href="${href}">${icon(glyph)}<div><h3>${title} ${icon('arrow-up-right')}</h3><p>${text}</p></div></a>`,
+        )
+        .join('')}</div>
+        ${shot('ai-mcp-light', 'AI 与 MCP 授权设置')}</div></section>
+    <section class="band"><div class="wrap space"><div class="eyebrow">${icon('blocks')}插件生态 · Beta</div>
+      <div class="row"><h2>需要什么，就装什么</h2>${textLink('/plugins/', '探索插件生态')}</div>
+      <p>插件安装、换图标、启停和卸载都无需重启，市场按架构和剩余空间自动匹配版本。无需固件 SDK，也欢迎用 AI 辅助封装你自己的插件。</p>${pluginCards()}</div></section>
+    <section class="wrap space"><div class="eyebrow">${icon('router')}支持机型</div>
+      <div class="row"><h2>${devices.length} 款路由器已通过真机验证</h2>${textLink('/devices/', '查询固件与硬件')}</div>
+      <div class="model-list">${devices.map((d) => `<a href="${d.path}"><strong>${d.name}</strong><span>${d.code}</span><small>${d.tier}</small>${icon('chevron-right')}</a>`).join('')}</div>
+      ${benchmarkSection()}
+    </section>
+    <section class="band start"><div class="wrap space"><div class="eyebrow">${icon('timer')}预计 3–5 分钟</div><h2>三步上手 ZTEPlus</h2>${steps()}
+    <div class="actions">${cta}${textLink('/docs/install-and-restore/', '完整安装与恢复指南')}</div></div></section>`
+}
+
+export function devicePage() {
+  const tiers = ['全部', ...new Set(devices.map((d) => d.tier))]
+  return `<div class="wrap subpage"><div class="intro"><div class="eyebrow">${icon('router')}硬件档案</div><h1>支持机型</h1>
+  <p>在原厂管理页查看设备型号和固件版本，然后与下方的实测档案核对。</p></div>
+  <div class="filter"><label>${icon('search')}<input type="search" placeholder="搜索机型或板号，如 BE5100、E3710P" aria-label="搜索机型或板号"></label>
+    <div class="switcher" role="group" aria-label="支持档位">${tiers.map((t, i) => `<button aria-pressed="${!i}" data-tier="${i ? t : ''}">${t}</button>`).join('')}</div></div>
+  <div class="row results"><span role="status">共 ${devices.length} 款真机验证</span>${textLink('/docs/compatibility/', '完整兼容性矩阵')}</div>
+  <div class="models">${devices
+    .map(
+      (
+        d,
+      ) => `<a href="${d.path}" class="model" data-model="${[d.name, d.code, d.board, ...d.aliases].join(' ')}" data-grade="${d.tier}">
+    <div class="row"><h2>${d.name}</h2><small>${d.tier}</small></div><span>${d.codes}</span>
+    <dl><dt>最低固件</dt><dd>${d.min_firmware}</dd><dt>芯片 / 内存</dt><dd>${d.chip} · ${d.ram}</dd><dt>无线方案</dt><dd>${d.wifi}</dd></dl>
+    <span class="text-link">查看硬件档案${icon('arrow-right')}</span></a>`,
+    )
+    .join('')}</div>
+  <div id="empty" hidden>没有找到匹配的机型。<button>清除筛选</button></div>
+  ${benchmarkSection()}
+  <aside class="notice">${icon('info')}<div>紧凑完整版适配 256 MiB 内存。Lite (Beta) 提供轻量控制台和加密 DoT，不含 AI MCP 或原厂无线调优。插件 Beta 的实测范围请查看<a href="/docs/versions/v2.0.0-validation/">版本验证记录</a>。</div></aside>
+  <div class="actions">${textLink(github + '/issues/new?template=device_adaptation.yml', '申请适配机型')}${textLink('/docs/device-adaptation/', '参与机型适配')}</div></div>`
+}
+
+export function pluginPage() {
+  return `<div class="wrap subpage"><div class="intro"><div class="eyebrow">${icon('blocks')}插件中心 · Beta</div><h1>插件生态</h1>
+    <p>在控制台打开「插件 → 探索市场」，按需安装。市场会核对设备架构与 /Plugin 剩余空间，自动匹配精简版或完整版。</p></div>
+    <div class="row"><h2>官方插件 <small>MIT</small></h2>${textLink('/docs/plugin-beta/', '安装与救援手册')}</div>
+    ${pluginCards(true)}
+    <aside class="notice">${icon('info')}<div>这五款插件面向 <a href="/devices/">ARM64 完整版机型</a>，不适用于 Lite。BE5100 已实测其中四款及 Tailscale 精简版，Tailscale 完整版仍待大闪存机型验证。安装社区插件前请核对来源、签名和权限。</div></aside>
+    <section class="split developer"><div>
+      <div class="eyebrow">${icon('code-xml')}低门槛开发 · 欢迎用 AI 辅助</div>
+      <h2>自己做插件其实很简单</h2>
+      <div class="dev-pillars">${pluginDevPillars
+        .map(
+          ([glyph, title, text]) =>
+            `<div class="dev-pillar">${icon(glyph)}<div><h3>${title}</h3><p>${text}</p></div></div>`,
+        )
+        .join('')}</div>
+      <div class="dev-links">${textLink('/docs/skills/zteplus-plugin-adapt/', 'AI 插件适配 Skill')}${textLink('/docs/design/rpkg-v1/', 'RPKG v1 契约')}${textLink('/demo/', '在线拖入 .rpkg 预览')}${textLink(github + '/discussions', '去 Discussions 分享')}</div>
+    </div>${shot('plugin-market-light', '社区插件市场')}</section>
+    </div>`
+}
+
+const platforms: [string, string, string, string, [string, string][]][] = [
+  [
+    'smartphone',
+    'Android',
+    '8.0 及以上 · 64 位 ARM',
+    '安装 APK，允许访问本地网络。仅支持 Android 手机，暂不提供 iOS 版。',
+    [['ARM64 · APK', 'android-arm64.apk']],
+  ],
+  [
+    'monitor',
+    'Windows',
+    'Windows 10 1607+ / 11',
+    '直接运行单文件程序。若出现 SmartScreen 提示，先核对来源和摘要，再选择「更多信息 → 仍要运行」。',
+    [['x64 · EXE', 'windows-amd64.exe']],
+  ],
+  [
+    'laptop',
+    'macOS',
+    'macOS 12 及以上',
+    '社区版未经公证。校验并解压后运行启动脚本，必要时在「隐私与安全性」中单独允许打开，并授权本地网络。',
+    [
+      ['Apple Silicon', 'darwin-arm64.zip'],
+      ['Intel', 'darwin-amd64.zip'],
+    ],
+  ],
+  [
+    'terminal',
+    'Linux',
+    '内核 3.2 及以上 · 预览版',
+    '下载静态程序，用 chmod +x 给文件添加执行权限。没有桌面环境时，运行程序加上 --cli。',
+    [
+      ['x64', 'linux-amd64'],
+      ['ARM64', 'linux-arm64'],
+    ],
+  ],
+]
+
+export function downloadPage() {
+  const releases = github + '/releases'
+  return `<div class="wrap subpage download"><div class="intro"><div class="eyebrow">${icon('download')}下载中心</div>
+    <h1>获取 ZTEPlus 工具箱</h1><p>用手机或电脑冷备原厂配置、开启永久 SSH，或直接安装整套控制台。</p></div>
+    <div class="row release-status"><span id="version" role="status">v2.0.0 · GitHub Releases</span>${textLink(releases, '所有版本')}</div>
+    <div class="platforms">${platforms
+      .map(
+        ([glyph, os, info, hint, assets]) => `<section><div class="glyph">${icon(glyph)}</div>
+      <h2>${os}</h2><small>${info}</small>
+      <div class="asset-list">${assets.map(([label, file]) => `<a class="btn primary" data-asset="ZTEPlus-Tool-${file}" title="ZTEPlus-Tool-${file}" href="${releases}/download/v2.0.0/ZTEPlus-Tool-${file}">${icon('download')}${label}</a>`).join('')}</div>
+      <details><summary>文件名与首次运行</summary>${assets.map(([, file]) => `<code>ZTEPlus-Tool-${file}</code>`).join('')}<p>${hint}</p></details></section>`,
+      )
+      .join('')}</div>
+    <details class="verify"><summary>${icon('shield-check')}如何校验下载文件？</summary><p>打开同一版本的 <a href="${releases}/download/v2.0.0/SHA256SUMS.txt" data-asset="SHA256SUMS.txt">SHA256SUMS.txt</a>，按文件名找到对应的 SHA256 值。用下方命令计算本地文件摘要，将「文件名」替换为下载文件的实际名称。Android 可使用本地文件校验工具。逐位核对，一致后再打开。</p>
+    <dl><dt>Windows PowerShell</dt><dd><code>Get-FileHash -Algorithm SHA256 "文件名"</code></dd><dt>macOS</dt><dd><code>shasum -a 256 "文件名"</code></dd><dt>Linux</dt><dd><code>sha256sum "文件名"</code></dd></dl></details>
+    <section class="quick"><h2>首次安装 · 约 3–5 分钟</h2>${steps()}
+    <aside class="notice">${icon('hard-drive')}<div><strong>请单独保存备份。</strong> Android 冷备后点「导出」另存，桌面端备份与 SSH 私钥位于用户目录的 <code>Documents/ZTEPlus</code>。请勿公开这些文件。</div></aside>
+    <p>首次启用临时 Telnet 时，路由器会重启约 1 分钟，请勿断电。确认回连同一 Wi-Fi 后等待向导继续。默认控制台地址为 <code>http://192.168.5.1:9099</code>，如已更改网关，请替换为实际地址。</p>
+    <div class="actions">${textLink('/docs/install-and-restore/', '安装与恢复指南')}${textLink('/docs/companion/', '工具箱使用手册')}</div></section></div>`
+}
+
+export const notFound = `<div class="wrap missing"><div class="eyebrow">${icon('unplug')}404</div><h1>这条链接已断开</h1><p>页面可能已移动。试试搜索文档，或从首页重新出发。</p><div class="actions"><a class="btn primary" href="/">返回首页</a><button class="btn" data-search>${icon('search')}搜索文档</button></div></div>`

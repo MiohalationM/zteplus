@@ -5,6 +5,17 @@ on:
     branches: ['main']
     paths:
       - 'site/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'docs/**'
+      - 'skills/**'
+      - 'plugins/README.md'
+      - 'companion/README.md'
+      - 'web/README.md'
+      - 'tools/README.md'
+      - 'web/src/mark.svg'
+      - 'src/zteplus/web/dist/**'
+      - 'src/zteplus/internal/server/ai.go'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -25,9 +36,19 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/configure-pages@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm ci
+        working-directory: site
+      - run: npm run build
+        working-directory: site
       - uses: actions/upload-pages-artifact@v4
         with:
-          path: site
+          path: site/dist
+          include-hidden-files: true
 
   deploy:
     needs: build
