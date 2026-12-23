@@ -1,0 +1,46 @@
+name: 功能建议 / 插件需求
+description: 提出新功能想法、交互优化建议，或希望社区支持的新 .rpkg 插件
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出功能优化想法或新的 `.rpkg` 插件需求！
+        - 如果只是日常配置疑问、经验分享或自由讨论，建议直接到 [GitHub Discussions](https://github.com/MiohalationM/zteplus/discussions) 发帖。
+        - 如果想自己或用 AI 辅助开发插件，可直接参考 [`skills/zteplus-plugin-adapt/SKILL.md`](https://github.com/MiohalationM/zteplus/blob/main/skills/zteplus-plugin-adapt/SKILL.md) 与 [`plugins/README.md`](https://github.com/MiohalationM/zteplus/blob/main/plugins/README.md)。
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 需求类型
+      options:
+        - "ZTEPlus 控制台功能 / UI 优化"
+        - "ZTEPlus-Tool 跨平台工具箱体验"
+        - "新 .rpkg 插件建议"
+        - "AI MCP 能力扩展"
+        - "文档 / 其他"
+    validations:
+      required: true
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景与痛点
+      placeholder: 你在什么场景下需要这个能力？目前有什么不方便的地方？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案或参考实现
+      placeholder: 希望做成什么样子？如果是插件需求，可以列出核心功能或参考的开源项目
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充说明 / 目标机型（可选）
+      placeholder: 例如目标机型、对闪存或内存的顾虑等

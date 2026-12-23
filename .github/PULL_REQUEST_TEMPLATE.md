@@ -12,10 +12,10 @@
 
 ## 本地自动化检查
 
-- [ ] `cd src/zteplus && test -z "$(gofmt -l .)" && go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...`
-- [ ] `cd companion && test -z "$(gofmt -l .)" && go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...`
-- [ ] `cd web && npm test && npm run build`（修改前端时必选）
-- [ ] `python -m unittest discover -s tools -v`
+- [ ] `(cd src/zteplus && test -z "$(gofmt -l .)" && go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...)`
+- [ ] `(cd companion && test -z "$(gofmt -l .)" && go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...)`
+- [ ] `(cd web && npm test && npm run build)`（修改前端时必选）
+- [ ] `REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -v`
 
 ---
 

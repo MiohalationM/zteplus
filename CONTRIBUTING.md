@@ -8,7 +8,7 @@
 
 - **新机型适配（非常欢迎，支持 AI 辅助）**：为其他中兴原厂插件系路由器补充 `DeviceProfile`、验证冷备 / SSH 固化或完整 ZTEPlus 控制台运行。完整流程与验收标准详见 **[`docs/DEVICE-ADAPTATION.md`](docs/DEVICE-ADAPTATION.md)**，使用 AI 编程助手协作请直接遵循 **[`AGENTS.md`](AGENTS.md)**。
 - **跨平台真机实测反馈**：特别是 macOS、Linux、Android 端 `ZTEPlus-Tool` 的真实环境体验与问题修复。
-- **Web 控制台 / 路由控制面 / 扩展插件**：性能优化、UI 细节打磨、新 `.cpk` 插件模板与自动化测试。
+- **Web 控制台 / 路由控制面 / 扩展插件**：性能优化、UI 细节打磨、新 `.rpkg` 插件与自动化测试。
 
 ---
 
@@ -30,26 +30,16 @@
 
 ```bash
 # 1. 路由器端控制面（src/zteplus）
-cd src/zteplus
-gofmt -l .
-go vet ./...
-CGO_ENABLED=1 go test -race -count=1 ./...
+(cd src/zteplus && test -z "$(gofmt -l .)" && go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...)
 
 # 2. 跨平台工具箱 ZTEPlus-Tool（companion）
-cd ../companion
-gofmt -l .
-go vet ./...
-CGO_ENABLED=1 go test -race -count=1 ./...
+(cd companion && test -z "$(gofmt -l .)" && go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...)
 
 # 3. Web 控制台前端（web，修改 web/ 后需重新构建同步 src/zteplus/web/dist/）
-cd ../web
-npm ci
-npm test
-npm run build
+(cd web && npm ci && npm test && npm run build)
 
 # 4. Python 零依赖维护脚本（tools）
-cd ..
-python -m unittest discover -s tools -v
+REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -v
 ```
 
 ---
@@ -71,4 +61,4 @@ python -m unittest discover -s tools -v
 3. 创建 PR 时完整填写 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) 中的勾选清单。
 4. 如为**新机型适配 PR**，请务必对照 [`docs/DEVICE-ADAPTATION.md`](docs/DEVICE-ADAPTATION.md) 附上脱敏真机验证记录，并同步更新 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) 与 [`README.md`](README.md)。
 
-不会写代码但有其他中兴路由器真机？可以直接使用「[新机型适配申请 / 真机信息反馈](.github/ISSUE_TEMPLATE/device_adaptation.yml)」Issue 模板提交脱敏后的设备信息，方便社区开发者一起推进适配。
+不会写代码但有其他中兴路由器真机？可以直接使用「[新机型适配申请 / 真机信息反馈](.github/ISSUE_TEMPLATE/device_adaptation.yml)」Issue 模板提交脱敏后的设备信息；日常使用交流与想法讨论也欢迎前往 [GitHub Discussions](https://github.com/MiohalationM/zteplus/discussions)。

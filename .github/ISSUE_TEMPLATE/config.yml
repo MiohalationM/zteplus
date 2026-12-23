@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 💬 使用问答与经验交流（GitHub Discussions）
+    url: https://github.com/MiohalationM/zteplus/discussions
+    about: 日常配置疑问、玩法分享、插件推荐与开放讨论请来 Discussions 发帖
+  - name: 📋 已支持机型兼容矩阵
+    url: https://github.com/MiohalationM/zteplus/blob/main/docs/COMPATIBILITY.md
+    about: 提交新机型适配前，可先查看已验证机型、最低固件版本与适配分级
+  - name: 🧩 官方插件独立仓库与开发索引
+    url: https://github.com/MiohalationM/zteplus/blob/main/plugins/README.md
+    about: 查看 5 款官方 MIT 插件仓库（具体插件 Bug 也可直接到对应插件仓提 Issue）与 RPKG v1 开发指南

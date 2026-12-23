@@ -1,12 +1,27 @@
 name: 问题反馈（Bug Report）
-description: 反馈 ZTEPlus 在路由器上的异常行为或界面问题
+description: 反馈 ZTEPlus 控制台、ZTEPlus-Lite、ZTEPlus-Tool 工具箱或官方插件的异常问题
+title: "[Bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        请尽量附上「系统与维护 → 系统状态 → 导出脱敏诊断包」生成的 JSON 文件（已自动剔除密码、令牌、订阅链接和设备 MAC/IP）。
-        **请勿在 Issue 中粘贴真实订阅直链、管理密码或公网敏感信息。**
+        - 路由器端问题请尽量附上「系统与维护 → 导出脱敏诊断包」生成的 JSON 文件（已自动剔除密码、令牌和设备 MAC/IP）。
+        - `ZTEPlus-Tool` 工具箱问题请说明客户端系统（Android / Windows / macOS / Linux）与报错现象。
+        - **请勿在 Issue 中粘贴真实 `config.bin`、管理密码、SSH 私钥、宽带/Wi-Fi 密码或公网敏感信息。**
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: 涉及模块
+      options:
+        - "ZTEPlus 控制台（路由器端）"
+        - "ZTEPlus-Lite (Beta)"
+        - "ZTEPlus-Tool 跨平台工具箱"
+        - "插件市场 / 官方 .rpkg 插件"
+        - "AI MCP / 安装与文档"
+    validations:
+      required: true
 
   - type: input
     id: model
@@ -19,8 +34,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: ZTEPlus 版本
-      placeholder: 例如：v1.0.0（可在控制台左下角或「关于 ZTEPlus」查看）
+      label: ZTEPlus / 工具箱版本
+      placeholder: 例如：v2.0.0（可在控制台「关于」或工具箱顶部查看）
     validations:
       required: true
 
@@ -35,5 +50,13 @@ body:
   - type: textarea
     id: diag
     attributes:
-      label: 脱敏诊断包 / 日志片段（可选）
-      placeholder: 可直接拖入脱敏诊断包文件，或粘贴关键报错
+      label: 脱敏诊断包 / 日志片段 / 截图（可选）
+      placeholder: 可直接拖入脱敏诊断包或截图，或粘贴关键报错
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 我已确认以上内容与附件不含真实 `config.bin`、密码、SSH 私钥、个人令牌、真实 MAC 或设备 SN
+          required: true

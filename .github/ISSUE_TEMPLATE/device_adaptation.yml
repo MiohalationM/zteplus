@@ -8,7 +8,7 @@ body:
       value: |
         欢迎提交其他中兴路由器的适配需求或真机信息！
         - **不懂开发 / 还没开 SSH**：只需填完下方「基础信息」即可，我们会汇总高需求机型并协助推进。
-        - **熟悉开发 / 想用 AI 辅助提 PR**：已完成联发科与高通双平台三层多机型架构，同家族新机往往改动很小，可直接参考 [`docs/DEVICE-ADAPTATION.md`](../../blob/main/docs/DEVICE-ADAPTATION.md) 与 [`skills/zteplus-device-adapt/SKILL.md`](../../blob/main/skills/zteplus-device-adapt/SKILL.md)。
+        - **熟悉开发 / 想用 AI 辅助提 PR**：已完成联发科与高通双平台三层多机型架构，同家族新机往往改动很小，可直接参考 [`docs/DEVICE-ADAPTATION.md`](https://github.com/MiohalationM/zteplus/blob/main/docs/DEVICE-ADAPTATION.md) 与 [`skills/zteplus-device-adapt/SKILL.md`](https://github.com/MiohalationM/zteplus/blob/main/skills/zteplus-device-adapt/SKILL.md)。
 
         > **隐私提醒**：提交前请务必删除或打码真实 MAC、设备 SN、公网 IP、宽带账号以及 Wi-Fi 密码，**切勿直接上传真实 `config.bin` 文件**。
 
