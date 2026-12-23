@@ -19,6 +19,10 @@
 </p>
 
 <p>
+  <b>简体中文</b> · <a href="README_EN.md">English</a>
+</p>
+
+<p>
   <a href="#为什么选-zteplus">核心亮点</a> ·
   <a href="#全链路-ai-生态">全链路 AI</a> ·
   <a href="#官方插件生态">插件生态</a> ·
