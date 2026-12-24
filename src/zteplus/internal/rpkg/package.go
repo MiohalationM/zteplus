@@ -327,29 +327,41 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 	if m.Entry != "" {
 		hasRaw := fileSet[m.Entry]
 		hasXZ := fileSet[m.Entry+".xz"]
-		if !hasRaw && !hasXZ {
-			return nil, fmt.Errorf("rpkg: missing declared entry %q", m.Entry)
-		}
-		if dstDir != "" && !hasRaw && hasXZ {
-			xzPath := filepath.Join(dstDir, filepath.FromSlash(m.Entry+".xz"))
-			rawPath := filepath.Join(dstDir, filepath.FromSlash(m.Entry))
-			if err := decompressXZFile(ctx, xzPath, rawPath, maxExp-expanded); err != nil {
-				return nil, err
+		if m.EntryMode == EntryModeXZRuntime {
+			if !hasXZ {
+				return nil, fmt.Errorf("rpkg: entry_mode=xz_runtime requires %q", m.Entry+".xz")
 			}
-			if err := os.Remove(xzPath); err != nil {
-				return nil, err
+			if dstDir != "" {
+				xzPath := filepath.Join(dstDir, filepath.FromSlash(m.Entry+".xz"))
+				if err := verifyXZEntryArch(ctx, xzPath, m.Arch, MaxExpanded); err != nil {
+					return nil, err
+				}
 			}
-		}
-		if dstDir != "" {
-			rawPath := filepath.Join(dstDir, filepath.FromSlash(m.Entry))
-			if err := os.Chmod(rawPath, 0o755); err != nil {
-				return nil, err
+		} else {
+			if !hasRaw && !hasXZ {
+				return nil, fmt.Errorf("rpkg: missing declared entry %q", m.Entry)
+			}
+			if dstDir != "" && !hasRaw && hasXZ {
+				xzPath := filepath.Join(dstDir, filepath.FromSlash(m.Entry+".xz"))
+				rawPath := filepath.Join(dstDir, filepath.FromSlash(m.Entry))
+				if err := decompressXZFile(ctx, xzPath, rawPath, maxExp-expanded); err != nil {
+					return nil, err
+				}
+				if err := os.Remove(xzPath); err != nil {
+					return nil, err
+				}
+			}
+			if dstDir != "" {
+				rawPath := filepath.Join(dstDir, filepath.FromSlash(m.Entry))
+				if err := os.Chmod(rawPath, 0o755); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
 	if dstDir != "" {
 		normalizeExtractedScripts(dstDir, m, files)
-		if m.Entry != "" {
+		if m.Entry != "" && m.EntryMode != EntryModeXZRuntime {
 			rawPath := filepath.Join(dstDir, filepath.FromSlash(m.Entry))
 			if err := checkEntryArch(rawPath, m.Arch); err != nil {
 				return nil, err
@@ -358,6 +370,9 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 	}
 	if m.Stop != "" && !fileSet[m.Stop] && !fileSet[m.Stop+".xz"] {
 		return nil, fmt.Errorf("rpkg: missing declared stop script %q", m.Stop)
+	}
+	if m.Reload != "" && m.Reload != "sighup" && !fileSet[m.Reload] {
+		return nil, fmt.Errorf("rpkg: missing declared reload script %q", m.Reload)
 	}
 	if m.Icon != "" {
 		if !fileSet[m.Icon] {
@@ -407,8 +422,29 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 	if m.Privileged {
 		warnings = append(warnings, "该插件申请高权限（root / 网络钩子 / TUN），请确认来源可信")
 	}
-	if m.Network != nil && (m.Network.DNSPort > 0 || m.Network.RedirectTCPPort > 0 || m.Network.RedirectUDPPort > 0) {
+	if m.Network != nil && (m.Network.DNSPort > 0 || m.Network.AutoDNSPort || m.Network.RedirectTCPPort > 0 || m.Network.AutoRedirectTCP || m.Network.RedirectUDPPort > 0 || m.Network.AutoRedirectUDP) {
 		warnings = append(warnings, "启动后将自动接入全屋局域网（自动跳过豁免与直连设备），停用或异常时自动恢复原厂直连；可在配置中调整范围")
+	}
+	if len(m.HostAPI) > 0 {
+		var extra []string
+		for _, sc := range m.HostAPI {
+			if sc != ScopeNotify {
+				extra = append(extra, sc)
+			}
+		}
+		if len(extra) > 0 {
+			warnings = append(warnings, "该插件申请访问宿主能力桥（"+strings.Join(extra, ", ")+"）")
+		}
+	}
+	if m.RequiresPkg != nil {
+		msg := "该插件依赖共享运行时 " + m.RequiresPkg.ID
+		if m.RequiresPkg.MinVersion != "" {
+			msg += "（>= " + m.RequiresPkg.MinVersion + "）"
+		}
+		warnings = append(warnings, msg)
+	}
+	if m.Requires != nil && m.Requires.Storage == StorageUSBRequired {
+		warnings = append(warnings, "该插件需要外接 USB 扩展存储，请先挂载可用 USB 卷后再安装")
 	}
 
 	return &Report{
@@ -422,6 +458,12 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 		Publisher:       publisher,
 		Warnings:        warnings,
 	}, nil
+}
+
+// DecompressXZFile decompresses an xz file at srcPath to dstPath with an upper
+// bound on expanded output bytes.
+func DecompressXZFile(ctx context.Context, srcPath, dstPath string, limit int64) error {
+	return decompressXZFile(ctx, srcPath, dstPath, limit)
 }
 
 func decompressXZFile(ctx context.Context, srcPath, dstPath string, limit int64) error {
@@ -485,6 +527,9 @@ func normalizeExtractedScripts(dstDir string, m Manifest, files []FileEntry) {
 	}
 	add(m.Entry)
 	add(m.Stop)
+	if m.Reload != "" && m.Reload != "sighup" {
+		add(m.Reload)
+	}
 	if m.Network != nil {
 		add(m.Network.NetUp)
 		add(m.Network.NetDown)
@@ -518,6 +563,41 @@ func normalizeScriptCRLF(path string) {
 	}
 }
 
+type headCaptureWriter struct {
+	head [64]byte
+	n    int
+}
+
+func (w *headCaptureWriter) Write(p []byte) (int, error) {
+	if w.n < len(w.head) {
+		copied := copy(w.head[w.n:], p)
+		w.n += copied
+	}
+	return len(p), nil
+}
+
+func verifyXZEntryArch(ctx context.Context, xzPath, arch string, limit int64) error {
+	src, err := os.Open(xzPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	capW := &headCaptureWriter{}
+	lw := &limitWriter{w: capW, max: limit}
+	cmd, err := startXZDecompress(ctx, src, lw)
+	if err != nil {
+		return err
+	}
+	waitErr := cmd.Wait()
+	if lw.overflow {
+		return ErrTooLarge
+	}
+	if waitErr != nil {
+		return fmt.Errorf("rpkg: verify %s: %w", filepath.Base(xzPath), waitErr)
+	}
+	return checkEntryHeaderArch(capW.head[:capW.n], filepath.Base(xzPath), arch)
+}
+
 // checkEntryArch performs a lightweight sanity check on ELF entry binaries while
 // allowing #! scripts (shell/python) for any arch.
 func checkEntryArch(path, arch string) error {
@@ -531,6 +611,11 @@ func checkEntryArch(path, arch string) error {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
+	return checkEntryHeaderArch(hdr[:n], filepath.Base(path), arch)
+}
+
+func checkEntryHeaderArch(hdr []byte, name, arch string) error {
+	n := len(hdr)
 	if n >= 2 && hdr[0] == '#' && hdr[1] == '!' {
 		return nil // script entry
 	}
@@ -538,7 +623,7 @@ func checkEntryArch(path, arch string) error {
 		if arch == ArchAny {
 			return nil
 		}
-		return fmt.Errorf("rpkg: entry %q is neither an ELF binary nor a #! script", filepath.Base(path))
+		return fmt.Errorf("rpkg: entry %q is neither an ELF binary nor a #! script", name)
 	}
 	class := hdr[4]
 	machine := binary.LittleEndian.Uint16(hdr[18:20])

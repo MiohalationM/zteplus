@@ -32,10 +32,13 @@ func TestRPKGSDKEndpoints(t *testing.T) {
 			wantType: "application/javascript; charset=utf-8",
 			mustHave: []string{
 				"zteplus-rpkg-height",
+				"zteplus-rpkg-toast",
 				"dataset.embedded",
 				"ZTEPlusSDK",
 				"apiBase",
 				"syncHeight",
+				"context",
+				"toast",
 			},
 		},
 	}
@@ -76,5 +79,17 @@ func TestRPKGSDKEndpoints(t *testing.T) {
 				t.Fatalf("GET %s missing %q", tc.path, needle)
 			}
 		}
+	}
+
+	// Authenticated GET /api/v1/rpkg-sdk/context returns cross-vendor runtime context.
+	resp, bodyMap, _ := c.do(http.MethodGet, "/api/v1/rpkg-sdk/context", nil, false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/rpkg-sdk/context status=%d want 200", resp.StatusCode)
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("context Cache-Control = %q, want no-store", resp.Header.Get("Cache-Control"))
+	}
+	if br, _ := bodyMap["lan_bridge"].(string); br == "" {
+		t.Fatalf("expected non-empty lan_bridge in sdk context: %+v", bodyMap)
 	}
 }

@@ -146,10 +146,14 @@ func expandPluginArgs(args []string, vars map[string]string) []string {
 }
 
 func (host *Manager) pluginVars(m rpkg.Manifest) map[string]string {
-	return host.pluginVarsWithNotify(m, "")
+	return host.pluginVarsFull(m, "", activePorts{}, "", "")
 }
 
 func (host *Manager) pluginVarsWithNotify(m rpkg.Manifest, notifyToken string) map[string]string {
+	return host.pluginVarsFull(m, notifyToken, activePorts{}, "", "")
+}
+
+func (host *Manager) pluginVarsFull(m rpkg.Manifest, notifyToken string, ap activePorts, depDir, depBin string) map[string]string {
 	lanIP := ""
 	if host.o.LANIP.IsValid() {
 		lanIP = host.o.LANIP.String()
@@ -157,6 +161,14 @@ func (host *Manager) pluginVarsWithNotify(m rpkg.Manifest, notifyToken string) m
 	upstreamDNS := ""
 	if host.o.UpstreamDNS != nil {
 		upstreamDNS = strings.TrimSpace(host.o.UpstreamDNS())
+	}
+	vendor := strings.TrimSpace(host.o.HostVendor)
+	if vendor == "" {
+		vendor = "zte"
+	}
+	hwTier := strings.TrimSpace(host.o.HWTier)
+	if hwTier == "" {
+		hwTier = "standard"
 	}
 	vars := map[string]string{
 		"RPKG_ID":           m.ID,
@@ -170,10 +182,36 @@ func (host *Manager) pluginVarsWithNotify(m rpkg.Manifest, notifyToken string) m
 		"RPKG_LAN_BRIDGE":   host.o.LANBridge,
 		"RPKG_DNS_PORT":     strconv.Itoa(host.o.DNSPort),
 		"RPKG_UPSTREAM_DNS": upstreamDNS,
+		"RPKG_HOST_VENDOR":  vendor,
+		"RPKG_HW_TIER":      hwTier,
+		"RPKG_STORAGE_TIER": "flash",
 	}
 	if host.notify != nil && notifyToken != "" {
 		vars["RPKG_NOTIFY_URL"] = host.notify.URL()
 		vars["RPKG_NOTIFY_TOKEN"] = notifyToken
+		vars["RPKG_HOST_API"] = host.notify.BaseURL()
+		vars["RPKG_HOST_TOKEN"] = notifyToken
+	}
+	if depDir != "" {
+		vars["RPKG_DEP_DIR"] = depDir
+	}
+	if depBin != "" {
+		vars["RPKG_DEP_BIN"] = depBin
+	}
+	if ap.adminPort > 0 {
+		vars["RPKG_ADMIN_PORT"] = strconv.Itoa(ap.adminPort)
+	}
+	if ap.adminSocket != "" {
+		vars["RPKG_ADMIN_SOCKET"] = ap.adminSocket
+	}
+	if ap.dnsPort > 0 {
+		vars["RPKG_PLUGIN_DNS_PORT"] = strconv.Itoa(ap.dnsPort)
+	}
+	if ap.redirectTCP > 0 {
+		vars["RPKG_REDIRECT_TCP_PORT"] = strconv.Itoa(ap.redirectTCP)
+	}
+	if ap.redirectUDP > 0 {
+		vars["RPKG_REDIRECT_UDP_PORT"] = strconv.Itoa(ap.redirectUDP)
 	}
 	return vars
 }
@@ -191,14 +229,20 @@ func buildPluginEnv(m rpkg.Manifest, vars map[string]string) []string {
 	for k, v := range vars {
 		env = append(env, k+"="+v)
 	}
-	if m.WebUI != nil && m.WebUI.Port > 0 {
+	if _, hasAdmin := vars["RPKG_ADMIN_PORT"]; !hasAdmin && m.WebUI != nil && m.WebUI.Port > 0 {
 		env = append(env, "RPKG_ADMIN_PORT="+strconv.Itoa(m.WebUI.Port))
 	}
 	return env
 }
 
 func startProcess(m rpkg.Manifest, vars map[string]string, logs *logRing, disableCgroup bool) (*runningProc, error) {
-	entryPath := filepath.Join(vars["RPKG_PKG_DIR"], filepath.FromSlash(m.Entry))
+	return startProcessEntry(m, "", vars, logs, disableCgroup)
+}
+
+func startProcessEntry(m rpkg.Manifest, entryPath string, vars map[string]string, logs *logRing, disableCgroup bool) (*runningProc, error) {
+	if entryPath == "" {
+		entryPath = filepath.Join(vars["RPKG_PKG_DIR"], filepath.FromSlash(m.Entry))
+	}
 	if _, err := os.Stat(entryPath); err != nil {
 		return nil, fmt.Errorf("入口程序不存在: %w", err)
 	}
@@ -311,7 +355,7 @@ func runOneShot(ctx context.Context, m rpkg.Manifest, relCmd string, args []stri
 
 type pluginListener struct{ network, address string }
 
-func pluginListeners(m rpkg.Manifest, lan string) []pluginListener {
+func pluginListeners(m rpkg.Manifest, lan string, ap activePorts) []pluginListener {
 	if m.Kind != rpkg.KindService {
 		return nil
 	}
@@ -324,20 +368,39 @@ func pluginListeners(m rpkg.Manifest, lan string) []pluginListener {
 			targets = append(targets, pluginListener{network, net.JoinHostPort(host, strconv.Itoa(port))})
 		}
 	}
-	if m.Network != nil {
-		add("tcp", lan, m.Network.RedirectTCPPort)
+	redirTCP := ap.redirectTCP
+	if redirTCP == 0 && m.Network != nil {
+		redirTCP = m.Network.RedirectTCPPort
 	}
-	if m.WebUI != nil {
-		add("tcp", "127.0.0.1", m.WebUI.Port)
+	if redirTCP > 0 {
+		add("tcp", lan, redirTCP)
 	}
-	if m.Network != nil {
-		add("udp", "127.0.0.1", m.Network.DNSPort)
+	if ap.adminSocket != "" {
+		targets = append(targets, pluginListener{network: "unix", address: ap.adminSocket})
+	} else {
+		adminPort := ap.adminPort
+		if adminPort == 0 && m.WebUI != nil {
+			adminPort = m.WebUI.Port
+		}
+		if adminPort > 0 {
+			add("tcp", "127.0.0.1", adminPort)
+		}
+	}
+	dnsPort := ap.dnsPort
+	if dnsPort == 0 && m.Network != nil {
+		dnsPort = m.Network.DNSPort
+	}
+	if dnsPort > 0 {
+		add("udp", "127.0.0.1", dnsPort)
 	}
 	return targets
 }
 
 // A listener already present before exec must not satisfy the readiness probe.
 func (l pluginListener) checkAvailable() error {
+	if l.network == "unix" {
+		return nil
+	}
 	if l.network == "udp" {
 		c, err := net.ListenPacket(l.network, l.address)
 		if err != nil {

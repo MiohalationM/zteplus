@@ -36,6 +36,20 @@ test('network capability and menu placements helpers', () => {
     }),
     true,
   )
+  assert.equal(
+    hasNetworkHook({
+      format: 1, id: 'auto-dns', name: 'Auto DNS', version: '1.0', arch: 'any', kind: 'service',
+      network: { auto_dns_port: true },
+    }),
+    true,
+  )
+  assert.equal(
+    hasNetworkHook({
+      format: 1, id: 'auto-redir', name: 'Auto Redir', version: '1.0', arch: 'any', kind: 'service',
+      network: { auto_redirect_tcp: true },
+    }),
+    true,
+  )
   const mounted = menuPlacements([
     { id: 'a', title: 'A', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/a/', running: true, kind: 'service' },
     { id: 'b', title: 'B', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/b/', running: false, kind: 'service' },

@@ -35,5 +35,18 @@
       });
     });
   }
-  w.ZTEPlusSDK = { apiBase: apiBase, api: api, syncHeight: syncHeight };
+  var ctxCache = null;
+  function context(force) {
+    if (!force && ctxCache) return ctxCache;
+    ctxCache = api('/api/v1/rpkg-sdk/context');
+    return ctxCache;
+  }
+  function toast(message, tone) {
+    var msg = String(message || '').trim();
+    if (!msg) return;
+    if (emb && location.origin && location.origin !== 'null') {
+      p.postMessage({ type: 'zteplus-rpkg-toast', message: msg, tone: tone || 'ok' }, location.origin);
+    }
+  }
+  w.ZTEPlusSDK = { apiBase: apiBase, api: api, syncHeight: syncHeight, context: context, toast: toast };
 })();

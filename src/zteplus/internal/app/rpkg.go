@@ -156,6 +156,34 @@ func (a *App) pluginNotify(ctx context.Context, msg rpkghost.PluginNotifyMessage
 	return nil
 }
 
+func (a *App) RPKGSDKContext() map[string]any {
+	cur := a.store.Get()
+	hw := a.Hardware()
+	br := strings.TrimSpace(cur.Dataplane.BrIface)
+	if br == "" {
+		br = "br0"
+	}
+	lanIP := strings.TrimSpace(cur.Dataplane.BindAddress)
+	if lanIP == "" && a.pluginIP.IsValid() {
+		lanIP = a.pluginIP.String()
+	}
+	vendor := "zte"
+	if !a.StockTuningSupported() {
+		vendor = "generic"
+	}
+	return map[string]any{
+		"version":       model.Version,
+		"lan_bridge":    br,
+		"lan_ip":        lanIP,
+		"lan_cidr":      cur.Dataplane.LanCIDR,
+		"wan_iface":     cur.Dataplane.WanIface,
+		"hw_tier":       hw.Tier,
+		"vendor":        vendor,
+		"usb_present":   hw.USB.Present,
+		"usb_connected": hw.USB.ConnectedDevices,
+	}
+}
+
 func (a *App) openSignedHost() (*rpkghost.Manager, error) {
 	return rpkghost.New(a.signedHostOptions())
 }
@@ -163,20 +191,46 @@ func (a *App) openSignedHost() (*rpkghost.Manager, error) {
 func (a *App) signedHostOptions() rpkghost.Options {
 	cfg := a.store.Get()
 	return rpkghost.Options{
-		Root:        filepath.Join(cfg.Plugins.Dir, "rpkg-v1"),
-		Runtime:     filepath.Join(cfg.RuntimeDir, "rpkg-v1"),
-		Floor:       cfg.Plugins.FlashFloorBytes,
-		MemoryCapMB: a.hwLimits.PluginMemoryCapMB,
-		LANIP:       a.pluginIP,
-		LANBridge:   cfg.Dataplane.BrIface,
-		DNSPort:     cfg.DNS.EffectiveRealDNSPort(),
-		UpstreamDNS: a.pluginUpstreamDNS,
-		Free:        a.freeFunc,
-		Guard:       a.pluginMutationError,
-		Now:         a.now,
-		Network:     appPluginNetwork{a},
-		Notify:      a.pluginNotify,
-		Event:       a.recordEvent,
+		Root:             filepath.Join(cfg.Plugins.Dir, "rpkg-v1"),
+		Runtime:          filepath.Join(cfg.RuntimeDir, "rpkg-v1"),
+		Floor:            cfg.Plugins.FlashFloorBytes,
+		MemoryCapMB:      a.hwLimits.PluginMemoryCapMB,
+		HostVersion:      model.Version,
+		HostVendor:       "zte",
+		HWTier:           string(a.hw.Tier),
+		LANIP:            a.pluginIP,
+		LANBridge:        cfg.Dataplane.BrIface,
+		DNSPort:          cfg.DNS.EffectiveRealDNSPort(),
+		UpstreamDNS:      a.pluginUpstreamDNS,
+		EnableHostBridge: true,
+		DevicesSnapshot: func() any {
+			return a.Devices()
+		},
+		NetworkSnapshot: func() any {
+			cur := a.store.Get()
+			hw := a.Hardware()
+			lanIP := ""
+			if a.pluginIP.IsValid() {
+				lanIP = a.pluginIP.String()
+			}
+			return map[string]any{
+				"lan_ip":        lanIP,
+				"lan_bridge":    cur.Dataplane.BrIface,
+				"lan_cidr":      cur.Dataplane.LanCIDR,
+				"wan_iface":     cur.Dataplane.WanIface,
+				"dns_port":      cur.DNS.EffectiveRealDNSPort(),
+				"host_vendor":   "zte",
+				"hw_tier":       hw.Tier,
+				"usb_present":   hw.USB.Present,
+				"usb_connected": hw.USB.ConnectedDevices,
+			}
+		},
+		Free:    a.freeFunc,
+		Guard:   a.pluginMutationError,
+		Now:     a.now,
+		Network: appPluginNetwork{a},
+		Notify:  a.pluginNotify,
+		Event:   a.recordEvent,
 	}
 }
 

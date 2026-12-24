@@ -32,7 +32,13 @@ MAX_ICON = 64 << 10
 ICON_EXTS = (".png", ".webp", ".jpg", ".jpeg", ".svg")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$")
 VERSION_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,63}$")
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+REPO_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,38}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$")
+CAP_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,31}$")
+DUR_PART_RE = re.compile(r"(\d+)(ns|us|µs|μs|ms|s|m|h)")
 LAN_PORT_RE = re.compile(r"^([1-9][0-9]{0,4})/(tcp|udp)$")
+HOST_API_SCOPES = frozenset({"notify", "devices:read", "network:read", "events:sub", "summary:write"})
+STORAGE_MODES = frozenset({"", "any", "usb_preferred", "usb_required"})
 ARCH_MAP = {
     "arm64": "arm64",
     "aarch64": "arm64",
@@ -105,6 +111,68 @@ def _check_entry_elf(raw: bytes, arch: str) -> None:
         raise ValueError("entry ELF arch mismatch (want armv5)")
 
 
+def _validate_cron_field(field: str, min_val: int, max_val: int) -> None:
+    field = field.strip()
+    if not field:
+        raise ValueError("empty cron field")
+    for part in field.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError("empty cron list item")
+        range_part = part
+        if "/" in part:
+            range_part, step_str = part.split("/", 1)
+            if not step_str.isdigit():
+                raise ValueError("invalid cron step")
+            step = int(step_str)
+            if step <= 0 or step > max_val - min_val + 1:
+                raise ValueError("cron step out of range")
+        if range_part == "*":
+            continue
+        if "-" in range_part:
+            a_str, b_str = range_part.split("-", 1)
+            if not (a_str.isdigit() and b_str.isdigit()):
+                raise ValueError("invalid cron range")
+            a, b = int(a_str), int(b_str)
+            if a < min_val or b > max_val or a > b:
+                raise ValueError("cron range out of bounds")
+        else:
+            if not range_part.isdigit():
+                raise ValueError("invalid cron value")
+            v = int(range_part)
+            if v < min_val or v > max_val:
+                raise ValueError("cron value out of bounds")
+
+
+def _validate_schedule(expr: str) -> None:
+    raw = expr.strip()
+    if not raw:
+        raise ValueError("empty schedule")
+    if raw.lower().startswith("@every "):
+        dur = raw[len("@every "):].strip()
+        pos = 0
+        total_s = 0.0
+        unit_s = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "μs": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0}
+        for m in DUR_PART_RE.finditer(dur):
+            if m.start() != pos:
+                raise ValueError("invalid @every duration")
+            total_s += int(m.group(1)) * unit_s[m.group(2)]
+            pos = m.end()
+        if pos == 0 or pos != len(dur):
+            raise ValueError("invalid @every duration")
+        if total_s < 30.0 or total_s > 7 * 24 * 3600.0:
+            raise ValueError("@every duration out of range")
+        return
+    fields = raw.split()
+    if len(fields) != 5:
+        raise ValueError("schedule must be @every or 5-field cron")
+    _validate_cron_field(fields[0], 0, 59)
+    _validate_cron_field(fields[1], 0, 23)
+    _validate_cron_field(fields[2], 1, 31)
+    _validate_cron_field(fields[3], 1, 12)
+    _validate_cron_field(fields[4], 0, 7)
+
+
 def _validate_manifest(manifest: dict) -> dict:
     if not isinstance(manifest, dict):
         raise ValueError("manifest must be a JSON object")
@@ -123,21 +191,92 @@ def _validate_manifest(manifest: dict) -> dict:
     rev = manifest.get("revision", 1)
     if not isinstance(rev, int) or isinstance(rev, bool) or rev < 1:
         rev = 1
+    min_host = str(manifest.get("min_host_version") or "").strip().lstrip("v")
+    if min_host and not SEMVER_RE.fullmatch(min_host):
+        raise ValueError("invalid min_host_version")
     arch = ARCH_MAP.get(str(manifest.get("arch", "")).strip().lower())
     if arch not in ("arm64", "armv5", "any"):
         raise ValueError("unsupported arch")
     kind = str(manifest.get("kind") or "service").strip()
-    if kind not in ("service", "task", "page"):
+    if kind not in ("service", "task", "page", "runtime"):
         raise ValueError("unsupported kind")
     entry = str(manifest.get("entry") or "").strip()
     web_ui = manifest.get("web_ui")
     if kind == "page":
         if entry:
             raise ValueError("page plugin cannot set entry")
-        if not isinstance(web_ui, dict) or (not web_ui.get("static_dir") and not web_ui.get("port")):
+        if not isinstance(web_ui, dict) or (
+            not web_ui.get("static_dir")
+            and not web_ui.get("port")
+            and not web_ui.get("auto_port")
+            and not web_ui.get("unix_socket")
+        ):
             raise ValueError("page plugin requires web_ui.static_dir")
+    elif kind == "runtime":
+        if manifest.get("privileged"):
+            raise ValueError("runtime package cannot set privileged=true")
+        if manifest.get("network") is not None:
+            raise ValueError("runtime package cannot declare network hooks")
+        if manifest.get("requires_pkg") is not None:
+            raise ValueError("runtime package cannot declare requires_pkg")
+        if web_ui is not None:
+            raise ValueError("runtime package cannot declare web_ui")
+        if entry:
+            entry = _safe_rel(entry)
     else:
         entry = _safe_rel(entry)
+    entry_mode = str(manifest.get("entry_mode") or "").strip().lower()
+    if entry_mode not in ("", "extract", "xz_runtime"):
+        raise ValueError("unsupported entry_mode")
+    if entry_mode == "xz_runtime" and not entry:
+        raise ValueError("entry_mode=xz_runtime requires entry")
+    reload_hook = str(manifest.get("reload") or "").strip()
+    if reload_hook:
+        if reload_hook.lower() == "sighup":
+            reload_hook = "sighup"
+        else:
+            reload_hook = _safe_rel(reload_hook)
+    schedule = str(manifest.get("schedule") or "").strip()
+    if schedule:
+        if kind != "task":
+            raise ValueError("schedule is only allowed for kind=task")
+        _validate_schedule(schedule)
+    req_pkg = manifest.get("requires_pkg")
+    if req_pkg is not None:
+        if not isinstance(req_pkg, dict):
+            raise ValueError("invalid requires_pkg")
+        dep_id = str(req_pkg.get("id") or "").strip()
+        if not ID_RE.fullmatch(dep_id) or dep_id == pid:
+            raise ValueError("invalid requires_pkg.id")
+        dep_ver = str(req_pkg.get("min_version") or "").strip()
+        if dep_ver and not VERSION_RE.fullmatch(dep_ver):
+            raise ValueError("invalid requires_pkg.min_version")
+        dep_repo = str(req_pkg.get("repo") or "").strip()
+        if dep_repo and not REPO_RE.fullmatch(dep_repo):
+            raise ValueError("invalid requires_pkg.repo")
+    reqs = manifest.get("requires")
+    if reqs is not None:
+        if not isinstance(reqs, dict):
+            raise ValueError("invalid requires")
+        min_ram = reqs.get("min_ram_mb", 0)
+        if not isinstance(min_ram, int) or isinstance(min_ram, bool) or not 0 <= min_ram <= 4096:
+            raise ValueError("invalid requires.min_ram_mb")
+        storage = str(reqs.get("storage") or "").strip().lower()
+        if storage not in STORAGE_MODES:
+            raise ValueError("invalid requires.storage")
+        caps = reqs.get("capabilities") or []
+        if not isinstance(caps, list) or len(caps) > 16:
+            raise ValueError("invalid requires.capabilities")
+        for cap in caps:
+            if not isinstance(cap, str) or not CAP_RE.fullmatch(cap.strip().lower()):
+                raise ValueError("invalid requires.capabilities entry")
+    host_api = manifest.get("host_api")
+    if host_api is not None:
+        if not isinstance(host_api, list):
+            raise ValueError("invalid host_api")
+        for sc in host_api:
+            if not isinstance(sc, str) or sc.strip().lower() not in HOST_API_SCOPES:
+                raise ValueError("invalid host_api scope")
     icon = str(manifest.get("icon") or "").strip()
     if icon:
         icon = _safe_rel(icon)
@@ -154,12 +293,50 @@ def _validate_manifest(manifest: dict) -> dict:
         if cpu_aff not in ("", "auto", "non_cpu0"):
             if not cpu_aff.isdigit() or not 0 <= int(cpu_aff) <= 15 or str(int(cpu_aff)) != cpu_aff:
                 raise ValueError("invalid cpu_affinity")
+    if web_ui is not None:
+        if not isinstance(web_ui, dict):
+            raise ValueError("invalid web_ui")
+        ui_port = web_ui.get("port", 0)
+        auto_port = bool(web_ui.get("auto_port", False))
+        unix_sock = bool(web_ui.get("unix_socket", False))
+        if ui_port and (not isinstance(ui_port, int) or isinstance(ui_port, bool) or not 1024 <= ui_port <= 65535 or ui_port == 9099):
+            raise ValueError("invalid web_ui.port")
+        if ui_port and (auto_port or unix_sock):
+            raise ValueError("web_ui.port cannot be combined with auto_port or unix_socket")
+        if auto_port and unix_sock:
+            raise ValueError("web_ui.auto_port and unix_socket are mutually exclusive")
+    hc = manifest.get("healthcheck")
+    if hc is not None:
+        if not isinstance(hc, dict) or kind != "service":
+            raise ValueError("invalid healthcheck")
+        hp = str(hc.get("http_path") or "").strip()
+        if hp:
+            if not hp.startswith("/") or any(ch in hp for ch in " \r\n\t"):
+                raise ValueError("invalid healthcheck.http_path")
+            if not isinstance(web_ui, dict) or (not web_ui.get("port") and not web_ui.get("auto_port") and not web_ui.get("unix_socket")):
+                raise ValueError("healthcheck.http_path requires active web_ui")
+        iv = hc.get("interval_s", 30)
+        if not isinstance(iv, int) or isinstance(iv, bool) or not 10 <= iv <= 300:
+            raise ValueError("invalid healthcheck.interval_s")
+        to = hc.get("timeout_s", 3)
+        if not isinstance(to, int) or isinstance(to, bool) or not 1 <= to <= 15:
+            raise ValueError("invalid healthcheck.timeout_s")
+        rt = hc.get("retries", 3)
+        if not isinstance(rt, int) or isinstance(rt, bool) or not 1 <= rt <= 10:
+            raise ValueError("invalid healthcheck.retries")
     net = manifest.get("network")
     if net is not None:
         if not isinstance(net, dict):
             raise ValueError("invalid network object")
-        for key in ("dns_port", "redirect_tcp_port", "redirect_udp_port"):
+        for key, auto_key in (
+            ("dns_port", "auto_dns_port"),
+            ("redirect_tcp_port", "auto_redirect_tcp"),
+            ("redirect_udp_port", "auto_redirect_udp"),
+        ):
             port = net.get(key, 0)
+            auto_flag = bool(net.get(auto_key, False))
+            if port and auto_flag:
+                raise ValueError(f"{key} and {auto_key} are mutually exclusive")
             if port and (not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535):
                 raise ValueError(f"invalid {key}")
         cidrs = net.get("redirect_cidrs")
@@ -167,7 +344,12 @@ def _validate_manifest(manifest: dict) -> dict:
             if not isinstance(cidrs, list):
                 raise ValueError("invalid redirect_cidrs")
             if len(cidrs) > 0:
-                if not net.get("redirect_tcp_port") and not net.get("redirect_udp_port"):
+                if not (
+                    net.get("redirect_tcp_port")
+                    or net.get("redirect_udp_port")
+                    or net.get("auto_redirect_tcp")
+                    or net.get("auto_redirect_udp")
+                ):
                     raise ValueError("redirect_cidrs requires redirect_tcp_port or redirect_udp_port")
                 if len(cidrs) > 16:
                     raise ValueError("redirect_cidrs exceeds 16 entries")
@@ -202,6 +384,8 @@ def _validate_manifest(manifest: dict) -> dict:
         "arch": arch,
         "kind": kind,
         "entry": entry,
+        "entry_mode": entry_mode,
+        "reload": reload_hook,
         "icon": icon,
         "publisher": str(manifest.get("publisher") or ""),
         "privileged": bool(manifest.get("privileged", False)),
@@ -257,7 +441,15 @@ def verify_package(data: bytes, public: bytes | None = None) -> dict:
 
     entry = info["entry"]
     if entry:
-        if entry in files:
+        if info["entry_mode"] == "xz_runtime":
+            if entry + ".xz" not in files:
+                raise ValueError("entry_mode=xz_runtime requires .xz entry")
+            dec = lzma.LZMADecompressor()
+            raw_entry = dec.decompress(files[entry + ".xz"], max_length=MAX_EXPANDED + 1)
+            if len(raw_entry) > MAX_EXPANDED or not dec.eof:
+                raise ValueError("decompressed entry exceeds limit")
+            _check_entry_elf(raw_entry, info["arch"])
+        elif entry in files:
             _check_entry_elf(files[entry], info["arch"])
         elif entry + ".xz" in files:
             dec = lzma.LZMADecompressor()
@@ -267,6 +459,9 @@ def verify_package(data: bytes, public: bytes | None = None) -> dict:
             _check_entry_elf(raw_entry, info["arch"])
         else:
             raise ValueError("missing declared entry")
+    reload_hook = info["reload"]
+    if reload_hook and reload_hook != "sighup" and reload_hook not in files:
+        raise ValueError("missing declared reload script")
 
     icon = info["icon"]
     if icon:

@@ -28,19 +28,21 @@ type pluginToolStatus struct {
 }
 
 type pluginToolOutput struct {
-	ID           string                 `json:"id"`
-	Name         string                 `json:"name,omitempty"`
-	Revision     int64                  `json:"revision"`
-	Publisher    string                 `json:"publisher"`
-	State        string                 `json:"state,omitempty"`
-	Available    bool                   `json:"available"`
-	RSSBytes     int64                  `json:"rss_bytes"`
-	CgroupActive bool                   `json:"cgroup_active"`
-	CPUAffinity  string                 `json:"cpu_affinity,omitempty"`
-	CrashCount   int                    `json:"crash_count"`
-	LastError    string                 `json:"last_error,omitempty"`
-	Network      rpkghost.NetworkStatus `json:"network"`
-	LogTail      *string                `json:"log_tail,omitempty"`
+	ID             string                   `json:"id"`
+	Name           string                   `json:"name,omitempty"`
+	Revision       int64                    `json:"revision"`
+	Publisher      string                   `json:"publisher"`
+	State          string                   `json:"state,omitempty"`
+	Available      bool                     `json:"available"`
+	RSSBytes       int64                    `json:"rss_bytes"`
+	CgroupActive   bool                     `json:"cgroup_active"`
+	CPUAffinity    string                   `json:"cpu_affinity,omitempty"`
+	CrashCount     int                      `json:"crash_count"`
+	LastError      string                   `json:"last_error,omitempty"`
+	HealthState    string                   `json:"health_state,omitempty"`
+	RuntimeSummary *rpkghost.RuntimeSummary `json:"runtime_summary,omitempty"`
+	Network        rpkghost.NetworkStatus   `json:"network"`
+	LogTail        *string                  `json:"log_tail,omitempty"`
 }
 
 func (s *Server) pluginStatus() []rpkghost.MCPStatus {
@@ -97,18 +99,20 @@ func (s *Server) pluginTools() []mcp.ToolDef {
 				for _, current := range s.pluginStatus() {
 					if current.Enabled && current.Tool == name {
 						out := pluginToolOutput{
-							ID:           current.ID,
-							Name:         current.Name,
-							Revision:     current.Revision,
-							Publisher:    current.Publisher,
-							State:        current.State,
-							Available:    current.Available,
-							RSSBytes:     current.RSSBytes,
-							CgroupActive: current.CgroupActive,
-							CPUAffinity:  current.CPUAffinity,
-							CrashCount:   current.CrashCount,
-							LastError:    rpkghost.SanitizeMCPError(current.LastError),
-							Network:      current.Network,
+							ID:             current.ID,
+							Name:           current.Name,
+							Revision:       current.Revision,
+							Publisher:      current.Publisher,
+							State:          current.State,
+							Available:      current.Available,
+							RSSBytes:       current.RSSBytes,
+							CgroupActive:   current.CgroupActive,
+							CPUAffinity:    current.CPUAffinity,
+							CrashCount:     current.CrashCount,
+							LastError:      rpkghost.SanitizeMCPError(current.LastError),
+							HealthState:    current.HealthState,
+							RuntimeSummary: current.RuntimeSummary,
+							Network:        current.Network,
 						}
 						if args.IncludeLogs {
 							if lb, ok := s.be.(rpkgLogTailBackend); ok {

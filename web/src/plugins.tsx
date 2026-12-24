@@ -376,6 +376,31 @@ function ConfigModal({ item, close, reload }: Close & { item: PluginItem; reload
   const topFields = item.schema?.fields ?? []
   const sections = (item.schema?.sections ?? []).filter((s) => (s.fields?.length ?? 0) > 0)
   const fields = allSchemaFields(item.schema)
+  const needsIfaceInfo = fields.some((f) => f.type === 'interface')
+  const sysRes = useRemote<{ hardware?: { ports?: { name: string; role?: string }[]; radios?: { iface: string; band?: string }[] } }>(
+    needsIfaceInfo ? '/system/info' : '',
+    0,
+  )
+  const ifaceOptions = (() => {
+    const out: { value: string; label: string }[] = []
+    const seen = new Set<string>()
+    const add = (value: string, label: string) => {
+      if (!value || seen.has(value)) return
+      seen.add(value)
+      out.push({ value, label })
+    }
+    for (const p of sysRes.data?.hardware?.ports ?? []) {
+      add(p.name, p.role ? `${p.name} (${p.role.toUpperCase()})` : p.name)
+    }
+    for (const r of sysRes.data?.hardware?.radios ?? []) {
+      add(r.iface, r.band ? `${r.iface} (${r.band})` : r.iface)
+    }
+    if (out.length === 0) {
+      add('br0', 'br0 (LAN)')
+      add('br-lan', 'br-lan (LAN)')
+    }
+    return out
+  })()
   const initialValues = useRef<Record<string, unknown>>({ ...(item.config ?? {}) })
   const initialFiles = useRef<Record<string, string>>({ ...(item.config_files ?? {}) })
   const initialDevices = useRef<string[]>(item.network_config?.devices ?? [])
@@ -405,8 +430,12 @@ function ConfigModal({ item, close, reload }: Close & { item: PluginItem; reload
     !sameStrArr(selectedDevices, initialDevices.current)
 
   const netSpec = item.manifest.network
-  const hasDNS = (netSpec?.dns_port ?? 0) > 0
-  const hasRedirect = (netSpec?.redirect_tcp_port ?? 0) > 0 || (netSpec?.redirect_udp_port ?? 0) > 0
+  const hasDNS = (netSpec?.dns_port ?? 0) > 0 || !!netSpec?.auto_dns_port
+  const hasRedirect =
+    (netSpec?.redirect_tcp_port ?? 0) > 0 ||
+    !!netSpec?.auto_redirect_tcp ||
+    (netSpec?.redirect_udp_port ?? 0) > 0 ||
+    !!netSpec?.auto_redirect_udp
   const needDevicePicker = dnsScope === 'devices' || redirectScope === 'devices'
 
   function toggleMac(mac: string) {
@@ -508,6 +537,96 @@ function ConfigModal({ item, close, reload }: Close & { item: PluginItem; reload
           />
           {f.help && <small class="muted">{f.help}</small>}
         </div>
+      )
+    }
+    if (f.type === 'device') {
+      const cur = String(val ?? f.default ?? '')
+      const opts = [
+        { value: '', label: '未选择' },
+        ...devices.map((d) => ({
+          value: d.mac,
+          label: `${d.alias || d.hostname || d.ip || d.mac} (${d.ip || d.mac})`,
+        })),
+      ]
+      if (cur && !opts.some((o) => o.value === cur)) {
+        opts.push({ value: cur, label: cur })
+      }
+      return (
+        <div class="field-group" key={f.key}>
+          <span class="field-label">{f.label}</span>
+          <Select
+            aria-label={f.label}
+            value={cur}
+            options={opts}
+            onChange={(next) => setValues({ ...values, [f.key]: next })}
+          />
+          {f.help && <small class="muted">{f.help}</small>}
+        </div>
+      )
+    }
+    if (f.type === 'devices') {
+      const curList = Array.isArray(val) ? val.map(String) : typeof val === 'string' && val ? val.split(',').map((s) => s.trim()).filter(Boolean) : []
+      const toggleFieldMac = (mac: string) => {
+        const next = curList.includes(mac) ? curList.filter((x) => x !== mac) : [...curList, mac]
+        setValues({ ...values, [f.key]: next })
+      }
+      return (
+        <div class="field-group" key={f.key}>
+          <span class="field-label">{f.label}</span>
+          <div class="row wrap rpkg-gap-xs">
+            {devices.length === 0 ? (
+              <small class="muted">暂无在线局域网设备</small>
+            ) : (
+              devices.map((d) => {
+                const picked = curList.includes(d.mac)
+                return (
+                  <Button
+                    key={d.mac}
+                    kind={picked ? 'primary' : undefined}
+                    class="inline-btn"
+                    onClick={() => toggleFieldMac(d.mac)}
+                  >
+                    {d.alias || d.hostname || d.ip || d.mac}
+                  </Button>
+                )
+              })
+            )}
+          </div>
+          {f.help && <small class="muted">{f.help}</small>}
+        </div>
+      )
+    }
+    if (f.type === 'interface') {
+      const cur = String(val ?? f.default ?? '')
+      const opts = [...ifaceOptions]
+      if (cur && !opts.some((o) => o.value === cur)) {
+        opts.unshift({ value: cur, label: cur })
+      }
+      return (
+        <div class="field-group" key={f.key}>
+          <span class="field-label">{f.label}</span>
+          <Select
+            aria-label={f.label}
+            value={cur || opts[0]?.value || ''}
+            options={opts}
+            onChange={(next) => setValues({ ...values, [f.key]: next })}
+          />
+          {f.help && <small class="muted">{f.help}</small>}
+        </div>
+      )
+    }
+    if (f.type === 'usb_path') {
+      return (
+        <label key={f.key}>
+          {f.label}
+          <input
+            type="text"
+            value={val == null ? '' : String(val)}
+            placeholder={f.placeholder || '/mnt/usb1_1/...'}
+            onInput={(e) => setValues({ ...values, [f.key]: e.currentTarget.value })}
+          />
+          {f.help && <small class="muted">{f.help}</small>}
+        </label>
       )
     }
     if (f.type === 'textarea') {
@@ -878,14 +997,22 @@ function PluginCard({
   }, [menuOpen])
   const m = item.manifest
   const cpuLabel = formatCpuAffinity(m.cpu_affinity)
-  const declaresTrafficHook = (m.network?.dns_port ?? 0) > 0 || (m.network?.redirect_tcp_port ?? 0) > 0
+  const declaresTrafficHook =
+    (m.network?.dns_port ?? 0) > 0 ||
+    !!m.network?.auto_dns_port ||
+    (m.network?.redirect_tcp_port ?? 0) > 0 ||
+    !!m.network?.auto_redirect_tcp ||
+    (m.network?.redirect_udp_port ?? 0) > 0 ||
+    !!m.network?.auto_redirect_udp
   const trafficDetached =
     item.running &&
     declaresTrafficHook &&
     (item.network_config?.dns_scope || 'off') === 'off' &&
     (item.network_config?.redirect_scope || 'off') === 'off'
   const isPage = m.kind === 'page'
-  const stateTone = isPage
+  const isRuntime = m.kind === 'runtime'
+  const isScheduledTask = m.kind === 'task' && !!m.schedule
+  const stateTone = isPage || isRuntime
     ? 'teal'
     : item.running
       ? 'green'
@@ -895,21 +1022,27 @@ function PluginCard({
           ? 'red'
           : item.state === 'backoff'
             ? 'amber'
-            : 'muted'
+            : isScheduledTask && item.autostart
+              ? 'teal'
+              : 'muted'
   const stateLabel = isPage
     ? '可访问'
-    : item.running
-      ? '运行中'
-      : item.state === 'starting'
-        ? '启动中'
-        : item.state === 'backoff'
-          ? '重试中'
-          : item.state === 'failed'
-            ? '异常'
-            : '已停止'
+    : isRuntime
+      ? '共享运行时'
+      : item.running
+        ? '运行中'
+        : item.state === 'starting'
+          ? '启动中'
+          : item.state === 'backoff'
+            ? '重试中'
+            : item.state === 'failed'
+              ? '异常'
+              : isScheduledTask && item.autostart
+                ? '定时待命'
+                : '已停止'
   const hasWebUI = !!(item.web_ui_path && (item.running || isPage))
   const customActions = m.actions ?? []
-  const canRestart = item.running && !isPage
+  const canRestart = item.running && !isPage && !isRuntime
   const hasTopMenuItems =
     canRestart ||
     customActions.length > 0 ||
@@ -975,6 +1108,12 @@ function PluginCard({
 
       <div class="rpkg-card-body">
         {m.description && <p class="rpkg-desc">{m.description}</p>}
+        {item.runtime_summary?.text && (
+          <div class="hint"><small>{item.runtime_summary.text}</small></div>
+        )}
+        {item.missing_dependency && (
+          <div class="hint amber"><small>缺少共享运行时：{item.missing_dependency}</small></div>
+        )}
         {item.last_error && (
           <div class="hint amber rpkg-err"><small>{item.last_error}</small></div>
         )}
@@ -990,11 +1129,19 @@ function PluginCard({
           >
             {sigLabel(item.signature_status)}
           </span>
+          {isRuntime && (
+            <span class="rpkg-meta-item">
+              {item.depended_by?.length ? `被 ${item.depended_by.length} 个插件依赖` : '暂无插件依赖'}
+            </span>
+          )}
+          {isScheduledTask && (
+            <span class="rpkg-meta-item">定时 {m.schedule}</span>
+          )}
           {item.running && !!item.rss_bytes && (
             <span class="rpkg-meta-item">内存 {bytes(item.rss_bytes)}</span>
           )}
-          {!isPage && (
-            <span class="rpkg-meta-item">{item.autostart ? '开机自启' : '手动启动'}</span>
+          {!isPage && !isRuntime && (
+            <span class="rpkg-meta-item">{item.autostart ? (isScheduledTask ? '定时已启用' : '开机自启') : '手动启动'}</span>
           )}
           {cpuLabel && <span class="rpkg-meta-item">{cpuLabel}</span>}
           {item.network_status.dns_active && (
@@ -1040,21 +1187,23 @@ function PluginCard({
           {hasWebUI && (
             <a class="btn primary" href={`/plugins?ui=${encodeURIComponent(item.id)}`}>打开界面</a>
           )}
-          {!isPage && (
+          {!isPage && !isRuntime && (
             item.running ? (
               <Button icon={<Square />} busy={busyOp === 'stop'} disabled={action.busy} onClick={() => doCtrl('stop')}>
                 停止
               </Button>
             ) : (
               <Button kind="primary" icon={<Play />} busy={busyOp === 'start'} disabled={!available || action.busy} onClick={() => doCtrl('start')}>
-                启动
+                {isScheduledTask ? '立即运行' : '启动'}
               </Button>
             )
           )}
-          <Button icon={<Settings />} busy={busyOp === 'config'} disabled={action.busy} onClick={() => runOp('config', openConfig)}>
-            配置
-          </Button>
-          {!isPage && (
+          {!isRuntime && (
+            <Button icon={<Settings />} busy={busyOp === 'config'} disabled={action.busy} onClick={() => runOp('config', openConfig)}>
+              配置
+            </Button>
+          )}
+          {!isPage && !isRuntime && (
             <Button icon={<Terminal />} onClick={() => onOpenDialog({ kind: 'logs', item })}>
               日志
             </Button>
@@ -1175,7 +1324,7 @@ function PluginCard({
 }
 
 export default function PluginsPage() {
-  const { status, tab, reload: reloadConsole } = useConsole()
+  const { status, tab, reload: reloadConsole, notify } = useConsole()
   const source = useRemote<PluginInventory>('/rpkg', 10000)
   const uiAction = useAction()
   const refreshAll = async () => {
@@ -1213,15 +1362,23 @@ export default function PluginsPage() {
     const onMessage = (e: MessageEvent) => {
       if (e.origin !== window.location.origin) return
       if (!iframeRef.current || e.source !== iframeRef.current.contentWindow) return
-      const data = e.data as { type?: unknown; height?: unknown } | null
-      if (!data || typeof data !== 'object' || data.type !== 'zteplus-rpkg-height') return
+      const data = e.data as { type?: unknown; height?: unknown; message?: unknown; tone?: unknown } | null
+      if (!data || typeof data !== 'object') return
+      if (data.type === 'zteplus-rpkg-toast' && typeof data.message === 'string') {
+        const msg = data.message.trim().slice(0, 160)
+        if (!msg) return
+        const tone = data.tone === 'warn' || data.tone === 'err' ? 'warn' : 'ok'
+        notify(msg, tone)
+        return
+      }
+      if (data.type !== 'zteplus-rpkg-height') return
       if (typeof data.height !== 'number' || !Number.isFinite(data.height)) return
       const next = Math.max(420, Math.min(8000, Math.ceil(data.height)))
       setFrameHeight((prev) => (prev === next ? prev : next))
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [uiId])
+  }, [uiId, notify])
 
   if (uiId) {
     return (

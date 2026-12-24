@@ -13,12 +13,25 @@ import (
 )
 
 var (
-	ErrNotFound       = errors.New("未找到指定插件")
-	ErrUnavailable    = errors.New("插件宿主尚未就绪")
-	ErrSpace          = errors.New("可用闪存空间不足，已拒绝写入以保护安全底线")
-	ErrBusy           = errors.New("插件正在操作中，请稍后重试")
-	ErrNotifyDisabled = errors.New("未启用任何通知渠道")
+	ErrNotFound          = errors.New("未找到指定插件")
+	ErrUnavailable       = errors.New("插件宿主尚未就绪")
+	ErrSpace             = errors.New("可用闪存空间不足，已拒绝写入以保护安全底线")
+	ErrBusy              = errors.New("插件正在操作中，请稍后重试")
+	ErrNotifyDisabled    = errors.New("未启用任何通知渠道")
+	ErrDependencyMissing = errors.New("缺少插件依赖的共享运行时")
+	ErrDependencyInUse   = errors.New("仍有已安装插件依赖此共享运行时，无法卸载")
+	ErrIncompatibleHost  = errors.New("当前 ZTEPlus 版本低于插件要求")
+	ErrPortConflict      = errors.New("插件端口与已运行插件冲突")
+	ErrNetworkConflict   = errors.New("插件网络作用域与已运行插件冲突")
 )
+
+// RuntimeSummary holds optional bounded status text and metrics pushed by a
+// running plugin through POST $RPKG_HOST_API/v1/summary (kept in RAM only).
+type RuntimeSummary struct {
+	Text      string            `json:"text,omitempty"`
+	Metrics   map[string]string `json:"metrics,omitempty"`
+	UpdatedAt string            `json:"updated_at,omitempty"`
+}
 
 // PluginNotifyMessage is an outbound notification requested by a running plugin
 // through the host loopback notification bridge.
@@ -44,21 +57,27 @@ type NetworkHook interface {
 
 // Options configures a Manager.
 type Options struct {
-	Root          string
-	Runtime       string
-	Floor         int64
-	MemoryCapMB   int
-	LANIP         netip.Addr
-	LANBridge     string
-	DNSPort       int
-	UpstreamDNS   func() string
-	Free          func(string) (int64, error)
-	Guard         func() error
-	Now           func() time.Time
-	Network       NetworkHook
-	Notify        func(ctx context.Context, msg PluginNotifyMessage) error
-	Event         func(kind, result string)
-	DisableCgroup bool
+	Root             string
+	Runtime          string
+	Floor            int64
+	MemoryCapMB      int
+	HostVersion      string
+	HostVendor       string
+	HWTier           string
+	LANIP            netip.Addr
+	LANBridge        string
+	DNSPort          int
+	UpstreamDNS      func() string
+	DevicesSnapshot  func() any
+	NetworkSnapshot  func() any
+	EnableHostBridge bool
+	Free             func(string) (int64, error)
+	Guard            func() error
+	Now              func() time.Time
+	Network          NetworkHook
+	Notify           func(ctx context.Context, msg PluginNotifyMessage) error
+	Event            func(kind, result string)
+	DisableCgroup    bool
 }
 
 // NetworkConfig is the persisted per-plugin network integration config.
@@ -136,6 +155,17 @@ type Item struct {
 	ConfigFiles       map[string]string `json:"config_files,omitempty"`
 	NetworkConfig     NetworkConfig     `json:"network_config"`
 	NetworkStatus     NetworkStatus     `json:"network_status"`
+	ActiveAdminPort   int               `json:"active_admin_port,omitempty"`
+	ActiveDNSPort     int               `json:"active_dns_port,omitempty"`
+	ActiveRedirectTCP int               `json:"active_redirect_tcp,omitempty"`
+	ActiveRedirectUDP int               `json:"active_redirect_udp,omitempty"`
+	MissingDependency string            `json:"missing_dependency,omitempty"`
+	DependedBy        []string          `json:"depended_by,omitempty"`
+	LastRunAt         string            `json:"last_run_at,omitempty"`
+	LastRunOK         *bool             `json:"last_run_ok,omitempty"`
+	NextRunAt         string            `json:"next_run_at,omitempty"`
+	HealthState       string            `json:"health_state,omitempty"`
+	RuntimeSummary    *RuntimeSummary   `json:"runtime_summary,omitempty"`
 	WebUIPath         string            `json:"web_ui_path,omitempty"`
 	DirectUIURL       string            `json:"direct_ui_url,omitempty"`
 	IconURL           string            `json:"icon_url,omitempty"`
@@ -196,20 +226,22 @@ type RescueItem struct {
 
 // MCPStatus describes one plugin's opt-in MCP read-only status tool.
 type MCPStatus struct {
-	ID           string        `json:"id"`
-	Name         string        `json:"name,omitempty"`
-	Revision     int64         `json:"revision"`
-	Publisher    string        `json:"publisher"`
-	Tool         string        `json:"tool,omitempty"`
-	Enabled      bool          `json:"enabled"`
-	Available    bool          `json:"available"`
-	State        string        `json:"state,omitempty"`
-	RSSBytes     int64         `json:"rss_bytes,omitempty"`
-	CgroupActive bool          `json:"cgroup_active,omitempty"`
-	CPUAffinity  string        `json:"cpu_affinity,omitempty"`
-	CrashCount   int           `json:"crash_count,omitempty"`
-	LastError    string        `json:"last_error,omitempty"`
-	Network      NetworkStatus `json:"network"`
+	ID             string          `json:"id"`
+	Name           string          `json:"name,omitempty"`
+	Revision       int64           `json:"revision"`
+	Publisher      string          `json:"publisher"`
+	Tool           string          `json:"tool,omitempty"`
+	Enabled        bool            `json:"enabled"`
+	Available      bool            `json:"available"`
+	State          string          `json:"state,omitempty"`
+	RSSBytes       int64           `json:"rss_bytes,omitempty"`
+	CgroupActive   bool            `json:"cgroup_active,omitempty"`
+	CPUAffinity    string          `json:"cpu_affinity,omitempty"`
+	CrashCount     int             `json:"crash_count,omitempty"`
+	LastError      string          `json:"last_error,omitempty"`
+	HealthState    string          `json:"health_state,omitempty"`
+	RuntimeSummary *RuntimeSummary `json:"runtime_summary,omitempty"`
+	Network        NetworkStatus   `json:"network"`
 }
 
 // UpdateTarget identifies a marketplace-installed plugin eligible for update checks.

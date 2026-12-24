@@ -1,17 +1,21 @@
 package rpkghost
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ServeUI serves a plugin's declared Web UI either by reverse-proxying to its
-// local HTTP port (127.0.0.1:<port>) or by serving static files from pkg/<static_dir>.
+// local HTTP port (static or dynamically allocated) / Unix domain socket, or
+// by serving static files from pkg/<static_dir>.
 func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath string) {
 	m.mu.Lock()
 	p := m.plugins[id]
@@ -21,21 +25,58 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 		return
 	}
 	ui := *p.rec.Manifest.WebUI
+	ports := p.ports
 	running := p.rec.Manifest.Kind == "page" || (p.proc != nil && p.proc.alive())
 	pkgDir := m.pkgDir(id)
 	m.mu.Unlock()
 
-	if ui.Port > 0 {
+	if ui.UnixSocket || ui.AutoPort || ui.Port > 0 {
 		if !running {
 			http.Error(w, "插件尚未运行，请先启动插件后再打开界面", http.StatusServiceUnavailable)
 			return
 		}
-		target, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", ui.Port))
+		var (
+			target    *url.URL
+			transport http.RoundTripper
+			err       error
+		)
+		if ui.UnixSocket {
+			sock := ports.adminSocket
+			if sock == "" {
+				http.Error(w, "插件界面套接字尚未就绪", http.StatusServiceUnavailable)
+				return
+			}
+			target, err = url.Parse("http://unix")
+			transport = &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, "unix", sock)
+				},
+			}
+		} else {
+			port := ports.adminPort
+			if port == 0 {
+				port = ui.Port
+			}
+			if port <= 0 {
+				http.Error(w, "插件动态端口尚未就绪", http.StatusServiceUnavailable)
+				return
+			}
+			target, err = url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+		}
 		if err != nil {
-			http.Error(w, "invalid plugin ui port", http.StatusBadGateway)
+			http.Error(w, "invalid plugin ui target", http.StatusBadGateway)
 			return
 		}
+		// Allow SSE and WebSocket upgrades through the plugin proxy without hitting
+		// the outer HTTP server's WriteTimeout.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
 		proxy := httputil.NewSingleHostReverseProxy(target)
+		proxy.FlushInterval = -1
+		if transport != nil {
+			proxy.Transport = transport
+		}
 		origDirector := proxy.Director
 		basePrefix := "/api/v1/rpkg-ui/" + id
 		proxy.Director = func(req *http.Request) {

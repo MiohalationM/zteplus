@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -74,21 +75,32 @@ type pluginRecord struct {
 }
 
 type managedPlugin struct {
-	rec          *pluginRecord
-	schema       *rpkg.UISchema
-	values       map[string]any
-	proc         *runningProc
-	startDone    chan bool
-	cancelStart  context.CancelFunc
-	netUpRan     bool
-	logs         *logRing
-	state        string // stopped | starting | running | backoff | failed
-	lastErr      string
-	crashes      []time.Time
-	retryAt      time.Time
-	updateStatus string
-	etag         string
-	notifyToken  string
+	rec             *pluginRecord
+	schema          *rpkg.UISchema
+	values          map[string]any
+	proc            *runningProc
+	ports           activePorts
+	depDir          string
+	depBin          string
+	startDone       chan bool
+	cancelStart     context.CancelFunc
+	netUpRan        bool
+	logs            *logRing
+	state           string // stopped | starting | running | backoff | failed
+	lastErr         string
+	crashes         []time.Time
+	retryAt         time.Time
+	lastRunAt       time.Time
+	lastRunOK       *bool
+	nextRunAt       time.Time
+	healthLastProbe time.Time
+	healthFails     int
+	healthState     string
+	healthProbing   bool
+	runtimeSummary  *RuntimeSummary
+	updateStatus    string
+	etag            string
+	notifyToken     string
 }
 
 // Manager supervises installed .rpkg plugins on disk and in memory.
@@ -136,8 +148,22 @@ func New(o Options) (*Manager, error) {
 		o:       o,
 		plugins: map[string]*managedPlugin{},
 	}
-	if o.Notify != nil {
-		nb, err := newNotifyBridge(o.Notify)
+	if o.Notify != nil || o.DevicesSnapshot != nil || o.NetworkSnapshot != nil || o.EnableHostBridge {
+		nb, err := newNotifyBridge(hostBridgeConfig{
+			deliver:         o.Notify,
+			devicesSnapshot: o.DevicesSnapshot,
+			networkSnapshot: o.NetworkSnapshot,
+			now:             o.Now,
+			onSummary: func(pluginID string, sum RuntimeSummary) {
+				m.mu.Lock()
+				if p := m.plugins[pluginID]; p != nil {
+					cp := sum
+					p.runtimeSummary = &cp
+					p.etag = newNonce()
+				}
+				m.mu.Unlock()
+			},
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -149,6 +175,15 @@ func New(o Options) (*Manager, error) {
 	}
 	m.publishLocked()
 	return m, nil
+}
+
+// PublishHostEvent broadcasts a host lifecycle event (e.g. device_online,
+// wan_ip_changed, usb_mounted) to plugins subscribed to $RPKG_HOST_API/v1/events.
+func (m *Manager) PublishHostEvent(kind string, payload map[string]any) {
+	if m == nil || m.notify == nil {
+		return
+	}
+	m.notify.PublishEvent(kind, payload)
 }
 
 // Close releases internal host resources such as the loopback plugin
@@ -520,6 +555,31 @@ func (m *Manager) itemLocked(p *managedPlugin) Item {
 	}
 	_, prevErr := os.Stat(m.prevPkgDir(rec.ID))
 	_, _, iconURL, hasCustomIcon := m.iconMetaLocked(p)
+	_, missingDep := m.checkDependencyLocked(rec.Manifest)
+	var dependedBy []string
+	if rec.Manifest.Kind == rpkg.KindRuntime {
+		dependedBy = m.dependedByLocked(rec.ID)
+	}
+	var lastRunAt, nextRunAt string
+	if !p.lastRunAt.IsZero() {
+		lastRunAt = p.lastRunAt.UTC().Format(time.RFC3339)
+	}
+	if !p.nextRunAt.IsZero() {
+		nextRunAt = p.nextRunAt.UTC().Format(time.RFC3339)
+	}
+	var lastRunOK *bool
+	if p.lastRunOK != nil {
+		v := *p.lastRunOK
+		lastRunOK = &v
+	}
+	var rtSummary *RuntimeSummary
+	if p.runtimeSummary != nil {
+		cp := *p.runtimeSummary
+		if len(cp.Metrics) > 0 {
+			cp.Metrics = maps.Clone(cp.Metrics)
+		}
+		rtSummary = &cp
+	}
 	return Item{
 		ID:                rec.ID,
 		Manifest:          manifest,
@@ -543,6 +603,17 @@ func (m *Manager) itemLocked(p *managedPlugin) Item {
 		CanAutoUpdate:     rec.trustedMarket(),
 		NetworkConfig:     rec.Network,
 		NetworkStatus:     netStatus,
+		ActiveAdminPort:   p.ports.adminPort,
+		ActiveDNSPort:     p.ports.dnsPort,
+		ActiveRedirectTCP: p.ports.redirectTCP,
+		ActiveRedirectUDP: p.ports.redirectUDP,
+		MissingDependency: missingDep,
+		DependedBy:        dependedBy,
+		LastRunAt:         lastRunAt,
+		LastRunOK:         lastRunOK,
+		NextRunAt:         nextRunAt,
+		HealthState:       p.healthState,
+		RuntimeSummary:    rtSummary,
 		WebUIPath:         webUIPath,
 		DirectUIURL:       directURL,
 		IconURL:           iconURL,
@@ -576,6 +647,9 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	}
 	if rep.Manifest.Arch == rpkg.ArchARMv5 {
 		return Item{}, errors.New("该安装包仅适用于 Lite (ARMv5) 机型")
+	}
+	if m.o.HostVersion != "" && rep.Manifest.MinHostVersion != "" && !rpkg.HostVersionSatisfies(m.o.HostVersion, rep.Manifest.MinHostVersion) {
+		return Item{}, fmt.Errorf("%w: 插件要求 ZTEPlus >= %s（当前 %s）", ErrIncompatibleHost, rep.Manifest.MinHostVersion, m.o.HostVersion)
 	}
 
 	m.mu.Lock()
@@ -1359,14 +1433,42 @@ func (m *Manager) Configure(ctx context.Context, id string, patch ConfigPatch) (
 	running := p.state == "running" && p.proc != nil && p.proc.alive()
 	if running {
 		if patch.Restart {
-			if err := m.stopLocked(ctx, p); err != nil {
-				return m.itemLocked(p), err
+			reloaded := false
+			if configChanged && p.rec.Manifest.Reload != "" {
+				if p.rec.Manifest.Reload == "sighup" {
+					if err := killProcessGroup(p.proc.pid, syscall.SIGHUP); err == nil {
+						reloaded = true
+					}
+				} else {
+					res := runOneShot(ctx, p.rec.Manifest, p.rec.Manifest.Reload, nil,
+						m.pluginVarsFull(p.rec.Manifest, p.notifyToken, p.ports, p.depDir, p.depBin),
+						5*time.Second)
+					if res.Output != "" {
+						_, _ = p.logs.Write([]byte(res.Output))
+					}
+					if res.OK {
+						reloaded = true
+					}
+				}
 			}
-			p.crashes = nil
-			p.retryAt = time.Time{}
-			if err := m.startLocked(ctx, p); err != nil {
-				m.publishLocked()
-				return m.itemLocked(p), err
+			if reloaded {
+				if netChanged {
+					if err := m.syncNetworkLocked(ctx, p); err != nil {
+						p.lastErr = err.Error()
+						m.publishLocked()
+						return m.itemLocked(p), err
+					}
+				}
+			} else {
+				if err := m.stopLocked(ctx, p); err != nil {
+					return m.itemLocked(p), err
+				}
+				p.crashes = nil
+				p.retryAt = time.Time{}
+				if err := m.startLocked(ctx, p); err != nil {
+					m.publishLocked()
+					return m.itemLocked(p), err
+				}
 			}
 		} else if netChanged {
 			if err := m.syncNetworkLocked(ctx, p); err != nil {
@@ -1375,12 +1477,21 @@ func (m *Manager) Configure(ctx context.Context, id string, patch ConfigPatch) (
 				return m.itemLocked(p), err
 			}
 		}
-	} else if patch.Restart && p.rec.Manifest.Kind != rpkg.KindPage {
+	} else if patch.Restart && p.rec.Manifest.Kind != rpkg.KindPage && p.rec.Manifest.Kind != rpkg.KindRuntime {
 		p.crashes = nil
 		p.retryAt = time.Time{}
 		if err := m.startLocked(ctx, p); err != nil {
 			m.publishLocked()
 			return m.itemLocked(p), err
+		}
+	}
+	if p.rec.Manifest.Kind == rpkg.KindTask && p.rec.Manifest.Schedule != "" {
+		if p.rec.Autostart {
+			if sched, err := rpkg.ParseSchedule(p.rec.Manifest.Schedule); err == nil && p.nextRunAt.IsZero() {
+				p.nextRunAt = sched.Next(m.o.Now())
+			}
+		} else {
+			p.nextRunAt = time.Time{}
 		}
 	}
 	m.publishLocked()
@@ -1415,11 +1526,37 @@ func normalizeNetworkConfig(nc NetworkConfig) NetworkConfig {
 }
 
 func (m *Manager) renderConfigLocked(p *managedPlugin) error {
+	return m.renderConfigWithVarsLocked(p, p.ports, p.depDir, p.depBin)
+}
+
+func (m *Manager) renderConfigWithVarsLocked(p *managedPlugin, ap activePorts, depDir, depBin string) error {
 	extra := map[string]string{
 		"RPKG_ID":          p.rec.ID,
 		"RPKG_DATA_DIR":    m.dataDir(p.rec.ID),
 		"RPKG_RUNTIME_DIR": m.runtimeDir(p.rec.ID),
 		"RPKG_LAN_IP":      m.o.LANIP.String(),
+		"RPKG_LAN_BRIDGE":  m.o.LANBridge,
+	}
+	if depDir != "" {
+		extra["RPKG_DEP_DIR"] = depDir
+	}
+	if depBin != "" {
+		extra["RPKG_DEP_BIN"] = depBin
+	}
+	if ap.adminPort > 0 {
+		extra["RPKG_ADMIN_PORT"] = strconv.Itoa(ap.adminPort)
+	}
+	if ap.adminSocket != "" {
+		extra["RPKG_ADMIN_SOCKET"] = ap.adminSocket
+	}
+	if ap.dnsPort > 0 {
+		extra["RPKG_PLUGIN_DNS_PORT"] = strconv.Itoa(ap.dnsPort)
+	}
+	if ap.redirectTCP > 0 {
+		extra["RPKG_REDIRECT_TCP_PORT"] = strconv.Itoa(ap.redirectTCP)
+	}
+	if ap.redirectUDP > 0 {
+		extra["RPKG_REDIRECT_UDP_PORT"] = strconv.Itoa(ap.redirectUDP)
 	}
 	opts := rpkg.RenderOptions{CheckSpace: m.checkFlashLocked}
 	for _, cf := range p.rec.Manifest.ConfigFiles {
@@ -1443,6 +1580,9 @@ func (m *Manager) Start(ctx context.Context, id string) (Item, error) {
 	if p == nil {
 		return Item{}, ErrNotFound
 	}
+	if p.rec.Manifest.Kind == rpkg.KindRuntime {
+		return m.itemLocked(p), errors.New("共享运行时包无需单独启动，由依赖它的插件自动调用")
+	}
 	p.crashes = nil
 	p.retryAt = time.Time{}
 	err := m.startLocked(ctx, p)
@@ -1452,6 +1592,11 @@ func (m *Manager) Start(ctx context.Context, id string) (Item, error) {
 			p.rec.Autostart = false
 		} else {
 			p.etag = newNonce()
+		}
+	}
+	if err == nil && p.rec.Manifest.Kind == rpkg.KindTask && p.rec.Manifest.Schedule != "" && p.rec.Autostart {
+		if sched, sErr := rpkg.ParseSchedule(p.rec.Manifest.Schedule); sErr == nil {
+			p.nextRunAt = sched.Next(m.o.Now())
 		}
 	}
 	m.publishLocked()
@@ -1464,6 +1609,9 @@ func (m *Manager) Start(ctx context.Context, id string) (Item, error) {
 }
 
 func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
+	if p.rec.Manifest.Kind == rpkg.KindRuntime {
+		return errors.New("共享运行时包无需单独启动")
+	}
 	if p.rec.Manifest.Kind == rpkg.KindPage {
 		p.state = "running"
 		p.lastErr = ""
@@ -1482,7 +1630,30 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 			return err
 		}
 	}
-	if err := m.renderConfigLocked(p); err != nil {
+	if err := m.checkNetworkScopeConflictsLocked(p); err != nil {
+		p.state, p.lastErr = "failed", err.Error()
+		return err
+	}
+	depDir, depBin, err := m.resolveDependencyVarsLocked(ctx, p.rec.Manifest)
+	if err != nil {
+		p.state, p.lastErr = "failed", err.Error()
+		return err
+	}
+	entryPath, err := resolveEntryExecPath(ctx, m.pkgDir(p.rec.ID), p.rec.Manifest.Entry, p.rec.Manifest.EntryMode, m.execCacheRoot())
+	if err != nil {
+		p.state, p.lastErr = "failed", err.Error()
+		return err
+	}
+	lanIP := ""
+	if m.o.LANIP.IsValid() {
+		lanIP = m.o.LANIP.String()
+	}
+	ap, err := m.allocatePluginPortsLocked(p, lanIP)
+	if err != nil {
+		p.state, p.lastErr = "failed", err.Error()
+		return err
+	}
+	if err := m.renderConfigWithVarsLocked(p, ap, depDir, depBin); err != nil {
 		p.state = "failed"
 		p.lastErr = "配置模板渲染失败: " + err.Error()
 		return err
@@ -1492,11 +1663,11 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 		if p.notifyToken != "" {
 			m.notify.revoke(p.notifyToken)
 		}
-		notifyToken = m.notify.issue(p.rec.ID, p.rec.Manifest.Name)
+		notifyToken = m.notify.issue(p.rec.ID, p.rec.Manifest.Name, p.rec.Manifest.HostAPI)
 		p.notifyToken = notifyToken
 	}
-	vars := m.pluginVarsWithNotify(p.rec.Manifest, notifyToken)
-	targets := pluginListeners(p.rec.Manifest, vars["RPKG_LAN_IP"])
+	vars := m.pluginVarsFull(p.rec.Manifest, notifyToken, ap, depDir, depBin)
+	targets := pluginListeners(p.rec.Manifest, vars["RPKG_LAN_IP"], ap)
 	for _, target := range targets {
 		if err := target.checkAvailable(); err != nil {
 			if p.notifyToken != "" {
@@ -1507,7 +1678,7 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 			return fmt.Errorf("插件监听端口不可用: %w", err)
 		}
 	}
-	rp, err := startProcess(p.rec.Manifest, vars, p.logs, m.o.DisableCgroup)
+	rp, err := startProcessEntry(p.rec.Manifest, entryPath, vars, p.logs, m.o.DisableCgroup)
 	if err != nil {
 		if p.notifyToken != "" {
 			m.notify.revoke(p.notifyToken)
@@ -1517,7 +1688,10 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 		p.lastErr = err.Error()
 		return err
 	}
-	p.proc, p.state, p.lastErr, p.etag = rp, "starting", "", newNonce()
+	p.proc, p.ports, p.depDir, p.depBin = rp, ap, depDir, depBin
+	p.healthFails, p.healthState, p.healthProbing = 0, "", false
+	p.runtimeSummary = nil
+	p.state, p.lastErr, p.etag = "starting", "", newNonce()
 	manifest := p.rec.Manifest
 	boot, cancel := context.WithCancel(ctx)
 	done := make(chan bool, 1)
@@ -1527,7 +1701,7 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 	err = rp.waitReady(boot, manifest.Kind, targets)
 	ran := false
 	if ns := manifest.Network; err == nil && rp.alive() && manifest.Privileged && ns != nil && ns.NetUp != "" {
-		res := runOneShot(boot, manifest, ns.NetUp, nil, m.pluginVarsWithNotify(manifest, notifyToken), 15*time.Second)
+		res := runOneShot(boot, manifest, ns.NetUp, nil, m.pluginVarsFull(manifest, notifyToken, ap, depDir, depBin), 15*time.Second)
 		ran = res.started
 		if res.Output != "" {
 			_, _ = logs.Write([]byte(res.Output))
@@ -1547,8 +1721,13 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 		err = ctx.Err()
 	}
 	if err == nil && !rp.alive() {
-		if manifest.Kind == rpkg.KindTask && rp.exitErr == nil {
-			return m.stopLocked(ctx, p)
+		if manifest.Kind == rpkg.KindTask {
+			p.lastRunAt = m.o.Now()
+			ok := rp.exitErr == nil
+			p.lastRunOK = &ok
+			if ok {
+				return m.stopLocked(ctx, p)
+			}
 		}
 		err = errors.New("进程在接入网络前退出")
 	}
@@ -1556,9 +1735,18 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 		err = m.syncNetworkLocked(ctx, p)
 	}
 	if err != nil {
+		if manifest.Kind == rpkg.KindTask {
+			p.lastRunAt = m.o.Now()
+			ok := false
+			p.lastRunOK = &ok
+		}
 		err = errors.Join(err, m.stopLocked(ctx, p))
 		p.state, p.lastErr = "failed", err.Error()
 		return err
+	}
+	if manifest.Healthcheck != nil {
+		p.healthState = "healthy"
+		p.healthLastProbe = m.o.Now()
 	}
 	p.state, p.etag = "running", newNonce()
 	return nil
@@ -1569,20 +1757,35 @@ func (m *Manager) syncNetworkLocked(ctx context.Context, p *managedPlugin) error
 	if n == nil {
 		return nil
 	}
+	if err := m.checkNetworkScopeConflictsLocked(p); err != nil {
+		return err
+	}
 	id, s, c := p.rec.ID, p.rec.Manifest.Network, p.rec.Network
 	enabled := func(scope string) bool { return scope == "lan" || scope == "devices" }
 	// Never serve new DNS answers while rebuilding the forwarding path.
 	if active, _, _ := n.PluginDNSStats(id); active {
 		n.DetachPluginDNS(id)
 	}
+	dnsPort := p.ports.dnsPort
+	if dnsPort == 0 && s != nil {
+		dnsPort = s.DNSPort
+	}
+	redirTCP := p.ports.redirectTCP
+	if redirTCP == 0 && s != nil {
+		redirTCP = s.RedirectTCPPort
+	}
+	redirUDP := p.ports.redirectUDP
+	if redirUDP == 0 && s != nil {
+		redirUDP = s.RedirectUDPPort
+	}
 	var err error
-	if s != nil && (s.RedirectTCPPort > 0 || s.RedirectUDPPort > 0) && enabled(c.RedirectScope) {
-		_, _, err = n.AttachPluginRedirect(ctx, id, s.RedirectTCPPort, s.RedirectUDPPort, c.RedirectScope, c.Devices, s.RedirectCIDRs)
+	if s != nil && (redirTCP > 0 || redirUDP > 0) && enabled(c.RedirectScope) {
+		_, _, err = n.AttachPluginRedirect(ctx, id, redirTCP, redirUDP, c.RedirectScope, c.Devices, s.RedirectCIDRs)
 	} else if active, _, _ := n.PluginRedirectState(id); active {
 		err = n.DetachPluginRedirect(ctx, id)
 	}
-	if err == nil && s != nil && s.DNSPort > 0 && enabled(c.DNSScope) {
-		err = n.AttachPluginDNS(id, s.DNSPort, c.DNSScope, c.Devices)
+	if err == nil && s != nil && dnsPort > 0 && enabled(c.DNSScope) {
+		err = n.AttachPluginDNS(id, dnsPort, c.DNSScope, c.Devices)
 	}
 	if err != nil {
 		return fmt.Errorf("插件网络接入失败: %w", errors.Join(err, m.detachNetworkLocked(ctx, id)))
@@ -1612,6 +1815,7 @@ func (m *Manager) Stop(ctx context.Context, id string, clearAutostart bool) (Ite
 	var saveErr error
 	if clearAutostart && p.rec.Autostart {
 		p.rec.Autostart = false
+		p.nextRunAt = time.Time{}
 		saveErr = m.saveLocked()
 	}
 	err := errors.Join(saveErr, m.stopLocked(ctx, p))
@@ -1628,10 +1832,11 @@ func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 	}
 	err := m.detachNetworkLocked(ctx, id)
 	notifyToken := p.notifyToken
+	curPorts, depDir, depBin := p.ports, p.depDir, p.depBin
 	if p.netUpRan {
 		p.netUpRan = false
 		if net := p.rec.Manifest.Network; net != nil && net.NetDown != "" {
-			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, net.NetDown, nil, m.pluginVarsWithNotify(p.rec.Manifest, notifyToken), 15*time.Second)
+			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, net.NetDown, nil, m.pluginVarsFull(p.rec.Manifest, notifyToken, curPorts, depDir, depBin), 15*time.Second)
 			if res.Output != "" {
 				_, _ = p.logs.Write([]byte(res.Output))
 			}
@@ -1651,7 +1856,7 @@ func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 		if clean, pathErr := rpkg.SafeRelPath(p.rec.Manifest.Stop); pathErr != nil {
 			err = errors.Join(err, errors.New("stop 钩子路径无效"))
 		} else {
-			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, clean, nil, m.pluginVarsWithNotify(p.rec.Manifest, notifyToken), 5*time.Second)
+			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, clean, nil, m.pluginVarsFull(p.rec.Manifest, notifyToken, curPorts, depDir, depBin), 5*time.Second)
 			if res.Output != "" {
 				_, _ = p.logs.Write([]byte(res.Output))
 			}
@@ -1664,6 +1869,9 @@ func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 		m.notify.revoke(p.notifyToken)
 		p.notifyToken = ""
 	}
+	p.ports = activePorts{}
+	p.healthFails, p.healthState, p.healthProbing = 0, "", false
+	p.runtimeSummary = nil
 	dir := m.runtimeDir(id)
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
@@ -1775,6 +1983,11 @@ func (m *Manager) Remove(ctx context.Context, id string) error {
 	if p == nil {
 		return ErrNotFound
 	}
+	if p.rec.Manifest.Kind == rpkg.KindRuntime {
+		if users := m.dependedByLocked(id); len(users) > 0 {
+			return fmt.Errorf("%w: %s", ErrDependencyInUse, strings.Join(users, ", "))
+		}
+	}
 	if err := m.stopLocked(ctx, p); err != nil {
 		return err
 	}
@@ -1802,12 +2015,19 @@ func (m *Manager) Remove(ctx context.Context, id string) error {
 func (m *Manager) Autostart(ctx context.Context) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := m.o.Now()
 	for _, id := range m.order {
 		if ctx.Err() != nil {
 			return
 		}
 		p := m.plugins[id]
-		if p == nil || !p.rec.Autostart {
+		if p == nil || !p.rec.Autostart || p.rec.Manifest.Kind == rpkg.KindRuntime {
+			continue
+		}
+		if p.rec.Manifest.Kind == rpkg.KindTask && p.rec.Manifest.Schedule != "" {
+			if sched, err := rpkg.ParseSchedule(p.rec.Manifest.Schedule); err == nil {
+				p.nextRunAt = sched.Next(now)
+			}
 			continue
 		}
 		_ = m.startLocked(ctx, p)
@@ -1815,7 +2035,7 @@ func (m *Manager) Autostart(ctx context.Context) {
 	m.publishLocked()
 }
 
-// Tick monitors running processes, handles crash backoff & circuit breaking, and refreshes summaries.
+// Tick monitors running processes, scheduled tasks, healthchecks, crash backoff & circuit breaking, and refreshes summaries.
 func (m *Manager) Tick(ctx context.Context) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1824,11 +2044,86 @@ func (m *Manager) Tick(ctx context.Context) {
 	hasRunning := false
 	for _, id := range m.order {
 		p := m.plugins[id]
-		if p == nil || p.rec.Manifest.Kind == rpkg.KindPage {
+		if p == nil || p.rec.Manifest.Kind == rpkg.KindPage || p.rec.Manifest.Kind == rpkg.KindRuntime {
 			continue
+		}
+		if p.rec.Manifest.Kind == rpkg.KindTask && p.rec.Manifest.Schedule != "" && p.rec.Autostart && p.proc == nil && p.startDone == nil {
+			if sched, err := rpkg.ParseSchedule(p.rec.Manifest.Schedule); err == nil {
+				if p.nextRunAt.IsZero() {
+					p.nextRunAt = sched.Next(now)
+				} else if !now.Before(p.nextRunAt) {
+					p.nextRunAt = sched.Next(now)
+					changed = true
+					go func(taskID string, target *managedPlugin) {
+						m.mu.Lock()
+						defer m.mu.Unlock()
+						if m.plugins[taskID] == target && target.rec.Autostart && target.proc == nil && target.startDone == nil && ctx.Err() == nil && m.guardErr() == nil {
+							_ = m.startLocked(ctx, target)
+							m.publishLocked()
+						}
+					}(id, p)
+				}
+			}
 		}
 		if p.state == "running" && p.proc != nil && p.proc.alive() {
 			hasRunning = true
+			if hc := p.rec.Manifest.Healthcheck; hc != nil && !p.healthProbing {
+				interval := time.Duration(hc.IntervalS) * time.Second
+				if interval <= 0 {
+					interval = 30 * time.Second
+				}
+				if now.Sub(p.proc.started) >= interval && now.Sub(p.healthLastProbe) >= interval {
+					p.healthProbing = true
+					p.healthLastProbe = now
+					hcCopy := *hc
+					apCopy := p.ports
+					procRef := p.proc
+					go func(plugID string, target *managedPlugin, proc *runningProc, spec rpkg.HealthcheckSpec, ap activePorts) {
+						err := probeHealthcheck(ctx, &spec, ap)
+						m.mu.Lock()
+						defer m.mu.Unlock()
+						target.healthProbing = false
+						if m.plugins[plugID] != target || target.proc != proc || target.state != "running" {
+							return
+						}
+						if err == nil {
+							target.healthFails = 0
+							target.healthState = "healthy"
+							return
+						}
+						target.healthFails++
+						_, _ = target.logs.Write([]byte(fmt.Sprintf("[healthcheck] 探测失败 (%d/%d): %v\n", target.healthFails, spec.Retries, err)))
+						if target.healthFails < spec.Retries {
+							return
+						}
+						target.healthState = "unhealthy"
+						ts := m.o.Now()
+						recent := target.crashes[:0]
+						for _, c := range target.crashes {
+							if ts.Sub(c) <= maxCrashWindow {
+								recent = append(recent, c)
+							}
+						}
+						recent = append(recent, ts)
+						target.crashes = recent
+						_ = m.stopLocked(ctx, target)
+						target.lastErr = fmt.Sprintf("探活连续失败 %d 次: %v", spec.Retries, err)
+						m.emitEvent("plugin.healthcheck", "failed")
+						if target.rec.Manifest.Restart != "on_failure" || len(target.crashes) >= maxCrashesBeforeBreak {
+							target.state = "failed"
+							if len(target.crashes) >= maxCrashesBeforeBreak {
+								target.lastErr = "5 分钟内连续探活或退出异常，已触发熔断保护"
+							}
+						} else {
+							delay := time.Duration(1<<min(len(target.crashes), 4)) * time.Second
+							target.retryAt = ts.Add(delay)
+							target.state = "backoff"
+						}
+						target.etag = newNonce()
+						m.publishLocked()
+					}(id, p, procRef, hcCopy, apCopy)
+				}
+			}
 		}
 		if p.state == "running" && p.proc != nil && !p.proc.alive() {
 			changed = true
@@ -1839,8 +2134,13 @@ func (m *Manager) Tick(ctx context.Context) {
 			if err := m.stopLocked(ctx, p); err != nil {
 				continue
 			}
-			if exitErr == nil && p.rec.Manifest.Kind == rpkg.KindTask {
-				continue
+			if p.rec.Manifest.Kind == rpkg.KindTask {
+				p.lastRunAt = now
+				ok := exitErr == nil
+				p.lastRunOK = &ok
+				if ok {
+					continue
+				}
 			}
 
 			if now.Sub(started) >= healthyResetDuration {
@@ -2145,17 +2445,22 @@ func (m *Manager) RunAction(ctx context.Context, id, actionID string) (ActionRes
 		}
 	}
 	manifest := p.rec.Manifest
+	curPorts := p.ports
+	depDir, depBin, depErr := m.resolveDependencyVarsLocked(ctx, manifest)
 	m.mu.Unlock()
+	if depErr != nil {
+		return ActionResult{}, depErr
+	}
 	if spec == nil {
 		return ActionResult{}, errors.New("未找到指定的插件动作")
 	}
 	actionTok := ""
 	if m.notify != nil {
-		actionTok = m.notify.issue(manifest.ID, manifest.Name)
+		actionTok = m.notify.issue(manifest.ID, manifest.Name, manifest.HostAPI)
 		defer m.notify.revoke(actionTok)
 	}
 	res := runOneShot(ctx, manifest, spec.Command, spec.Args,
-		m.pluginVarsWithNotify(manifest, actionTok),
+		m.pluginVarsFull(manifest, actionTok, curPorts, depDir, depBin),
 		time.Duration(spec.Timeout)*time.Second)
 	return res, nil
 }
@@ -2366,7 +2671,7 @@ func (m *Manager) MCPStatus() []MCPStatus {
 	var out []MCPStatus
 	for _, id := range m.order {
 		p := m.plugins[id]
-		if p == nil || p.rec.Manifest.Kind == rpkg.KindPage {
+		if p == nil || p.rec.Manifest.Kind == rpkg.KindPage || p.rec.Manifest.Kind == rpkg.KindRuntime {
 			continue
 		}
 		running := p.state == "running" && p.proc != nil && p.proc.alive()
@@ -2381,22 +2686,32 @@ func (m *Manager) MCPStatus() []MCPStatus {
 			netStatus.DNSActive, netStatus.DNSAnswered, netStatus.DNSFallback = m.o.Network.PluginDNSStats(id)
 			netStatus.RedirectActive, netStatus.RedirectChain, netStatus.IPv6NAT = m.o.Network.PluginRedirectState(id)
 		}
+		var rtSummary *RuntimeSummary
+		if p.runtimeSummary != nil {
+			cp := *p.runtimeSummary
+			if len(cp.Metrics) > 0 {
+				cp.Metrics = maps.Clone(cp.Metrics)
+			}
+			rtSummary = &cp
+		}
 		toolName := "plugin_status_" + strings.ReplaceAll(id, "-", "_")
 		out = append(out, MCPStatus{
-			ID:           id,
-			Name:         p.rec.Manifest.Name,
-			Revision:     p.rec.Manifest.Revision,
-			Publisher:    p.rec.Publisher,
-			Tool:         toolName,
-			Enabled:      p.rec.MCPEnabled,
-			Available:    running,
-			State:        p.state,
-			RSSBytes:     rss,
-			CgroupActive: cg,
-			CPUAffinity:  p.rec.Manifest.CPUAffinity,
-			CrashCount:   len(p.crashes),
-			LastError:    SanitizeMCPError(p.lastErr),
-			Network:      netStatus,
+			ID:             id,
+			Name:           p.rec.Manifest.Name,
+			Revision:       p.rec.Manifest.Revision,
+			Publisher:      p.rec.Publisher,
+			Tool:           toolName,
+			Enabled:        p.rec.MCPEnabled,
+			Available:      running,
+			State:          p.state,
+			RSSBytes:       rss,
+			CgroupActive:   cg,
+			CPUAffinity:    p.rec.Manifest.CPUAffinity,
+			CrashCount:     len(p.crashes),
+			LastError:      SanitizeMCPError(p.lastErr),
+			HealthState:    p.healthState,
+			RuntimeSummary: rtSummary,
+			Network:        netStatus,
 		})
 	}
 	return out

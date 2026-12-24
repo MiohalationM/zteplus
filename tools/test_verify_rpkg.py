@@ -209,6 +209,84 @@ class VerifyRpkgTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 verifier.verify_package(make_net(bad))
 
+    def test_v11_runtime_schedule_host_api_and_dynamic_ports(self):
+        rt_manifest = {
+            "format": 1,
+            "id": "official-kit",
+            "name": "Official Kit",
+            "version": "1.0.0",
+            "min_host_version": "2.1.0",
+            "arch": "any",
+            "kind": "runtime",
+            "entry": "bin/kit",
+        }
+        pkg_rt = _make_rpkg({
+            "manifest.json": json.dumps(rt_manifest).encode("utf-8"),
+            "bin/kit": b"#!/bin/sh\necho kit\n",
+        })
+        self.assertEqual(verifier.verify_package(pkg_rt)["kind"], "runtime")
+
+        # Chained runtime dependency must fail.
+        bad_rt = dict(rt_manifest, requires_pkg={"id": "other-rt"})
+        with self.assertRaises(ValueError):
+            verifier.verify_package(_make_rpkg({
+                "manifest.json": json.dumps(bad_rt).encode("utf-8"),
+                "bin/kit": b"#!/bin/sh\necho kit\n",
+            }))
+
+        # Scheduled task with requires_pkg, host_api, and requires.
+        task_manifest = {
+            "format": 1,
+            "id": "ddns-lite",
+            "name": "DDNS Lite",
+            "version": "1.0.0",
+            "min_host_version": "2.1.0",
+            "arch": "any",
+            "kind": "task",
+            "entry": "bin/run.sh",
+            "schedule": "*/5 * * * *",
+            "requires_pkg": {"id": "official-kit", "min_version": "1.0.0", "repo": "MiohalationM/zteplus-official-kit"},
+            "requires": {"min_ram_mb": 256, "capabilities": ["usb"], "storage": "usb_preferred"},
+            "host_api": ["notify", "network:read", "summary:write"],
+        }
+        self.assertEqual(verifier.verify_package(_make_rpkg({
+            "manifest.json": json.dumps(task_manifest).encode("utf-8"),
+            "bin/run.sh": b"#!/bin/sh\necho ok\n",
+        }))["kind"], "task")
+
+        # Service with unix_socket, healthcheck, reload, and auto_dns_port.
+        svc_manifest = {
+            "format": 1,
+            "id": "smart-svc",
+            "name": "Smart Service",
+            "version": "1.0.0",
+            "arch": "any",
+            "kind": "service",
+            "entry": "bin/run.sh",
+            "reload": "sighup",
+            "web_ui": {"unix_socket": True, "mount": "panel"},
+            "healthcheck": {"http_path": "/health", "interval_s": 30, "timeout_s": 3, "retries": 3},
+            "network": {"auto_dns_port": True, "auto_redirect_tcp": True, "redirect_cidrs": ["198.18.0.0/15"]},
+        }
+        self.assertEqual(verifier.verify_package(_make_rpkg({
+            "manifest.json": json.dumps(svc_manifest).encode("utf-8"),
+            "bin/run.sh": b"#!/bin/sh\necho ok\n",
+        }))["id"], "smart-svc")
+
+        # Reject invalid host_api scope and port+auto_port clash.
+        bad_scope = dict(task_manifest, host_api=["admin:all"])
+        with self.assertRaises(ValueError):
+            verifier.verify_package(_make_rpkg({
+                "manifest.json": json.dumps(bad_scope).encode("utf-8"),
+                "bin/run.sh": b"#!/bin/sh\necho ok\n",
+            }))
+        bad_ui = dict(svc_manifest, web_ui={"port": 9118, "auto_port": True})
+        with self.assertRaises(ValueError):
+            verifier.verify_package(_make_rpkg({
+                "manifest.json": json.dumps(bad_ui).encode("utf-8"),
+                "bin/run.sh": b"#!/bin/sh\necho ok\n",
+            }))
+
 
 if __name__ == "__main__":
     unittest.main()

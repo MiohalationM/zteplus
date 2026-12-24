@@ -8,8 +8,12 @@ export type ConfigFileSpec = {
 
 export type NetworkSpec = {
   dns_port?: number
+  auto_dns_port?: boolean
   redirect_tcp_port?: number
+  auto_redirect_tcp?: boolean
   redirect_udp_port?: number
+  auto_redirect_udp?: boolean
+  redirect_cidrs?: string[]
   lan_ports?: string[]
   net_up?: string
   net_down?: string
@@ -17,10 +21,37 @@ export type NetworkSpec = {
 
 export type WebUISpec = {
   port?: number
+  auto_port?: boolean
+  unix_socket?: boolean
   path?: string
   static_dir?: string
   mount?: 'panel' | 'menu' | 'standalone'
   title?: string
+}
+
+export type PackageDependency = {
+  id: string
+  min_version?: string
+  repo?: string
+}
+
+export type Requirements = {
+  min_ram_mb?: number
+  capabilities?: string[]
+  storage?: 'any' | 'usb_preferred' | 'usb_required'
+}
+
+export type HealthcheckSpec = {
+  http_path?: string
+  interval_s?: number
+  timeout_s?: number
+  retries?: number
+}
+
+export type RuntimeSummary = {
+  text?: string
+  metrics?: Record<string, string>
+  updated_at?: string
 }
 
 export type ActionSpec = {
@@ -37,15 +68,23 @@ export type RpkgManifest = {
   name: string
   version: string
   revision?: number
+  min_host_version?: string
   description?: string
   icon?: string
   author?: string
   homepage?: string
   publisher?: string
   arch: string
-  kind: 'service' | 'task' | 'page'
+  kind: 'service' | 'task' | 'page' | 'runtime'
   entry?: string
+  entry_mode?: 'extract' | 'xz_runtime'
   stop?: string
+  reload?: string
+  schedule?: string
+  healthcheck?: HealthcheckSpec
+  requires?: Requirements
+  requires_pkg?: PackageDependency
+  host_api?: string[]
   config_file?: string
   args?: string[]
   restart?: string
@@ -130,6 +169,17 @@ export type PluginItem = {
   can_auto_update?: boolean
   network_config: NetworkConfig
   network_status: NetworkStatus
+  active_admin_port?: number
+  active_dns_port?: number
+  active_redirect_tcp?: number
+  active_redirect_udp?: number
+  missing_dependency?: string
+  depended_by?: string[]
+  last_run_at?: string
+  last_run_ok?: boolean
+  next_run_at?: string
+  health_state?: string
+  runtime_summary?: RuntimeSummary
   web_ui_path?: string
   direct_ui_url?: string
   icon_url?: string
@@ -196,7 +246,15 @@ export function allSchemaFields(schema?: UISchema): UIField[] {
 
 export function hasNetworkHook(m: RpkgManifest): boolean {
   const n = m.network
-  return !!(n && ((n.dns_port ?? 0) > 0 || (n.redirect_tcp_port ?? 0) > 0 || (n.redirect_udp_port ?? 0) > 0))
+  return !!(
+    n &&
+    ((n.dns_port ?? 0) > 0 ||
+      n.auto_dns_port ||
+      (n.redirect_tcp_port ?? 0) > 0 ||
+      n.auto_redirect_tcp ||
+      (n.redirect_udp_port ?? 0) > 0 ||
+      n.auto_redirect_udp)
+  )
 }
 
 export function menuPlacements(list: Placement[]): Placement[] {

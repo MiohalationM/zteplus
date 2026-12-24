@@ -201,6 +201,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/rpkg-ui/{id}/{rest...}", s.authRead(s.handleRPKGUI))
 	mux.HandleFunc("GET /api/v1/rpkg-sdk/theme.css", s.authRead(s.handleRPKGSDKTheme))
 	mux.HandleFunc("GET /api/v1/rpkg-sdk/bridge.js", s.authRead(s.handleRPKGSDKBridge))
+	mux.HandleFunc("GET /api/v1/rpkg-sdk/context", s.authRead(s.handleRPKGSDKContext))
 
 	// Notifications.
 	mux.HandleFunc("GET /api/v1/notifications", s.authRead(s.handleNotifications))

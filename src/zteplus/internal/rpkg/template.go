@@ -109,6 +109,43 @@ func ValidateValues(schema *UISchema, incoming, prev map[string]any) (map[string
 				}
 			}
 			out[f.Key] = s
+		case "devices":
+			var list []string
+			switch raw := v.(type) {
+			case []any:
+				for _, item := range raw {
+					if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+						list = append(list, s)
+					}
+				}
+			case []string:
+				for _, item := range raw {
+					if s := strings.TrimSpace(item); s != "" {
+						list = append(list, s)
+					}
+				}
+			case string:
+				for _, item := range strings.Split(raw, ",") {
+					if s := strings.TrimSpace(item); s != "" {
+						list = append(list, s)
+					}
+				}
+			default:
+				return nil, fmt.Errorf("字段 %q 需要设备列表", f.Label)
+			}
+			if f.Required && len(list) == 0 {
+				return nil, fmt.Errorf("字段 %q 不能为空", f.Label)
+			}
+			out[f.Key] = list
+		case "usb_path":
+			s := strings.TrimSpace(fmt.Sprint(v))
+			if s != "" && (strings.ContainsRune(s, 0) || strings.Contains(s, "..")) {
+				return nil, fmt.Errorf("字段 %q 路径无效", f.Label)
+			}
+			if f.Required && s == "" {
+				return nil, fmt.Errorf("字段 %q 不能为空", f.Label)
+			}
+			out[f.Key] = s
 		default:
 			s := fmt.Sprint(v)
 			if f.Required && strings.TrimSpace(s) == "" {

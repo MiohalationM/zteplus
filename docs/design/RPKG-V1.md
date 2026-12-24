@@ -65,8 +65,16 @@ RPKG v1（`.rpkg`，Router Package）是 ZTEPlus 2.0 的统一扩展包格式，
 - `icon`（可选）：包内相对图标路径（支持 `.png` / `.webp` / `.jpg` / `.jpeg` / `.svg`，不超过 `64 KiB`）；未声明时在面板使用默认占位图标，机主亦可在面板插件「配置」中随时上传或重置自定义图标（经 `/api/v1/rpkg/{id}/icon` 以 `sandbox` CSP 安全返回并同步展示于卡片与左侧菜单）。
 - `arch`：`arm64`、`armv5` 或 `any`（兼容别名 `linux-arm64` / `aarch64`、`linux-armv5-soft` / `arm5`）。
 - **多变体 Release 自动分发命名约定**：同一插件仓库可在单个 GitHub Release 同时上传多个架构或体积变体（如 `<id>-arm64.rpkg` 完整版、`<id>-arm64-slim.rpkg` 精简版、`<id>-armv5.rpkg` Lite 版；变体共用相同 `manifest.id` 以保持配置与状态平滑互通）。ZTEPlus 社区市场与自动更新会根据路由器本机架构与 `/Plugin` 可用空间（含同仓库原地升级可回收空间）自动推荐与分发最优变体：空间充裕机型默认选中完整版，空间紧凑机型自动回落至精简版。
-- `kind`：`service`（常驻服务）、`task`（单次任务）或 `page`（纯静态网页，零后台进程，需声明 `web_ui.static_dir`）。
-- `entry`：静态 ELF 二进制（支持 `<entry>.xz` 自动解压）或 `#!/bin/sh` 脚本；`args` 支持 `${RPKG_*}` 环境变量展开。
+- `kind`：`service`（常驻服务）、`task`（单次或定时任务）、`page`（纯静态网页，零后台进程，需声明 `web_ui.static_dir`）或 `runtime`（`v2.1+` 共享运行时包：不常驻、零 `privileged` 权限、禁止网络钩子，供其他插件通过 `requires_pkg` 单层复用）。
+- `min_host_version`（`v2.1+` 可选）：要求宿主最低版本号（如 `"2.1.0"`），低于该版本时宿主与市场拒绝安装并提示升级。
+- `requires_pkg`（`v2.1+` 可选）：声明单个共享运行时依赖（`{ "id", "min_version", "repo" }`），严格限制为 **1 层扁平依赖**（`runtime` 包不可再声明 `requires_pkg`，无传递依赖与环路）；启动时宿主自动注入 `RPKG_DEP_DIR` 与 `RPKG_DEP_BIN`，且在仍有依赖插件安装时禁止卸载该运行时。
+- `requires`（`v2.1+` 可选）：声明硬件与存储门禁（`{ "min_ram_mb", "capabilities": ["usb", ...], "storage": "any" | "usb_preferred" | "usb_required" }`）。
+- `entry`：静态 ELF 二进制（支持 `<entry>.xz` 自动解压）或 `#!/bin/sh` 脚本（`kind: "runtime"` 时可选）；`args` 支持 `${RPKG_*}` 环境变量展开。
+- `entry_mode`（`v2.1+` 可选）：默认 `"extract"`（安装时解压 `<entry>.xz`）；设为 `"xz_runtime"` 时在闪存中保留压缩后的 `<entry>.xz` 节省 35%–45% 空间，启动时由宿主按 SHA-256 原子解压至 `tmpfs` 内容寻址缓存（跨同源薄壳共享、零重复解压、零 BusyBox 校验命令依赖）。
+- `schedule`（`v2.1+` 可选，仅限 `kind: "task"`）：声明定时调度规则（支持 `@every 30s`–`168h` 或标准 5 字段 cron 如 `*/5 * * * *`）；启用后由宿主按周期拉起并退出，平时保持 **0 常驻进程与 0 常驻内存**。
+- `reload`（`v2.1+` 可选）：配置保存后的零中断热重载方式，支持 `"sighup"` 或包内相对脚本路径（如 `"scripts/reload.sh"`）；热重载失败时自动回退标准重启。
+- `healthcheck`（`v2.1+` 可选，仅限 `kind: "service"`）：运行期探活配置（`{ "http_path", "interval_s", "timeout_s", "retries" }`），连续探测失败达阈值自动触发自愈重启并计入熔断保护。
+- `host_api`（`v2.1+` 可选）：声明需要访问的宿主回环能力桥最小权限集合，可选 `"notify"`（默认向后兼容）、`"devices:read"`、`"network:read"`、`"events:sub"`、`"summary:write"`，安装预览醒目展示并在服务端按令牌逐接口强校验。
 - `memory_mb`：服务插件内存限额（`0–512`，默认 ARM64 32 MiB / ARMv5 16 MiB）。完整版核心进程采用 Go 运行时软限（`GOMEMLIMIT`，未指定时按硬件档位设置）。宿主尝试为每个服务插件单独创建 `cgroup v1` memory 组并加入进程。以 `cgroup_active` 确认硬限是否生效，未生效时 RSS 仅用于观测。Lite 的软看门狗见第 6 节。
 - `cpu_affinity`：可选 CPU 亲和性调度提示（`auto` 默认全核、`non_cpu0` 在多核机型通过原子 `StartPinned` 绑定至 CPU1 以避开 CPU0 软中断核，或指定核编号 `0–15`），面板卡片会在非默认时显示当前绑定策略。
 - `stop`：可选停止清理钩子脚本路径（如 `scripts/down.sh` 或在线脚本插件的 `bin/stop.sh`）；在**手动停止**与**进程崩溃清理（`Tick` 回收）**两种路径下均会以 5 秒超时执行，输出写入插件内存日志环。
@@ -116,11 +124,21 @@ ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/relea
 | `RPKG_UPSTREAM_DNS` | 宿主无环路本机回环上游 DNS（`127.0.0.1:<port>`，复用面板优选加密上游与 LRU 缓存，跳过插件回环；未启独立解析时回落至原厂 DNS） |
 | `RPKG_NOTIFY_URL` | 宿主通知中心回环桥地址（`http://127.0.0.1:<port>/notify`，`v2.0.2+` 自动注入，仅本机可达） |
 | `RPKG_NOTIFY_TOKEN` | 本次启动或动作的一次性随机鉴权令牌（`v2.0.2+` 自动注入，停止或动作结束后立即吊销） |
-| `RPKG_ADMIN_PORT` | 声明 `web_ui.port` 时自动注入 |
+| `RPKG_HOST_API` | 宿主回环能力桥根地址（`http://127.0.0.1:<port>`，`v2.1+` 自动注入，受 `manifest.host_api` 权限集合约束） |
+| `RPKG_HOST_TOKEN` | 宿主能力桥一次性 Bearer 令牌（`v2.1+` 自动注入，随停机立即吊销） |
+| `RPKG_HOST_VENDOR` | 宿主路由器平台标识（如 `zte` / `generic`，`v2.1+`） |
+| `RPKG_HW_TIER` | 宿主资源档位（`compact` / `standard` / `pro` / `ultra`，`v2.1+`） |
+| `RPKG_STORAGE_TIER` | 当前插件所处存储层（`flash` / `usb`，`v2.1+`） |
+| `RPKG_DEP_DIR` | 声明 `requires_pkg` 时注入的共享运行时解包目录（`v2.1+`） |
+| `RPKG_DEP_BIN` | 共享运行时声明 `entry` 时注入的就绪可执行路径（含 `xz_runtime` 内容寻址缓存路径，`v2.1+`） |
+| `RPKG_ADMIN_PORT` | 声明 `web_ui.port` 或 `web_ui.auto_port: true` 时自动注入 |
+| `RPKG_ADMIN_SOCKET` | 声明 `web_ui.unix_socket: true` 时注入的本机 Unix Socket 路径（`v2.1+`） |
+| `RPKG_PLUGIN_DNS_PORT` | 声明 `network.dns_port` 或 `network.auto_dns_port: true` 时注入的实际 DNS 端口（`v2.1+`） |
+| `RPKG_REDIRECT_TCP_PORT` / `RPKG_REDIRECT_UDP_PORT` | 声明静态或 `auto_redirect_*` 时注入的实际透明转发端口（`v2.1+`） |
 
 - **实时日志**：完整版自动捕获插件 `stdout`/`stderr` 最近 **64 KiB** 至内存环缓冲（Lite 为 **16 KiB**），直接在面板「日志」弹窗查看（支持「自动跟随 (2s)」实时轮询，页面隐藏自动暂停），零闪存写入。
 - **配置与在线脚本方式**：
-  1. 完整版的 `ui-schema.json` 声明表单字段（支持 `text` / `number` / `integer` / `bool` / `select` / `secret` / `textarea` / `address` / `port`），保存后写入 `${RPKG_CONFIG_DIR}/main.json` 并自动将包内 `templates/` 渲染至 `${RPKG_CONFIG_DIR}/`（自动剥离 `.tmpl` 后缀，内容未变时跳过写入以减少闪存磨损，新文件权限 `0600`）；
+  1. 完整版的 `ui-schema.json` 声明表单字段（支持 `text` / `number` / `integer` / `bool` / `select` / `secret` / `textarea` / `address` / `port`，以及 `v2.1+` 路由器语义选择器 **`device`** / **`devices`** / **`interface`** / **`usb_path`**），保存后写入 `${RPKG_CONFIG_DIR}/main.json` 并自动将包内 `templates/` 渲染至 `${RPKG_CONFIG_DIR}/`（自动剥离 `.tmpl` 后缀，内容未变时跳过写入以减少闪存磨损，新文件权限 `0600`）；
      - **零 `reflect` 轻量模板语法（`src/zteplus/internal/rpkg/template.go`）**：为控制静态二进制体积、避免引入 Go `reflect`，宿主实现了精简模板引擎而非完整 Go `text/template`：
        - 变量插值：`{{ .key }}`（仅支持顶层扁平键名，缺失或 `nil` 输出空字符串）；
        - 条件分支：`{{ if .key }}...{{ else }}...{{ end }}` 与 `{{ if not .key }}...{{ end }}`（支持嵌套；非空字符串、非零数字与 `true` 为真）；
@@ -129,13 +147,13 @@ ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/relea
   2. `config_files`：声明式原始配置文件编辑器，适合直接编辑复杂 `YAML`/`JSON`/`TOML` 配置；首次安装支持通过字段 `default` 或包内 `defaults/<name>` 播种初始内容；
   3. **在线脚本编辑器（完整版）**：通过 `POST /api/v1/rpkg/script` 在面板直接创建或更新 `run.sh` / 可选 `stop.sh` / 原始配置文件、`memory_mb`、`cpu_affinity` 与开机自启（`GET /api/v1/rpkg/{id}/config` 同步返回 `config_files`、`run_script` 与 `stop_script`）。
 
-- **宿主通知中心复用（`v2.0.2+`）**：
-  - 插件向 `$RPKG_NOTIFY_URL` 发送 `POST` JSON（请求头带 `Authorization: Bearer $RPKG_NOTIFY_TOKEN` 或 `X-RPKG-Notify-Token: $RPKG_NOTIFY_TOKEN`，正文上限 `4 KiB`）：
-    ```json
-    {"title":"IPv6 地址已更新","message":"home.example.com -> 240e::1","level":"info","key":"ddns-v6"}
-    ```
-  - 字段说明：`message` 必填（最长 1000 字符），`title` 可选（默认 `插件通知`，最长 120 字符，宿主自动加 `[插件名]` 前缀），`level` 可选（`info` / `warn` / `error`），`key` 可选（分类标识，限字母/数字/`._-`）。
-  - 宿主通过已配置的 Bark / Telegram / PushPlus / Server酱 / Webhook 渠道直接投递并写入通知历史，插件不接触任何渠道密钥；若宿主未启用任何渠道，返回 `HTTP 200 {"ok":true,"delivered":false,"reason":"no channel enabled"}`。
+- **宿主能力桥（`v2.1+`，兼容 `v2.0.2+` 通知桥）**：
+  - 所有请求均需携带 `Authorization: Bearer $RPKG_HOST_TOKEN`（或 `X-RPKG-Notify-Token`），未在 `manifest.host_api` 声明的权限一律返回 `HTTP 403`：
+    - `POST $RPKG_NOTIFY_URL`（等价 `$RPKG_HOST_API/notify`，`notify` 默认开放）：向已配置通知渠道投递 JSON `{"title","message","level","key"}`（正文 `≤ 4 KiB`）。
+    - `GET $RPKG_HOST_API/v1/devices`（需 `devices:read`）：读取宿主跨品牌归一化的在线设备表（脱敏不含凭据）。
+    - `GET $RPKG_HOST_API/v1/network`（需 `network:read`）：读取 `lan_ip`、`lan_bridge`、`wan_iface`、`hw_tier`、`vendor` 等只读网络快照。
+    - `GET $RPKG_HOST_API/v1/events`（需 `events:sub`）：订阅宿主实时 SSE 事件流（设备上下线、WAN 变动、USB 挂载/弹出等）。
+    - `POST $RPKG_HOST_API/v1/summary`（需 `summary:write`）：上报最多 256 字符的结构化业务摘要与最多 6 项短指标（仅驻留内存，实时展示于插件卡片与只读 MCP `plugin_status_<id>`）。
 
 ---
 
@@ -165,7 +183,7 @@ ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/relea
 
 - **静态页面与 HTTP 后台反代（`web_ui`）**：
   - 声明 `static_dir` 时由宿主经 `/api/v1/rpkg-ui/<id>/` 直接提供静态资源；
-  - 声明 `port` 时由宿主经 `/api/v1/rpkg-ui/<id>/` 反向代理至 `127.0.0.1:<port>`，在面板内以同源 `SAMEORIGIN` iframe 挂载（自动剔除请求 `Cookie`/`X-CSRF-Token` 与响应 `Set-Cookie`，改写 `Origin` 为目标地址并修正绝对路径 `Location` 重定向），同时提供可选的局域网新窗口直连入口（`mount` 支持 `panel` 卡片按钮、`menu` 侧栏入口、`standalone` 独立窗口）。
+  - 声明静态 `port`、`auto_port: true`（宿主动态分配回环高端口）或 `unix_socket: true`（宿主通过 `${RPKG_RUNTIME_DIR}/ui.sock` 代理，彻底消除端口冲突）时，由宿主经 `/api/v1/rpkg-ui/<id>/` 反向代理（支持实时 SSE / WebSocket 流式透传，自动剔除请求 `Cookie`/`X-CSRF-Token` 与响应 `Set-Cookie`，改写 `Origin` 为目标地址并修正绝对路径 `Location` 重定向），在面板内以同源 `SAMEORIGIN` iframe 挂载；原生界面 SDK `/api/v1/rpkg-sdk/bridge.js` 提供 `ZTEPlusSDK.context()`（读取 `/api/v1/rpkg-sdk/context` 跨品牌环境上下文）与 `ZTEPlusSDK.toast(msg, tone)`。
 - **只读 MCP（`mcp.expose_status`）**：声明 `mcp.expose_status: true` 的插件首次安装默认开启只读 MCP（仍受全局 AI 开关与单插件开关控制，升级时保留用户设定）；暴露只读状态工具 `plugin_status_<id>(include_logs)`（ID 中 `-` 转为 `_`，可按需附带内存环缓冲日志片段）及诊断提示模板 `diagnose-plugin`，不泄露配置与凭据。
 - **状态徽章联动**：`GET /api/v1/status` 返回 `plugins.active_hooks`，控制台总览与广告拦截页顶部作用域栏展示活跃插件接管徽章，设备列表与设备详情页展示当前设备命中的插件接管状态（自动豁免 `direct_clean`、UU 共存与已暂停设备）。
 
