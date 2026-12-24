@@ -2402,6 +2402,62 @@ func (m *Manager) MCPStatus() []MCPStatus {
 	return out
 }
 
+// ReclaimStoppedRuntimeCache removes regenerable tmpfs cache/ directories
+// belonging to stopped plugins (and orphaned runtime directories that do not
+// belong to any installed plugin). Running or starting plugins and hidden
+// temporary staging directories (e.g. .rpkg-upgrade-bak-*) are never touched.
+// Returns the approximate number of bytes reclaimed.
+func (m *Manager) ReclaimStoppedRuntimeCache() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	known := make(map[string]bool, len(m.plugins))
+	active := make(map[string]bool, len(m.plugins))
+	for id, p := range m.plugins {
+		if p == nil {
+			continue
+		}
+		known[id] = true
+		if p.proc != nil || p.startDone != nil {
+			active[id] = true
+		}
+	}
+	var reclaimed int64
+	entries, err := os.ReadDir(m.o.Runtime)
+	if err != nil {
+		return 0
+	}
+	sumDir := func(root string) int64 {
+		var total int64
+		_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, werr error) error {
+			if werr == nil && !d.IsDir() {
+				if info, ierr := d.Info(); ierr == nil {
+					total += info.Size()
+				}
+			}
+			return nil
+		})
+		return total
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		id := entry.Name()
+		if strings.HasPrefix(id, ".") || active[id] {
+			continue
+		}
+		target := filepath.Join(m.o.Runtime, id, "cache")
+		if !known[id] {
+			target = filepath.Join(m.o.Runtime, id)
+		}
+		if fi, statErr := os.Stat(target); statErr == nil && fi.IsDir() {
+			reclaimed += sumDir(target)
+			_ = os.RemoveAll(target)
+		}
+	}
+	return reclaimed
+}
+
 // StopAll stops every running plugin and tears down all plugin network hooks.
 func (m *Manager) StopAll(ctx context.Context) error {
 	m.mu.Lock()

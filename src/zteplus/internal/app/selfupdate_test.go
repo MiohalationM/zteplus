@@ -24,6 +24,7 @@ import (
 
 	"zteplus/internal/config"
 	"zteplus/internal/model"
+	"zteplus/internal/rpkghost"
 	"zteplus/internal/server"
 	"zteplus/internal/util"
 )
@@ -1703,6 +1704,84 @@ func TestSelfUpdateZeroCopyNextRenameTmpfsPrecheckAndRollbackAtomicity(t *testin
 		rtFree.Store(2 << 20)
 		if _, err := a.RollbackUpdate(t.Context(), "tmpfs-tight"); err == nil || !strings.Contains(err.Error(), "tmpfs") {
 			t.Fatalf("expected tmpfs space error on RollbackUpdate, got: %v", err)
+		}
+	})
+
+	// 2b. Tmpfs precheck automatically reclaims stopped plugin cache/ dirs and adds an actionable hint when running plugins keep tmpfs tight.
+	t.Run("tmpfs_precheck_reclaims_stopped_plugin_cache", func(t *testing.T) {
+		dir := t.TempDir()
+		rtDir := filepath.Join(dir, "run")
+		plugRun := filepath.Join(rtDir, "rpkg-v1")
+		stoppedCache := filepath.Join(plugRun, "plug-stopped", "cache")
+		runningCache := filepath.Join(plugRun, "plug-running", "cache")
+
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.RuntimeFreeSpace = func(string) (int64, error) {
+				// Simulate tight tmpfs until stoppedCache is deleted.
+				if _, err := os.Stat(stoppedCache); err == nil {
+					return 3 << 20, nil
+				}
+				return 32 << 20, nil
+			}
+		})
+		m, err := rpkghost.New(rpkghost.Options{
+			Root:          filepath.Join(dir, "plugins", "rpkg-v1"),
+			Runtime:       plugRun,
+			Floor:         1024,
+			MemoryCapMB:   64,
+			Free:          func(string) (int64, error) { return 50 << 20, nil },
+			DisableCgroup: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.StopAll(context.Background()) })
+		if _, err := m.InstallScript(t.Context(), rpkghost.ScriptSpec{
+			ID:        "plug-stopped",
+			Name:      "Stopped Plugin",
+			RunScript: "#!/bin/sh\nsleep 30\n",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.InstallScript(t.Context(), rpkghost.ScriptSpec{
+			ID:        "plug-running",
+			Name:      "Running Plugin",
+			RunScript: "#!/bin/sh\nsleep 30\n",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Start(t.Context(), "plug-running"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stoppedCache, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stoppedCache, "payload.bin"), bytes.Repeat([]byte("a"), 8192), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(runningCache, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(runningCache, "active.bin"), bytes.Repeat([]byte("b"), 4096), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a.pluginHost.signed.Store(m)
+
+		if err := a.checkUpdateTmpfsSpace(rtDir, 8<<20); err != nil {
+			t.Fatalf("expected checkUpdateTmpfsSpace to succeed after reclaiming stopped cache, got: %v", err)
+		}
+		if _, err := os.Stat(stoppedCache); !os.IsNotExist(err) {
+			t.Fatalf("expected stopped plugin cache to be deleted, err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(runningCache, "active.bin")); err != nil {
+			t.Fatalf("running plugin cache must stay intact: %v", err)
+		}
+
+		// When space is still tight despite no stopped cache left, error must guide user to stop running plugins.
+		a.opts.RuntimeFreeSpace = func(string) (int64, error) { return 3 << 20, nil }
+		err = a.checkUpdateTmpfsSpace(rtDir, 8<<20)
+		if err == nil || !strings.Contains(err.Error(), "运行中插件") {
+			t.Fatalf("expected actionable running-plugin hint in tmpfs error, got: %v", err)
 		}
 	})
 

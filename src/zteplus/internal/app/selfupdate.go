@@ -246,8 +246,22 @@ func (a *App) checkUpdateTmpfsSpace(runtimeDir string, need int64) error {
 	}
 	totalNeed := need + updateTmpfsHeadroomBytes
 	if free < totalNeed {
-		return fmt.Errorf("运行内存目录（tmpfs）可用空间不足：可用 %.2f MiB，操作需要 %.2f MiB（含 %.2f MiB 预留）",
-			bytesToMiB(free), bytesToMiB(totalNeed), bytesToMiB(updateTmpfsHeadroomBytes))
+		if m := a.pluginHost.signed.Load(); m != nil {
+			if reclaimed := m.ReclaimStoppedRuntimeCache(); reclaimed > 0 {
+				a.log.Printf("update: reclaimed %.2f MiB stopped plugin tmpfs cache", bytesToMiB(reclaimed))
+				if refreshed, rerr := a.runtimeFree(runtimeDir); rerr == nil {
+					free = refreshed
+				}
+			}
+		}
+	}
+	if free < totalNeed {
+		hint := ""
+		if m := a.pluginHost.signed.Load(); m != nil && m.Summary().Running > 0 {
+			hint = "；当前仍有运行中插件占用内存，可先暂时停止 1–2 个插件后重试升级"
+		}
+		return fmt.Errorf("运行内存目录（tmpfs）可用空间不足：可用 %.2f MiB，操作需要 %.2f MiB（含 %.2f MiB 预留）%s",
+			bytesToMiB(free), bytesToMiB(totalNeed), bytesToMiB(updateTmpfsHeadroomBytes), hint)
 	}
 	return nil
 }

@@ -199,3 +199,61 @@ func TestPluginNotifyBridgeEndToEndAndRevocation(t *testing.T) {
 		t.Fatal("expected connection error after Close")
 	}
 }
+
+func TestReclaimStoppedRuntimeCacheSkipsRunningPlugins(t *testing.T) {
+	runDir := filepath.Join(t.TempDir(), "run")
+	m, err := New(Options{
+		Root:          filepath.Join(t.TempDir(), "root"),
+		Runtime:       runDir,
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.StopAll(context.Background()) })
+
+	pkgRun := buildShellPluginPkg(t, "plug-running", "1.0.0", "#!/bin/sh\n")
+	pkgStop := buildShellPluginPkg(t, "plug-stopped", "1.0.0", "#!/bin/sh\n")
+	if _, err := m.Install(context.Background(), bytes.NewReader(pkgRun), int64(len(pkgRun)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Install(context.Background(), bytes.NewReader(pkgStop), int64(len(pkgStop)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(context.Background(), "plug-running"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant cache files for running, stopped, and orphaned plugin dirs.
+	for _, tc := range []struct {
+		id   string
+		size int
+	}{
+		{"plug-running", 8192},
+		{"plug-stopped", 16384},
+		{"plug-orphan", 4096},
+	} {
+		cdir := filepath.Join(runDir, tc.id, "cache")
+		if err := os.MkdirAll(cdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cdir, "bin"), bytes.Repeat([]byte("x"), tc.size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reclaimed := m.ReclaimStoppedRuntimeCache()
+	if reclaimed < 16384+4096 {
+		t.Fatalf("reclaimed=%d want >= %d", reclaimed, 16384+4096)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "plug-running", "cache", "bin")); err != nil {
+		t.Fatalf("running plugin cache must not be deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "plug-stopped", "cache")); !os.IsNotExist(err) {
+		t.Fatalf("stopped plugin cache should be removed, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "plug-orphan", "cache")); !os.IsNotExist(err) {
+		t.Fatalf("orphan plugin cache should be removed, err=%v", err)
+	}
+}
