@@ -351,6 +351,169 @@ export function resolveUpdateCheckState(input?: UpdateCheckViewInput): {
   }
 }
 
+export type UpdateProgress = {
+  active: boolean
+  op_id?: string
+  phase?: 'manifest' | 'downloading' | 'verifying' | 'done' | 'canceled' | 'error' | ''
+  source?: string
+  file_name?: string
+  downloaded_bytes: number
+  total_bytes: number
+  speed_bps?: number
+  stalled_sec?: number
+  started_at?: number
+  error?: string
+}
+
+function isLockedUpdatePhase(phase?: UpdateProgress['phase']): boolean {
+  return phase === 'verifying' || phase === 'done'
+}
+
+export function mergeUpdateProgress(
+  prev: UpdateProgress | undefined,
+  snap: UpdateProgress,
+  expectedOpId: string,
+): UpdateProgress | undefined {
+  const expected = expectedOpId.trim()
+  const snapOpId = snap.op_id?.trim() ?? ''
+  if (!expected || !snapOpId || snapOpId !== expected) return prev
+  const samePrevOp = !prev?.op_id || prev.op_id.trim() === expected
+  if (prev && samePrevOp && isLockedUpdatePhase(prev.phase)) {
+    if (prev.phase === 'done') return snap.phase === 'done' ? snap : prev
+    if (snap.phase !== 'verifying' && snap.phase !== 'done' && snap.phase !== 'error') return prev
+  }
+  return snap
+}
+
+function formatUpdateBytes(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return '0 B'
+  const power = value > 0 ? Math.min(4, Math.floor(Math.log(value) / Math.log(1024))) : 0
+  return `${Number((value / 1024 ** power).toFixed(power >= 2 ? 2 : 1))} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][power]}`
+}
+
+export function describeSystemUpdateProgress(
+  progress: UpdateProgress | undefined,
+  elapsedSec = 0,
+): { label: string; detail: string; ratio: number; indeterminate: boolean } {
+  const secs = Number.isFinite(elapsedSec) ? Math.max(0, Math.floor(elapsedSec)) : 0
+  const secText = `已耗时 ${secs}s`
+  const name = progress?.file_name?.trim() || ''
+  const phase = progress?.phase || 'manifest'
+  if (phase === 'canceled') {
+    return {
+      label: '正在取消下载并清理临时文件…',
+      detail: [name, secText].filter(Boolean).join(' · '),
+      ratio: 0,
+      indeterminate: true,
+    }
+  }
+  if (phase === 'verifying' || phase === 'done') {
+    return {
+      label: '下载完成，正在核对 SHA-256、解压并验证签名…',
+      detail: [name, secText].filter(Boolean).join(' · '),
+      ratio: 1,
+      indeterminate: true,
+    }
+  }
+  if (phase === 'error') {
+    return {
+      label: progress?.error?.trim() || '更新下载失败',
+      detail: secText,
+      ratio: 0,
+      indeterminate: false,
+    }
+  }
+  if (phase === 'downloading') {
+    const source = progress?.source?.trim() || ''
+    const total = Number.isFinite(progress?.total_bytes) && (progress?.total_bytes ?? 0) > 0 ? progress!.total_bytes : 0
+    const rawDownloaded = Number.isFinite(progress?.downloaded_bytes) ? Math.max(0, progress!.downloaded_bytes) : 0
+    const downloaded = total > 0 ? Math.min(rawDownloaded, total) : rawDownloaded
+    const ratio = total > 0 ? Math.max(0, Math.min(1, downloaded / total)) : 0
+    const pct = total > 0 ? `${Math.round(ratio * 100)}%` : ''
+    const sizeText = total > 0
+      ? `${formatUpdateBytes(downloaded)} / ${formatUpdateBytes(total)}`
+      : downloaded > 0
+        ? formatUpdateBytes(downloaded)
+        : ''
+    const stalledSec = Number.isFinite(progress?.stalled_sec) ? Math.floor(progress!.stalled_sec!) : 0
+    const speedBps = Number.isFinite(progress?.speed_bps) ? progress!.speed_bps! : 0
+    const speedOrStall = stalledSec >= 3
+      ? `等待数据 ${stalledSec}s`
+      : speedBps > 0
+        ? `${formatUpdateBytes(speedBps)}/s`
+        : ''
+    return {
+      label: source ? `正在下载新版系统包（${source}）` : '正在下载新版系统包…',
+      detail: [sizeText, pct, speedOrStall, secText].filter(Boolean).join(' · '),
+      ratio,
+      indeterminate: total <= 0 || downloaded === 0,
+    }
+  }
+  return {
+    label: '正在获取并校验官方签名清单…',
+    detail: secText,
+    ratio: 0,
+    indeterminate: true,
+  }
+}
+
+export type ReleaseNoteBlock = {
+  kind: 'heading' | 'item' | 'paragraph'
+  title?: string
+  text: string
+}
+
+const MAX_RELEASE_NOTE_BLOCKS = 40
+
+function stripInlineMarkdown(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .trim()
+}
+
+export function parseReleaseNotesBlocks(raw?: string): ReleaseNoteBlock[] {
+  if (!raw) return []
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n')
+  const blocks: ReleaseNoteBlock[] = []
+  let seenContent = false
+  for (const rawLine of lines) {
+    if (blocks.length >= MAX_RELEASE_NOTE_BLOCKS) break
+    const line = rawLine.trim()
+    if (!line) continue
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(line)) continue
+    if (!seenContent && /^#{1,2}\s+ZTEPlus\s+v?[\w.-]+/i.test(line)) {
+      seenContent = true
+      continue
+    }
+    seenContent = true
+    const headingMatch = /^#{2,4}\s+(.+)$/.exec(line)
+    if (headingMatch) {
+      const text = stripInlineMarkdown(headingMatch[1])
+      if (text) blocks.push({ kind: 'heading', text })
+      continue
+    }
+    const bulletMatch = /^[-*]\s+(.+)$/.exec(line)
+    if (bulletMatch) {
+      const body = bulletMatch[1].trim()
+      const boldLead = /^\*\*([^*]+?)\*\*\s*[:：]\s*(.*)$/.exec(body)
+      if (boldLead) {
+        const title = stripInlineMarkdown(boldLead[1])
+        const text = stripInlineMarkdown(boldLead[2])
+        if (title || text) blocks.push({ kind: 'item', title: title || undefined, text })
+      } else {
+        const text = stripInlineMarkdown(body)
+        if (text) blocks.push({ kind: 'item', text })
+      }
+      continue
+    }
+    const text = stripInlineMarkdown(line)
+    if (text) blocks.push({ kind: 'paragraph', text })
+  }
+  return blocks
+}
+
 export type SecGuardState = 'active' | 'inactive' | 'stale' | 'unknown'
 
 export function resolveSecGuardState(

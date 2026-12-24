@@ -1,12 +1,16 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // MaxSelfUpdatePackageBytes is the hard compressed size ceiling for a
@@ -115,6 +119,7 @@ type UpdateSettingsPatch struct {
 // upload) or a fetch action with a manifest URL or direct package URL.
 type UpdatePreviewRequest struct {
 	Action      string `json:"action,omitempty"`
+	OpID        string `json:"op_id,omitempty"`
 	ManifestURL string `json:"manifest_url,omitempty"`
 	URL         string `json:"url,omitempty"`
 	SHA256      string `json:"sha256,omitempty"`
@@ -124,6 +129,64 @@ type UpdatePreviewRequest struct {
 	PublishedAt string `json:"published_at,omitempty"`
 	Notes       string `json:"notes,omitempty"`
 	Data        []byte `json:"-"`
+}
+
+// UpdateProgress reports the live state of an online OTA fetch/verify request.
+type UpdateProgress struct {
+	Active          bool   `json:"active"`
+	OpID            string `json:"op_id,omitempty"`
+	Phase           string `json:"phase,omitempty"` // manifest | downloading | verifying | done | canceled | error
+	Source          string `json:"source,omitempty"`
+	FileName        string `json:"file_name,omitempty"`
+	DownloadedBytes int64  `json:"downloaded_bytes"`
+	TotalBytes      int64  `json:"total_bytes"`
+	SpeedBps        int64  `json:"speed_bps,omitempty"`
+	StalledSec      int    `json:"stalled_sec,omitempty"`
+	StartedAt       int64  `json:"started_at,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+// UpdateProgressHooks carries optional progress and pre-verify transition
+// callbacks into Backend.PreviewUpdate without extending the Backend interface.
+type UpdateProgressHooks struct {
+	Update       func(func(*UpdateProgress))
+	MarkByteAt   func(time.Time)
+	BeforeVerify func() error
+}
+
+type updateProgressCtxKey struct{}
+
+// WithUpdateProgress attaches OTA download progress hooks to ctx.
+func WithUpdateProgress(ctx context.Context, h UpdateProgressHooks) context.Context {
+	return context.WithValue(ctx, updateProgressCtxKey{}, h)
+}
+
+// UpdateProgressFromContext retrieves OTA download progress hooks from ctx.
+func UpdateProgressFromContext(ctx context.Context) UpdateProgressHooks {
+	if ctx == nil {
+		return UpdateProgressHooks{}
+	}
+	h, _ := ctx.Value(updateProgressCtxKey{}).(UpdateProgressHooks)
+	return h
+}
+
+const (
+	updatePreCancelMaxEntries = 16
+	updatePreCancelTTL        = 30 * time.Second
+	updateRecentOpMaxEntries  = 16
+	updateRecentOpTTL         = 5 * time.Minute
+)
+
+var (
+	updateFetchMaxTimeout = 300 * time.Second
+	errUpdateCanceled     = errors.New("已取消下载")
+)
+
+type updateDownloadOp struct {
+	opID      string
+	sessionID string
+	state     marketDownloadState
+	cancel    context.CancelFunc
 }
 
 // UpdatePreview is returned after every gate passes and carries the one-shot
@@ -256,6 +319,255 @@ func multipartFile(r *http.Request, names ...string) (*multipart.FileHeader, err
 	return nil, errors.New("缺少安装包文件")
 }
 
+func (s *Server) setUpdateLastByteAt(t time.Time) {
+	s.updateProgMu.Lock()
+	s.updateLastByteAt = t
+	s.updateProgMu.Unlock()
+}
+
+func (s *Server) setUpdateProgress(fn func(*UpdateProgress)) {
+	s.updateProgMu.Lock()
+	fn(&s.updateProg)
+	s.updateProgMu.Unlock()
+}
+
+func (s *Server) setUpdateProgressForSession(sessionID string, fn func(*UpdateProgress)) {
+	s.updateProgMu.Lock()
+	s.updateProgSession = sessionID
+	fn(&s.updateProg)
+	s.updateProgMu.Unlock()
+}
+
+func (s *Server) pruneUpdateDlMapsLocked(now time.Time) {
+	for k, v := range s.updatePreCanceled {
+		if !now.Before(v.expires) {
+			delete(s.updatePreCanceled, k)
+		}
+	}
+	for k, v := range s.updateDlRecent {
+		if !now.Before(v.expires) {
+			delete(s.updateDlRecent, k)
+		}
+	}
+}
+
+func (s *Server) recordUpdatePreCancelLocked(opID, sessionID string, now time.Time) {
+	if s.updatePreCanceled == nil {
+		s.updatePreCanceled = make(map[string]marketPreCancelEntry, updatePreCancelMaxEntries)
+	}
+	if _, exists := s.updatePreCanceled[opID]; !exists && len(s.updatePreCanceled) >= updatePreCancelMaxEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, v := range s.updatePreCanceled {
+			if first || v.expires.Before(oldestExp) || (v.expires.Equal(oldestExp) && k < oldestKey) {
+				oldestKey = k
+				oldestExp = v.expires
+				first = false
+			}
+		}
+		if !first {
+			delete(s.updatePreCanceled, oldestKey)
+		}
+	}
+	s.updatePreCanceled[opID] = marketPreCancelEntry{
+		sessionID: sessionID,
+		expires:   now.Add(updatePreCancelTTL),
+	}
+}
+
+func (s *Server) recordUpdateRecentOpLocked(opID, sessionID string, state marketDownloadState, now time.Time) {
+	if s.updateDlRecent == nil {
+		s.updateDlRecent = make(map[string]marketRecentOpEntry, updateRecentOpMaxEntries)
+	}
+	if _, exists := s.updateDlRecent[opID]; !exists && len(s.updateDlRecent) >= updateRecentOpMaxEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, v := range s.updateDlRecent {
+			if first || v.expires.Before(oldestExp) || (v.expires.Equal(oldestExp) && k < oldestKey) {
+				oldestKey = k
+				oldestExp = v.expires
+				first = false
+			}
+		}
+		if !first {
+			delete(s.updateDlRecent, oldestKey)
+		}
+	}
+	s.updateDlRecent[opID] = marketRecentOpEntry{
+		sessionID: sessionID,
+		state:     state,
+		expires:   now.Add(updateRecentOpTTL),
+	}
+}
+
+func (s *Server) finalizeUpdateDownloadOp(op *updateDownloadOp, finalState marketDownloadState) {
+	if op == nil {
+		return
+	}
+	now := time.Now()
+	s.updateDlMu.Lock()
+	if s.updateDlOp != op {
+		s.updateDlMu.Unlock()
+		return
+	}
+	s.pruneUpdateDlMapsLocked(now)
+	if op.state != marketDlCanceled && op.state != marketDlDone {
+		op.state = finalState
+	}
+	s.recordUpdateRecentOpLocked(op.opID, op.sessionID, op.state, now)
+	s.updateDlOp = nil
+	s.updateDlMu.Unlock()
+}
+
+func (s *Server) finalizeUpdateDownloadResult(op *updateDownloadOp, err error, dlCtx, reqCtx context.Context) bool {
+	now := time.Now()
+	s.updateDlMu.Lock()
+	s.pruneUpdateDlMapsLocked(now)
+	canceled := false
+	if err == nil {
+		if op.state != marketDlCanceled && op.state != marketDlDone {
+			op.state = marketDlDone
+		}
+	} else {
+		isTimeout := errors.Is(err, context.DeadlineExceeded) || errors.Is(dlCtx.Err(), context.DeadlineExceeded)
+		canceled = op.state == marketDlCanceled ||
+			(op.state != marketDlInstalling && !isTimeout &&
+				(errors.Is(err, errUpdateCanceled) || errors.Is(err, context.Canceled) || reqCtx.Err() != nil))
+		if canceled {
+			op.state = marketDlCanceled
+		} else if op.state != marketDlCanceled && op.state != marketDlDone {
+			op.state = marketDlDone
+		}
+	}
+	s.recordUpdateRecentOpLocked(op.opID, op.sessionID, op.state, now)
+	if s.updateDlOp == op {
+		s.updateDlOp = nil
+	}
+	s.updateDlMu.Unlock()
+	return canceled
+}
+
+func (s *Server) transitionUpdateBeforeVerify(op *updateDownloadOp, dlCtx, reqCtx context.Context) error {
+	s.updateDlMu.Lock()
+	if op.state != marketDlActive {
+		s.updateDlMu.Unlock()
+		return errUpdateCanceled
+	}
+	if errors.Is(dlCtx.Err(), context.DeadlineExceeded) {
+		op.state = marketDlDone
+		s.updateDlMu.Unlock()
+		return errors.New("下载升级包超时，请检查联网后重试")
+	}
+	if dlCtx.Err() != nil || reqCtx.Err() != nil {
+		op.state = marketDlCanceled
+		s.updateDlMu.Unlock()
+		return errUpdateCanceled
+	}
+	op.state = marketDlInstalling
+	s.updateDlMu.Unlock()
+	return nil
+}
+
+func (s *Server) handleUpdateProgress(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	callerSess := marketRequestSessionID(r)
+	s.updateProgMu.RLock()
+	if s.updateProgSession != "" && callerSess != s.updateProgSession {
+		s.updateProgMu.RUnlock()
+		writeJSON(w, http.StatusOK, UpdateProgress{})
+		return
+	}
+	snap := s.updateProg
+	lastByte := s.updateLastByteAt
+	s.updateProgMu.RUnlock()
+	if snap.Active && snap.Phase == "downloading" && !lastByte.IsZero() {
+		if idle := time.Since(lastByte); idle >= 3*time.Second {
+			snap.StalledSec = int(idle / time.Second)
+			snap.SpeedBps = 0
+		}
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleUpdateCancel(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	var req struct {
+		OpID string `json:"op_id"`
+	}
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "invalid_update", "缺少有效的操作标识")
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 512))
+	if err != nil || len(strings.TrimSpace(string(raw))) == 0 || json.Unmarshal(raw, &req) != nil || !marketOpIDRE.MatchString(req.OpID) {
+		writeError(w, http.StatusBadRequest, "invalid_update", "缺少有效的操作标识")
+		return
+	}
+	callerSess := marketRequestSessionID(r)
+	now := time.Now()
+	s.updateDlMu.Lock()
+	s.pruneUpdateDlMapsLocked(now)
+	if op := s.updateDlOp; op != nil && op.opID == req.OpID {
+		if op.sessionID != "" && callerSess != op.sessionID {
+			s.updateDlMu.Unlock()
+			writeError(w, http.StatusForbidden, "forbidden", "无权取消其他会话的更新任务")
+			return
+		}
+		switch op.state {
+		case marketDlActive:
+			op.state = marketDlCanceled
+			cancelFn := op.cancel
+			s.updateDlMu.Unlock()
+			if cancelFn != nil {
+				cancelFn()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": true, "status": "canceled", "op_id": op.opID})
+		case marketDlCanceled:
+			s.updateDlMu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": true, "status": "canceled", "op_id": op.opID})
+		case marketDlInstalling:
+			s.updateDlMu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": false, "status": "verifying", "op_id": op.opID})
+		default:
+			s.updateDlMu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": false, "status": "done", "op_id": op.opID})
+		}
+		return
+	}
+	if rec, ok := s.updateDlRecent[req.OpID]; ok {
+		if rec.sessionID != "" && callerSess != rec.sessionID {
+			s.updateDlMu.Unlock()
+			writeError(w, http.StatusForbidden, "forbidden", "无权取消其他会话的更新任务")
+			return
+		}
+		if rec.state == marketDlCanceled {
+			s.updateDlMu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": true, "status": "canceled", "op_id": req.OpID})
+		} else {
+			s.updateDlMu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": false, "status": "done", "op_id": req.OpID})
+		}
+		return
+	}
+	if s.updateDlOp != nil {
+		s.updateDlMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": false, "status": "mismatch", "op_id": req.OpID})
+		return
+	}
+	if pc, ok := s.updatePreCanceled[req.OpID]; ok && pc.sessionID != "" && pc.sessionID != callerSess {
+		s.updateDlMu.Unlock()
+		writeError(w, http.StatusForbidden, "forbidden", "无权取消其他会话的更新任务")
+		return
+	}
+	s.recordUpdatePreCancelLocked(req.OpID, callerSess, now)
+	s.updateDlMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": true, "status": "canceled", "op_id": req.OpID})
+}
+
 func (s *Server) handleUpdatePreview(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
 		r.Body = http.MaxBytesReader(w, r.Body, (5<<20)+(256<<10))
@@ -316,11 +628,125 @@ func (s *Server) handleUpdatePreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_action", "JSON 预览仅支持 action=fetch")
 		return
 	}
-	preview, err := s.be.PreviewUpdate(r.Context(), req)
+	if req.OpID != "" && !marketOpIDRE.MatchString(req.OpID) {
+		writeError(w, http.StatusBadRequest, "invalid_update", "缺少有效的操作标识")
+		return
+	}
+	if r.Context().Err() != nil {
+		writeError(w, statusClientClosedRequest, "canceled", errUpdateCanceled.Error())
+		return
+	}
+	sessionID := marketRequestSessionID(r)
+	nowTime := time.Now()
+	s.updateDlMu.Lock()
+	s.pruneUpdateDlMapsLocked(nowTime)
+	if req.OpID != "" {
+		if pc, ok := s.updatePreCanceled[req.OpID]; ok && (pc.sessionID == "" || pc.sessionID == sessionID) {
+			delete(s.updatePreCanceled, req.OpID)
+			s.recordUpdateRecentOpLocked(req.OpID, sessionID, marketDlCanceled, nowTime)
+			s.updateDlMu.Unlock()
+			s.setUpdateLastByteAt(time.Time{})
+			s.setUpdateProgressForSession(sessionID, func(p *UpdateProgress) {
+				*p = UpdateProgress{
+					Active: false,
+					OpID:   req.OpID,
+					Phase:  "canceled",
+					Error:  errUpdateCanceled.Error(),
+				}
+			})
+			writeError(w, statusClientClosedRequest, "canceled", errUpdateCanceled.Error())
+			return
+		}
+	}
+	if s.updateDlOp != nil {
+		s.updateDlMu.Unlock()
+		writeError(w, http.StatusConflict, "busy", "已有更新下载正在进行，请稍后重试")
+		return
+	}
+	s.updateDlSeq++
+	opID := req.OpID
+	if opID == "" {
+		opID = fmt.Sprintf("upd-%d", s.updateDlSeq)
+	}
+	dlCtx, dlCancel := context.WithTimeout(r.Context(), updateFetchMaxTimeout)
+	defer dlCancel()
+	op := &updateDownloadOp{
+		opID:      opID,
+		sessionID: sessionID,
+		state:     marketDlActive,
+		cancel:    dlCancel,
+	}
+	s.updateDlOp = op
+	s.updateDlMu.Unlock()
+	defer s.finalizeUpdateDownloadOp(op, marketDlDone)
+
+	initialPhase := "manifest"
+	if strings.TrimSpace(req.URL) != "" {
+		initialPhase = "downloading"
+	}
+	startedUnix := nowTime.Unix()
+	s.setUpdateLastByteAt(time.Time{})
+	s.setUpdateProgressForSession(sessionID, func(p *UpdateProgress) {
+		*p = UpdateProgress{
+			Active:    true,
+			OpID:      opID,
+			Phase:     initialPhase,
+			StartedAt: startedUnix,
+		}
+	})
+	hooks := UpdateProgressHooks{
+		Update: func(fn func(*UpdateProgress)) {
+			s.setUpdateProgress(func(p *UpdateProgress) {
+				fn(p)
+				if p.OpID == "" {
+					p.OpID = opID
+				}
+				if p.StartedAt == 0 {
+					p.StartedAt = startedUnix
+				}
+			})
+		},
+		MarkByteAt: s.setUpdateLastByteAt,
+		BeforeVerify: func() error {
+			return s.transitionUpdateBeforeVerify(op, dlCtx, r.Context())
+		},
+	}
+
+	preview, err := s.be.PreviewUpdate(WithUpdateProgress(dlCtx, hooks), req)
+	s.setUpdateLastByteAt(time.Time{})
+	canceled := s.finalizeUpdateDownloadResult(op, err, dlCtx, r.Context())
 	if err != nil {
+		if canceled {
+			s.setUpdateProgress(func(p *UpdateProgress) {
+				p.Active = false
+				p.Phase = "canceled"
+				p.SpeedBps = 0
+				p.StalledSec = 0
+				p.Error = errUpdateCanceled.Error()
+			})
+			writeError(w, statusClientClosedRequest, "canceled", errUpdateCanceled.Error())
+			return
+		}
+		s.setUpdateProgress(func(p *UpdateProgress) {
+			p.Active = false
+			p.Phase = "error"
+			p.SpeedBps = 0
+			p.StalledSec = 0
+			p.Error = err.Error()
+		})
 		writeError(w, http.StatusConflict, "update_rejected", err.Error())
 		return
 	}
+	s.setUpdateProgress(func(p *UpdateProgress) {
+		p.Active = false
+		p.Phase = "done"
+		p.SpeedBps = 0
+		p.StalledSec = 0
+		if p.TotalBytes > 0 {
+			p.DownloadedBytes = p.TotalBytes
+		}
+		p.Error = ""
+	})
 	writeJSON(w, http.StatusOK, preview)
 }
 

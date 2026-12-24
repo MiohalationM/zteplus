@@ -54,6 +54,15 @@ type Server struct {
 	marketProg        marketProgress
 	marketProgSession string
 	marketLastByteAt  time.Time
+	updateDlMu        sync.Mutex
+	updateDlSeq       uint64
+	updateDlOp        *updateDownloadOp
+	updatePreCanceled map[string]marketPreCancelEntry
+	updateDlRecent    map[string]marketRecentOpEntry
+	updateProgMu      sync.RWMutex
+	updateProg        UpdateProgress
+	updateProgSession string
+	updateLastByteAt  time.Time
 	backupGate        sync.Mutex
 	feedGate          sync.Mutex
 	rpkgGate          sync.Mutex
@@ -244,6 +253,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/v1/system/update", s.authMutate(s.handleUpdateSettings))
 	mux.HandleFunc("POST /api/v1/system/update/check", s.authMutate(s.handleUpdateCheck))
 	mux.HandleFunc("POST /api/v1/system/update/preview", s.authMutate(s.handleUpdatePreview))
+	mux.HandleFunc("GET /api/v1/system/update/progress", s.authRead(s.handleUpdateProgress))
+	mux.HandleFunc("POST /api/v1/system/update/cancel", s.authMutate(s.handleUpdateCancel))
 	mux.HandleFunc("POST /api/v1/system/update/apply", s.authMutate(s.handleUpdateApply))
 	mux.HandleFunc("POST /api/v1/system/update/confirm", s.authMutate(s.handleUpdateConfirm))
 	mux.HandleFunc("POST /api/v1/system/update/rollback", s.authMutate(s.handleUpdateRollback))

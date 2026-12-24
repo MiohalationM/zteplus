@@ -66,6 +66,7 @@ export function changed({ path, method, body }: RequestData) {
   if (
     method === 'GET' ||
     path === '/system/update/check' ||
+    path === '/system/update/cancel' ||
     path.endsWith('/inspect') ||
     path === '/rpkg/market/cancel' ||
     (path === '/rpkg/market' && !body.install) ||
@@ -581,11 +582,17 @@ export function system(req: RequestData) {
         : { ...plan(), confirm: 'demo' }
     case '/system/update':
       return Object.assign(update, body)
+    case '/system/update/progress':
+      return { active: false, downloaded_bytes: 0, total_bytes: 0 }
+    case '/system/update/cancel':
+      return { ok: true, canceled: false, status: 'idle', op_id: typeof body?.op_id === 'string' ? body.op_id : undefined }
     case '/system/update/check':
       return {
         current_version: version,
         latest_version: version,
         manifest_url: update.manifest_url,
+        notes:
+          '### 更新亮点\n\n- **插件市场 v2**：支持 7 大固定分类与近期热度排序，弱网支持空闲停滞检测与自动断点续传。\n- **系统更新体验**：支持在线下载与本地上传实时进度条，面板内直接展示完整更新日志。',
         comparison: 0,
         has_update: false,
         checked_at: iso(),
@@ -596,6 +603,8 @@ export function system(req: RequestData) {
         source: 'demo',
         confirm: 'demo',
         version,
+        notes:
+          '### 更新亮点\n\n- **插件市场 v2**：支持 7 大固定分类与近期热度排序，弱网支持空闲停滞检测与自动断点续传。\n- **系统更新体验**：支持在线下载与本地上传实时进度条，面板内直接展示完整更新日志。',
         package_size: update.package_size,
         binary_size: update.package_size,
         plugin_free_after_bytes: storage().plugin_free_bytes,

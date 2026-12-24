@@ -9,8 +9,10 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestIsGitHubReleaseURL(t *testing.T) {
@@ -991,4 +993,174 @@ func TestCheckUpdatesAndDownloadVerifiedToolUpdate(t *testing.T) {
 			t.Fatalf("unsigned custom manifest err = %v, want ErrManifestSignature", err)
 		}
 	})
+}
+
+func TestCheckUpdatesPropagatesSanitizedNotes(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+	daemonSHA := strings.Repeat("d", 64)
+	base := releaseManifest{
+		Version:     "2.1.0",
+		Build:       "2.1.0+notes",
+		PublishedAt: "2026-12-25T00:00:00Z",
+		URL:         "https://github.com/MiohalationM/zteplus/releases/download/v2.1.0/zteplus.xz",
+		SHA256:      daemonSHA,
+		Size:        2048,
+	}
+	signed := signTestManifest(t, base, priv)
+
+	// 1. Multi-line notes with CRLF and lone CR are normalized and trimmed.
+	withNotes := signed
+	withNotes.Notes = "  \r\n## ZTEPlus v2.1.0\r\n- **下载进度**：实时速度\r- **更新日志**：应用内查看  \r\n"
+	rawNotes, err := json.Marshal(withNotes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := CheckUpdates(context.Background(), Deps{
+		DownloadArtifact: func(context.Context, string, string) ([]byte, error) { return rawNotes, nil },
+	}, UpdateCheckOptions{
+		CurrentToolVersion: "2.0.0",
+		ReleasePublicKeys:  []string{pubB64},
+	})
+	if err != nil {
+		t.Fatalf("CheckUpdates(notes): %v", err)
+	}
+	wantNotes := "## ZTEPlus v2.1.0\n- **下载进度**：实时速度\n- **更新日志**：应用内查看"
+	if res.Notes != wantNotes {
+		t.Fatalf("Notes = %q, want %q", res.Notes, wantNotes)
+	}
+
+	// 2. Oversized notes (>4000 runes) are capped at 4000 runes with trailing ellipsis.
+	longNotes := signed
+	longNotes.Notes = strings.Repeat("更", 4500)
+	rawLong, err := json.Marshal(longNotes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resLong, err := CheckUpdates(context.Background(), Deps{
+		DownloadArtifact: func(context.Context, string, string) ([]byte, error) { return rawLong, nil },
+	}, UpdateCheckOptions{
+		CurrentToolVersion: "2.0.0",
+		ReleasePublicKeys:  []string{pubB64},
+	})
+	if err != nil {
+		t.Fatalf("CheckUpdates(long notes): %v", err)
+	}
+	if !strings.HasSuffix(resLong.Notes, "…") {
+		t.Fatalf("expected truncated notes to end with ellipsis, got tail %q", resLong.Notes[len(resLong.Notes)-9:])
+	}
+	if got := utf8.RuneCountInString(resLong.Notes); got > maxReleaseNotesRunes {
+		t.Fatalf("truncated notes rune count = %d, want <= %d", got, maxReleaseNotesRunes)
+	}
+}
+
+func TestDownloadArtifactWithMirrorLiveProgress(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		events []Event
+	)
+	emit := func(e Event) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	}
+
+	// Nil safety for context helpers.
+	if DownloadProgressFromContext(context.Background()) != nil {
+		t.Fatal("expected nil callback on empty context")
+	}
+	if WithDownloadProgress(context.Background(), nil) == nil {
+		t.Fatal("expected non-nil context when attaching nil progress func")
+	}
+
+	// 1. Known total size: maps smoothly across 20..88 and includes mirror source label.
+	payload := []byte("verified-artifact")
+	total := int64(4 << 20)
+	deps := Deps{
+		DownloadArtifact: func(dlCtx context.Context, _ string, _ string) ([]byte, error) {
+			fn := DownloadProgressFromContext(dlCtx)
+			if fn == nil {
+				return nil, errors.New("missing DownloadProgressFromContext callback")
+			}
+			fn(1<<20, total, 2<<20)
+			fn(2<<20, total, 2<<20)
+			fn(total, total, 2<<20)
+			return payload, nil
+		},
+	}
+	got, used, err := downloadArtifactWithMirror(
+		context.Background(),
+		deps,
+		"https://github.com/MiohalationM/zteplus/releases/download/v2.1.0/zteplus.xz",
+		shaHex(payload),
+		InstallOptions{MirrorMode: "direct"},
+		"",
+		emit,
+	)
+	if err != nil {
+		t.Fatalf("downloadArtifactWithMirror: %v", err)
+	}
+	if string(got) != string(payload) || used != "" {
+		t.Fatalf("unexpected result: used=%q len=%d", used, len(got))
+	}
+
+	mu.Lock()
+	gotEvents := append([]Event(nil), events...)
+	mu.Unlock()
+	if len(gotEvents) != 3 {
+		t.Fatalf("got %d progress events, want 3: %+v", len(gotEvents), gotEvents)
+	}
+	wantPcts := []int{37, 54, 88}
+	for i, ev := range gotEvents {
+		if ev.Step != StepUpload || ev.Total != TotalSteps {
+			t.Fatalf("event %d step/total = %d/%d, want %d/%d", i, ev.Step, ev.Total, StepUpload, TotalSteps)
+		}
+		if !strings.Contains(ev.Title, "GitHub 直连") {
+			t.Fatalf("event %d title = %q, want mirror source label", i, ev.Title)
+		}
+		if !strings.Contains(ev.Detail, "4.00 MiB") || !strings.Contains(ev.Detail, "2.00 MiB/s") {
+			t.Fatalf("event %d detail = %q, want byte total and speed", i, ev.Detail)
+		}
+		if ev.Percent != wantPcts[i] {
+			t.Fatalf("event %d percent = %d, want %d", i, ev.Percent, wantPcts[i])
+		}
+	}
+
+	// 2. Unknown total size: emits percent 45 and "已下载 ...".
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+	unknownDeps := Deps{
+		DownloadArtifact: func(dlCtx context.Context, _ string, _ string) ([]byte, error) {
+			fn := DownloadProgressFromContext(dlCtx)
+			if fn == nil {
+				return nil, errors.New("missing callback")
+			}
+			fn(512<<10, -1, 256<<10)
+			return payload, nil
+		},
+	}
+	if _, _, err := downloadArtifactWithMirror(
+		context.Background(),
+		unknownDeps,
+		"https://github.com/MiohalationM/zteplus/releases/download/v2.1.0/zteplus.xz",
+		shaHex(payload),
+		InstallOptions{MirrorMode: "auto"},
+		DefaultOfficialCDNBase,
+		emit,
+	); err != nil {
+		t.Fatalf("downloadArtifactWithMirror(unknown total): %v", err)
+	}
+	mu.Lock()
+	gotEvents = append([]Event(nil), events...)
+	mu.Unlock()
+	if len(gotEvents) != 1 {
+		t.Fatalf("got %d events for unknown total, want 1", len(gotEvents))
+	}
+	if gotEvents[0].Percent != 45 || !strings.Contains(gotEvents[0].Detail, "已下载 512.0 KiB") || !strings.Contains(gotEvents[0].Title, "dl.zteplus.org") {
+		t.Fatalf("unexpected unknown-total event: %+v", gotEvents[0])
+	}
 }

@@ -1,3 +1,4 @@
+import type { ComponentChildren } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import {
   CheckCircle2,
@@ -10,10 +11,19 @@ import {
   Trash2,
   Upload,
 } from 'lucide-preact'
-import { api, useRemote, waitAndReload } from './api'
+import { ApiError, api, isRequestAborted, uploadForm, useRemote, waitAndReload } from './api'
 import { t } from './i18n'
 import { networkRows, type NetworkSummary } from './network-summary'
-import { resolveUpdateCheckState, type Status } from './model'
+import {
+  describeSystemUpdateProgress,
+  mergeUpdateProgress,
+  parseReleaseNotesBlocks,
+  resolveUpdateCheckState,
+  type ReleaseNoteBlock,
+  type Status,
+  type UpdateProgress,
+} from './model'
+import { describeUploadProgress, newMarketOpId } from './rpkg'
 import {
   Badge,
   Button,
@@ -134,8 +144,50 @@ function doctorTone(status: 'ok' | 'warn' | 'fail') {
   return status === 'ok' ? 'green' : status === 'warn' ? 'amber' : 'red'
 }
 
+function ReleaseNotes({ notes }: { notes?: string }) {
+  const blocks = parseReleaseNotesBlocks(notes)
+  if (!blocks.length) return null
+  const children: ComponentChildren[] = []
+  let items: ReleaseNoteBlock[] = []
+  const flushItems = (keyBase: number) => {
+    if (!items.length) return
+    const batch = items
+    items = []
+    children.push(
+      <ul key={`ul-${keyBase}`}>
+        {batch.map((item, idx) => (
+          <li key={idx}>
+            {item.title ? (
+              <>
+                <strong>{item.title}</strong>
+                {item.text ? `：${item.text}` : ''}
+              </>
+            ) : (
+              item.text
+            )}
+          </li>
+        ))}
+      </ul>,
+    )
+  }
+  blocks.forEach((block, i) => {
+    if (block.kind === 'item') {
+      items.push(block)
+      return
+    }
+    flushItems(i)
+    if (block.kind === 'heading') {
+      children.push(<h4 key={`h-${i}`}>{block.text}</h4>)
+    } else {
+      children.push(<p key={`p-${i}`}>{block.text}</p>)
+    }
+  })
+  flushItems(blocks.length)
+  return <div class="update-notes">{children}</div>
+}
+
 export function UpdateCard() {
-  const { status, setUpdateRestarting } = useConsole()
+  const { status, notify, setUpdateRestarting } = useConsole()
   const remote = useRemote<UpdateStatus>('/system/update', 0)
   const action = useAction()
   const modalAction = useAction()
@@ -147,6 +199,20 @@ export function UpdateCard() {
   const [cardDragging, setCardDragging] = useState(false)
   const cardDragDepth = useRef(0)
   const [bgChecking, setBgChecking] = useState(false)
+  const [fetchingUpdate, setFetchingUpdate] = useState(false)
+  const [fetchCanceling, setFetchCanceling] = useState(false)
+  const [fetchProgress, setFetchProgress] = useState<UpdateProgress>()
+  const [fetchElapsedSec, setFetchElapsedSec] = useState(0)
+  const [fetchError, setFetchError] = useState('')
+  const fetchAbortRef = useRef<AbortController | null>(null)
+  const activeFetchOpIdRef = useRef('')
+  const fetchCanceledByUserRef = useRef(false)
+  const [uploadProg, setUploadProg] = useState<{ loaded: number; total: number; speedBps: number }>({
+    loaded: 0,
+    total: 0,
+    speedBps: 0,
+  })
+  const [uploadElapsedSec, setUploadElapsedSec] = useState(0)
   const [restarting, setRestarting] = useState(false)
   const [dialog, setDialog] = useState<'offline' | 'confirm' | 'rollback' | 'cleanup'>()
   const mounted = useRef(true)
@@ -154,9 +220,67 @@ export function UpdateCard() {
   const prevStatusPending = useRef(status.update_pending)
   const data = remote.data
 
-  useEffect(() => () => {
-    mounted.current = false
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      fetchAbortRef.current?.abort()
+    }
   }, [])
+
+  useEffect(() => {
+    if (!fetchingUpdate) {
+      setFetchProgress(undefined)
+      setFetchElapsedSec(0)
+      return
+    }
+    let cancelled = false
+    let pollTimer: number | undefined
+    const opId = activeFetchOpIdRef.current
+    const pollAbort = new AbortController()
+    const started = Date.now()
+    const scheduleNext = () => {
+      if (cancelled) return
+      pollTimer = window.setTimeout(() => void poll(), 350)
+    }
+    const poll = async () => {
+      if (cancelled) return
+      try {
+        const snap = await api<UpdateProgress>('/system/update/progress', 'GET', undefined, {
+          timeoutMs: 4000,
+          signal: pollAbort.signal,
+        })
+        if (cancelled || activeFetchOpIdRef.current !== opId) return
+        setFetchProgress((prev) => mergeUpdateProgress(prev, snap, opId))
+      } catch {
+        /* transient poll error or aborted on cleanup while router is downloading */
+      } finally {
+        scheduleNext()
+      }
+    }
+    void poll()
+    const tickTimer = window.setInterval(() => {
+      if (!cancelled) setFetchElapsedSec(Math.floor((Date.now() - started) / 1000))
+    }, 500)
+    return () => {
+      cancelled = true
+      pollAbort.abort()
+      if (pollTimer !== undefined) clearTimeout(pollTimer)
+      clearInterval(tickTimer)
+    }
+  }, [fetchingUpdate])
+
+  useEffect(() => {
+    if (!(dialog === 'offline' && !preview && modalAction.busy)) {
+      setUploadElapsedSec(0)
+      return
+    }
+    const started = Date.now()
+    const timer = window.setInterval(() => {
+      setUploadElapsedSec(Math.floor((Date.now() - started) / 1000))
+    }, 500)
+    return () => clearInterval(timer)
+  }, [dialog, preview, modalAction.busy])
 
   useEffect(() => {
     if (prevStatusPending.current !== status.update_pending) {
@@ -166,6 +290,7 @@ export function UpdateCard() {
   }, [status.update_pending])
 
   function runOp(op: string, task: () => Promise<unknown>, message?: string) {
+    setFetchError('')
     setBusyOp(op)
     void action.run(async () => {
       try {
@@ -177,18 +302,19 @@ export function UpdateCard() {
   }
 
   function closeDialog() {
-    if (action.busy || modalAction.busy) return
+    if (action.busy || modalAction.busy || fetchingUpdate) return
     modalAction.clear()
     setDragging(false)
     if (dialog === 'offline' || dialog === 'confirm') {
       setPreview(undefined)
       setFile(undefined)
+      setUploadProg({ loaded: 0, total: 0, speedBps: 0 })
     }
     setDialog(undefined)
   }
 
   function handleOfflineFile(picked?: File | null) {
-    if (!picked) return
+    if (!picked || fetchingUpdate) return
     setFile(picked)
     setPreview(undefined)
     setDragging(false)
@@ -263,21 +389,107 @@ export function UpdateCard() {
     }
   }
 
+  async function cancelFetch() {
+    const opId = activeFetchOpIdRef.current
+    if (!fetchingUpdate || fetchCanceling || fetchCancelLocked || !opId) return
+    const controller = fetchAbortRef.current
+    setFetchCanceling(true)
+    try {
+      const res = await api<{ canceled?: boolean; status?: string }>(
+        '/system/update/cancel',
+        'POST',
+        { op_id: opId },
+      )
+      if (!mounted.current || activeFetchOpIdRef.current !== opId) return
+      if (res?.canceled === true) {
+        fetchCanceledByUserRef.current = true
+        controller?.abort()
+      } else if (res?.status === 'verifying') {
+        setFetchCanceling(false)
+        setFetchProgress((prev) => {
+          if (prev?.op_id === opId && prev.phase === 'done') return prev
+          return {
+            ...(prev ?? { active: true, op_id: opId, downloaded_bytes: 0, total_bytes: 0 }),
+            op_id: opId,
+            phase: 'verifying',
+          }
+        })
+        notify('下载已完成，正在核验安装包，请稍候…')
+      } else if (res?.status === 'done') {
+        setFetchCanceling(false)
+        setFetchProgress((prev) => ({
+          ...(prev ?? { active: false, op_id: opId, downloaded_bytes: 0, total_bytes: 0 }),
+          active: false,
+          op_id: opId,
+          phase: 'done',
+        }))
+        notify('下载与核验已完成')
+      } else {
+        setFetchCanceling(false)
+        notify('未能确认取消当前下载，正在等待路由器返回状态，可稍后再试', 'warn')
+      }
+    } catch {
+      if (!mounted.current || activeFetchOpIdRef.current !== opId) return
+      setFetchCanceling(false)
+      notify('取消请求通信异常，正在等待路由器返回实际状态…', 'warn')
+    }
+  }
+
   async function previewFetch() {
+    if (fetchingUpdate || action.busy) return
     const url = (data?.manifest_url || '').trim() || check?.manifest_url || ''
-    const result = await api<UpdatePreview>('/system/update/preview', 'POST', { action: 'fetch', manifest_url: url })
-    setPreview(result)
-    modalAction.clear()
-    setDialog('confirm')
+    const opId = newMarketOpId()
+    const controller = new AbortController()
+    activeFetchOpIdRef.current = opId
+    fetchAbortRef.current = controller
+    fetchCanceledByUserRef.current = false
+    action.clear()
+    setFetchError('')
+    setFetchCanceling(false)
+    setFetchProgress(undefined)
+    setFetchingUpdate(true)
+    try {
+      const result = await api<UpdatePreview>(
+        '/system/update/preview',
+        'POST',
+        { action: 'fetch', manifest_url: url, op_id: opId },
+        { signal: controller.signal, timeoutMs: 330_000 },
+      )
+      if (!mounted.current || activeFetchOpIdRef.current !== opId) return
+      setPreview(result)
+      modalAction.clear()
+      setDialog('confirm')
+    } catch (e) {
+      if (!mounted.current) return
+      if (isRequestAborted(e) || (e instanceof ApiError && e.code === 'canceled') || fetchCanceledByUserRef.current) {
+        setFetchError('')
+        notify('已取消下载')
+      } else {
+        setFetchError(e instanceof Error ? e.message : String(e))
+      }
+    } finally {
+      if (fetchAbortRef.current === controller) fetchAbortRef.current = null
+      if (activeFetchOpIdRef.current === opId) activeFetchOpIdRef.current = ''
+      if (mounted.current) {
+        setFetchCanceling(false)
+        setFetchingUpdate(false)
+      }
+    }
   }
 
   async function previewUpload(picked?: File) {
     const target = picked || file
     if (!target) throw new Error('请选择更新包文件')
     if (target.size > 5 * 1024 * 1024) throw new Error('更新包不能超过 5 MiB')
+    setUploadProg({ loaded: 0, total: target.size, speedBps: 0 })
+    setUploadElapsedSec(0)
     const form = new FormData()
     form.append('package', target)
-    const result = await api<UpdatePreview>('/system/update/preview', 'POST', form)
+    const result = await uploadForm<UpdatePreview>('/system/update/preview', form, (p) => {
+      if (!mounted.current) return
+      setUploadProg(p)
+    })
+    if (!mounted.current) return
     setPreview(result)
   }
 
@@ -315,6 +527,29 @@ export function UpdateCard() {
   }
 
   const pending = !!data?.pending || !!data?.state?.pending
+  const controlsBusy = action.busy || fetchingUpdate
+  const fetchCancelLocked = fetchProgress?.phase === 'verifying' || fetchProgress?.phase === 'done'
+  const effectiveFetchProgress = fetchCanceling && !fetchCancelLocked
+    ? { ...(fetchProgress ?? { active: true, downloaded_bytes: 0, total_bytes: 0 }), phase: 'canceled' as const }
+    : fetchProgress
+  const fetchProgressView = fetchingUpdate
+    ? describeSystemUpdateProgress(effectiveFetchProgress, fetchElapsedSec)
+    : undefined
+  const uploadTotal = uploadProg.total || file?.size || 0
+  const uploadDone = uploadTotal > 0 && uploadProg.loaded >= uploadTotal
+  const rawUploadView = modalAction.busy && dialog === 'offline' && !preview
+    ? describeUploadProgress(
+        'inspect',
+        file?.name || '更新包',
+        uploadProg.loaded,
+        uploadTotal,
+        uploadProg.speedBps,
+        uploadElapsedSec,
+      )
+    : undefined
+  const uploadProgressView = rawUploadView && uploadDone
+    ? { ...rawUploadView, label: '上传完成，正在解压并校验数字签名…' }
+    : rawUploadView
   const onlineEnabled = data?.online_enabled !== false
   const autoCheck = onlineEnabled && data?.auto_check !== false
   const version = data?.version || status.version
@@ -357,12 +592,12 @@ export function UpdateCard() {
       }
       side={<Badge tone={badgeTone}>{badgeLabel}</Badge>}
       onDragEnter={(e) => {
-        if (!e.dataTransfer?.types?.includes('Files') || action.busy || modalAction.busy || restarting || dialog) return
+        if (!e.dataTransfer?.types?.includes('Files') || controlsBusy || modalAction.busy || restarting || dialog) return
         cardDragDepth.current += 1
         setCardDragging(true)
       }}
       onDragOver={(e) => {
-        if (!e.dataTransfer?.types?.includes('Files') || action.busy || modalAction.busy || restarting || dialog) return
+        if (!e.dataTransfer?.types?.includes('Files') || controlsBusy || modalAction.busy || restarting || dialog) return
         e.preventDefault()
       }}
       onDragLeave={() => {
@@ -375,7 +610,7 @@ export function UpdateCard() {
         e.preventDefault()
         cardDragDepth.current = 0
         setCardDragging(false)
-        if (action.busy || modalAction.busy || restarting || dialog) return
+        if (controlsBusy || modalAction.busy || restarting || dialog) return
         const dropped = e.dataTransfer?.files?.[0]
         if (dropped) handleOfflineFile(dropped)
       }}
@@ -423,9 +658,9 @@ export function UpdateCard() {
                 <Button
                   kind="primary"
                   icon={<Download />}
-                  busy={busyOp === 'fetch'}
-                  disabled={action.busy}
-                  onClick={() => runOp('fetch', previewFetch)}
+                  busy={fetchingUpdate}
+                  disabled={controlsBusy}
+                  onClick={() => void previewFetch()}
                 >
                   下载新版本
                 </Button>
@@ -433,17 +668,18 @@ export function UpdateCard() {
               <Button
                 icon={<RefreshCw />}
                 busy={busyOp === 'check' || bgChecking}
-                disabled={action.busy || bgChecking || !onlineEnabled}
+                disabled={controlsBusy || bgChecking || !onlineEnabled}
                 onClick={() => runOp('check', () => runCheck())}
               >
                 检查更新
               </Button>
               <Button
                 icon={<Upload />}
-                disabled={action.busy}
+                disabled={controlsBusy}
                 onClick={() => {
                   setPreview(undefined)
                   setFile(undefined)
+                  setUploadProg({ loaded: 0, total: 0, speedBps: 0 })
                   modalAction.clear()
                   setDialog('offline')
                 }}
@@ -453,7 +689,7 @@ export function UpdateCard() {
               {data.backup?.exists && (
                 <>
                   {!pending && (
-                    <Button disabled={action.busy} onClick={openRollback}>
+                    <Button disabled={controlsBusy} onClick={openRollback}>
                       回退版本
                     </Button>
                   )}
@@ -461,7 +697,7 @@ export function UpdateCard() {
                     kind="ghost"
                     class="red"
                     icon={<Trash2 />}
-                    disabled={action.busy || pending}
+                    disabled={controlsBusy || pending}
                     onClick={() => setDialog('cleanup')}
                   >
                     清理备份
@@ -470,6 +706,37 @@ export function UpdateCard() {
               )}
             </div>
           </div>
+
+          {fetchProgressView && (
+            <div class="inset rpkg-progress" role="status" aria-live="polite">
+              <div class="row between rpkg-gap-xs">
+                <span class="rpkg-progress-label">
+                  <LoaderCircle size={14} class="spin" />
+                  {fetchProgressView.label}
+                </span>
+                {!fetchProgressView.indeterminate && (
+                  <span class="rpkg-progress-pct">{Math.round(fetchProgressView.ratio * 100)}%</span>
+                )}
+              </div>
+              <div class={`rpkg-progress-track ${fetchProgressView.indeterminate ? 'indeterminate' : ''}`}>
+                <div
+                  class="rpkg-progress-fill"
+                  style={fetchProgressView.indeterminate ? undefined : { transform: `scaleX(${fetchProgressView.ratio})` }}
+                />
+              </div>
+              <div class="update-progress-foot">
+                <small class="rpkg-progress-meta">{fetchProgressView.detail}</small>
+                <Button
+                  kind="ghost"
+                  class="inline-btn"
+                  disabled={fetchCanceling || fetchCancelLocked}
+                  onClick={() => void cancelFetch()}
+                >
+                  {fetchCanceling ? '取消中…' : '取消下载'}
+                </Button>
+              </div>
+            </div>
+          )}
 
           {onlineEnabled && (checkView.state === 'source_unreachable' || checkView.state === 'unchecked' || check) && (
             <div class="stack tight inset" role="status">
@@ -498,7 +765,7 @@ export function UpdateCard() {
               {checkView.state === 'unchecked' && (
                 <small class="muted">尚未完成在线版本检查，当前仅展示本地已安装版本信息。</small>
               )}
-              {check?.notes && <p>{check.notes}</p>}
+              <ReleaseNotes notes={check?.notes} />
             </div>
           )}
 
@@ -507,7 +774,7 @@ export function UpdateCard() {
               <Toggle
                 label="启用在线更新（GitHub Releases）"
                 checked={onlineEnabled}
-                disabled={action.busy}
+                disabled={controlsBusy}
                 onChange={(e) =>
                   runOp(
                     'settings',
@@ -519,7 +786,7 @@ export function UpdateCard() {
               <Toggle
                 label="每日定时检查新版本（仅提示，永不自动安装）"
                 checked={autoCheck}
-                disabled={action.busy || !onlineEnabled}
+                disabled={controlsBusy || !onlineEnabled}
                 onChange={(e) =>
                   runOp(
                     'settings',
@@ -567,7 +834,7 @@ export function UpdateCard() {
             </div>
           </details>
 
-          <Failure error={action.error} />
+          <Failure error={action.error || fetchError} />
 
           {(dialog === 'offline' || dialog === 'confirm') && (
             <Modal
@@ -615,10 +882,24 @@ export function UpdateCard() {
                       }}
                     />
                   </div>
-                  {modalAction.busy && (
-                    <div class="hint dns-info" role="status">
-                      <LoaderCircle class="spin blue" />
-                      <span>正在上传并校验更新包…</span>
+                  {uploadProgressView && (
+                    <div class="inset rpkg-progress" role="status" aria-live="polite">
+                      <div class="row between rpkg-gap-xs">
+                        <span class="rpkg-progress-label">
+                          <LoaderCircle size={14} class="spin" />
+                          {uploadProgressView.label}
+                        </span>
+                        {!uploadProgressView.indeterminate && (
+                          <span class="rpkg-progress-pct">{Math.round(uploadProgressView.ratio * 100)}%</span>
+                        )}
+                      </div>
+                      <div class={`rpkg-progress-track ${uploadProgressView.indeterminate ? 'indeterminate' : ''}`}>
+                        <div
+                          class="rpkg-progress-fill"
+                          style={uploadProgressView.indeterminate ? undefined : { transform: `scaleX(${uploadProgressView.ratio})` }}
+                        />
+                      </div>
+                      {uploadProgressView.detail && <small class="rpkg-progress-meta">{uploadProgressView.detail}</small>}
                     </div>
                   )}
                   <small>选定或拖入文件后将自动在运行内存中解压、核对完整性并校验数字签名，确认前不会改动存储区。</small>
@@ -656,7 +937,7 @@ export function UpdateCard() {
                       ['确认有效至', time(preview.expires_at)],
                     ]}
                   />
-                  {preview.notes && <p>{preview.notes}</p>}
+                  <ReleaseNotes notes={preview.notes} />
                   <small class="amber">
                     确认后将先备份当前版本再重启服务（网络短暂中断数秒）；若新版本启动后 30 秒内异常退出将自动回退。
                   </small>

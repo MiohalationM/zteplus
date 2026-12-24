@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode"
 )
 
@@ -351,6 +353,63 @@ func fetchManifestWithMirror(ctx context.Context, deps Deps, canonicalURL string
 	return releaseManifest{}, "", fmt.Errorf("workflow: 下载发布清单失败")
 }
 
+const (
+	maxReleaseNotesRunes     = 4000
+	dlProgressEmitInterval   = 150 * time.Millisecond
+	dlProgressEmitBytesDelta = int64(64 << 10)
+)
+
+// DownloadProgressFunc receives live artifact download progress metrics.
+// total is -1 when the server omits Content-Length.
+type DownloadProgressFunc func(downloaded, total, speedBps int64)
+
+type downloadProgressCtxKey struct{}
+
+// WithDownloadProgress attaches a live download progress callback to ctx.
+func WithDownloadProgress(ctx context.Context, fn DownloadProgressFunc) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, downloadProgressCtxKey{}, fn)
+}
+
+// DownloadProgressFromContext retrieves the DownloadProgressFunc stored in ctx, if any.
+func DownloadProgressFromContext(ctx context.Context) DownloadProgressFunc {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(downloadProgressCtxKey{}).(DownloadProgressFunc)
+	return fn
+}
+
+func formatCompactBytes(b int64) string {
+	if b < 0 {
+		b = 0
+	}
+	switch {
+	case b >= 1<<20:
+		return fmt.Sprintf("%.2f MiB", float64(b)/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(b)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func sanitizeReleaseNotes(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) > maxReleaseNotesRunes {
+		return strings.TrimRightFunc(string(runes[:maxReleaseNotesRunes-1]), unicode.IsSpace) + "…"
+	}
+	return s
+}
+
 // downloadArtifactWithMirror downloads a release binary verified by wantSHA256,
 // preferring preferredPrefix (the mirror that won during manifest fetch) before
 // trying the remaining mirrors and direct GitHub.
@@ -371,6 +430,7 @@ func downloadArtifactWithMirror(
 		return nil, "", err
 	}
 
+	parentProgress := DownloadProgressFromContext(ctx)
 	var lastErr error
 	for i, cand := range cands {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -379,7 +439,56 @@ func downloadArtifactWithMirror(
 			}
 			return nil, "", ctxErr
 		}
-		data, dlErr := deps.DownloadArtifact(ctx, cand.URL, wantSHA256)
+		dlCtx := ctx
+		if emit != nil {
+			srcLabel := mirrorSourceLabel(cand.Prefix)
+			title := "正在下载并校验更新包（" + srcLabel + "）"
+			var (
+				mu            sync.Mutex
+				lastEmitAt    time.Time
+				lastEmitBytes int64
+			)
+			dlCtx = WithDownloadProgress(ctx, func(downloaded, total, speedBps int64) {
+				if parentProgress != nil {
+					parentProgress(downloaded, total, speedBps)
+				}
+				now := time.Now()
+				isFinal := total > 0 && downloaded >= total
+				mu.Lock()
+				if !lastEmitAt.IsZero() && !isFinal &&
+					now.Sub(lastEmitAt) < dlProgressEmitInterval &&
+					downloaded-lastEmitBytes < dlProgressEmitBytesDelta {
+					mu.Unlock()
+					return
+				}
+				lastEmitAt = now
+				lastEmitBytes = downloaded
+				mu.Unlock()
+
+				detail := "已下载 " + formatCompactBytes(downloaded)
+				pct := 45
+				if total > 0 {
+					detail = formatCompactBytes(downloaded) + " / " + formatCompactBytes(total)
+					ratio := float64(downloaded) / float64(total)
+					if ratio < 0 {
+						ratio = 0
+					} else if ratio > 1 {
+						ratio = 1
+					}
+					pct = 20 + int(ratio*68+0.5)
+					if pct < 20 {
+						pct = 20
+					} else if pct > 88 {
+						pct = 88
+					}
+				}
+				if speedBps > 0 {
+					detail += " · " + formatCompactBytes(speedBps) + "/s"
+				}
+				Emit(emit, StepUpload, TotalSteps, title, detail, LevelInfo, pct)
+			})
+		}
+		data, dlErr := deps.DownloadArtifact(dlCtx, cand.URL, wantSHA256)
 		if dlErr == nil {
 			return data, cand.Prefix, nil
 		}
@@ -417,6 +526,7 @@ type UpdateCheckResult struct {
 	LatestRouterVersion   string `json:"latest_router_version,omitempty"`
 	Build                 string `json:"build,omitempty"`
 	PublishedAt           string `json:"published_at,omitempty"`
+	Notes                 string `json:"notes,omitempty"`
 	CurrentToolVersion    string `json:"current_tool_version,omitempty"`
 	CurrentRouterVersion  string `json:"current_router_version,omitempty"`
 	ToolUpdateAvailable   bool   `json:"tool_update_available"`
@@ -577,6 +687,7 @@ func CheckUpdates(ctx context.Context, deps Deps, opts UpdateCheckOptions) (*Upd
 		LatestRouterVersion:   targetRouterVer,
 		Build:                 strings.TrimSpace(m.Build),
 		PublishedAt:           strings.TrimSpace(m.PublishedAt),
+		Notes:                 sanitizeReleaseNotes(m.Notes),
 		CurrentToolVersion:    curTool,
 		CurrentRouterVersion:  curRouter,
 		ToolUpdateAvailable:   toolAvail,
@@ -655,7 +766,7 @@ func DownloadVerifiedToolUpdate(ctx context.Context, deps Deps, opts UpdateCheck
 		}
 	}
 
-	Emit(emit, StepUpload, TotalSteps, "正在下载并校验工具箱更新包", assetName, LevelInfo, 45)
+	Emit(emit, StepUpload, TotalSteps, "正在下载并校验工具箱更新包", assetName, LevelInfo, 20)
 	data, usedMirror, err := downloadArtifactWithMirror(ctx, verifiedDeps, assetURL, wantSHA, instOpts, manifestMirror, emit)
 	if err != nil {
 		return nil, fmt.Errorf("workflow: 下载工具箱更新包失败: %w", err)

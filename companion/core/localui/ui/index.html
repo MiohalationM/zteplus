@@ -769,6 +769,15 @@
         <span id="about-update-badge" class="tag neutral">未检查</span>
       </div>
       <p id="about-update-text" class="muted">点击「立即检查更新」可向云端获取经官方数字签名校验的最新版本信息。</p>
+      <div id="about-update-notes" class="about-update-notes" hidden></div>
+      <div id="about-update-progress" class="about-update-progress" hidden>
+        <div class="about-update-progress-head">
+          <span id="about-update-progress-label">正在下载更新…</span>
+          <strong id="about-update-progress-pct">0%</strong>
+        </div>
+        <div class="progress-track"><div id="about-update-progress-bar" class="progress-fill"></div></div>
+        <small id="about-update-progress-detail" class="muted"></small>
+      </div>
       <label class="check">
         <input id="aboutAutoCheckUpdate" type="checkbox" checked>
         <span>启动时自动检查新版本（仅提示，更新需手动确认）</span>

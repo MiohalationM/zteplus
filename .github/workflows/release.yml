@@ -916,12 +916,36 @@ jobs:
                   "sha256": read_sha256(f"dist/{fname}.sha256"),
               })
 
+          def build_manifest_notes(tag_name):
+              ver_doc = os.path.join("docs", "versions", f"{tag_name}.md")
+              fallback = f"ZTEPlus {tag_name} 发布版本，详见 GitHub Release 更新说明。"
+              if not (os.path.isfile(ver_doc) and os.path.getsize(ver_doc) > 0):
+                  return fallback
+              with open(ver_doc, "r", encoding="utf-8") as fh:
+                  raw = fh.read().replace("\r\n", "\n").replace("\r", "\n")
+              lines = []
+              for line in raw.split("\n"):
+                  stripped = line.strip()
+                  if stripped.startswith("## ") and not lines:
+                      continue
+                  if stripped in ("### 升级方式", "### 升级建议"):
+                      break
+                  if stripped == "---":
+                      continue
+                  lines.append(line.rstrip())
+              text = "\n".join(lines).strip()
+              if not text:
+                  return fallback
+              if len(text) > 3500:
+                  text = text[:3499].rstrip() + "…"
+              return text
+
           manifest = {
               "version": os.environ["VERSION"],
               "lite_version": lite_ver,
               "build": f'{os.environ["VERSION"]}+{os.environ["COMMIT"]}',
               "published_at": os.environ["PUBLISHED"],
-              "notes": f'ZTEPlus {tag} 发布版本，详见 GitHub Release 更新说明。',
+              "notes": build_manifest_notes(tag),
               "url": pkg_url,
               "sha256": pkg_sha,
               "size": size,

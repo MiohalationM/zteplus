@@ -3404,3 +3404,381 @@ func TestSelfUpdateTightFlashRejectsTrulyInsufficient(t *testing.T) {
 		t.Fatal("existing package was modified despite insufficient space rejection")
 	}
 }
+
+type updateRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f updateRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type countingStallBody struct {
+	prefix     []byte
+	sentPrefix bool
+	closed     chan struct{}
+	closeOnce  sync.Once
+	closeCount atomic.Int32
+}
+
+func (b *countingStallBody) Read(p []byte) (int, error) {
+	if !b.sentPrefix && len(b.prefix) > 0 {
+		b.sentPrefix = true
+		n := copy(p, b.prefix)
+		return n, nil
+	}
+	<-b.closed
+	return 0, errors.New("body closed after stall")
+}
+
+func (b *countingStallBody) Close() error {
+	b.closeCount.Add(1)
+	b.closeOnce.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestSelfUpdateSlowSteadyDownloadAndProgressPhases(t *testing.T) {
+	origIdle := updatePackageIdleTimeout
+	origMax := updatePackageCandidateMaxTimeout
+	updatePackageIdleTimeout = 140 * time.Millisecond
+	updatePackageCandidateMaxTimeout = 5 * time.Second
+	t.Cleanup(func() {
+		updatePackageIdleTimeout = origIdle
+		updatePackageCandidateMaxTimeout = origMax
+	})
+
+	pkg, _ := testSizedBinaryPackage("-slow-steady", 16<<10)
+	pkgSUM := util.SHA256Hex(pkg)
+	rawNotes := "  ## 更新内容\r\n- 第一条\r- 第二条\r\n  "
+	wantNotes := "## 更新内容\n- 第一条\n- 第二条"
+
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(server.UpdateManifest{
+			Version: "9.20.0", Build: "slow-steady", PublishedAt: "2026-12-25T00:00:00Z",
+			Notes: rawNotes, URL: srv.URL + "/release/zteplus-v9.20.0.xz",
+			SHA256: pkgSUM, Size: int64(len(pkg)),
+		})
+	})
+	mux.HandleFunc("/release/zteplus-v9.20.0.xz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		flusher, _ := w.(http.Flusher)
+		// Send 10 chunks spaced 45ms apart (~450ms total > 140ms idle timeout).
+		chunkSize := (len(pkg) + 9) / 10
+		for off := 0; off < len(pkg); off += chunkSize {
+			end := off + chunkSize
+			if end > len(pkg) {
+				end = len(pkg)
+			}
+			_, _ = w.Write(pkg[off:end])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			if end < len(pkg) {
+				time.Sleep(45 * time.Millisecond)
+			}
+		}
+	})
+	srv = httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	a := newFeatureApp(t, nil, func(o *Options) {
+		o.UpdateHTTPClient = srv.Client()
+		o.UpdateURLValidator = func(raw string) error {
+			if strings.HasPrefix(raw, srv.URL) {
+				return nil
+			}
+			return errors.New("rejected test URL")
+		}
+	})
+
+	// Multi-line notes normalized and preserved in CheckUpdate.
+	chk, err := a.CheckUpdate(t.Context(), srv.URL+"/manifest.json")
+	if err != nil {
+		t.Fatalf("CheckUpdate: %v", err)
+	}
+	if chk.Notes != wantNotes {
+		t.Fatalf("CheckUpdate notes=%q want %q", chk.Notes, wantNotes)
+	}
+
+	var (
+		mu             sync.Mutex
+		cur            server.UpdateProgress
+		snapshots      []server.UpdateProgress
+		byteMarks      int
+		beforeVerifyN  int
+		sawPositiveBps bool
+		maxDownloaded  int64
+	)
+	ctx := server.WithUpdateProgress(t.Context(), server.UpdateProgressHooks{
+		Update: func(fn func(*server.UpdateProgress)) {
+			mu.Lock()
+			fn(&cur)
+			snapshots = append(snapshots, cur)
+			if cur.SpeedBps > 0 {
+				sawPositiveBps = true
+			}
+			if cur.Phase == "downloading" && cur.DownloadedBytes > maxDownloaded {
+				maxDownloaded = cur.DownloadedBytes
+			}
+			mu.Unlock()
+		},
+		MarkByteAt: func(tm time.Time) {
+			if !tm.IsZero() {
+				mu.Lock()
+				byteMarks++
+				mu.Unlock()
+			}
+		},
+		BeforeVerify: func() error {
+			mu.Lock()
+			beforeVerifyN++
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	start := time.Now()
+	prev, err := a.PreviewUpdate(ctx, server.UpdatePreviewRequest{
+		Action:      "fetch",
+		ManifestURL: srv.URL + "/manifest.json",
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("slow steady PreviewUpdate failed after %v: %v", elapsed, err)
+	}
+	if elapsed <= updatePackageIdleTimeout {
+		t.Fatalf("expected download duration %v to exceed idle timeout %v", elapsed, updatePackageIdleTimeout)
+	}
+	if prev.PackageSHA256 != pkgSUM || prev.Notes != wantNotes {
+		t.Fatalf("unexpected preview: sha=%s want=%s notes=%q wantNotes=%q", prev.PackageSHA256, pkgSUM, prev.Notes, wantNotes)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if beforeVerifyN != 1 {
+		t.Fatalf("BeforeVerify called %d times, want 1", beforeVerifyN)
+	}
+	if byteMarks == 0 {
+		t.Fatal("expected MarkByteAt calls during download")
+	}
+	if !sawPositiveBps {
+		t.Fatalf("expected positive speed_bps during slow steady transfer; snapshots=%+v", snapshots)
+	}
+	if maxDownloaded != int64(len(pkg)) {
+		t.Fatalf("max downloaded bytes=%d want %d", maxDownloaded, len(pkg))
+	}
+
+	// Verify phase order: manifest -> downloading -> verifying.
+	order := make([]string, 0, 3)
+	var sawFileName, sawSource bool
+	var lastVerify server.UpdateProgress
+	for _, s := range snapshots {
+		if len(order) == 0 || order[len(order)-1] != s.Phase {
+			order = append(order, s.Phase)
+		}
+		if s.Phase == "downloading" {
+			if s.FileName == "zteplus-v9.20.0.xz" {
+				sawFileName = true
+			}
+			if s.Source == "GitHub 直连" {
+				sawSource = true
+			}
+		}
+		if s.Phase == "verifying" {
+			lastVerify = s
+		}
+	}
+	if strings.Join(order, "->") != "manifest->downloading->verifying" {
+		t.Fatalf("phase order=%v want manifest->downloading->verifying", order)
+	}
+	if !sawFileName || !sawSource {
+		t.Fatalf("missing metadata in downloading phase: sawFileName=%v sawSource=%v", sawFileName, sawSource)
+	}
+	if lastVerify.DownloadedBytes != int64(len(pkg)) || lastVerify.TotalBytes != int64(len(pkg)) || lastVerify.SpeedBps != 0 || lastVerify.StalledSec != 0 {
+		t.Fatalf("unexpected verifying snapshot: %+v", lastVerify)
+	}
+}
+
+func TestSelfUpdateMidStreamStallFallbackAndNotesCap(t *testing.T) {
+	// Verify human-friendly mirror labels.
+	if got := updateMirrorLabel("https://dl.zteplus.org/"); got != "官方加速 dl.zteplus.org" {
+		t.Fatalf("dl label=%q", got)
+	}
+	if got := updateMirrorLabel(""); got != "GitHub 直连" {
+		t.Fatalf("direct label=%q", got)
+	}
+	if got := updateMirrorLabel("https://gh-proxy.org/"); got != "镜像 gh-proxy.org" {
+		t.Fatalf("proxy label=%q", got)
+	}
+
+	// Verify >4000-rune multi-line notes are capped at 4000 runes with trailing ellipsis.
+	hugeNotes := strings.Repeat("行一\r\n", 1500) // 4500 runes after CRLF->LF normalization
+	pkg, _ := testBinaryPackage("-stall-fallback")
+	pkgSUM := util.SHA256Hex(pkg)
+	const officialPkgURL = "https://github.com/MiohalationM/zteplus/releases/download/v9.21.0/zteplus.xz"
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "release.pub")
+	if err := os.WriteFile(keyFile, []byte(base64.StdEncoding.EncodeToString(pub)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signedMan := makeSignedTestManifest(priv, "9.21.0", officialPkgURL, pkg)
+	signedMan.Notes = hugeNotes
+	manJSON, err := json.Marshal(signedMan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedMan, err := parseUpdateManifest(manJSON)
+	if err != nil {
+		t.Fatalf("parseUpdateManifest huge notes: %v", err)
+	}
+	noteRunes := []rune(parsedMan.Notes)
+	if len(noteRunes) != maxUpdateNotesRunes || !strings.HasSuffix(parsedMan.Notes, "…") || !strings.Contains(parsedMan.Notes, "\n") || strings.Contains(parsedMan.Notes, "\r") {
+		t.Fatalf("unexpected capped notes: len=%d suffix=%q hasLF=%v hasCR=%v", len(noteRunes), string(noteRunes[len(noteRunes)-1]), strings.Contains(parsedMan.Notes, "\n"), strings.Contains(parsedMan.Notes, "\r"))
+	}
+
+	origIdle := updatePackageIdleTimeout
+	origMax := updatePackageCandidateMaxTimeout
+	origMirrors := updateMirrorPrefixes
+	updatePackageIdleTimeout = 100 * time.Millisecond
+	updatePackageCandidateMaxTimeout = 5 * time.Second
+	const mirror1Prefix = "https://mirror1.example.test/"
+	const mirror2Prefix = "https://mirror2.example.test/"
+	updateMirrorPrefixes = []string{mirror1Prefix, mirror2Prefix}
+	t.Cleanup(func() {
+		updatePackageIdleTimeout = origIdle
+		updatePackageCandidateMaxTimeout = origMax
+		updateMirrorPrefixes = origMirrors
+	})
+
+	stallBody := &countingStallBody{
+		prefix: append([]byte("PARTIAL-GARBAGE-"), pkg[:8]...),
+		closed: make(chan struct{}),
+	}
+	var attemptOrder []string
+	var orderMu sync.Mutex
+	record := func(label string) {
+		orderMu.Lock()
+		attemptOrder = append(attemptOrder, label)
+		orderMu.Unlock()
+	}
+
+	rt := updateRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case config.DefaultUpdateManifestURL:
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        make(http.Header),
+				ContentLength: int64(len(manJSON)),
+				Body:          io.NopCloser(bytes.NewReader(manJSON)),
+				Request:       req,
+			}, nil
+		case officialPkgURL:
+			record("direct")
+			return nil, errors.New("direct github blocked")
+		case mirror1Prefix + officialPkgURL:
+			record("mirror1")
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        make(http.Header),
+				ContentLength: int64(len(pkg)),
+				Body:          stallBody,
+				Request:       req,
+			}, nil
+		case mirror2Prefix + officialPkgURL:
+			record("mirror2")
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        make(http.Header),
+				ContentLength: int64(len(pkg)),
+				Body:          io.NopCloser(bytes.NewReader(pkg)),
+				Request:       req,
+			}, nil
+		default:
+			return nil, errors.New("unexpected URL: " + req.URL.String())
+		}
+	})
+
+	a := newFeatureApp(t, nil, func(o *Options) {
+		o.UpdateHTTPClient = &http.Client{Transport: rt}
+		o.UpdateURLValidator = func(raw string) error {
+			if strings.HasPrefix(raw, "https://github.com/") ||
+				strings.HasPrefix(raw, mirror1Prefix) ||
+				strings.HasPrefix(raw, mirror2Prefix) {
+				return nil
+			}
+			return errors.New("rejected test URL")
+		}
+	})
+	if err := a.Store().Update(func(c *config.Config) error {
+		c.Update.PublicKeyPath = keyFile
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		progMu        sync.Mutex
+		cur           server.UpdateProgress
+		sources       []string
+		sawResetAfter bool
+		sawMirror1    bool
+	)
+	ctx := server.WithUpdateProgress(t.Context(), server.UpdateProgressHooks{
+		Update: func(fn func(*server.UpdateProgress)) {
+			progMu.Lock()
+			fn(&cur)
+			if cur.Phase == "downloading" && cur.Source != "" {
+				if len(sources) == 0 || sources[len(sources)-1] != cur.Source {
+					sources = append(sources, cur.Source)
+				}
+				if cur.Source == "镜像 mirror1.example.test" {
+					sawMirror1 = true
+				}
+				if sawMirror1 && cur.Source == "镜像 mirror2.example.test" && cur.DownloadedBytes == 0 {
+					sawResetAfter = true
+				}
+			}
+			progMu.Unlock()
+		},
+	})
+
+	prev, err := a.PreviewUpdate(ctx, server.UpdatePreviewRequest{
+		Action:      "fetch",
+		ManifestURL: config.DefaultUpdateManifestURL,
+	})
+	if err != nil {
+		t.Fatalf("stall fallback PreviewUpdate failed: %v", err)
+	}
+	if prev.PackageSHA256 != pkgSUM || !prev.Signed {
+		t.Fatalf("unexpected preview after fallback: %+v", prev)
+	}
+	if len([]rune(prev.Notes)) != maxUpdateNotesRunes || !strings.HasSuffix(prev.Notes, "…") {
+		t.Fatalf("preview notes not capped cleanly: len=%d", len([]rune(prev.Notes)))
+	}
+	if got := stallBody.closeCount.Load(); got != 1 {
+		t.Fatalf("stalled mirror body Close() called %d times, want exactly 1", got)
+	}
+	if strings.Join(attemptOrder, ",") != "direct,mirror1,mirror2" {
+		t.Fatalf("attempt order=%v want direct,mirror1,mirror2", attemptOrder)
+	}
+	progMu.Lock()
+	defer progMu.Unlock()
+	if strings.Join(sources, ",") != "GitHub 直连,镜像 mirror1.example.test,镜像 mirror2.example.test" {
+		t.Fatalf("progress sources=%v", sources)
+	}
+	if !sawResetAfter {
+		t.Fatal("expected DownloadedBytes to reset to 0 when switching to mirror2")
+	}
+
+	// Verify applied package contains no leftover bytes from stalled mirror1.
+	if _, err := a.ApplyUpdate(t.Context(), prev.Confirm); err != nil {
+		t.Fatalf("ApplyUpdate: %v", err)
+	}
+	if got, err := os.ReadFile(a.updatePackagePath()); err != nil || !bytes.Equal(got, pkg) {
+		t.Fatalf("applied package corrupted: err=%v len=%d want=%d", err, len(got), len(pkg))
+	}
+}

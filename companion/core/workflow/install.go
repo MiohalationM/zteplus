@@ -1638,6 +1638,7 @@ type releaseManifest struct {
 	LiteVersion         string         `json:"lite_version,omitempty"`
 	Build               string         `json:"build,omitempty"`
 	PublishedAt         string         `json:"published_at,omitempty"`
+	Notes               string         `json:"notes,omitempty"`
 	URL                 string         `json:"url"`
 	SHA256              string         `json:"sha256"`
 	Size                int64          `json:"size,omitempty"`

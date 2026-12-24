@@ -20,6 +20,7 @@
     busy: false,
     recoveredBusy: false,
     relaunchLock: false,
+    toolUpdateRunning: false,
     connected: false,
     mode: "wizard", // "wizard" | "advanced"
     mobTab: "home", // "home" | "progress" | "files"
@@ -246,6 +247,10 @@
     }
     var prefix = evt.level === "error" ? "错误: " : (evt.level === "warn" ? "提示: " : "");
     appendLog(prefix + evt.title + (evt.detail ? " — " + evt.detail : ""));
+    if (state.toolUpdateRunning) {
+      setAboutUpdateProgressVisible(true);
+      syncAboutUpdateProgress(evt.title || "正在下载更新…", evt.detail || "", evt.percent);
+    }
   }
 
   function isAndroidPlatform() {
@@ -3633,9 +3638,107 @@
     });
   }
 
+  function stripInlineMarkdown(s) {
+    return String(s || "")
+      .replace(/\[([^\[\]]+)\]\([^()\s]+\)/g, "$1")
+      .replace(/`([^`]*)`/g, "$1");
+  }
+
+  function appendInlineLine(parent, text) {
+    var clean = stripInlineMarkdown(text);
+    var re = /\*\*([^*]+)\*\*/g;
+    var lastIndex = 0;
+    var match;
+    while ((match = re.exec(clean)) !== null) {
+      if (match.index > lastIndex) {
+        parent.appendChild(document.createTextNode(clean.slice(lastIndex, match.index)));
+      }
+      var strong = document.createElement("strong");
+      strong.textContent = match[1];
+      parent.appendChild(strong);
+      lastIndex = re.lastIndex;
+    }
+    if (lastIndex < clean.length) {
+      parent.appendChild(document.createTextNode(clean.slice(lastIndex)));
+    }
+  }
+
+  function renderUpdateNotes(el, rawNotes) {
+    if (!el) { return; }
+    el.textContent = "";
+    var normalized = String(rawNotes || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+    if (!normalized) {
+      el.hidden = true;
+      return;
+    }
+    var lines = normalized.split("\n");
+    var start = 0;
+    while (start < lines.length && !lines[start].trim()) { start++; }
+    if (start < lines.length && /^#{1,3}\s+ZTEPlus\s+v?[\w.-]+/i.test(lines[start].trim())) {
+      start++;
+      while (start < lines.length && !lines[start].trim()) { start++; }
+    }
+    var ul = null;
+    for (var i = start; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (!line) {
+        ul = null;
+        continue;
+      }
+      var headingMatch = line.match(/^#{1,6}\s+(.*)$/);
+      if (headingMatch) {
+        ul = null;
+        var h4 = document.createElement("h4");
+        h4.textContent = stripInlineMarkdown(headingMatch[1]).replace(/\*\*([^*]+)\*\*/g, "$1");
+        el.appendChild(h4);
+        continue;
+      }
+      var bulletMatch = line.match(/^[-*+•]\s+(.*)$/);
+      if (bulletMatch) {
+        if (!ul) {
+          ul = document.createElement("ul");
+          el.appendChild(ul);
+        }
+        var li = document.createElement("li");
+        appendInlineLine(li, bulletMatch[1]);
+        ul.appendChild(li);
+        continue;
+      }
+      ul = null;
+      var p = document.createElement("p");
+      appendInlineLine(p, line);
+      el.appendChild(p);
+    }
+    el.hidden = !(el.childNodes && el.childNodes.length > 0);
+  }
+
+  function setAboutUpdateProgressVisible(visible) {
+    var box = $("about-update-progress");
+    if (box) { box.hidden = !visible; }
+  }
+
+  function syncAboutUpdateProgress(title, detail, percent) {
+    var label = $("about-update-progress-label");
+    var det = $("about-update-progress-detail");
+    var bar = $("about-update-progress-bar");
+    var pctEl = $("about-update-progress-pct");
+    if (label && typeof title === "string" && title) {
+      label.textContent = title;
+    }
+    if (det && typeof detail === "string") {
+      det.textContent = detail;
+    }
+    if (typeof percent === "number" && !isNaN(percent)) {
+      var clamped = Math.max(0, Math.min(100, Math.round(percent)));
+      if (bar && bar.style) { bar.style.width = clamped + "%"; }
+      if (pctEl) { pctEl.textContent = clamped + "%"; }
+    }
+  }
+
   function renderAboutUpdateStatus(info, checkErr) {
     var badge = $("about-update-badge");
     var text = $("about-update-text");
+    var notesEl = $("about-update-notes");
     var selfBtn = $("btn-about-self-update");
     var upgBtn = $("btn-about-upgrade-router");
     if (!badge || !text) { return; }
@@ -3653,6 +3756,7 @@
       badge.textContent = "更新源不可用";
       badge.className = "tag warn";
       text.textContent = "更新源不可用（无法确认是否有新版本）：" + (checkErr || "当前网络或发布源不可达") + "。" + lastTimeNote;
+      renderUpdateNotes(notesEl, "");
       if (selfBtn) { selfBtn.hidden = true; }
       if (upgBtn) { upgBtn.hidden = true; }
       return;
@@ -3661,10 +3765,13 @@
       badge.textContent = "未检查";
       badge.className = "tag neutral";
       text.textContent = "尚未检查更新（未访问云端）。点击「立即检查更新」可获取经官方数字签名校验的最新版本信息。";
+      renderUpdateNotes(notesEl, "");
       if (selfBtn) { selfBtn.hidden = true; }
       if (upgBtn) { upgBtn.hidden = true; }
       return;
     }
+
+    renderUpdateNotes(notesEl, info && info.notes ? info.notes : "");
 
     var latest = info.latest_version ? ("v" + info.latest_version.replace(/^v/i, "")) : "未知";
     var rawLatestRouter = info.latest_router_version || info.latest_version;
@@ -3773,8 +3880,8 @@
       ? ("v" + state.updateInfo.latest_version.replace(/^v/i, ""))
       : "最新版本";
     var bodyText = isAndroid
-      ? ("将下载 " + latest + " 并通过官方数字签名校验后唤起系统安装器更新。\n无需重启路由器，本机备份和密钥会完整保留。")
-      : ("将下载 " + latest + " 并通过官方数字签名校验后自动替换并重启工具箱。\n无需重启路由器，本机备份和密钥会完整保留。");
+      ? ("将下载 " + latest + " 并通过官方数字签名校验后唤起系统安装器更新。\n无需重启路由器，本机备份和密钥会完整保留。更新内容可在「关于」面板查看。")
+      : ("将下载 " + latest + " 并通过官方数字签名校验后自动替换并重启工具箱。\n无需重启路由器，本机备份和密钥会完整保留。更新内容可在「关于」面板查看。");
     confirmDialog(
       "一键更新 ZTEPlus 工具箱至 " + latest,
       bodyText,
@@ -3784,6 +3891,9 @@
     ).then(function (confirmed) {
       if (!confirmed) { return; }
       resetRun();
+      state.toolUpdateRunning = true;
+      setAboutUpdateProgressVisible(true);
+      syncAboutUpdateProgress("正在准备更新 " + latest + "…", "获取签名清单与校验信息", 5);
       setBusy(true);
       appendLog("开始下载并验签工具箱更新 " + latest + "…");
       return post("/api/updates/self-update", {})
@@ -3796,6 +3906,7 @@
           var verLabel = d.version ? ("v" + d.version.replace(/^v/i, "")) : latest;
           if (d.relaunching) {
             state.relaunchLock = true;
+            syncAboutUpdateProgress("已升级至 " + verLabel + "，正在重启…", "新版本窗口即将自动打开", 100);
             setRunBadge("正在重启新版…", "ok");
             appendLog("已升级至 " + verLabel + "，新版本工具箱窗口即将自动打开；此旧页面可安全关闭。");
             if ($("update-banner-title")) {
@@ -3806,15 +3917,23 @@
             }
             if ($("btn-self-update-tool")) { $("btn-self-update-tool").hidden = true; }
           } else {
+            syncAboutUpdateProgress(isAndroid ? "已唤起系统安装器" : ("已升级至 " + verLabel), d.manual_hint || "", 100);
             setRunBadge(isAndroid ? "已唤起安装器" : "已更新", "ok");
             appendLog(d.manual_hint || ("已替换程序至 " + verLabel + "，请重新打开 ZTEPlus 工具箱。"));
             setBusy(false);
           }
         })
         .catch(function (err) {
+          syncAboutUpdateProgress("更新失败", (err && err.message) || "下载或校验失败", state.lastPercent || 0);
           setRunBadge("更新失败", "warn");
           appendLog("错误: " + err.message);
           setBusy(false);
+        })
+        .then(function () {
+          state.toolUpdateRunning = false;
+          if (!state.relaunchLock) {
+            setAboutUpdateProgressVisible(false);
+          }
         });
     });
   }

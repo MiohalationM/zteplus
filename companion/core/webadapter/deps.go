@@ -1,6 +1,7 @@
 package webadapter
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"zteplus-companion/core/sshclient"
@@ -24,7 +26,19 @@ import (
 	"zteplus-companion/core/workflow"
 )
 
-const maxArtifactDownloadBytes = 32 << 20
+const (
+	maxArtifactDownloadBytes  = 32 << 20
+	artifactSpeedWindow       = 3 * time.Second
+	artifactSpeedSampleEvery  = 150 * time.Millisecond
+	artifactProgressEvery     = 150 * time.Millisecond
+	artifactProgressByteDelta = int64(64 << 10)
+)
+
+var (
+	artifactHeaderTimeout      = 15 * time.Second
+	artifactIdleStallTimeout   = 45 * time.Second
+	artifactMaxDownloadTimeout = 600 * time.Second
+)
 
 // DepsOptions customizes production transport wiring returned by
 // DefaultDepsWithOptions.
@@ -167,11 +181,12 @@ func DefaultKeyPath(req workflow.Request) string {
 
 // newArtifactHTTPClient builds the HTTPS-only client used for internet artifact
 // downloads: respects HTTP/HTTPS proxy env vars, enforces TLS >= 1.2 and
-// HTTPS-only redirects, and uses fast dial/TLS/header timeouts so unreachable
-// mirrors fail over quickly while slow downloads have up to 120s overall.
+// HTTPS-only redirects, and uses fast dial/TLS/header timeouts without a fixed
+// total request Timeout so slow steady downloads can complete under the
+// body idle-stall watchdog and outer max download cap.
 func newArtifactHTTPClient() *http.Client {
 	return &http.Client{
-		Timeout: 120 * time.Second,
+		Timeout: 0,
 		Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
 			DialContext: (&net.Dialer{
@@ -179,7 +194,7 @@ func newArtifactHTTPClient() *http.Client {
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 12 * time.Second,
+			ResponseHeaderTimeout: artifactHeaderTimeout,
 			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -212,6 +227,39 @@ func isHexSHA256(s string) bool {
 	return err == nil
 }
 
+type artifactSpeedSample struct {
+	at    time.Time
+	bytes int64
+}
+
+func formatArtifactBytes(b int64) string {
+	if b < 0 {
+		b = 0
+	}
+	switch {
+	case b >= 1<<20:
+		return fmt.Sprintf("%.2f MiB", float64(b)/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(b)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func formatIdleStallSeconds(d time.Duration) string {
+	if d >= time.Second && d%time.Second == 0 {
+		return fmt.Sprintf("%d", int(d/time.Second))
+	}
+	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", d.Seconds()), "0"), ".")
+}
+
+func formatDownloadedOverTotal(downloaded, total int64) string {
+	if total > 0 {
+		return fmt.Sprintf("%s / %s", formatArtifactBytes(downloaded), formatArtifactBytes(total))
+	}
+	return fmt.Sprintf("%s / 未知大小", formatArtifactBytes(downloaded))
+}
+
 func downloadHTTPSArtifactWithClient(ctx context.Context, client *http.Client, rawURL, wantSHA256 string) ([]byte, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
@@ -227,25 +275,238 @@ func downloadHTTPSArtifactWithClient(ctx context.Context, client *http.Client, r
 		return nil, fmt.Errorf("webadapter: 期望的 SHA-256 格式无效（必须为 64 位十六进制）")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	maxTimeout := artifactMaxDownloadTimeout
+	maxCtx, cancelMax := ctx, func() {}
+	if maxTimeout > 0 {
+		maxCtx, cancelMax = context.WithTimeout(ctx, maxTimeout)
+	}
+	defer cancelMax()
+
+	reqCtx, cancelReq := context.WithCancel(maxCtx)
+	defer cancelReq()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
+	}
+
+	headerTimeout := artifactHeaderTimeout
+	var (
+		hdrMu       sync.Mutex
+		hdrFinished bool
+		hdrTimedOut bool
+		headerTimer *time.Timer
+	)
+	if headerTimeout > 0 {
+		headerTimer = time.AfterFunc(headerTimeout, func() {
+			hdrMu.Lock()
+			if !hdrFinished {
+				hdrTimedOut = true
+				cancelReq()
+			}
+			hdrMu.Unlock()
+		})
 	}
 	resp, err := client.Do(req)
+	hdrMu.Lock()
+	hdrFinished = true
+	headerTimedOut := hdrTimedOut
+	hdrMu.Unlock()
+	if headerTimer != nil {
+		headerTimer.Stop()
+	}
+	if headerTimedOut {
+		if err == nil && resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, fmt.Errorf("webadapter: 等待响应头超时（超过 %s 秒）: %w", formatIdleStallSeconds(headerTimeout), context.DeadlineExceeded)
+	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("webadapter: 下载已取消: %w", ctxErr)
+		}
+		if errors.Is(maxCtx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("webadapter: 下载超过总时长上限 %v: %w", maxTimeout, context.DeadlineExceeded)
+		}
 		return nil, err
 	}
-	defer resp.Body.Close()
+
+	var closeOnce sync.Once
+	closeBody := func() {
+		closeOnce.Do(func() {
+			_ = resp.Body.Close()
+		})
+	}
+	defer closeBody()
+
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("webadapter: 下载返回 HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxArtifactDownloadBytes+1))
-	if err != nil {
-		return nil, err
+
+	total := resp.ContentLength
+	if total < 0 {
+		total = -1
 	}
-	if len(data) > maxArtifactDownloadBytes {
-		return nil, fmt.Errorf("webadapter: 下载文件超过 %d 字节上限", maxArtifactDownloadBytes)
+	idleTimeout := artifactIdleStallTimeout
+	var (
+		watchMu        sync.Mutex
+		lastProgressAt = time.Now()
+		stallTimedOut  bool
+		bodyDone       bool
+	)
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		resetTimer := func(d time.Duration) {
+			if d <= 0 {
+				d = time.Millisecond
+			}
+			if timer == nil {
+				timer = time.NewTimer(d)
+				timerCh = timer.C
+				return
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(d)
+		}
+		if idleTimeout > 0 {
+			resetTimer(idleTimeout)
+			defer func() {
+				if timer != nil {
+					timer.Stop()
+				}
+			}()
+		}
+		for {
+			select {
+			case <-stopWatch:
+				return
+			case <-maxCtx.Done():
+				closeBody()
+				return
+			case <-timerCh:
+				watchMu.Lock()
+				if bodyDone {
+					watchMu.Unlock()
+					return
+				}
+				elapsed := time.Since(lastProgressAt)
+				if elapsed >= idleTimeout {
+					stallTimedOut = true
+					watchMu.Unlock()
+					closeBody()
+					return
+				}
+				remaining := idleTimeout - elapsed
+				watchMu.Unlock()
+				resetTimer(remaining)
+			}
+		}
+	}()
+
+	stopWatchdog := func() (stalled bool) {
+		watchMu.Lock()
+		bodyDone = true
+		stalled = stallTimedOut
+		watchMu.Unlock()
+		close(stopWatch)
+		<-watchDone
+		return stalled
 	}
+
+	progressFn := workflow.DownloadProgressFromContext(ctx)
+	startAt := time.Now()
+	samples := []artifactSpeedSample{{at: startAt, bytes: 0}}
+	lastAppendAt := startAt
+	var (
+		lastEmitAt    time.Time
+		lastEmitBytes int64
+		downloaded    int64
+		out           bytes.Buffer
+	)
+	if total > 0 && total <= maxArtifactDownloadBytes {
+		out.Grow(int(total))
+	}
+	calcSpeed := func(now time.Time, curBytes int64) int64 {
+		base := samples[0]
+		dt := now.Sub(base.at).Seconds()
+		delta := curBytes - base.bytes
+		if dt <= 0 || delta <= 0 {
+			return 0
+		}
+		return int64(float64(delta) / dt)
+	}
+
+	buf := make([]byte, 32*1024)
+	var readErr error
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			now := time.Now()
+			downloaded += int64(n)
+			watchMu.Lock()
+			lastProgressAt = now
+			watchMu.Unlock()
+
+			if downloaded > maxArtifactDownloadBytes {
+				stopWatchdog()
+				return nil, fmt.Errorf("webadapter: 下载文件超过 %d 字节上限", maxArtifactDownloadBytes)
+			}
+			out.Write(buf[:n])
+
+			if now.Sub(lastAppendAt) >= artifactSpeedSampleEvery {
+				samples = append(samples, artifactSpeedSample{at: now, bytes: downloaded})
+				lastAppendAt = now
+			}
+			cutoff := now.Add(-artifactSpeedWindow)
+			drop := 0
+			for drop+1 < len(samples) && samples[drop+1].at.Before(cutoff) {
+				drop++
+			}
+			if drop > 0 {
+				samples = samples[drop:]
+			}
+
+			if progressFn != nil && (lastEmitAt.IsZero() || now.Sub(lastEmitAt) >= artifactProgressEvery || downloaded-lastEmitBytes >= artifactProgressByteDelta) {
+				progressFn(downloaded, total, calcSpeed(now, downloaded))
+				lastEmitAt = now
+				lastEmitBytes = downloaded
+			}
+		}
+		if err != nil {
+			readErr = err
+			break
+		}
+	}
+
+	stalled := stopWatchdog()
+	if readErr != io.EOF {
+		progressLabel := formatDownloadedOverTotal(downloaded, total)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("webadapter: 下载已取消（已下载 %s）: %w", progressLabel, ctxErr)
+		}
+		if stalled {
+			return nil, fmt.Errorf("webadapter: 连续 %s 秒无新数据（已下载 %s）: %w", formatIdleStallSeconds(idleTimeout), progressLabel, context.DeadlineExceeded)
+		}
+		if errors.Is(maxCtx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("webadapter: 下载超过总时长上限 %v（已下载 %s）: %w", maxTimeout, progressLabel, context.DeadlineExceeded)
+		}
+		return nil, fmt.Errorf("webadapter: 下载中断（已下载 %s）: %w", progressLabel, readErr)
+	}
+
+	if progressFn != nil && (lastEmitAt.IsZero() || lastEmitBytes != downloaded) {
+		progressFn(downloaded, total, calcSpeed(time.Now(), downloaded))
+	}
+
+	data := out.Bytes()
 	if want != "" {
 		sum := sha256.Sum256(data)
 		got := hex.EncodeToString(sum[:])
