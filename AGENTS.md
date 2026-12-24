@@ -13,7 +13,7 @@ src/zteplus/      # 路由器端 Go 控制面（纯 Go 标准库零第三方依�
 web/              # Preact + Vite 离线 Web 控制台（构建输出至 src/zteplus/web/dist/）
 companion/        # 可独立使用的四端工具箱 ZTEPlus-Tool（独立 go.mod：zteplus-companion）
 tools/            # 零 pip 依赖 Python 3.10+ 离线核验/只读巡检脚本与静态 Dropbear 构建脚本（见 tools/README.md）
-plugins/          # 插件开发模板与 5 款官方独立插件仓库索引（见 plugins/README.md）
+plugins/          # 插件开发模板与 6 款官方独立插件仓库索引（见 plugins/README.md）
 skills/           # AI 技能手册（路由运维 zteplus-router / 新机型适配 zteplus-device-adapt / 插件适配 zteplus-plugin-adapt）
 docs/             # 文档中心（docs/README.md、安装恢复、兼容矩阵、插件手册、devices/ 硬件档案、design/ 架构契约、versions/ v2.0.0）
 ```

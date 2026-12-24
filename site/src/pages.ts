@@ -128,6 +128,13 @@ export const plugins = [
     '给 NAS 和家中设备设置好记的域名，支持通配符、内网解析和家庭守护。',
     '2.0 MiB',
   ],
+  [
+    'radar',
+    '全屋抓包',
+    'net-capture',
+    '在路由器按设备观察协议、域名与连接异常，短时纯内存抓包并导出 Wireshark PCAP。',
+    '2.0 MiB',
+  ],
 ]
 
 function pluginCards(full = false) {
@@ -236,7 +243,7 @@ const pluginDevPillars: [string, string, string][] = [
   [
     'sparkles',
     'AI 辅助开发开箱即用',
-    '仓库配齐插件适配 Skill、起步模板、5 款 MIT 官方插件源码范本与离线校验脚本，直接交给 AI 编程助手即可快速封装现有开源工具并验证。',
+    '仓库配齐插件适配 Skill、起步模板、6 款 MIT 官方插件源码范本与离线校验脚本，直接交给 AI 编程助手即可快速封装现有开源工具并验证。',
   ],
   [
     'share-2',
@@ -320,7 +327,7 @@ export function pluginPage() {
     <p>在控制台打开「插件 → 探索市场」，按需安装。市场会核对设备架构与 /Plugin 剩余空间，自动匹配精简版或完整版。</p></div>
     <div class="row"><h2>官方插件 <small>MIT</small></h2>${textLink('/docs/plugin-beta/', '安装与救援手册')}</div>
     ${pluginCards(true)}
-    <aside class="notice">${icon('info')}<div>这五款插件面向 <a href="/devices/">ARM64 完整版机型</a>，不适用于 Lite。BE5100 已实测其中四款及 Tailscale 精简版，Tailscale 完整版仍待大闪存机型验证。安装社区插件前请核对来源、签名和权限。</div></aside>
+    <aside class="notice">${icon('info')}<div>这六款插件面向 <a href="/devices/">ARM64 完整版机型</a>，不适用于 Lite。BE5100 已实测其中四款及 Tailscale 精简版，Tailscale 完整版与全屋抓包（net-capture）持续补测中。安装社区插件前请核对来源、签名和权限。</div></aside>
     <section class="split developer"><div>
       <div class="eyebrow">${icon('code-xml')}低门槛开发 · 欢迎用 AI 辅助</div>
       <h2>自己做插件其实很简单</h2>

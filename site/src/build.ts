@@ -63,7 +63,7 @@ for (const [path, title, content, desc] of [
     '/plugins/',
     '插件生态',
     pluginPage(),
-    '探索 ZTEPlus 免重启热加载插件市场：5 款 MIT 官方开源插件（内网测速、DDNS、WireGuard、Tailscale、内网域名）与免固件 SDK、AI 辅助封装指南。',
+    '探索 ZTEPlus 免重启热加载插件市场：6 款 MIT 官方开源插件（内网测速、DDNS、WireGuard、Tailscale、内网域名、全屋抓包）与免固件 SDK、AI 辅助封装指南。',
   ],
   ['/404.html', '页面未找到', notFound, '页面未找到，试试站内搜索或返回 ZTEPlus 首页。'],
 ] as const)

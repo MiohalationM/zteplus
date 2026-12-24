@@ -69,7 +69,7 @@ ZTEPlus ships a built-in LAN **MCP (Model Context Protocol)** server compatible 
 
 ## Official Plugin Ecosystem
 
-All 5 official plugins are open-sourced in standalone repositories under the **MIT License** (easy to audit, fork, or learn from). Install with one click from **Plugins → Explore Market** in the console, or sideload local `.rpkg` packages with custom icons:
+All 6 official plugins are open-sourced in standalone repositories under the **MIT License** (easy to audit, fork, or learn from). Install with one click from **Plugins → Explore Market** in the console, or sideload local `.rpkg` packages with custom icons:
 
 | Plugin | Description | Size | Hardware Verified |
 | :--- | :--- | :---: | :--- |
@@ -78,6 +78,7 @@ All 5 official plugins are open-sourced in standalone repositories under the **M
 | [**`wireguard`**](https://github.com/MiohalationM/zteplus-plugin-wireguard) | Userspace WireGuard home-VPN server with phone QR codes, keeping FFE intact | `~2.3 MiB` | ✅ BE5100 |
 | [**`tailscale`**](https://github.com/MiohalationM/zteplus-plugin-tailscale) | Zero-public-IP mesh VPN & subnet router; auto-dispatches Slim / Full by flash space | `~4.3` / `18.5 MiB` | ✅ Slim BE5100<br />🧪 Full pending |
 | [**`home-dns`**](https://github.com/MiohalationM/zteplus-plugin-home-dns) | Custom LAN hostnames for NAS/homelab, wildcard split-DNS & family protection | `~2.0 MiB` | ✅ BE5100 |
+| [**`net-capture`**](https://github.com/MiohalationM/zteplus-plugin-net-capture) | Pure-Go `AF_PACKET` + BPF whole-LAN capture, per-device domain insights & PCAP export | `~2.0 MiB` | 🧪 Offline verified |
 
 **Low-barrier plugin development (AI-assisted workflows warmly welcomed):**
 
@@ -231,7 +232,7 @@ Core architecture invariants enforced by CI:
 
 ## License, Credits & Disclaimer
 
-- **License**: Core repository is licensed under **GNU GPL v3.0** ([`LICENSE`](LICENSE)); all 5 standalone official plugin repositories are licensed under the **MIT License**.
+- **License**: Core repository is licensed under **GNU GPL v3.0** ([`LICENSE`](LICENSE)); all 6 standalone official plugin repositories are licensed under the **MIT License**.
 - **Community**: Open-source sharing and feedback on [`GitHub Discussions`](https://github.com/MiohalationM/zteplus/discussions) and [`LINUX DO`](https://linux.do).
 - **Credits**: Built with [`Dropbear`](https://github.com/mkj/dropbear), [`musl libc`](https://musl.libc.org/), [`Preact`](https://github.com/preactjs/preact), [`Vite`](https://github.com/vitejs/vite), [`mkst/zte-config-utility`](https://github.com/mkst/zte-config-utility), and the open-source ZTE router community (full notices in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).
 - **Disclaimer**: Independent community project — not affiliated with or endorsed by ZTE Corporation. Intended strictly for user-owned devices on your own LAN using your stock administrator password. Contains no unauthenticated exploits, stock firmware images, or closed-source forwarding cores. Always create and verify a `config.bin` cold backup before modifying your router.

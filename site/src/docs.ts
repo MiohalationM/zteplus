@@ -64,7 +64,7 @@ const groups: DocGroup[] = [
     entries: [
       { file: 'docs/PLUGIN-BETA.md', title: '插件安装与救援', summary: '通过市场或本地包安装插件，以及异常一键救援' },
       { file: 'skills/zteplus-router/SKILL.md', title: 'AI 运维与 MCP 接入', summary: '3 步接入 AI 客户端，只读诊断与授权调优路由器' },
-      { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '5 款 MIT 官方插件源码与社区市场发布指南' },
+      { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '6 款 MIT 官方插件源码与社区市场发布指南' },
       { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
     ],
   },
