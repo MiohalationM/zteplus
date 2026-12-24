@@ -62,6 +62,37 @@ func TestParseARPAndDHCP(t *testing.T) {
 	}
 }
 
+func TestDeviceRegistryMultiVLANBridgeAndCIDRIsolation(t *testing.T) {
+	dir := t.TempDir()
+	arpPath := filepath.Join(dir, "arp")
+	leasePath := filepath.Join(dir, "leases")
+	arp := "IP address HW type Flags HW address Mask Device\n" +
+		"198.51.100.11 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n" +
+		"192.0.2.50    0x1 0x2 aa:bb:cc:dd:ee:02 * br-iot\n" +
+		"203.0.113.1   0x1 0x2 aa:bb:cc:dd:ee:03 * eth0.4\n"
+	leases := "1790000000 aa:bb:cc:dd:ee:01 198.51.100.11 main-laptop *\n" +
+		"1790000000 aa:bb:cc:dd:ee:02 192.0.2.50 iot-plug *\n" +
+		"1790000000 aa:bb:cc:dd:ee:04 198.51.100.12 idle-phone *\n"
+	if err := os.WriteFile(arpPath, []byte(arp), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(leasePath, []byte(leases), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := NewDeviceRegistry(arpPath, leasePath, nil, time.Now)
+	r.SetLANBridge("br-lan")
+	r.SetLANCIDR("198.51.100.0/24")
+	got := r.Refresh()
+	if len(got) != 2 {
+		t.Fatalf("expected 2 main-LAN devices (excluding br-iot and eth0.4), got %+v", got)
+	}
+	for _, d := range got {
+		if d.MAC == "aa:bb:cc:dd:ee:02" || d.MAC == "aa:bb:cc:dd:ee:03" {
+			t.Fatalf("foreign VLAN/WAN device leaked into main LAN registry: %+v", d)
+		}
+	}
+}
+
 func TestDeviceRegistryMergeUpdateAndNewDevice(t *testing.T) {
 	dir := t.TempDir()
 	arpPath := filepath.Join(dir, "arp")

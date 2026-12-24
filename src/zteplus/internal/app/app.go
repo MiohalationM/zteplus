@@ -417,6 +417,8 @@ func New(opts Options) (*App, error) {
 	})
 	a.applyDNSHosts(cfg)
 	a.devs = stewards.NewDeviceRegistry("/proc/net/arp", "/tmp/dhcp.leases", cfg.Devices, time.Now)
+	a.devs.SetLANBridge(cfg.Dataplane.BrIface)
+	a.devs.SetLANCIDR(cfg.Dataplane.LanCIDR)
 	a.devs.SetCommandRunner(commandRunner{})
 	a.mon = stewards.NewMonitor(stewards.OSProcReader{}, cfg.Dataplane.WanIface, time.Now, func(e model.Event) {
 		a.notifyEvent(e)
