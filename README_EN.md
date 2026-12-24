@@ -195,6 +195,7 @@ ZTE's stock plugin launcher pins child processes to CPU0 — the same core handl
 - **Forgot console password**: Click **Reset Console Password** inside `ZTEPlus-Tool`.
 - **Upgrade ZTEPlus**: Drop a signed release package into **System & Maintenance** in the web console, or run an in-place config-preserving upgrade via `ZTEPlus-Tool`.
 - **Upgrade stock ZTE firmware**: Run **Standard Uninstall (Keep SSH)** first → upgrade in stock admin UI → save a fresh `config.bin` backup → reinstall ZTEPlus.
+- **Multiple ZTE routers & EasyMesh**: For standard EasyMesh setups, **installing on the primary router alone covers the whole home**. Power users can also run ZTEPlus on a secondary router as an extra ARM64 plugin host by installing before Mesh pairing and turning off AdBlock + custom DNS upstreams on the secondary node (auto-switches to stock DNS passthrough with zero conflict; note `BE3600 Pro` stock `uuplugind` skips autostart in AP/bridge/Slave mode).
 - **Two-tier rollback**: Choose **Standard Uninstall** (keeps SSH, instant return to stock forwarding) or **Full Factory Restore** (removes SSH while preserving WAN & Wi-Fi settings).
 
 <details>
