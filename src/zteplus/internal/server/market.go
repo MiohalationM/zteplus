@@ -1677,9 +1677,13 @@ type marketDownloadCandidate struct {
 	idleTimeout   time.Duration
 }
 
-func downloadMarketAssetWithMirrors(ctx context.Context, c *http.Client, repo string, pkg marketAsset, hasPubKey bool, tmp *os.File, strictContentLength bool, obs *marketObserver) (int64, error) {
+func downloadMarketAssetWithMirrors(ctx context.Context, c *http.Client, repo string, pkg marketAsset, tmp *os.File, strictContentLength bool, obs *marketObserver) (int64, error) {
 	var candidates []marketDownloadCandidate
-	if pkg.downloadURL != "" && (pkg.sha256Hex != "" || hasPubKey) {
+	// Public mirrors are only eligible when GitHub provided a native SHA-256
+	// digest so every mirror candidate is cryptographically verified inside the
+	// fallback loop before exiting (never risking an unverified same-size mirror
+	// payload bypassing fallback to direct GitHub).
+	if pkg.downloadURL != "" && pkg.sha256Hex != "" {
 		seen := make(map[string]bool, len(marketMirrorPrefixes))
 		for _, rawPrefix := range marketMirrorPrefixes {
 			prefix, host := normalizeMarketMirrorPrefix(rawPrefix)
@@ -3018,7 +3022,7 @@ func serveMarketInternal(ctx context.Context, w http.ResponseWriter, c *http.Cli
 		}()
 	}
 
-	n, dlErr := downloadMarketAssetWithMirrors(dlGroupCtx, dlClient, q.Repo, pkg, key.ID > 0, tmp, true, obs)
+	n, dlErr := downloadMarketAssetWithMirrors(dlGroupCtx, dlClient, q.Repo, pkg, tmp, true, obs)
 	if dlErr != nil {
 		dlGroupCancel()
 	}

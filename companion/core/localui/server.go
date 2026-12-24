@@ -1953,12 +1953,19 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, workflow.ErrStockUUConflict) {
-			_ = s.clearChange(receipt)
-			writeJSON(w, workflowErrorStatus(err), map[string]any{
+			telnetLeftOpen := workflow.IsStockUUConflictTelnetLeftOpen(err)
+			if !telnetLeftOpen {
+				_ = s.clearChange(receipt)
+			}
+			resp := map[string]any{
 				"ok":         false,
 				"error":      workflow.Redact(err.Error()),
 				"error_code": "stock_uu_conflict",
-			})
+			}
+			if telnetLeftOpen {
+				resp["telnet_left_open"] = true
+			}
+			writeJSON(w, workflowErrorStatus(err), resp)
 			return
 		}
 		writeError(w, workflowErrorStatus(err), err)
@@ -2182,12 +2189,19 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, workflow.ErrStockUUConflict) {
-			_ = s.clearChange(receipt)
-			writeJSON(w, workflowErrorStatus(err), map[string]any{
+			telnetLeftOpen := workflow.IsStockUUConflictTelnetLeftOpen(err)
+			if !telnetLeftOpen {
+				_ = s.clearChange(receipt)
+			}
+			resp := map[string]any{
 				"ok":         false,
 				"error":      workflow.Redact(err.Error()),
 				"error_code": "stock_uu_conflict",
-			})
+			}
+			if telnetLeftOpen {
+				resp["telnet_left_open"] = true
+			}
+			writeJSON(w, workflowErrorStatus(err), resp)
 			return
 		}
 		if strings.TrimSpace(opts.ZteplusXZPath) == "" && isCloudDownloadErr(err) {

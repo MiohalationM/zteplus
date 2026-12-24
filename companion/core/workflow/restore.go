@@ -644,6 +644,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 	qduuHookState := ""
 	qduuHasStockBackup := false
 	qduuHasStockConfBackup := false
+	var qduuStatus qduuHookStatus
 	if profile.UsesQDUUAutostart() {
 		if opts.Tier == RestoreFull && !keepSSH {
 			st, err := probeQDUUHookStatus(ctx, tr)
@@ -653,6 +654,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			if err := validateQDUUStatusForRestore(st); err != nil {
 				return nil, err
 			}
+			qduuStatus = st
 			qduuHookState = st.pluginState
 			qduuHasStockBackup = st.stockBinExists
 			qduuHasStockConfBackup = st.stockConfExists
@@ -682,7 +684,7 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			return nil, fmt.Errorf("workflow: %s 包含 ssh32 插件行（非纯净原厂备份），已取消导入配置备份；如需彻底恢复原厂请留空不选文件直接执行", opts.ConfigBinPath)
 		}
 		if len(configXML) > 0 {
-			if profile.UsesQDUUAutostart() && qduuHookState == "zteplus" && qduuHasStockBackup {
+			if profile.UsesQDUUAutostart() && ((qduuHookState == "zteplus" && qduuHasStockBackup) || qduuStatus.isPartialConfOnlyRestore()) {
 				_, flags := InspectConfigBinState(configXML, profile)
 				for _, fl := range flags {
 					if fl == "qduu_ssh" {
@@ -826,8 +828,36 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			// disables Telnet before rebooting. Keep SSH & Telnet rescue channels
 			// completely intact until UploadConfig is accepted so a rejected
 			// upload never strands the router without rescue access.
+			// On QDUU models with backed-up stock UU files, restore the stock UU
+			// files BEFORE UploadConfig (staging our hook/conf in RAM /tmp so a
+			// rejected UploadConfig rolls back cleanly) so a fast post-upload
+			// reboot can never leave ZTEPlus's hook or .zteplus-stock stranded.
+			var preUploadUU qduuPreUploadRestore
+			if !keepSSH && profile.UsesQDUUAutostart() && (qduuHasStockBackup || qduuHasStockConfBackup) {
+				var stageErr error
+				preUploadUU, stageErr = stageAndRestoreQDUUStockBeforeUploadConfig(ctx, tr, qduuStatus)
+				if stageErr != nil {
+					res.Partial = true
+					res.SSHKept = true
+					res.TelnetClosed = false
+					warn := "导入配置前恢复原厂 UU 失败（已保留 SSH 救援通道）：" + safeErr(stageErr)
+					res.Warnings = append(res.Warnings, warn)
+					Emit(emit, StepUpload, TotalSteps, "恢复原厂 UU 失败（已保留 SSH 救援通道）", safeErr(stageErr), LevelWarn, 78)
+					return res, fmt.Errorf("workflow: %w（已保留 SSH 救援通道）", stageErr)
+				}
+				if qduuHasStockBackup {
+					res.Executed = append(res.Executed, "恢复原厂 UU 加速器")
+				} else {
+					res.Executed = append(res.Executed, "恢复原厂 uu.conf 并清理 ZTEPlus 钩子")
+				}
+			}
 			Emit(emit, StepUpload, TotalSteps, "导入原厂配置备份", opts.ConfigBinPath, LevelInfo, 80)
 			if err := webClient.UploadConfig(ctx, configBlob); err != nil {
+				if preUploadUU.active {
+					rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+					rollbackQDUUStockAfterUploadConfigFail(rbCtx, tr, preUploadUU)
+					rbCancel()
+				}
 				res.Partial = true
 				res.SSHKept = true
 				res.TelnetClosed = false
@@ -848,26 +878,22 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 				Emit(emit, StepSSH, TotalSteps, keepTitle, keepWarn, LevelWarn, 88)
 			} else {
 				// Clean up ssh32 directories (and ZTEPlus QDUU hook + uu.conf on
-				// QDUU models, or restore backed-up stock UU binaries when present)
-				// on flash now that config.bin has been accepted; surface any
-				// failure as a partial warning (SSH may drop as reboot begins).
+				// clean QDUU models; backed-up stock UU files were already restored
+				// before UploadConfig) on flash now that config.bin has been
+				// accepted; surface any failure as a partial warning (SSH may drop
+				// as reboot begins).
 				rmCmd := "rm -rf " + SSH32Dir + " " + SSH32AppDir
 				if profile.UsesQDUUAutostart() {
 					if qduuHookState == "zteplus" && !qduuHasStockBackup && !qduuHasStockConfBackup {
 						rmCmd += " " + shellQuote(QDUUPluginPath) + " " + shellQuote(QDUUConfPath)
 					}
+					if preUploadUU.active {
+						rmCmd += " " + shellQuote(qduuStageHookPath) + " " + shellQuote(qduuStageConfPath)
+					}
 					rmCmd += " && (rmdir /Plugin/apps 2>/dev/null || true)"
 				}
 				rmCmd += " && sync"
-				var rmSSHErr error
-				if rmSSHErr = run("删除 ssh32 目录", rmCmd); rmSSHErr == nil && profile.UsesQDUUAutostart() && qduuHookState == "zteplus" && (qduuHasStockBackup || qduuHasStockConfBackup) {
-					restoreUULabel := "恢复原厂 UU 加速器"
-					if !qduuHasStockBackup {
-						restoreUULabel = "恢复原厂 uu.conf 并清理 ZTEPlus 钩子"
-					}
-					rmSSHErr = run(restoreUULabel, qduuCleanupOrRestoreCmd(qduuHasStockBackup, qduuHasStockConfBackup))
-				}
-				if rmSSHErr != nil {
+				if rmSSHErr := run("删除 ssh32 目录", rmCmd); rmSSHErr != nil {
 					res.Partial = true
 					warn := "导入配置后清理 ssh32 目录失败（路由器可能已开始重启，若重启后仍有残留请按需复查）：" + safeErr(rmSSHErr)
 					res.Warnings = append(res.Warnings, warn)

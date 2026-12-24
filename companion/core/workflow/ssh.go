@@ -283,7 +283,7 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 	}
 
 	// 2) Establish a write transport (reusing the verified backup if Telnet bootstrap is needed).
-	write, telnetBootstrapped, activeTelnetPW, err := openWriteTransportWithTelnetPassword(ctx, req, deps, backup, emit)
+	write, telnetBootstrapped, telnetNewlyOpened, activeTelnetPW, err := openWriteTransportDetailed(ctx, req, deps, backup, emit)
 	if err != nil {
 		return nil, err
 	}
@@ -306,13 +306,20 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		}
 	}
 	if profile.StaticDropbearARM64 {
-		return setupStaticARM64SSH(ctx, req, deps, opts, profile, backup, write, telnetBootstrapped, preflight, emit)
+		sshRes, sshErr := setupStaticARM64SSH(ctx, req, deps, opts, profile, backup, write, telnetBootstrapped, preflight, emit)
+		if sshErr != nil && errors.Is(sshErr, ErrStockUUConflict) && telnetNewlyOpened {
+			return nil, closeNewlyOpenedTelnetOnStockUUConflict(ctx, write, deps, req.HostOrDefault(), profile, sshErr, emit)
+		}
+		return sshRes, sshErr
 	}
 
 	// 3) Read-only router inspection & dropbear staging BEFORE creating keys or
 	// writing anything to /Plugin.
 	startup, err := inspectSSHStartupWithOptions(ctx, write, profile, opts.ChainStockUU, res, emit)
 	if err != nil {
+		if errors.Is(err, ErrStockUUConflict) && telnetNewlyOpened {
+			return nil, closeNewlyOpenedTelnetOnStockUUConflict(ctx, write, deps, req.HostOrDefault(), profile, err, emit)
+		}
 		return nil, err
 	}
 	rbTransport := write
@@ -696,32 +703,37 @@ func openWriteTransport(ctx context.Context, req Request, deps Deps, preBackup *
 }
 
 func openWriteTransportWithTelnetPassword(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, string, error) {
+	tr, telBoot, _, pw, err := openWriteTransportDetailed(ctx, req, deps, preBackup, emit)
+	return tr, telBoot, pw, err
+}
+
+func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, bool, string, error) {
 	// SSH first: it is the preferred transport.
 	if sshTr, sshErr := deps.openSSH(ctx, req); sshErr == nil && sshTr != nil {
 		Emit(emit, StepSSH, TotalSteps, "使用 SSH 传输", "", LevelInfo, 25)
-		return sshTr, false, "", nil
+		return sshTr, false, false, "", nil
 	} else if errors.Is(sshErr, sshclient.ErrHostKeyChanged) {
 		// Never downgrade to plaintext Telnet when a pinned SSH host key changed.
-		return nil, false, "", fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝回退到明文 Telnet: %w", sshErr)
+		return nil, false, false, "", fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝回退到明文 Telnet: %w", sshErr)
 	}
 	// Telnet second: reuse an already-open LAN Telnet (via caller password or
 	// active credentials extracted from config.bin) without rebooting.
 	if tr, ok, triedCallerPW := tryReuseOpenTelnetWithInfo(ctx, req, deps, preBackup, emit); ok {
-		return tr, true, req.TelnetPassword, nil
+		return tr, true, false, req.TelnetPassword, nil
 	} else if !triedCallerPW && req.TelnetPassword != "" && deps.OpenTelnet != nil {
 		if tr, err := deps.openTelnet(ctx, req); err == nil && tr != nil {
 			Emit(emit, StepSSH, TotalSteps, "使用 Telnet 传输", "", LevelInfo, 25)
-			return tr, true, req.TelnetPassword, nil
+			return tr, true, false, req.TelnetPassword, nil
 		}
 	}
 	// Last resort: unlock Telnet through the stock web path, then dial it.
 	if req.WebPassword == "" {
-		return nil, false, "", fmt.Errorf("workflow: 既没有可用的 SSH/Telnet，也没有原厂管理员密码来开启 Telnet")
+		return nil, false, false, "", fmt.Errorf("workflow: 既没有可用的 SSH/Telnet，也没有原厂管理员密码来开启 Telnet")
 	}
 	Emit(emit, StepTelnet, TotalSteps, "先开启 LAN Telnet", "SSH 尚不可用", LevelInfo, 20)
 	result, err := setTelnet(ctx, req, deps, true, preBackup, emit)
 	if err != nil {
-		return nil, false, "", fmt.Errorf("workflow: 开启 Telnet 失败: %w", err)
+		return nil, false, false, "", fmt.Errorf("workflow: 开启 Telnet 失败: %w", err)
 	}
 	telReq := req
 	if result.TelnetPassword != "" {
@@ -742,7 +754,7 @@ func openWriteTransportWithTelnetPassword(ctx context.Context, req Request, deps
 		tr, telErr = deps.openTelnet(ctx, telReq)
 		if telErr == nil && tr != nil {
 			Emit(emit, StepTelnet, TotalSteps, "Telnet 登录成功", "临时管理通道已就绪", LevelInfo, 32)
-			return tr, true, telReq.TelnetPassword, nil
+			return tr, true, true, telReq.TelnetPassword, nil
 		}
 		if errors.Is(telErr, telnet.ErrAuthFailed) {
 			break
@@ -763,7 +775,7 @@ func openWriteTransportWithTelnetPassword(ctx context.Context, req Request, deps
 			}
 		}
 	}
-	return nil, true, telReq.TelnetPassword, fmt.Errorf("workflow: Telnet 已开启但超时未就绪（已重试 %d 次）: %v", maxTelnetAttempts, telErr)
+	return nil, true, true, telReq.TelnetPassword, fmt.Errorf("workflow: Telnet 已开启但超时未就绪（已重试 %d 次）: %v", maxTelnetAttempts, telErr)
 }
 
 // reconnectOpenTelnet re-dials an already-open LAN Telnet session without

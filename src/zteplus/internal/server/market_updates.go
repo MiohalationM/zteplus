@@ -102,7 +102,7 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 	dlClient := prepareMarketDownloadClient(c)
 	defer dlClient.CloseIdleConnections()
 	dlCtx, dlCancel := context.WithTimeout(ctx, marketDownloadMaxTimeout)
-	n, e := downloadMarketAssetWithMirrors(dlCtx, dlClient, t.Repo, a, false, f, false, nil)
+	n, e := downloadMarketAssetWithMirrors(dlCtx, dlClient, t.Repo, a, f, false, nil)
 	dlErr := dlCtx.Err()
 	dlCancel()
 	if e != nil || n != a.Size || dlErr != nil || ctx.Err() != nil {

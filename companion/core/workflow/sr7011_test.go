@@ -456,10 +456,76 @@ func (s *sr7011FakeShell) Run(_ context.Context, cmd string) (string, string, in
 		if !exists {
 			return "absent\n", "", 0, nil
 		}
+		if strings.Contains(cmd, "echo zteplus_v2") && strings.Contains(string(data), QDUUHookChainVersion) {
+			return "zteplus_v2\n", "", 0, nil
+		}
 		if strings.Contains(string(data), QDUUHookMarker) {
 			return "zteplus\n", "", 0, nil
 		}
 		return "foreign\n", "", 0, nil
+	case strings.Contains(cmd, qduuStageHookPath) || strings.Contains(cmd, qduuStageConfPath):
+		// Emulate staging (&&-joined rm -f / cp -f) and rollback ("; fi; "-separated if blocks + final rm -f).
+		var stmts []string
+		if strings.Contains(cmd, "; fi; ") {
+			for _, seg := range strings.Split(cmd, "; fi; ") {
+				seg = strings.TrimSpace(seg)
+				if strings.HasPrefix(seg, "if ") && !strings.HasSuffix(seg, "; fi") {
+					seg += "; fi"
+				}
+				stmts = append(stmts, seg)
+			}
+		} else {
+			stmts = strings.Split(cmd, "&&")
+		}
+		for _, part := range stmts {
+			part = strings.TrimSpace(part)
+			if strings.HasPrefix(part, "if [ -e '") && strings.Contains(part, "mv -f '") {
+				re := regexp.MustCompile(`if \[ -e '([^']+)' \] && \[ ! -e '([^']+)' \]; then mv -f '([^']+)' '([^']+)'`)
+				if m := re.FindStringSubmatch(part); m != nil {
+					if d, ok := s.files[m[1]]; ok {
+						if _, dstExists := s.files[m[2]]; !dstExists {
+							s.files[m[4]] = append([]byte(nil), d...)
+							delete(s.files, m[3])
+							s.dirs[path.Dir(m[4])] = true
+						}
+					}
+				}
+			} else if strings.HasPrefix(part, "if [ -e '") && strings.Contains(part, "cp -f '") {
+				re := regexp.MustCompile(`if \[ -e '([^']+)' \]; then cp -f '([^']+)' '([^']+)'`)
+				if m := re.FindStringSubmatch(part); m != nil {
+					if d, ok := s.files[m[1]]; ok {
+						s.files[m[3]] = append([]byte(nil), d...)
+						s.dirs[path.Dir(m[3])] = true
+					}
+				}
+			} else if strings.HasPrefix(part, "cp -f '") {
+				re := regexp.MustCompile(`cp -f '([^']+)' '([^']+)'`)
+				if m := re.FindStringSubmatch(part); m != nil {
+					if d, ok := s.files[m[1]]; ok {
+						s.files[m[2]] = append([]byte(nil), d...)
+						s.dirs[path.Dir(m[2])] = true
+					} else {
+						return "", "No such file", 1, nil
+					}
+				}
+			} else if strings.HasPrefix(part, "rm -rf ") || strings.HasPrefix(part, "rm -f ") {
+				for _, tok := range regexp.MustCompile(`'([^']+)'`).FindAllStringSubmatch(part, -1) {
+					delete(s.files, tok[1])
+				}
+				for _, tok := range strings.Fields(part) {
+					if strings.HasPrefix(tok, "/Plugin/") {
+						prefix := strings.TrimSuffix(tok, "/")
+						for k := range s.files {
+							if k == prefix || strings.HasPrefix(k, prefix+"/") {
+								delete(s.files, k)
+							}
+						}
+						delete(s.dirs, prefix)
+					}
+				}
+			}
+		}
+		return "", "", 0, nil
 	case strings.HasPrefix(cmd, "if [ -e '") && strings.Contains(cmd, "then mv -f '"):
 		re := regexp.MustCompile(`if \[ -e '([^']+)' \]; then mv -f '([^']+)' '([^']+)'`)
 		if m := re.FindStringSubmatch(cmd); m != nil {
@@ -2143,6 +2209,272 @@ func TestSR7011ChainStockUUFullLifecycleAndGuards(t *testing.T) {
 			t.Fatal("InstallZTEPlus did not propagate ChainStockUU into auto-run SetupSSH")
 		}
 	})
+
+	t.Run("restore_config_bin_restores_stock_uu_before_upload_and_rolls_back_on_reject", func(t *testing.T) {
+		workDir := t.TempDir()
+		stockCfgPath := filepath.Join(workDir, "stock-sr7011-uu.bin")
+		if err := os.WriteFile(stockCfgPath, syntheticSR7011ConfigBlob(t, "1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stockMeta := []byte(`{"schema_version":1,"pre_existing_ssh":false,"original_qduu_enable":"1"}`)
+
+		// a) UploadConfig succeeds: stock UU must ALREADY be restored before UploadConfig runs,
+		// so even if post-upload SSH drops during reboot, stock UU is never left stranded.
+		shOK := newSR7011FakeShell()
+		shOK.qduuEnable = "1"
+		shOK.files[QDUUPluginPath] = []byte(qduuChainHookScript)
+		shOK.files[QDUUConfPath] = []byte(QDUUConfContent)
+		shOK.files[QDUUStockBackupPath] = append([]byte(nil), stockBin...)
+		shOK.files[QDUUConfStockBackupPath] = append([]byte(nil), stockConf...)
+		shOK.files[SSHMetaPath] = stockMeta
+		var sawStockAtUpload bool
+		var dropAfterUpload bool
+		webOK := &hookedUploadWeb{
+			fakeWeb: fakeWeb{
+				password:   "pw",
+				configBlob: syntheticSR7011ConfigBlob(t, "1"),
+				deviceInfo: WebDeviceInfo{Model: "BE3600 Pro", Firmware: "V1.0.0.2B4.8000"},
+			},
+			onUpload: func() error {
+				sawStockAtUpload = bytes.Equal(shOK.files[QDUUPluginPath], stockBin) &&
+					bytes.Equal(shOK.files[QDUUConfPath], stockConf)
+				_, hasBinBak := shOK.files[QDUUStockBackupPath]
+				_, hasConfBak := shOK.files[QDUUConfStockBackupPath]
+				if hasBinBak || hasConfBak {
+					sawStockAtUpload = false
+				}
+				dropAfterUpload = true
+				return nil
+			},
+		}
+		sshDropWrap := &failAfterFlagTransport{Transport: shOK, fail: &dropAfterUpload}
+		res, err := RestoreStock(ctx, Request{
+			Host: "192.168.5.1", WebPassword: "pw", WorkDir: workDir, ProfileID: "sr7011",
+		}, Deps{
+			NewWeb:  func(Request) WebAPI { return webOK },
+			OpenSSH: func(context.Context, Request) (Transport, error) { return sshDropWrap, nil },
+			Probe:   func(context.Context, string, int, time.Duration) bool { return false },
+			Sleep:   func(context.Context, time.Duration) error { return nil },
+		}, RestoreOptions{
+			Tier: RestoreFull, ConfirmFull: true, RestoreConfigBin: true, ConfigBinPath: stockCfgPath,
+		}, nil)
+		if err != nil {
+			t.Fatalf("RestoreFull+RestoreConfigBin failed: %v", err)
+		}
+		if !sawStockAtUpload {
+			t.Fatal("stock UU files were NOT restored BEFORE UploadConfig triggered reboot")
+		}
+		if !res.Rebooted || !bytes.Equal(shOK.files[QDUUPluginPath], stockBin) || !bytes.Equal(shOK.files[QDUUConfPath], stockConf) {
+			t.Fatal("stock UU files were not preserved after post-upload SSH drop")
+		}
+
+		// b) UploadConfig rejected: must roll back staged hook & conf so SSH autostart stays intact.
+		shFail := newSR7011FakeShell()
+		shFail.qduuEnable = "1"
+		shFail.files[QDUUPluginPath] = []byte(qduuChainHookScript)
+		shFail.files[QDUUConfPath] = []byte(QDUUConfContent)
+		shFail.files[QDUUStockBackupPath] = append([]byte(nil), stockBin...)
+		shFail.files[QDUUConfStockBackupPath] = append([]byte(nil), stockConf...)
+		shFail.files[SSHMetaPath] = stockMeta
+		webFail := &hookedUploadWeb{
+			fakeWeb: fakeWeb{
+				password:   "pw",
+				configBlob: syntheticSR7011ConfigBlob(t, "1"),
+				deviceInfo: WebDeviceInfo{Model: "BE3600 Pro", Firmware: "V1.0.0.2B4.8000"},
+			},
+			onUpload: func() error { return errors.New("router rejected config.bin") },
+		}
+		if _, err := RestoreStock(ctx, Request{
+			Host: "192.168.5.1", WebPassword: "pw", WorkDir: workDir, ProfileID: "sr7011",
+		}, Deps{
+			NewWeb:  func(Request) WebAPI { return webFail },
+			OpenSSH: func(context.Context, Request) (Transport, error) { return shFail, nil },
+			Probe:   func(context.Context, string, int, time.Duration) bool { return false },
+			Sleep:   func(context.Context, time.Duration) error { return nil },
+		}, RestoreOptions{
+			Tier: RestoreFull, ConfirmFull: true, RestoreConfigBin: true, ConfigBinPath: stockCfgPath,
+		}, nil); err == nil {
+			t.Fatal("expected RestoreFull error when UploadConfig is rejected")
+		}
+		if !strings.Contains(string(shFail.files[QDUUPluginPath]), QDUUHookChainVersion) {
+			t.Fatalf("rejected UploadConfig did not roll back V2 hook: %q", string(shFail.files[QDUUPluginPath]))
+		}
+		if string(shFail.files[QDUUConfPath]) != QDUUConfContent {
+			t.Fatalf("rejected UploadConfig did not roll back ZTEPlus uu.conf: %q", string(shFail.files[QDUUConfPath]))
+		}
+		if !bytes.Equal(shFail.files[QDUUStockBackupPath], stockBin) || !bytes.Equal(shFail.files[QDUUConfStockBackupPath], stockConf) {
+			t.Fatal("rejected UploadConfig did not preserve .zteplus-stock backups on rollback")
+		}
+	})
+
+	t.Run("newly_opened_telnet_closed_on_stock_uu_conflict", func(t *testing.T) {
+		// Stock router (no SSH, Telnet initially closed): SetupSSH unlocks Telnet via Web,
+		// detects foreign /Plugin/uuplugin, and must close the newly opened Telnet cleanly.
+		sh := newSR7011FakeShell()
+		sh.telnet["TS_Enable"] = "0"
+		sh.telnet["Lan_Enable"] = "0"
+		sh.files[QDUUPluginPath] = append([]byte(nil), stockBin...)
+		sh.files[QDUUConfPath] = append([]byte(nil), stockConf...)
+		web := &hookedUploadWeb{
+			fakeWeb: fakeWeb{
+				password:   "pw",
+				configBlob: syntheticSR7011ConfigBlob(t, "1"),
+				deviceInfo: WebDeviceInfo{Model: "BE3600 Pro", Firmware: "V1.0.0.2B4.8000"},
+			},
+			onUpload: func() error {
+				sh.telnet["TS_Enable"] = "1"
+				sh.telnet["Lan_Enable"] = "1"
+				return nil
+			},
+		}
+		deps := Deps{
+			NewWeb:     func(Request) WebAPI { return web },
+			OpenSSH:    func(context.Context, Request) (Transport, error) { return nil, errors.New("no ssh") },
+			OpenTelnet: func(context.Context, Request) (Transport, error) { return sh, nil },
+			Probe: func(_ context.Context, _ string, port int, _ time.Duration) bool {
+				return port == TelnetPort && sh.telnet["Lan_Enable"] == "1"
+			},
+			Sleep: func(context.Context, time.Duration) error { return nil },
+		}
+		_, err := SetupSSH(ctx, Request{
+			Host: "192.168.5.1", WebPassword: "pw", WorkDir: t.TempDir(), ProfileID: "sr7011",
+		}, deps, SetupSSHOptions{LockUpgrade: true}, nil)
+		if !errors.Is(err, ErrStockUUConflict) {
+			t.Fatalf("expected ErrStockUUConflict, got %v", err)
+		}
+		if IsStockUUConflictTelnetLeftOpen(err) {
+			t.Fatalf("expected newly opened Telnet to be closed cleanly, got left-open: %v", err)
+		}
+		if sh.telnet["TS_Enable"] != "0" || sh.telnet["Lan_Enable"] != "0" {
+			t.Fatalf("newly opened Telnet was NOT disabled in DB: %+v", sh.telnet)
+		}
+
+		// When Telnet remains open after close attempt, IsStockUUConflictTelnetLeftOpen must be true.
+		shStuck := newSR7011FakeShell()
+		shStuck.telnet["TS_Enable"] = "0"
+		shStuck.telnet["Lan_Enable"] = "0"
+		shStuck.files[QDUUPluginPath] = append([]byte(nil), stockBin...)
+		telnetStuckOpen := false
+		webStuck := &hookedUploadWeb{
+			fakeWeb: fakeWeb{
+				password:   "pw",
+				configBlob: syntheticSR7011ConfigBlob(t, "1"),
+				deviceInfo: WebDeviceInfo{Model: "BE3600 Pro", Firmware: "V1.0.0.2B4.8000"},
+			},
+			onUpload: func() error {
+				telnetStuckOpen = true
+				return nil
+			},
+		}
+		_, err = SetupSSH(ctx, Request{
+			Host: "192.168.5.1", WebPassword: "pw", WorkDir: t.TempDir(), ProfileID: "sr7011",
+		}, Deps{
+			NewWeb:     func(Request) WebAPI { return webStuck },
+			OpenSSH:    func(context.Context, Request) (Transport, error) { return nil, errors.New("no ssh") },
+			OpenTelnet: func(context.Context, Request) (Transport, error) { return shStuck, nil },
+			Probe: func(_ context.Context, _ string, port int, _ time.Duration) bool {
+				return port == TelnetPort && telnetStuckOpen
+			},
+			Sleep: func(context.Context, time.Duration) error { return nil },
+		}, SetupSSHOptions{LockUpgrade: true}, nil)
+		if !errors.Is(err, ErrStockUUConflict) || !IsStockUUConflictTelnetLeftOpen(err) {
+			t.Fatalf("expected ErrStockUUConflict with TelnetLeftOpen=true, got %v", err)
+		}
+	})
+
+	t.Run("interrupted_chain_install_and_v1_hook_self_heal", func(t *testing.T) {
+		// a) Interrupted after renaming stock bin to .zteplus-stock, before V2 hook uploaded.
+		shInt := newSR7011FakeShell()
+		shInt.files[QDUUStockBackupPath] = append([]byte(nil), stockBin...)
+		shInt.files[QDUUConfPath] = []byte(QDUUConfContent)
+		if err := deployQDUUHookWithOptions(ctx, shInt, "192.168.5.1", false); err != nil {
+			t.Fatalf("retry deploy after interrupted backup failed: %v", err)
+		}
+		if !strings.Contains(string(shInt.files[QDUUPluginPath]), QDUUHookChainVersion) {
+			t.Fatalf("retry deploy installed non-V2 hook despite .zteplus-stock: %s", string(shInt.files[QDUUPluginPath]))
+		}
+
+		// b) V1 hook present alongside .zteplus-stock must NOT report StockUUChained=true
+		// and must upgrade to V2 on repair.
+		shV1 := newSR7011FakeShell()
+		shV1.files[QDUUPluginPath] = []byte(qduuHookScript)
+		shV1.files[QDUUConfPath] = []byte(QDUUConfContent)
+		shV1.files[QDUUStockBackupPath] = append([]byte(nil), stockBin...)
+		ins := &InspectResult{ProfileID: "sr7011", SupportTier: "full"}
+		collectQDUUSSHFacts(ctx, shV1, ins)
+		if ins.StockUUChained {
+			t.Fatal("V1 hook alongside .zteplus-stock must NOT report StockUUChained=true")
+		}
+		if len(ins.Warnings) == 0 {
+			t.Fatal("expected repair warning for V1 hook alongside .zteplus-stock")
+		}
+		if err := deployQDUUHookWithOptions(ctx, shV1, "192.168.5.1", false); err != nil {
+			t.Fatalf("repair deploy failed to upgrade V1->V2: %v", err)
+		}
+		if !strings.Contains(string(shV1.files[QDUUPluginPath]), QDUUHookChainVersion) {
+			t.Fatalf("repair deploy did not upgrade V1 hook to V2: %s", string(shV1.files[QDUUPluginPath]))
+		}
+	})
+
+	t.Run("partial_stock_restore_is_retryable_in_both_orders", func(t *testing.T) {
+		// a) uu.conf already restored to stock, uuplugin still V2 hook + uuplugin.zteplus-stock present.
+		shConfDone := newSR7011FakeShell()
+		shConfDone.qduuEnable = "1"
+		shConfDone.files[QDUUPluginPath] = []byte(qduuChainHookScript)
+		shConfDone.files[QDUUStockBackupPath] = append([]byte(nil), stockBin...)
+		shConfDone.files[QDUUConfPath] = append([]byte(nil), stockConf...)
+		if err := disableQDUUAutostart(ctx, shConfDone, "1"); err != nil {
+			t.Fatalf("retry restore (conf-done) failed: %v", err)
+		}
+		if !bytes.Equal(shConfDone.files[QDUUPluginPath], stockBin) || !bytes.Equal(shConfDone.files[QDUUConfPath], stockConf) {
+			t.Fatal("retry restore (conf-done) did not finish restoring stock bin without touching stock conf")
+		}
+		if _, ok := shConfDone.files[QDUUStockBackupPath]; ok {
+			t.Fatal("retry restore (conf-done) left uuplugin.zteplus-stock behind")
+		}
+
+		// b) uuplugin already restored to stock, uu.conf still v99.0.0 + uu.conf.zteplus-stock present.
+		shBinDone := newSR7011FakeShell()
+		shBinDone.qduuEnable = "1"
+		shBinDone.files[QDUUPluginPath] = append([]byte(nil), stockBin...)
+		shBinDone.files[QDUUConfPath] = []byte(QDUUConfContent)
+		shBinDone.files[QDUUConfStockBackupPath] = append([]byte(nil), stockConf...)
+		if err := disableQDUUAutostart(ctx, shBinDone, "1"); err != nil {
+			t.Fatalf("retry restore (bin-done) failed: %v", err)
+		}
+		if !bytes.Equal(shBinDone.files[QDUUPluginPath], stockBin) || !bytes.Equal(shBinDone.files[QDUUConfPath], stockConf) {
+			t.Fatal("retry restore (bin-done) did not finish restoring stock conf without touching stock bin")
+		}
+		if _, ok := shBinDone.files[QDUUConfStockBackupPath]; ok {
+			t.Fatal("retry restore (bin-done) left uu.conf.zteplus-stock behind")
+		}
+	})
+}
+
+type hookedUploadWeb struct {
+	fakeWeb
+	onUpload func() error
+}
+
+func (w *hookedUploadWeb) UploadConfig(ctx context.Context, blob []byte) error {
+	if w.onUpload != nil {
+		if err := w.onUpload(); err != nil {
+			return err
+		}
+	}
+	return w.fakeWeb.UploadConfig(ctx, blob)
+}
+
+type failAfterFlagTransport struct {
+	Transport
+	fail *bool
+}
+
+func (f *failAfterFlagTransport) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	if *f.fail {
+		return "", "", -1, errors.New("connection reset by peer (router rebooting)")
+	}
+	return f.Transport.Run(ctx, cmd)
 }
 
 type closeGuardTransport struct {

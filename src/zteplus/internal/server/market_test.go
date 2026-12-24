@@ -3479,7 +3479,7 @@ func TestMarketDownloadWithMirrorsFallbackAndSHA256(t *testing.T) {
 		}}
 		tmp := newTmp(t)
 		pkg := marketAsset{ID: 4, Name: "demo.rpkg", Size: int64(len(pkgBytes)), sha256Hex: pkgSHA, downloadURL: pkgURL}
-		n, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, false, tmp, true, obs)
+		n, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, tmp, true, obs)
 		if err != nil || n != int64(len(pkgBytes)) {
 			t.Fatalf("download failed: n=%d err=%v", n, err)
 		}
@@ -3516,7 +3516,7 @@ func TestMarketDownloadWithMirrorsFallbackAndSHA256(t *testing.T) {
 		})}
 		pkg := marketAsset{ID: 4, Name: "demo.rpkg", Size: int64(len(pkgBytes)), sha256Hex: pkgSHA, downloadURL: pkgURL}
 		tmp1 := newTmp(t)
-		n, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, false, tmp1, true, nil)
+		n, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, tmp1, true, nil)
 		if err != nil || n != int64(len(pkgBytes)) || strings.Join(order, ",") != "m1,m2,direct" {
 			t.Fatalf("direct fallback got n=%d err=%v order=%v", n, err, order)
 		}
@@ -3524,7 +3524,7 @@ func TestMarketDownloadWithMirrorsFallbackAndSHA256(t *testing.T) {
 		order = nil
 		directPayload = poisoned
 		tmp2 := newTmp(t)
-		if _, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, false, tmp2, true, nil); !errors.Is(err, marketChanged) {
+		if _, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, tmp2, true, nil); !errors.Is(err, marketChanged) {
 			t.Fatalf("expected marketChanged when direct SHA-256 mismatches, got %v", err)
 		}
 		if strings.Join(order, ",") != "m1,m2,direct" {
@@ -3532,27 +3532,32 @@ func TestMarketDownloadWithMirrorsFallbackAndSHA256(t *testing.T) {
 		}
 	})
 
-	// 3. Unsigned + no digest skips mirrors; signed (hasPubKey=true) with downloadURL uses mirrors.
-	t.Run("eligibility_requires_digest_or_pubkey", func(t *testing.T) {
+	// 3. Assets without a GitHub SHA-256 digest always use direct GitHub (even
+	// when a .pub signature asset exists), so an unverified same-size mirror
+	// response can never exit the candidate loop without falling back.
+	t.Run("eligibility_requires_digest", func(t *testing.T) {
 		var hits []string
 		c := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
 			hits = append(hits, req.URL.Host)
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkgBytes)), ContentLength: int64(len(pkgBytes)), Request: req}, nil
 		})}
 		pkg := marketAsset{ID: 4, Name: "demo.rpkg", Size: int64(len(pkgBytes)), downloadURL: pkgURL}
-		if _, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, false, newTmp(t), true, nil); err != nil {
+		if _, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, newTmp(t), true, nil); err != nil {
 			t.Fatal(err)
 		}
 		if strings.Join(hits, ",") != "api.github.com" {
-			t.Fatalf("unsigned without digest should use direct only, got %v", hits)
+			t.Fatalf("missing digest must use direct GitHub only, got %v", hits)
 		}
 
+		// With digest + downloadURL, mirror is tried first and verified by SHA-256.
 		hits = nil
-		if _, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, true, newTmp(t), true, nil); err != nil {
+		pkgWithDigest := pkg
+		pkgWithDigest.sha256Hex = pkgSHA
+		if _, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkgWithDigest, newTmp(t), true, nil); err != nil {
 			t.Fatal(err)
 		}
 		if strings.Join(hits, ",") != "m1.example.test" {
-			t.Fatalf("signed with downloadURL should try mirror first, got %v", hits)
+			t.Fatalf("digest-pinned asset with downloadURL should try mirror first, got %v", hits)
 		}
 	})
 }

@@ -2832,6 +2832,7 @@
         if (!res.ok) {
           var actErr = new Error(res.error || "操作失败");
           if (res.error_code) { actErr.errorCode = res.error_code; }
+          if (res.telnet_left_open) { actErr.telnetLeftOpen = true; }
           if (res._preflight) { actErr.preflight = true; }
           throw actErr;
         }
@@ -2986,6 +2987,15 @@
           }
           if (uuScrollTarget && typeof uuScrollTarget.scrollIntoView === "function") {
             uuScrollTarget.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+          }
+          if (err.telnetLeftOpen && needsReview(kind)) {
+            setRunBadge("UU 冲突 · 核对 Telnet 状态中", "warn");
+            appendLog("临时 Telnet 关闭未确认，正在后台核对设备状态。");
+            return quietInspect(500, { preserveFailure: true }).then(function (checked) {
+              if (!checked) {
+                renderReconnect({ pending: true, autoRecheck: true, title: "上次操作结果待核对", advice: "检测到原厂 UU 冲突且未确认临时 Telnet 已关闭，工具箱会自动重新检测设备状态。" });
+              }
+            });
           }
           return;
         }

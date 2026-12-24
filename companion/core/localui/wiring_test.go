@@ -712,6 +712,9 @@ func (s *stockUUConflictFakeShell) Run(_ context.Context, cmd string) (string, s
 		if !ok {
 			return "absent\n", "", 0, nil
 		}
+		if strings.Contains(cmd, "echo zteplus_v2") && strings.Contains(string(data), workflow.QDUUHookChainVersion) {
+			return "zteplus_v2\n", "", 0, nil
+		}
 		if strings.Contains(string(data), workflow.QDUUHookMarker) {
 			return "zteplus\n", "", 0, nil
 		}
@@ -767,6 +770,18 @@ type sr7011FakeWeb struct {
 
 func (sr7011FakeWeb) DeviceInfo(context.Context) (workflow.WebDeviceInfo, error) {
 	return workflow.WebDeviceInfo{Model: "BE3600 Pro", Firmware: "V1.0.0.2B4.8000"}, nil
+}
+
+type sr7011TelnetUnlockWeb struct {
+	sr7011FakeWeb
+	onUpload func()
+}
+
+func (w *sr7011TelnetUnlockWeb) UploadConfig(ctx context.Context, blob []byte) error {
+	if w.onUpload != nil {
+		w.onUpload()
+	}
+	return w.sr7011FakeWeb.UploadConfig(ctx, blob)
 }
 
 func TestHandleSSHAndInstallStockUUConflictAndChainWiring(t *testing.T) {
@@ -859,6 +874,59 @@ func TestHandleSSHAndInstallStockUUConflictAndChainWiring(t *testing.T) {
 		// Preflight passes foreign UU check and reaches manifest download (confirming chain_stock_uu was forwarded).
 		if !strings.Contains(rec.Body.String(), `"cloud_download_failed"`) {
 			t.Fatalf("/api/install with chain_stock_uu=true did not pass UU check to manifest download: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("stock_uu_conflict_with_newly_opened_telnet_stuck_keeps_receipt", func(t *testing.T) {
+		pkgData := []byte("\xfd7zXZ\x00synthetic-zteplus-xz")
+		pkgPath := filepath.Join(t.TempDir(), "zteplus.xz")
+		if err := os.WriteFile(pkgPath, pkgData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		installBody := fmt.Sprintf(`{"zteplus_xz":%s,"reviewed_sha256":%q,"accept_custom_package":true}`,
+			mustJSONStr(pkgPath), workflow.AssetDigest(pkgData))
+		for _, ep := range []struct {
+			name string
+			path string
+			body string
+		}{
+			{"ssh", "/api/ssh", `{}`},
+			{"install", "/api/install", installBody},
+		} {
+			t.Run(ep.name, func(t *testing.T) {
+				srv := newTestServer(t)
+				srv.enableProfileStore(t.TempDir())
+				srv.setConfig(serverConfig{Host: "192.168.5.1", WebPassword: "pw", WorkDir: t.TempDir(), ProfileID: "sr7011", ProfilePinned: true})
+				sh := &stockUUConflictFakeShell{files: map[string][]byte{workflow.QDUUPluginPath: stockBin}}
+				telnetOpen := false
+				deps := offlineDeps()
+				deps.NewWeb = func(workflow.Request) workflow.WebAPI {
+					return &sr7011TelnetUnlockWeb{
+						sr7011FakeWeb: sr7011FakeWeb{fakeConnectWeb: fakeConnectWeb{wantPassword: "pw", configBlob: srBlob}},
+						onUpload:      func() { telnetOpen = true },
+					}
+				}
+				deps.OpenSSH = func(context.Context, workflow.Request) (workflow.Transport, error) { return nil, errors.New("no ssh") }
+				deps.OpenTelnet = func(context.Context, workflow.Request) (workflow.Transport, error) { return sh, nil }
+				deps.Probe = func(_ context.Context, _ string, port int, _ time.Duration) bool {
+					return port == workflow.TelnetPort && telnetOpen
+				}
+				srv.deps = deps
+
+				rec := do(t, srv.routes(), http.MethodPost, ep.path, strings.NewReader(ep.body), map[string]string{
+					"X-ZTEPlus-Token": srv.token,
+				})
+				var resp map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatal(err)
+				}
+				if resp["ok"] != false || resp["error_code"] != "stock_uu_conflict" || resp["telnet_left_open"] != true {
+					t.Fatalf("%s response = %d %s, want stock_uu_conflict + telnet_left_open=true", ep.path, rec.Code, rec.Body.String())
+				}
+				if _, receipt, err := srv.pendingChange(); err != nil || receipt == "" {
+					t.Fatalf("pending-change MUST be preserved when newly opened Telnet remains open: receipt=%q err=%v", receipt, err)
+				}
+			})
 		}
 	})
 
