@@ -559,3 +559,18 @@ func TestOpenWrtFW3GuardHeadPlacementAndRelocation(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsureSecGuardPropagatesInputListError(t *testing.T) {
+	m, k := newTestManager(t)
+	ctx := context.Background()
+	wantErr := errors.New("xtables lock busy")
+	k.failHook = func(name string, args []string) error {
+		if name == "iptables" && strings.Join(args, " ") == "-t filter -S INPUT" {
+			return wantErr
+		}
+		return nil
+	}
+	if err := m.EnsureSecGuard(ctx); !errors.Is(err, wantErr) {
+		t.Fatalf("EnsureSecGuard err = %v, want %v", err, wantErr)
+	}
+}

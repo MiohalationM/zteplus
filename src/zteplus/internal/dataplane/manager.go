@@ -1004,59 +1004,61 @@ func (m *Manager) ensureSecGuardLocked(ctx context.Context) error {
 		}
 	}
 	tcp, udp := m.secGuardPorts()
-	if in, err := m.iptCtx(ctx, "filter", "-S", "INPUT"); err == nil {
-		barrier := firstFilterBarrierIndex(in, "INPUT")
-		keptTCP, keptUDP := false, false
-		var toDelete [][]string
-		ruleIdx := 0
-		for _, line := range splitRules(in) {
-			toks := strings.Fields(line)
-			if len(toks) < 3 || toks[0] != "-A" || toks[1] != "INPUT" {
-				continue
-			}
-			idx := ruleIdx
-			ruleIdx++
-			if jumpTarget(toks) != ChainSecGuard {
-				continue
-			}
-			beforeBarrier := barrier == -1 || idx < barrier
-			if beforeBarrier && isSecGuardTCPJump(toks, tcp) && !keptTCP {
-				keptTCP = true
-				continue
-			}
-			if beforeBarrier && isSecGuardUDPJump(toks, udp) && !keptUDP {
-				keptUDP = true
-				continue
-			}
-			toDelete = append(toDelete, append([]string(nil), toks[2:]...))
+	in, err := m.iptCtx(ctx, "filter", "-S", "INPUT")
+	if err != nil {
+		return err
+	}
+	barrier := firstFilterBarrierIndex(in, "INPUT")
+	keptTCP, keptUDP := false, false
+	var toDelete [][]string
+	ruleIdx := 0
+	for _, line := range splitRules(in) {
+		toks := strings.Fields(line)
+		if len(toks) < 3 || toks[0] != "-A" || toks[1] != "INPUT" {
+			continue
 		}
-		// Delete misplaced identical jumps before inserting at head so -D never
-		// removes the freshly inserted head copy; prune non-matching stale specs
-		// after the new head jumps are live.
-		var postDelete [][]string
-		for _, spec := range toDelete {
-			if isSecGuardTCPJump(spec, tcp) || isSecGuardUDPJump(spec, udp) {
-				if err := m.deleteSpecLocked(ctx, "filter", "INPUT", spec); err != nil {
-					return err
-				}
-			} else {
-				postDelete = append(postDelete, spec)
-			}
+		idx := ruleIdx
+		ruleIdx++
+		if jumpTarget(toks) != ChainSecGuard {
+			continue
 		}
-		if !keptTCP {
-			if _, err := m.iptCtx(ctx, "filter", "-I", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", tcp, "-j", ChainSecGuard); err != nil {
-				return err
-			}
+		beforeBarrier := barrier == -1 || idx < barrier
+		if beforeBarrier && isSecGuardTCPJump(toks, tcp) && !keptTCP {
+			keptTCP = true
+			continue
 		}
-		if udp != "" && !keptUDP {
-			if _, err := m.iptCtx(ctx, "filter", "-I", "INPUT", "-p", "udp", "-m", "multiport", "--dports", udp, "-j", ChainSecGuard); err != nil {
-				return err
-			}
+		if beforeBarrier && isSecGuardUDPJump(toks, udp) && !keptUDP {
+			keptUDP = true
+			continue
 		}
-		for _, spec := range postDelete {
+		toDelete = append(toDelete, append([]string(nil), toks[2:]...))
+	}
+	// Delete misplaced identical jumps before inserting at head so -D never
+	// removes the freshly inserted head copy; prune non-matching stale specs
+	// after the new head jumps are live.
+	var postDelete [][]string
+	for _, spec := range toDelete {
+		if isSecGuardTCPJump(spec, tcp) || isSecGuardUDPJump(spec, udp) {
 			if err := m.deleteSpecLocked(ctx, "filter", "INPUT", spec); err != nil {
 				return err
 			}
+		} else {
+			postDelete = append(postDelete, spec)
+		}
+	}
+	if !keptTCP {
+		if _, err := m.iptCtx(ctx, "filter", "-I", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", tcp, "-j", ChainSecGuard); err != nil {
+			return err
+		}
+	}
+	if udp != "" && !keptUDP {
+		if _, err := m.iptCtx(ctx, "filter", "-I", "INPUT", "-p", "udp", "-m", "multiport", "--dports", udp, "-j", ChainSecGuard); err != nil {
+			return err
+		}
+	}
+	for _, spec := range postDelete {
+		if err := m.deleteSpecLocked(ctx, "filter", "INPUT", spec); err != nil {
+			return err
 		}
 	}
 	m.ensureSecGuard6(ctx)
