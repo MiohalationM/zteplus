@@ -87,3 +87,13 @@ bash -n companion/scripts/*.sh
 # 4. Python 离线核验与只读巡检脚本（tools，含全部注册机型契约校验）
 REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -v
 ```
+
+---
+
+## 4. 发版更新日志写作规范（`docs/versions/vX.Y.Z.md`）
+
+`docs/versions/vX.Y.Z.md` 同时用于 GitHub Release 正文以及路由器面板 / 工具箱内嵌展示（`manifest.json["notes"]`），务必保证普通用户 5 秒能扫完，避免长段堆砌技术术语：
+
+1. **直接分组，省去套话开场白**：按 **`### 新功能`**、**`### 体验优化`**、**`### 问题修复`** 分组（仅保留有内容的分组），不要写「聚焦……全面升级……打磨收口」这类模板开场白。
+2. **短句说人话**：每条严格 **1 句话（建议 25～40 字）**，只讲「用户用起来有什么变化」，不要堆砌多层括号、内部函数/表名、命令行参数或完整镜像域名列表。
+3. **技术细节与用户说明分离**：GitHub Release 会自动附带 `Full Changelog` 提交对比链接；如确需补充面向开发者的技术说明，请放在 `<details>` 折叠块内（`.github/workflows/release.yml` 生成 `manifest.json` 时会自动过滤 `<details>` 与 `### 升级方式`，保持面板与工具箱弹窗清爽）。

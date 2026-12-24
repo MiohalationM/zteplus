@@ -917,12 +917,15 @@ jobs:
               })
 
           def build_manifest_notes(tag_name):
+              import re
+
               ver_doc = os.path.join("docs", "versions", f"{tag_name}.md")
               fallback = f"ZTEPlus {tag_name} 发布版本，详见 GitHub Release 更新说明。"
               if not (os.path.isfile(ver_doc) and os.path.getsize(ver_doc) > 0):
                   return fallback
               with open(ver_doc, "r", encoding="utf-8") as fh:
                   raw = fh.read().replace("\r\n", "\n").replace("\r", "\n")
+              raw = re.sub(r"<details\b[^>]*>[\s\S]*?</details>", "", raw, flags=re.IGNORECASE)
               lines = []
               for line in raw.split("\n"):
                   stripped = line.strip()
