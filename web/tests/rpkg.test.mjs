@@ -1696,6 +1696,40 @@ test('validateUploadFile, recommendedStorageTarget, and USB market helpers handl
     ),
     { tone: 'blue', text: '优先推荐薄壳变体 · 宿主已内置支持 curl' },
   )
+
+  // M25: unrelated installed_runtimes with shared_runtime_matched: false must NOT prefer -shared.rpkg on USB.
+  const fullUsbAsset = { id: 31, name: 'tool-arm64.rpkg', size: 4096, variant: 'full', arch_match: true, fits_storage: false, fits_usb: true }
+  const sharedUsbAsset = { id: 32, name: 'tool-shared.rpkg', size: 2048, variant: 'shared', arch_match: true, fits_storage: false, fits_usb: true }
+  assert.equal(
+    pickRecommendedPackage(
+      { assets: [sharedUsbAsset, fullUsbAsset], installed_runtimes: ['other-rt'], shared_runtime_matched: false },
+      'usb',
+    ),
+    31,
+  )
+  assert.equal(
+    pickRecommendedPackage(
+      { assets: [fullUsbAsset, sharedUsbAsset], installed_runtimes: ['other-rt'], shared_runtime_matched: true },
+      'usb',
+    ),
+    32,
+  )
+  // Legacy fallback when shared_runtime_matched is undefined still works.
+  assert.equal(
+    pickRecommendedPackage(
+      { assets: [fullUsbAsset, sharedUsbAsset], installed_runtimes: ['zteplus-box'] },
+      'usb',
+    ),
+    32,
+  )
+  assert.deepEqual(
+    marketPackageHint({ installed_runtimes: ['other-rt'], shared_runtime_matched: false }, sharedUsbAsset, 'usb'),
+    { tone: 'amber', text: '薄壳变体不含内置运行时，需配合共享运行时（如 zteplus-box）使用' },
+  )
+  assert.deepEqual(
+    marketPackageHint({ installed_runtimes: ['zteplus-box'], shared_runtime_matched: true }, sharedUsbAsset, 'usb'),
+    { tone: 'blue', text: '薄壳变体需配合共享运行时（已安装 zteplus-box）' },
+  )
 })
 
 test('ReleaseModal renders USB storage selector when usb_bound and auto-selects USB for USB-only packages', async () => {

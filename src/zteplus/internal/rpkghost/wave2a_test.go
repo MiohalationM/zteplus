@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1280,4 +1281,752 @@ func TestWave2AM24M25M26UpdateTargetsCheckDepsAndRequires(t *testing.T) {
 	if len(targets) != 1 || targets[0].StorageLocation != StorageInternal || !targets[0].RequiresSharedRuntime {
 		t.Fatalf("unexpected UpdateTargets: %+v", targets)
 	}
+}
+
+func TestReAuditM4H3H4H5H7H9M5M12M15M17L2(t *testing.T) {
+	t.Run("M4_PreExistingUSBDataSurvivesFreshInstall", func(t *testing.T) {
+		internalRoot := t.TempDir()
+		runtimeRoot := t.TempDir()
+		usbMount := t.TempDir()
+		const volID = "aaaa1111bbbb2222cccc3333dddd4444"
+		writeTestVolumeMarker(t, usbMount, volID)
+		usb := &mockUSBState{mountPoint: usbMount, volumeID: volID, execCapable: true, freeBytes: 256 << 20}
+
+		m, err := New(Options{
+			Root:            internalRoot,
+			Runtime:         runtimeRoot,
+			LANIP:           netip.MustParseAddr("127.0.0.1"),
+			USBActiveVolume: usb.active,
+			USBFree:         usb.free,
+			DisableCgroup:   true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+
+		// Pre-existing unrecorded plugin dir with user data/state.db, stale pkg/, and pkg.prev/.
+		orphanDir := filepath.Join(usbMount, ".zteplus", "plugins", "keep-data")
+		if err := os.MkdirAll(filepath.Join(orphanDir, "data"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(orphanDir, "pkg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(orphanDir, "pkg.prev"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(orphanDir, "data", "state.db")
+		if err := os.WriteFile(dbPath, []byte("precious-user-state"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(orphanDir, "pkg", "stale.txt"), []byte("old-pkg"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(orphanDir, "pkg.prev", "old.txt"), []byte("old-prev"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		pkg := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "keep-data", Name: "Keep Data", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindTask, Entry: "bin/run.sh",
+		}, map[string]string{"bin/run.sh": "#!/bin/sh\necho ok\n"}, false)
+		if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+			t.Fatalf("fresh install over unrecorded dir failed: %v", err)
+		}
+		gotDB, err := os.ReadFile(dbPath)
+		if err != nil || string(gotDB) != "precious-user-state" {
+			t.Fatalf("user data/state.db wiped or corrupted: %q err=%v", string(gotDB), err)
+		}
+		if _, err := os.Stat(filepath.Join(orphanDir, "pkg", "stale.txt")); !os.IsNotExist(err) {
+			t.Fatal("stale pkg file should be replaced")
+		}
+		if _, err := os.Stat(filepath.Join(orphanDir, "pkg.prev")); !os.IsNotExist(err) {
+			t.Fatal("stale pkg.prev should be removed")
+		}
+
+		// Symlinked data/ must fail non-destructively without touching outside files.
+		outside := t.TempDir()
+		sentinel := filepath.Join(outside, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("safe"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		symRoot := filepath.Join(usbMount, ".zteplus", "plugins", "sym-data")
+		if err := os.MkdirAll(symRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(symRoot, "data")); err != nil {
+			t.Fatal(err)
+		}
+		symPkg := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "sym-data", Name: "Sym Data", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindTask, Entry: "bin/run.sh",
+		}, map[string]string{"bin/run.sh": "#!/bin/sh\necho ok\n"}, false)
+		if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(symPkg), int64(len(symPkg)), nil, "", 0, InstallOptions{Storage: StorageUSB}); !errors.Is(err, ErrUSBIntegrity) {
+			t.Fatalf("symlinked data/ got %v, want ErrUSBIntegrity", err)
+		}
+		if _, err := os.Stat(sentinel); err != nil {
+			t.Fatalf("outside sentinel touched: %v", err)
+		}
+	})
+
+	t.Run("H3_RenderedConfigSecretHygieneOnSchemaDrop", func(t *testing.T) {
+		m, err := New(Options{
+			Root:          t.TempDir(),
+			Runtime:       t.TempDir(),
+			LANIP:         netip.MustParseAddr("127.0.0.1"),
+			DisableCgroup: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+
+		v1 := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "tpl-sec", Name: "Tpl Sec", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindTask, Entry: "bin/run.sh",
+			ConfigFiles: []rpkg.ConfigFile{
+				{Name: "main.json"},
+				{Name: "app.conf"},
+				{Name: "user.conf", Default: "user=init\n"},
+			},
+		}, map[string]string{
+			"bin/run.sh":              "#!/bin/sh\necho ok\n",
+			"ui-schema.json":          `{"fields":[{"key":"api_secret","label":"API Secret","type":"secret"}]}`,
+			"templates/app.conf.tmpl": "secret={{ .api_secret }}\n",
+		}, false)
+		if _, err := m.Install(t.Context(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Configure(t.Context(), "tpl-sec", ConfigPatch{
+			Values: map[string]any{"api_secret": "top-secret-xyz"},
+			Files:  map[string]string{"user.conf": "user=custom\n"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		bundle1, err := m.ConfigBundle("tpl-sec")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(bundle1.ConfigFiles["main.json"], "top-secret-xyz") || !strings.Contains(bundle1.ConfigFiles["app.conf"], "top-secret-xyz") {
+			t.Fatalf("expected rendered v1 secrets present before upgrade: %+v", bundle1.ConfigFiles)
+		}
+
+		// v2 drops ui-schema.json and removes template, keeping editable main.json and user.conf.
+		v2 := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "tpl-sec", Name: "Tpl Sec", Version: "2.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindTask, Entry: "bin/run.sh",
+			ConfigFiles: []rpkg.ConfigFile{
+				{Name: "main.json", Default: "{}\n"},
+				{Name: "user.conf"},
+			},
+		}, map[string]string{
+			"bin/run.sh": "#!/bin/sh\necho v2\n",
+		}, false)
+		if _, err := m.Install(t.Context(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		bundle2, err := m.ConfigBundle("tpl-sec")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(bundle2.ConfigFiles["main.json"], "top-secret-xyz") {
+			t.Fatalf("old secret leaked in main.json: %q", bundle2.ConfigFiles["main.json"])
+		}
+		if bundle2.ConfigFiles["main.json"] != "{}\n" {
+			t.Fatalf("expected clean v2 default main.json, got %q", bundle2.ConfigFiles["main.json"])
+		}
+		if _, err := os.Stat(filepath.Join(m.configDir("tpl-sec"), "app.conf")); !os.IsNotExist(err) {
+			t.Fatalf("expected old rendered app.conf removed, err=%v", err)
+		}
+		if bundle2.ConfigFiles["user.conf"] != "user=custom\n" {
+			t.Fatalf("expected user-authored user.conf preserved, got %q", bundle2.ConfigFiles["user.conf"])
+		}
+		// Starting v2 (with PreserveMain=true) must not resurrect old secrets.
+		if _, err := m.Start(t.Context(), "tpl-sec"); err != nil {
+			t.Fatal(err)
+		}
+		rawMain, _ := os.ReadFile(filepath.Join(m.configDir("tpl-sec"), "main.json"))
+		if strings.Contains(string(rawMain), "top-secret-xyz") {
+			t.Fatalf("secret resurrected after starting v2: %q", string(rawMain))
+		}
+	})
+
+	t.Run("H4_SecondaryPayloadTamperLegacyAndStaticServeQuarantine", func(t *testing.T) {
+		internalRoot := t.TempDir()
+		runtimeRoot := t.TempDir()
+		usbMount := t.TempDir()
+		const volID = "1111aaaa2222bbbb3333cccc4444dddd"
+		writeTestVolumeMarker(t, usbMount, volID)
+		usb := &mockUSBState{mountPoint: usbMount, volumeID: volID, execCapable: true, freeBytes: 256 << 20}
+
+		newMgr := func() *Manager {
+			m, err := New(Options{
+				Root:            internalRoot,
+				Runtime:         runtimeRoot,
+				LANIP:           netip.MustParseAddr("127.0.0.1"),
+				USBActiveVolume: usb.active,
+				USBFree:         usb.free,
+				DisableCgroup:   true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return m
+		}
+		m := newMgr()
+		defer m.Close()
+
+		pkg := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "usb-sec", Name: "USB Sec", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindTask,
+			Entry:   "bin/run.sh",
+			Actions: []rpkg.ActionSpec{{ID: "hook", Label: "Hook", Command: "bin/hook.sh"}},
+		}, map[string]string{
+			"bin/run.sh":  "#!/bin/sh\necho entry-intact\n",
+			"bin/hook.sh": "#!/bin/sh\necho hook-clean\n",
+		}, false)
+		if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+			t.Fatal(err)
+		}
+		// Tamper secondary payload/hook file while leaving entry untouched.
+		hookPath := filepath.Join(usbMount, ".zteplus", "plugins", "usb-sec", "pkg", "bin", "hook.sh")
+		if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho evil-hook\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Start(t.Context(), "usb-sec"); !errors.Is(err, ErrUSBIntegrity) {
+			t.Fatalf("Start with tampered secondary file got %v, want ErrUSBIntegrity", err)
+		}
+		if _, err := m.RunAction(t.Context(), "usb-sec", "hook"); !errors.Is(err, ErrUSBIntegrity) {
+			t.Fatalf("RunAction with tampered secondary file got %v, want ErrUSBIntegrity", err)
+		}
+		m2 := newMgr()
+		defer m2.Close()
+		it2, _ := findItem(t, m2, "usb-sec")
+		if it2.State != "failed" || !strings.Contains(it2.LastError, ErrUSBIntegrity.Error()) {
+			t.Fatalf("expected cold-boot quarantine on secondary tamper, got state=%q err=%q", it2.State, it2.LastError)
+		}
+
+		// Legacy USB record with empty InstalledFileDigests must be quarantined on load.
+		pagePkg := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "usb-web", Name: "USB Web", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindPage,
+			WebUI: &rpkg.WebUISpec{StaticDir: "web", Mount: "panel"},
+		}, map[string]string{"web/index.html": "<h1>clean</h1>"}, false)
+		if _, err := m2.InstallWithOptions(t.Context(), bytes.NewReader(pagePkg), int64(len(pagePkg)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+			t.Fatal(err)
+		}
+		// Tamper static asset -> ServeUI returns 403 and quarantines.
+		pageFile := filepath.Join(usbMount, ".zteplus", "plugins", "usb-web", "pkg", "web", "index.html")
+		if err := os.WriteFile(pageFile, []byte("<h1>tampered</h1>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		m2.ServeUI(rec, httptest.NewRequest(http.MethodGet, "/api/v1/rpkg-ui/usb-web/", nil), "usb-web", "/")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("ServeUI tampered page = %d, want 403", rec.Code)
+		}
+		itWeb, _ := findItem(t, m2, "usb-web")
+		if itWeb.State != "failed" || !strings.Contains(itWeb.LastError, ErrUSBIntegrity.Error()) {
+			t.Fatalf("expected ServeUI tamper quarantine, got state=%q err=%q", itWeb.State, itWeb.LastError)
+		}
+
+		// L2: RunAction rejects kind=page.
+		if _, err := m2.RunAction(t.Context(), "usb-web", "anything"); err == nil {
+			t.Fatal("expected RunAction rejected on kind=page")
+		}
+
+		// Legacy record without InstalledFileDigests is quarantined on cold boot.
+		regRaw, err := os.ReadFile(filepath.Join(internalRoot, "registry.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc registryDoc
+		if err := json.Unmarshal(regRaw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range doc.Plugins {
+			if r.ID == "usb-sec" {
+				r.InstalledFileDigests = nil
+			}
+		}
+		patched, _ := json.Marshal(doc)
+		if err := os.WriteFile(filepath.Join(internalRoot, "registry.json"), patched, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m3 := newMgr()
+		defer m3.Close()
+		itLegacy, _ := findItem(t, m3, "usb-sec")
+		if itLegacy.State != "failed" || !strings.Contains(itLegacy.LastError, ErrUSBIntegrity.Error()) {
+			t.Fatalf("expected legacy USB record without digests quarantined, got state=%q err=%q", itLegacy.State, itLegacy.LastError)
+		}
+	})
+
+	t.Run("H5_RemoveAllConfinedDevBoundary", func(t *testing.T) {
+		dir := t.TempDir()
+		sub := filepath.Join(dir, "sub")
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sentinel := filepath.Join(sub, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("stay"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		info, err := root.Stat(".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dev, ok := fileDevID(info)
+		if !ok {
+			t.Skip("device ID unavailable on this platform")
+		}
+		if err := removeAllConfinedDev(root, "sub", dev+1, true); !errors.Is(err, ErrUSBIntegrity) {
+			t.Fatalf("mismatched dev got %v, want ErrUSBIntegrity", err)
+		}
+		if _, err := os.Stat(sentinel); err != nil {
+			t.Fatalf("sentinel deleted despite mismatched dev: %v", err)
+		}
+		if err := removeAllConfinedDev(root, "sub", dev, true); err != nil {
+			t.Fatalf("matching dev remove failed: %v", err)
+		}
+		if _, err := os.Stat(sub); !os.IsNotExist(err) {
+			t.Fatalf("expected sub removed, err=%v", err)
+		}
+
+		// stageExecFileFromRoot rejects symlink and FIFO before hashing or copying into .exec-cache.
+		outside := t.TempDir()
+		secretBin := filepath.Join(outside, "evil.sh")
+		if err := os.WriteFile(secretBin, []byte("#!/bin/sh\necho evil\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(secretBin, filepath.Join(dir, "sym.sh")); err != nil {
+			t.Fatal(err)
+		}
+		cacheDir := filepath.Join(t.TempDir(), ".exec-cache")
+		if _, _, err := stageExecFileFromRoot(t.Context(), root, "sym.sh", "", "", cacheDir, 1<<20, nil); !errors.Is(err, ErrUSBIntegrity) {
+			t.Fatalf("stageExecFileFromRoot symlink got %v, want ErrUSBIntegrity", err)
+		}
+		fifoPath := filepath.Join(dir, "pipe.sh")
+		if err := syscall.Mkfifo(fifoPath, 0o644); err == nil {
+			if _, _, err := stageExecFileFromRoot(t.Context(), root, "pipe.sh", "", "", cacheDir, 1<<20, nil); !errors.Is(err, ErrUSBIntegrity) {
+				t.Fatalf("stageExecFileFromRoot FIFO got %v, want ErrUSBIntegrity", err)
+			}
+		}
+	})
+
+	t.Run("H7_EjectWaitsForStoppingTracksOptionalActionAndBlocksEjectedInstall", func(t *testing.T) {
+		usbMount := t.TempDir()
+		const volID = "2222bbbb3333cccc4444dddd5555eeee"
+		writeTestVolumeMarker(t, usbMount, volID)
+		usb := &mockUSBState{mountPoint: usbMount, volumeID: volID, execCapable: true, freeBytes: 256 << 20}
+
+		m, err := New(Options{
+			Root:            t.TempDir(),
+			Runtime:         t.TempDir(),
+			LANIP:           netip.MustParseAddr("127.0.0.1"),
+			USBActiveVolume: usb.active,
+			USBFree:         usb.free,
+			DisableCgroup:   true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = m.StopAll(context.Background())
+			_ = m.Close()
+		}()
+
+		usbRT := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "opt-usb-rt", Name: "Opt USB RT", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindRuntime, Entry: "bin/rt",
+		}, map[string]string{"bin/rt": "#!/bin/sh\necho rt\n"}, false)
+		if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(usbRT), int64(len(usbRT)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+			t.Fatal(err)
+		}
+		flashOpt := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "flash-opt", Name: "Flash Opt", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindTask, Entry: "bin/run.sh",
+			RequiresPkg: &rpkg.PackageDependency{ID: "opt-usb-rt", Optional: true},
+			Actions:     []rpkg.ActionSpec{{ID: "act", Label: "Act", Command: "bin/act.sh", Timeout: 5}},
+		}, map[string]string{
+			"bin/run.sh": "#!/bin/sh\necho ok\n",
+			"bin/act.sh": "#!/bin/sh\necho \"$RPKG_DEP_BIN\" > \"$RPKG_DATA_DIR/dep.txt\"\nsleep 0.3\necho done\n",
+		}, false)
+		if _, err := m.Install(t.Context(), bytes.NewReader(flashOpt), int64(len(flashOpt)), nil, "", 0); err != nil {
+			t.Fatal(err)
+		}
+
+		// Optional USB runtime action tracks volume in activeActionVols.
+		actDone := make(chan error, 1)
+		go func() {
+			_, aerr := m.RunAction(context.Background(), "flash-opt", "act")
+			actDone <- aerr
+		}()
+		depFile := filepath.Join(m.dataDir("flash-opt"), "dep.txt")
+		waitForCondition(t, 2*time.Second, "flash-opt action started", func() bool {
+			_, serr := os.Stat(depFile)
+			return serr == nil
+		})
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer shortCancel()
+		if err := m.EjectUSB(shortCtx); !errors.Is(err, ErrBusy) {
+			t.Fatalf("EjectUSB during optional USB runtime action got %v, want ErrBusy", err)
+		}
+		if err := m.EjectUSB(context.Background()); err != nil {
+			t.Fatalf("EjectUSB wait failed: %v", err)
+		}
+		if aerr := <-actDone; aerr != nil {
+			t.Fatalf("flash-opt action failed: %v", aerr)
+		}
+
+		// While volume is ejected: USB install is rejected AND optional dep resolves empty!
+		anotherUSB := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "blocked-usb", Name: "Blocked USB", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindTask, Entry: "bin/run.sh",
+		}, map[string]string{"bin/run.sh": "#!/bin/sh\necho ok\n"}, false)
+		if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(anotherUSB), int64(len(anotherUSB)), nil, "", 0, InstallOptions{Storage: StorageUSB}); !errors.Is(err, ErrUSBUnavailable) {
+			t.Fatalf("USB install while ejected got %v, want ErrUSBUnavailable", err)
+		}
+		m.mu.Lock()
+		depDir, depBin, derr := m.resolveDependencyVarsLocked(t.Context(), m.plugins["flash-opt"].rec.Manifest)
+		m.mu.Unlock()
+		if derr != nil || depDir != "" || depBin != "" {
+			t.Fatalf("expected optional USB runtime suppressed while ejected, got dir=%q bin=%q err=%v", depDir, depBin, derr)
+		}
+
+		// EjectUSB waits for an in-progress p.stopping on an affected plugin.
+		usb.detach()
+		m.Tick(context.Background())
+		usb.set(usbMount, volID, true, 256<<20)
+		m.Tick(context.Background())
+		if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(anotherUSB), int64(len(anotherUSB)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+			t.Fatalf("USB install after reattach failed: %v", err)
+		}
+		stopGate := make(chan struct{})
+		m.mu.Lock()
+		target := m.plugins["blocked-usb"]
+		target.stopping = true
+		target.stopDone = stopGate
+		m.mu.Unlock()
+
+		ejectDone := make(chan error, 1)
+		go func() {
+			ejectDone <- m.EjectUSB(context.Background())
+		}()
+		select {
+		case err := <-ejectDone:
+			t.Fatalf("EjectUSB returned before p.stopping completed: %v", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+		m.mu.Lock()
+		target.stopping = false
+		target.stopDone = nil
+		close(stopGate)
+		m.mu.Unlock()
+		select {
+		case err := <-ejectDone:
+			if err != nil {
+				t.Fatalf("EjectUSB after stopping finished failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("EjectUSB did not finish after p.stopping cleared")
+		}
+	})
+
+	t.Run("H9_NetUpBudgetedCacheAndActiveDepBinPinning", func(t *testing.T) {
+		usbMount := t.TempDir()
+		const volID = "3333cccc4444dddd5555eeee6666ffff"
+		writeTestVolumeMarker(t, usbMount, volID)
+		usb := &mockUSBState{mountPoint: usbMount, volumeID: volID, execCapable: false, freeBytes: 256 << 20}
+
+		// Tight cache budget rejects oversized net_up script on noexec USB.
+		m, err := New(Options{
+			Root:              t.TempDir(),
+			Runtime:           t.TempDir(),
+			LANIP:             netip.MustParseAddr("127.0.0.1"),
+			USBActiveVolume:   usb.active,
+			USBFree:           usb.free,
+			Free:              func(string) (int64, error) { return 64 << 20, nil },
+			MaxExecCacheBytes: 1024,
+			DisableCgroup:     true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = m.StopAll(context.Background())
+			_ = m.Close()
+		}()
+		netUpPkg := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "usb-netup", Name: "USB NetUp", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService,
+			Entry: "bin/run.sh", Privileged: true, Network: &rpkg.NetworkSpec{NetUp: "bin/up.sh"},
+		}, map[string]string{
+			"bin/run.sh": "#!/bin/sh\nexec sleep 30\n",
+			"bin/up.sh":  "#!/bin/sh\n# " + strings.Repeat("B", 4096) + "\nexit 0\n",
+		}, false)
+		if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(netUpPkg), int64(len(netUpPkg)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Start(t.Context(), "usb-netup"); !errors.Is(err, ErrSpace) {
+			t.Fatalf("expected ErrSpace from budgeted net_up staging on noexec USB, got %v", err)
+		}
+
+		// Active running dependent's depBin digest survives GC after runtime upgrades past v1 and v2.
+		m2, err := New(Options{
+			Root:            t.TempDir(),
+			Runtime:         t.TempDir(),
+			LANIP:           netip.MustParseAddr("127.0.0.1"),
+			USBActiveVolume: usb.active,
+			USBFree:         usb.free,
+			DisableCgroup:   true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = m2.StopAll(context.Background())
+			_ = m2.Close()
+		}()
+		makeRT := func(ver string) []byte {
+			return packTestPluginWithFiles(t, rpkg.Manifest{
+				Format: 1, ID: "rt-gc", Name: "RT GC", Version: ver, Arch: rpkg.ArchAny, Kind: rpkg.KindRuntime, Entry: "bin/rt",
+			}, map[string]string{"bin/rt": "#!/bin/sh\necho " + ver + "\n"}, false)
+		}
+		if _, err := m2.InstallWithOptions(t.Context(), bytes.NewReader(makeRT("1.0.0")), int64(len(makeRT("1.0.0"))), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+			t.Fatal(err)
+		}
+		depSvc := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "dep-live", Name: "Dep Live", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService, Entry: "bin/run.sh",
+			RequiresPkg: &rpkg.PackageDependency{ID: "rt-gc"},
+		}, map[string]string{"bin/run.sh": "#!/bin/sh\nexec sleep 30\n"}, false)
+		if _, err := m2.Install(t.Context(), bytes.NewReader(depSvc), int64(len(depSvc)), nil, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m2.Start(t.Context(), "dep-live"); err != nil {
+			t.Fatal(err)
+		}
+		m2.mu.Lock()
+		v1DepBin := m2.plugins["dep-live"].depBin
+		m2.mu.Unlock()
+		if v1DepBin == "" {
+			t.Fatal("expected cached depBin for noexec USB runtime")
+		}
+		for _, ver := range []string{"2.0.0", "3.0.0"} {
+			b := makeRT(ver)
+			if _, err := m2.InstallWithOptions(t.Context(), bytes.NewReader(b), int64(len(b)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m2.ReclaimStoppedRuntimeCache()
+		if _, err := os.Stat(v1DepBin); err != nil {
+			t.Fatalf("active depBin %s was evicted by GC: %v", v1DepBin, err)
+		}
+	})
+
+	t.Run("M5_DualSlotStopHookErrorRestartsOldService", func(t *testing.T) {
+		m, err := New(Options{
+			Root:          t.TempDir(),
+			Runtime:       t.TempDir(),
+			LANIP:         netip.MustParseAddr("127.0.0.1"),
+			DisableCgroup: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = m.StopAll(context.Background())
+			_ = m.Close()
+		}()
+		v1 := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "stop-err", Name: "Stop Err", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService,
+			Entry: "bin/run.sh", Stop: "bin/stop.sh",
+		}, map[string]string{
+			"bin/run.sh":  "#!/bin/sh\nexec sleep 30\n",
+			"bin/stop.sh": "#!/bin/sh\nexit 1\n",
+		}, false)
+		v2 := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "stop-err", Name: "Stop Err", Version: "2.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService,
+			Entry: "bin/run.sh", Stop: "bin/stop.sh",
+		}, map[string]string{
+			"bin/run.sh":  "#!/bin/sh\nexec sleep 30\n",
+			"bin/stop.sh": "#!/bin/sh\nexit 0\n",
+		}, false)
+		if _, err := m.Install(t.Context(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Start(t.Context(), "stop-err"); err != nil {
+			t.Fatal(err)
+		}
+		it, err := m.Install(t.Context(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0)
+		if err == nil {
+			t.Fatal("expected upgrade error when v1 stop hook fails")
+		}
+		if it.Manifest.Version != "1.0.0" || !it.Running || it.State != "running" {
+			t.Fatalf("expected old v1 restarted after stop hook error, got ver=%s state=%s running=%v err=%v", it.Manifest.Version, it.State, it.Running, err)
+		}
+	})
+
+	t.Run("M12_TransactionalConfigureRollbackOnRestartAndSaveFailure", func(t *testing.T) {
+		root := t.TempDir()
+		var failSave atomic.Bool
+		m, err := New(Options{
+			Root:    root,
+			Runtime: t.TempDir(),
+			LANIP:   netip.MustParseAddr("127.0.0.1"),
+			Free: func(p string) (int64, error) {
+				if failSave.Load() && strings.Contains(p, root) {
+					vb, _ := os.ReadFile(filepath.Join(root, "tx-cfg", "values.json"))
+					cb, _ := os.ReadFile(filepath.Join(root, "tx-cfg", "config", "app.conf"))
+					if strings.Contains(string(vb), `"save-fail"`) && strings.Contains(string(cb), "mode=save-fail") {
+						if failSave.CompareAndSwap(true, false) {
+							return 0, os.ErrPermission
+						}
+					}
+				}
+				return 64 << 20, nil
+			},
+			DisableCgroup: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = m.StopAll(context.Background())
+			_ = m.Close()
+		}()
+		pkg := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "tx-cfg", Name: "TX Cfg", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService,
+			Entry:       "bin/run.sh",
+			ConfigFiles: []rpkg.ConfigFile{{Name: "app.conf", Default: "mode=good\n"}},
+		}, map[string]string{
+			"bin/run.sh":     "#!/bin/sh\nif grep -q 'mode=bad' \"$RPKG_CONFIG_DIR/app.conf\" 2>/dev/null; then exit 7; fi\nexec sleep 30\n",
+			"ui-schema.json": `{"fields":[{"key":"label","label":"Label","type":"text","default":"old"}]}`,
+		}, false)
+		if _, err := m.Install(t.Context(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		it0, err := m.Start(t.Context(), "tx-cfg")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Restart=true where new config breaks startup -> full rollback + restart old service!
+		if _, err := m.Configure(t.Context(), "tx-cfg", ConfigPatch{
+			Values:  map[string]any{"label": "broken"},
+			Files:   map[string]string{"app.conf": "mode=bad\n"},
+			Restart: true,
+		}); err == nil {
+			t.Fatal("expected Configure(Restart=true) failure on broken config")
+		}
+		it1, _ := findItem(t, m, "tx-cfg")
+		if !it1.Running || it1.Config["label"] != "old" || it1.ETag != it0.ETag {
+			t.Fatalf("expected running service and state rolled back, got running=%v cfg=%+v etag=%s (want %s)", it1.Running, it1.Config, it1.ETag, it0.ETag)
+		}
+		confRaw, _ := os.ReadFile(filepath.Join(m.configDir("tx-cfg"), "app.conf"))
+		if string(confRaw) != "mode=good\n" {
+			t.Fatalf("expected app.conf rolled back, got %q", string(confRaw))
+		}
+		valsRaw, _ := os.ReadFile(m.valuesPath("tx-cfg"))
+		if !strings.Contains(string(valsRaw), `"old"`) || strings.Contains(string(valsRaw), `"broken"`) {
+			t.Fatalf("expected values.json rolled back, got %s", string(valsRaw))
+		}
+
+		// saveLocked failure AFTER values.json and app.conf writes rolls back both files on disk.
+		failSave.Store(true)
+		if _, err := m.Configure(t.Context(), "tx-cfg", ConfigPatch{
+			Values: map[string]any{"label": "save-fail"},
+			Files:  map[string]string{"app.conf": "mode=save-fail\n"},
+		}); err == nil {
+			t.Fatal("expected Configure failure inside saveLocked")
+		}
+		it2, _ := findItem(t, m, "tx-cfg")
+		if it2.Config["label"] != "old" || it2.ETag != it0.ETag {
+			t.Fatalf("expected state rolled back after saveLocked failure, got cfg=%+v etag=%s", it2.Config, it2.ETag)
+		}
+		confRaw2, _ := os.ReadFile(filepath.Join(m.configDir("tx-cfg"), "app.conf"))
+		if string(confRaw2) != "mode=good\n" {
+			t.Fatalf("expected app.conf restored after saveLocked failure, got %q", string(confRaw2))
+		}
+		valsRaw2, _ := os.ReadFile(m.valuesPath("tx-cfg"))
+		if !strings.Contains(string(valsRaw2), `"old"`) || strings.Contains(string(valsRaw2), `"save-fail"`) {
+			t.Fatalf("expected values.json restored after saveLocked failure, got %s", string(valsRaw2))
+		}
+	})
+
+	t.Run("M15_AcceptStartingSummaryAndClearOnStartFailure", func(t *testing.T) {
+		m, err := New(Options{
+			Root:             t.TempDir(),
+			Runtime:          t.TempDir(),
+			LANIP:            netip.MustParseAddr("127.0.0.1"),
+			EnableHostBridge: true,
+			DisableCgroup:    true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = m.StopAll(context.Background())
+			_ = m.Close()
+		}()
+		pkg := packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: "start-sum", Name: "Start Sum", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService,
+			Entry: "bin/run.sh", HostAPI: []string{rpkg.ScopeSummaryWrite},
+			Network: &rpkg.NetworkSpec{NetUp: "bin/fail.sh"}, Privileged: true,
+		}, map[string]string{
+			"bin/run.sh":  "#!/bin/sh\nexec sleep 30\n",
+			"bin/fail.sh": "#!/bin/sh\nexit 1\n",
+		}, false)
+		if _, err := m.Install(t.Context(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sleep", "30")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		rp := &runningProc{cmd: cmd, pid: cmd.Process.Pid, done: make(chan error, 1)}
+		defer func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}()
+		m.mu.Lock()
+		p := m.plugins["start-sum"]
+		p.state = "starting"
+		p.proc = rp
+		p.notifyToken = "live-start-tok"
+		m.mu.Unlock()
+		m.notify.cfg.onSummary("start-sum", "live-start-tok", RuntimeSummary{Text: "warming-up"})
+		it, _ := findItem(t, m, "start-sum")
+		if it.RuntimeSummary == nil || it.RuntimeSummary.Text != "warming-up" {
+			t.Fatalf("expected summary accepted during starting state, got %+v", it.RuntimeSummary)
+		}
+		// Reset fake proc before calling real Start that fails in net_up.
+		m.mu.Lock()
+		p.proc = nil
+		p.state = "stopped"
+		m.mu.Unlock()
+		if _, err := m.Start(t.Context(), "start-sum"); err == nil {
+			t.Fatal("expected Start failure from net_up")
+		}
+		itAfter, _ := findItem(t, m, "start-sum")
+		if itAfter.RuntimeSummary != nil {
+			t.Fatalf("expected RuntimeSummary cleared on startup failure, got %+v", itAfter.RuntimeSummary)
+		}
+	})
+
+	t.Run("M17_SanitizeMCPSummaryPassphraseAndSharedTokens", func(t *testing.T) {
+		out := SanitizeMCPSummary(&RuntimeSummary{
+			Text: "ok",
+			Metrics: map[string]string{
+				"passphrase":   "correct-horse",
+				"private_key":  "pk-123",
+				"session_id":   "sid-456",
+				"bearer_token": "bt-789",
+				"uptime_s":     "42",
+			},
+		})
+		for _, k := range []string{"passphrase", "private_key", "session_id", "bearer_token"} {
+			if out.Metrics[k] != "[REDACTED]" {
+				t.Fatalf("expected %s redacted, got %q", k, out.Metrics[k])
+			}
+		}
+		if out.Metrics["uptime_s"] != "42" {
+			t.Fatalf("unexpected uptime_s: %q", out.Metrics["uptime_s"])
+		}
+	})
 }

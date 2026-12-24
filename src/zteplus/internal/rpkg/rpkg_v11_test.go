@@ -108,6 +108,11 @@ func TestManifestPageStaticOnlyAndExtractOptions(t *testing.T) {
 			t.Fatalf("expected page with web_ui=%+v to fail", badUI)
 		}
 	}
+	pageWithActions := validPage
+	pageWithActions.Actions = []ActionSpec{{ID: "act", Label: "Act", Command: "bin/act.sh"}}
+	if err := pageWithActions.NormalizeAndValidate(); err == nil {
+		t.Fatal("expected page plugin with actions to fail")
+	}
 
 	// M8: EstimatedDiskBytes, AllocBlockSize, and MaxFiles enforcement.
 	src := t.TempDir()

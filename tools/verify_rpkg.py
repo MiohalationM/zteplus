@@ -27,6 +27,8 @@ else:
 
 MAX_PACKAGE = 32 << 20
 MAX_EXPANDED = 64 << 20
+MAX_FILES = 2048
+ALLOC_BLOCK_SIZE = 4096
 MAX_MANIFEST = 64 << 10
 MAX_SCHEMA = 128 << 10
 MAX_ICON = 64 << 10
@@ -143,6 +145,12 @@ def _validate_cron_field(field: str, min_val: int, max_val: int) -> None:
             v = int(range_part)
             if v < min_val or v > max_val:
                 raise ValueError("cron value out of bounds")
+
+
+def _align_up(size: int, block: int = ALLOC_BLOCK_SIZE) -> int:
+    if size <= 0 or block <= 1:
+        return size
+    return ((size + block - 1) // block) * block
 
 
 def _require_bool(obj: dict, key: str, ctx: str) -> bool:
@@ -266,9 +274,14 @@ def _validate_manifest(manifest: dict) -> dict:
         ui_static_dir = (raw_static or "").strip()
         if ui_static_dir:
             ui_static_dir = _safe_rel(ui_static_dir)
+    actions = manifest.get("actions")
+    if actions is not None and not isinstance(actions, list):
+        raise ValueError("invalid actions")
     if kind == "page":
         if entry:
             raise ValueError("page plugin cannot set entry")
+        if actions:
+            raise ValueError("page plugin cannot declare actions")
         if not isinstance(web_ui, dict) or not ui_static_dir:
             raise ValueError("page plugin requires web_ui.static_dir")
         if ui_port != 0 or ui_auto_port or ui_unix_sock:
@@ -431,6 +444,14 @@ def _validate_manifest(manifest: dict) -> dict:
                 if not privileged:
                     raise ValueError(f"{hook} requires privileged=true")
                 _safe_rel(str(val))
+    mcp = manifest.get("mcp")
+    if mcp is not None:
+        if not isinstance(mcp, dict):
+            raise ValueError("invalid mcp")
+        _require_bool(mcp, "expose_status", "mcp.expose_status")
+        socket = mcp.get("socket")
+        if socket is not None and not isinstance(socket, str):
+            raise ValueError("invalid mcp.socket")
     return {
         "id": pid,
         "name": name,
@@ -455,6 +476,7 @@ def verify_package(data: bytes, public: bytes | None = None) -> dict:
     tar_bytes = _open_tar_bytes(data)
     files: dict[str, bytes] = {}
     expanded = 0
+    estimated_disk = 0
     try:
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
             for member in tf.getmembers():
@@ -465,7 +487,10 @@ def verify_package(data: bytes, public: bytes | None = None) -> dict:
                 clean = _safe_rel(member.name)
                 if clean in files:
                     raise ValueError(f"duplicate archive member: {clean!r}")
-                if member.size < 0 or expanded + member.size > MAX_EXPANDED:
+                if len(files) >= MAX_FILES:
+                    raise ValueError("archive exceeds maximum file count")
+                entry_disk = _align_up(member.size)
+                if member.size < 0 or expanded + member.size > MAX_EXPANDED or estimated_disk + entry_disk > MAX_EXPANDED:
                     raise ValueError("expanded size exceeds limit")
                 stream = tf.extractfile(member)
                 if stream is None:
@@ -474,6 +499,7 @@ def verify_package(data: bytes, public: bytes | None = None) -> dict:
                 if len(payload) != member.size:
                     raise ValueError("truncated member")
                 expanded += member.size
+                estimated_disk += entry_disk
                 files[clean] = payload
     except tarfile.TarError as exc:
         raise ValueError(f"invalid tar archive: {exc}") from exc

@@ -226,14 +226,39 @@ def parse_applets(spec: str) -> list[AppletSpec]:
     return [APPLET_BY_NAME[name] for name in chosen]
 
 
+def _has_applet_main(applet_dir: Path) -> bool:
+    if not applet_dir.is_dir():
+        return False
+    has_pkg = False
+    has_main = False
+    for item in sorted(applet_dir.glob("*.go")):
+        if item.name.endswith("_test.go"):
+            continue
+        try:
+            text = item.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if re.search(r"^package\s+applet\b", text, flags=re.M):
+            has_pkg = True
+        if re.search(r"^func\s+Main\s*\(\s*\)", text, flags=re.M):
+            has_main = True
+        if has_pkg and has_main:
+            return True
+    return False
+
+
 def resolve_repo_dir(plugins_dir: Path, spec: AppletSpec) -> Path:
     short = spec.repo.removeprefix("zteplus-plugin-")
-    for candidate in (plugins_dir / spec.repo, plugins_dir / short, plugins_dir / spec.name):
+    candidates = (plugins_dir / spec.repo, plugins_dir / short, plugins_dir / spec.name)
+    for candidate in candidates:
+        if _has_applet_main(candidate / "applet"):
+            return candidate
+    for candidate in candidates:
         if (candidate / "cmd" / spec.cmd_subdir).is_dir():
             return candidate
     raise FileNotFoundError(
         f"cannot locate plugin {spec.name!r} under {plugins_dir} "
-        f"(checked {spec.repo}/cmd/{spec.cmd_subdir} and {short}/cmd/{spec.cmd_subdir})"
+        f"(checked {spec.repo}/applet, {short}/applet, {spec.repo}/cmd/{spec.cmd_subdir}, and {short}/cmd/{spec.cmd_subdir})"
     )
 
 
@@ -249,6 +274,28 @@ def fetch_repos(plugins_dir: Path, specs: list[AppletSpec], org: str = "Miohalat
         url = f"https://github.com/{org}/{spec.repo}.git"
         print(f"Fetching {url} -> {dest}")
         run_cmd(["git", "clone", "--depth", "1", url, str(dest)])
+
+
+def rewrite_applet_package(src_dir: Path, dst_dir: Path, pkg_name: str) -> None:
+    """Copy a plugin's exported applet/ package into a target package keeping Main() intact."""
+    dst_dir = _safe_replace_generated_dir(dst_dir, protected=(src_dir,))
+    found_main = False
+    for item in sorted(src_dir.iterdir()):
+        if item.name.endswith("_test.go"):
+            continue
+        target = dst_dir / item.name
+        if item.is_dir():
+            shutil.copytree(item, target)
+        elif item.suffix == ".go":
+            text = item.read_text(encoding="utf-8")
+            text = re.sub(r"^package\s+applet\b", f"package {pkg_name}", text, count=1, flags=re.M)
+            if re.search(r"^func\s+Main\s*\(\s*\)", text, flags=re.M):
+                found_main = True
+            target.write_text(text, encoding="utf-8")
+        else:
+            shutil.copy2(item, target)
+    if not found_main:
+        raise RuntimeError(f"no func Main() found in {src_dir}")
 
 
 def rewrite_main_package(src_dir: Path, dst_dir: Path, pkg_name: str) -> None:
@@ -273,6 +320,14 @@ def rewrite_main_package(src_dir: Path, dst_dir: Path, pkg_name: str) -> None:
             shutil.copy2(item, target)
     if not found_main:
         raise RuntimeError(f"no func main() found in {src_dir}")
+
+
+def copy_applet_package(repo_dir: Path, spec: AppletSpec, dst_dir: Path) -> None:
+    applet_dir = repo_dir / "applet"
+    if _has_applet_main(applet_dir):
+        rewrite_applet_package(applet_dir, dst_dir, spec.pkg)
+        return
+    rewrite_main_package(repo_dir / "cmd" / spec.cmd_subdir, dst_dir, spec.pkg)
 
 
 def generate_box_module(
@@ -301,7 +356,7 @@ def generate_box_module(
 
     for spec in specs:
         repo_dir = resolve_repo_dir(plugins_dir, spec)
-        rewrite_main_package(repo_dir / "cmd" / spec.cmd_subdir, mod_dir / "applets" / spec.pkg, spec.pkg)
+        copy_applet_package(repo_dir, spec, mod_dir / "applets" / spec.pkg)
         reg_go = (
             f"//go:build {spec.tag} || all_applets\n\n"
             "package main\n\n"
@@ -476,8 +531,8 @@ def generate_compact_host_module(
     imports: list[str] = []
     registrations: list[str] = []
     for spec in specs:
-        repo_dir = repo_dirs[spec.name]
-        rewrite_main_package(repo_dir / "cmd" / spec.cmd_subdir, compact_dir / "applets" / spec.pkg, spec.pkg)
+        repo_dir = resolve_repo_dir(plugins_dir, spec)
+        copy_applet_package(repo_dir, spec, compact_dir / "applets" / spec.pkg)
         imports.append(f'\t"{module_name}/applets/{spec.pkg}"')
         registrations.append(f"\tregisterBuiltinApplet({json.dumps(spec.name)}, {spec.pkg}.Main)")
 

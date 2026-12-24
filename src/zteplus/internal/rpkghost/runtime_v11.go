@@ -54,11 +54,87 @@ func (m *Manager) execCacheBudget() int64 {
 	return defaultMaxExecCacheBytes
 }
 
+func (m *Manager) pinCacheDigestLocked(digest string) {
+	if digest != "" {
+		m.activeCacheDigests[digest]++
+	}
+}
+
+func (m *Manager) unpinCacheDigestLocked(digest string) {
+	if digest == "" {
+		return
+	}
+	if m.activeCacheDigests[digest] <= 1 {
+		delete(m.activeCacheDigests, digest)
+	} else {
+		m.activeCacheDigests[digest]--
+	}
+}
+
+func (m *Manager) execCacheDigestFromPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	prefix := filepath.Clean(m.execCacheRoot()) + string(filepath.Separator)
+	clean := filepath.Clean(p)
+	rest, ok := strings.CutPrefix(clean, prefix)
+	if !ok {
+		return ""
+	}
+	digest, _, _ := strings.Cut(rest, string(filepath.Separator))
+	if isHexSHA256(digest) {
+		return digest
+	}
+	return ""
+}
+
 func (m *Manager) resolveExecPathLocked(ctx context.Context, pkgDir, entry, entryMode string, execCapable bool) (path, digest string, err error) {
 	path, digest, err = resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, m.execCacheBudget(), m.o.Free)
 	if errors.Is(err, ErrSpace) {
 		if m.pruneExecCacheLocked() > 0 {
 			path, digest, err = resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, m.execCacheBudget(), m.o.Free)
+		}
+	}
+	return path, digest, err
+}
+
+func (m *Manager) stageUSBExecPathLocked(ctx context.Context, rec *pluginRecord, rel, entryMode string) (path, digest string, err error) {
+	if rel == "" {
+		return "", "", nil
+	}
+	targetRel := rel
+	if entryMode == rpkg.EntryModeXZRuntime {
+		targetRel = rel + ".xz"
+	}
+	clean, err := rpkg.SafeRelPath(targetRel)
+	if err != nil {
+		return "", "", err
+	}
+	expectedDigest, ok := rec.InstalledFileDigests[clean]
+	if !ok || expectedDigest == "" {
+		return "", "", fmt.Errorf("%w: 目标文件 %s 不在受信任摘要记录中", ErrUSBIntegrity, clean)
+	}
+	mnt, _, _, usbOK := m.usbActiveForLocked(rec)
+	if !usbOK {
+		return "", "", ErrUSBUnavailable
+	}
+	metaRoot, pluginsRoot, pluginRoot, err := openUSBPluginRoot(mnt, rec.USBVolumeID, rec.ID, false)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
+	}
+	defer metaRoot.Close()
+	defer pluginsRoot.Close()
+	defer pluginRoot.Close()
+	pkgRoot, err := openSubdirNoSymlink(pluginRoot, "pkg", false)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
+	}
+	defer pkgRoot.Close()
+
+	path, digest, err = stageExecFileFromRoot(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), m.execCacheBudget(), m.o.Free)
+	if errors.Is(err, ErrSpace) {
+		if m.pruneExecCacheLocked() > 0 {
+			path, digest, err = stageExecFileFromRoot(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), m.execCacheBudget(), m.o.Free)
 		}
 	}
 	return path, digest, err
@@ -242,6 +318,11 @@ func (m *Manager) referencedExecCacheDigestsLocked() map[string]bool {
 		if p.rec.PrevEntrySHA256 != "" {
 			refs[p.rec.PrevEntrySHA256] = true
 		}
+		if p.depBin != "" && (p.proc != nil || p.startDone != nil) {
+			if dig := m.execCacheDigestFromPath(p.depBin); dig != "" {
+				refs[dig] = true
+			}
+		}
 		dirs := m.pluginDirsLocked(p.rec)
 		if !dirs.usbOK {
 			continue
@@ -253,7 +334,11 @@ func (m *Manager) referencedExecCacheDigestsLocked() map[string]bool {
 		}
 		if !dirs.execCapable {
 			for _, a := range p.rec.Manifest.Actions {
-				if sum, err := fileSHA256(filepath.Join(dirs.pkgDir, filepath.FromSlash(a.Command))); err == nil && sum != "" {
+				if isUSBRecord(p.rec) {
+					if sum := p.rec.InstalledFileDigests[a.Command]; sum != "" {
+						refs[sum] = true
+					}
+				} else if sum, err := fileSHA256(filepath.Join(dirs.pkgDir, filepath.FromSlash(a.Command))); err == nil && sum != "" {
 					refs[sum] = true
 				}
 			}
@@ -445,7 +530,20 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 		return "", "", fmt.Errorf("%w: %s (USB 存储未挂载)", ErrDependencyMissing, dep.rec.ID)
 	}
 	if isUSBRecord(dep.rec) {
-		if _, verr := m.verifyUSBSlotLocked(dep.rec, "pkg", dep.rec.Manifest.Version, dep.rec.EntrySHA256); verr != nil {
+		if m.isVolumeEjectingLocked(dep.rec.USBVolumeID) || m.isVolumeEjectedLocked(dep.rec.USBVolumeID) {
+			if manifest.RequiresPkg.Optional {
+				return "", "", nil
+			}
+			if m.isVolumeEjectingLocked(dep.rec.USBVolumeID) {
+				return "", "", ErrBusy
+			}
+			return "", "", ErrUSBUnavailable
+		}
+		expManifest := dep.rec.TrustedManifest
+		if expManifest == nil {
+			expManifest = &dep.rec.Manifest
+		}
+		if _, _, verr := m.verifyUSBSlotWithDigestsLocked(dep.rec, "pkg", expManifest, dep.rec.InstalledFileDigests, dep.rec.EntrySHA256, entryFileRel(dep.rec.Manifest)); verr != nil {
 			dep.usbQuarantined = true
 			dep.state = "failed"
 			dep.lastErr = ErrUSBIntegrity.Error()
@@ -459,7 +557,11 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 	}
 	depDir = depDirs.pkgDir
 	if dep.rec.Manifest.Entry != "" {
-		depBin, _, err = m.resolveExecPathLocked(ctx, depDir, dep.rec.Manifest.Entry, dep.rec.Manifest.EntryMode, depDirs.execCapable)
+		if isUSBRecord(dep.rec) && (!depDirs.execCapable || dep.rec.Manifest.EntryMode == rpkg.EntryModeXZRuntime) {
+			depBin, _, err = m.stageUSBExecPathLocked(ctx, dep.rec, dep.rec.Manifest.Entry, dep.rec.Manifest.EntryMode)
+		} else {
+			depBin, _, err = m.resolveExecPathLocked(ctx, depDir, dep.rec.Manifest.Entry, dep.rec.Manifest.EntryMode, depDirs.execCapable)
+		}
 		if err != nil {
 			if manifest.RequiresPkg.Optional {
 				return "", "", nil

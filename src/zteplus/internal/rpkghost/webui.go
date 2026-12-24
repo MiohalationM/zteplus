@@ -1,8 +1,11 @@
 package rpkghost
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -11,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"zteplus/internal/rpkg"
 )
 
 // ServeUI serves a plugin's declared Web UI either by reverse-proxying to its
@@ -29,11 +34,24 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 	running := p.rec.Manifest.Kind == "page" || (p.proc != nil && p.proc.alive())
 	isUSB := isUSBRecord(p.rec)
 	quarantined := p.usbQuarantined
-	var usbMount, usbVolID string
+	var (
+		usbMount         string
+		usbVolID         string
+		expectedManifest *rpkg.Manifest
+		expectedDigests  map[string]string
+		expectedEntrySHA string
+	)
 	if isUSB {
 		if mnt, vid, _, ok := m.usbActiveForLocked(p.rec); ok {
 			usbMount, usbVolID = mnt, vid
 		}
+		if p.rec.TrustedManifest != nil {
+			expectedManifest = cloneManifest(p.rec.TrustedManifest)
+		} else {
+			expectedManifest = cloneManifest(&p.rec.Manifest)
+		}
+		expectedDigests = maps.Clone(p.rec.InstalledFileDigests)
+		expectedEntrySHA = p.rec.EntrySHA256
 	}
 	pkgDir, pkgOK := m.pkgDirForLocked(p.rec)
 	m.mu.Unlock()
@@ -146,39 +164,26 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 			http.Error(w, "USB 存储卷未挂载，暂无法访问插件静态界面", http.StatusServiceUnavailable)
 			return
 		}
-		metaRoot, pluginsRoot, pluginRoot, err := openUSBPluginRoot(usbMount, usbVolID, id, false)
+		fullRel := path.Clean(path.Join(ui.StaticDir, rel))
+		data, modTime, err := verifyAndReadUSBFile(usbMount, usbVolID, id, expectedManifest, expectedDigests, expectedEntrySHA, fullRel, USBMaxExpanded)
 		if err != nil {
-			http.Error(w, ErrUSBIntegrity.Error(), http.StatusForbidden)
-			return
-		}
-		defer metaRoot.Close()
-		defer pluginsRoot.Close()
-		defer pluginRoot.Close()
-		pkgRoot, err := openSubdirNoSymlink(pluginRoot, "pkg", false)
-		if err != nil {
-			http.Error(w, ErrUSBIntegrity.Error(), http.StatusForbidden)
-			return
-		}
-		defer pkgRoot.Close()
-		staticRoot, err := openSubdirNoSymlink(pkgRoot, filepath.ToSlash(ui.StaticDir), false)
-		if err != nil {
-			http.Error(w, "plugin web ui unavailable", http.StatusNotFound)
-			return
-		}
-		defer staticRoot.Close()
-		info, err := staticRoot.Lstat(rel)
-		if err != nil || !info.Mode().IsRegular() {
+			if errors.Is(err, ErrUSBIntegrity) {
+				m.mu.Lock()
+				if cur := m.plugins[id]; cur != nil && isUSBRecord(cur.rec) {
+					cur.usbQuarantined = true
+					cur.state = "failed"
+					cur.lastErr = ErrUSBIntegrity.Error()
+					cur.etag = newNonce()
+				}
+				m.mu.Unlock()
+				http.Error(w, ErrUSBIntegrity.Error(), http.StatusForbidden)
+				return
+			}
 			http.Error(w, "plugin web ui file not found", http.StatusNotFound)
 			return
 		}
-		f, err := staticRoot.Open(rel)
-		if err != nil {
-			http.Error(w, "plugin web ui file not found", http.StatusNotFound)
-			return
-		}
-		defer f.Close()
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		http.ServeContent(w, r, path.Base(rel), info.ModTime(), f)
+		http.ServeContent(w, r, path.Base(rel), modTime, bytes.NewReader(data))
 		return
 	}
 	rootDir := filepath.Join(pkgDir, filepath.FromSlash(ui.StaticDir))

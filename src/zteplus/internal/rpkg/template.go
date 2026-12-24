@@ -3,10 +3,13 @@ package rpkg
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -213,6 +216,14 @@ type RenderOptions struct {
 // templates under pkgDir/templates/ into configDir without pulling in reflect-heavy text/template,
 // and also writes configDir/main.json with values.
 func RenderTemplates(pkgDir, configDir string, values map[string]any, extraVars map[string]string, opts ...RenderOptions) error {
+	_, err := RenderTemplatesWithFiles(pkgDir, configDir, values, extraVars, opts...)
+	return err
+}
+
+// RenderTemplatesWithFiles behaves like RenderTemplates and returns the sorted
+// list of relative config filenames managed by this render (including main.json
+// when written and every template output file).
+func RenderTemplatesWithFiles(pkgDir, configDir string, values map[string]any, extraVars map[string]string, opts ...RenderOptions) ([]string, error) {
 	var opt RenderOptions
 	if len(opts) > 0 {
 		opt = opts[0]
@@ -233,24 +244,46 @@ func RenderTemplates(pkgDir, configDir string, values map[string]any, extraVars 
 		return util.AtomicWriteFile(path, data, 0600)
 	}
 	if err := os.MkdirAll(configDir, 0o755); err != nil {
-		return err
+		return nil, err
 	}
 	if values == nil {
 		values = map[string]any{}
 	}
 	rawJSON, err := jsonMarshalCanonical(values)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var renderedFiles []string
 	if !opt.PreserveMain {
 		if err := write(filepath.Join(configDir, "main.json"), rawJSON); err != nil {
-			return err
+			return nil, err
 		}
+		renderedFiles = append(renderedFiles, "main.json")
 	}
 	tplRoot := filepath.Join(pkgDir, "templates")
-	fi, err := os.Stat(tplRoot)
-	if err != nil || !fi.IsDir() {
-		return nil
+	fi, err := os.Lstat(tplRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			sort.Strings(renderedFiles)
+			return renderedFiles, nil
+		}
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("rpkg: templates directory must not be a symlink")
+	}
+	if !fi.IsDir() {
+		sort.Strings(renderedFiles)
+		return renderedFiles, nil
+	}
+	root, err := os.OpenRoot(tplRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	openedInfo, err := root.Stat(".")
+	if err != nil || !openedInfo.IsDir() || !os.SameFile(fi, openedInfo) {
+		return nil, fmt.Errorf("rpkg: templates directory changed while opening")
 	}
 	data := map[string]any{}
 	for k, v := range values {
@@ -259,32 +292,78 @@ func RenderTemplates(pkgDir, configDir string, values map[string]any, extraVars 
 	for k, v := range extraVars {
 		data[k] = v
 	}
-	return filepath.WalkDir(tplRoot, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
+	err = filepath.WalkDir(tplRoot, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
 			return walkErr
 		}
 		rel, err := filepath.Rel(tplRoot, p)
 		if err != nil {
 			return err
 		}
-		src, err := os.ReadFile(p)
+		if rel == "." {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("rpkg: template entry %q must not be a symlink", filepath.ToSlash(rel))
+		}
+		if d.IsDir() {
+			return nil
+		}
+		cleanRel, err := SafeRelPath(filepath.ToSlash(rel))
 		if err != nil {
 			return err
+		}
+		info, err := root.Lstat(cleanRel)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("rpkg: template entry %q must be a regular file", cleanRel)
+		}
+		f, err := root.Open(cleanRel)
+		if err != nil {
+			return err
+		}
+		fInfo, statErr := f.Stat()
+		if statErr != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+			_ = f.Close()
+			if statErr != nil {
+				return statErr
+			}
+			return fmt.Errorf("rpkg: template entry %q changed while reading", cleanRel)
+		}
+		src, readErr := io.ReadAll(f)
+		closeErr := f.Close()
+		if readErr != nil || closeErr != nil {
+			return errors.Join(readErr, closeErr)
 		}
 		rendered, err := renderSimpleTemplate(string(src), data)
 		if err != nil {
-			return fmt.Errorf("rpkg: render template %s: %w", rel, err)
+			return fmt.Errorf("rpkg: render template %s: %w", cleanRel, err)
 		}
-		outRel := strings.TrimSuffix(rel, ".tmpl")
+		outRel := strings.TrimSuffix(cleanRel, ".tmpl")
+		outRel, err = SafeRelPath(outRel)
+		if err != nil {
+			return fmt.Errorf("rpkg: invalid template output path for %s: %w", cleanRel, err)
+		}
 		if opt.PreserveMain && outRel == "main.json" {
 			return nil
 		}
-		dstPath := filepath.Join(configDir, outRel)
+		dstPath := filepath.Join(configDir, filepath.FromSlash(outRel))
 		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 			return err
 		}
-		return write(dstPath, []byte(rendered))
+		if err := write(dstPath, []byte(rendered)); err != nil {
+			return err
+		}
+		renderedFiles = append(renderedFiles, outRel)
+		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(renderedFiles)
+	return renderedFiles, nil
 }
 
 func renderSimpleTemplate(src string, data map[string]any) (string, error) {

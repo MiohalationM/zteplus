@@ -414,6 +414,7 @@ export type MarketRelease = {
   usb_free_bytes?: number
   usb_budget_bytes?: number
   installed_runtimes?: string[]
+  shared_runtime_matched?: boolean
   builtin_applets?: string[]
   repo_topics?: string[]
   repo_topics_known?: boolean
@@ -729,13 +730,16 @@ export function canInstallMarketPackage(asset?: MarketAsset, storage: StorageTar
 }
 
 export function pickRecommendedPackage(
-  rel: Pick<MarketRelease, 'assets' | 'recommended_package_id' | 'installed_runtimes'>,
+  rel: Pick<MarketRelease, 'assets' | 'recommended_package_id' | 'installed_runtimes' | 'shared_runtime_matched'>,
   storage: StorageTarget = 'internal',
 ): number {
   const candidates = rel.assets.filter((a) => canInstallMarketPackage(a, storage))
   const byRec = candidates.find((a) => a.id === rel.recommended_package_id)
   if (byRec) return byRec.id
-  if (rel.installed_runtimes?.length) {
+  const runtimeMatched = rel.shared_runtime_matched !== undefined
+    ? rel.shared_runtime_matched
+    : Boolean(rel.installed_runtimes?.length)
+  if (runtimeMatched) {
     const shared = candidates.find((a) => a.variant === 'shared')
     if (shared) return shared.id
   }
@@ -783,6 +787,7 @@ export function marketPackageHint(
     | 'recommended_package_id'
     | 'recommended_reason'
     | 'installed_runtimes'
+    | 'shared_runtime_matched'
     | 'builtin_applets'
     | 'usb_bound'
     | 'usb_free_bytes'
@@ -834,11 +839,15 @@ export function marketPackageHint(
     }
   }
   if (selected.variant === 'shared') {
-    const hasRuntime = (rel.installed_runtimes?.length ?? 0) > 0
+    const hasRuntime = rel.shared_runtime_matched !== undefined
+      ? rel.shared_runtime_matched
+      : (rel.installed_runtimes?.length ?? 0) > 0
     const hasBuiltin = (rel.builtin_applets?.length ?? 0) > 0
     const hasSupport = hasRuntime || hasBuiltin
     const runtimeParts = [
-      hasRuntime ? `已安装 ${rel.installed_runtimes!.join('、')}` : '',
+      hasRuntime
+        ? (rel.installed_runtimes?.length ? `已安装 ${rel.installed_runtimes.join('、')}` : '已安装兼容运行时')
+        : '',
       hasBuiltin ? `内置支持 ${rel.builtin_applets!.join('、')}` : '',
     ].filter(Boolean)
     if (rel.recommended_reason && (!rel.recommended_package_id || selected.id === rel.recommended_package_id)) {

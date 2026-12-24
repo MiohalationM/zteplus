@@ -215,6 +215,66 @@ func TestRenderAvoidsUnchangedFlashWrites(t *testing.T) {
 	}
 }
 
+func TestRenderTemplatesRejectsSymlinks(t *testing.T) {
+	outside := t.TempDir()
+	secretFile := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("DO_NOT_LEAK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Symlinked template file inside templates/.
+	pkg1, cfg1 := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(pkg1, "templates"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(pkg1, "templates", "leak.conf.tmpl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenderTemplates(pkg1, cfg1, nil, nil); err == nil {
+		t.Fatal("expected symlinked template file to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(cfg1, "leak.conf")); !os.IsNotExist(err) {
+		t.Fatal("symlinked template output should not be created")
+	}
+
+	// 2. Symlinked templates directory itself.
+	pkg2, cfg2 := t.TempDir(), t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(pkg2, "templates")); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenderTemplates(pkg2, cfg2, nil, nil); err == nil {
+		t.Fatal("expected symlinked templates directory to be rejected")
+	}
+
+	// 3. Symlinked subdirectory inside templates/.
+	pkg3, cfg3 := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(pkg3, "templates"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(pkg3, "templates", "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenderTemplates(pkg3, cfg3, nil, nil); err == nil {
+		t.Fatal("expected symlinked template subdirectory to be rejected")
+	}
+
+	// 4. Normal template returns rendered file list including main.json.
+	pkg4, cfg4 := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(pkg4, "templates"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkg4, "templates", "app.conf.tmpl"), []byte("k={{ .k }}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files, err := RenderTemplatesWithFiles(pkg4, cfg4, map[string]any{"k": "v"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 2 || files[0] != "app.conf" || files[1] != "main.json" {
+		t.Fatalf("unexpected rendered files: %v", files)
+	}
+}
+
 func TestManifestCPUAffinityValidation(t *testing.T) {
 	base := func(affinity string) Manifest {
 		return Manifest{

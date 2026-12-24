@@ -346,6 +346,77 @@ func main() {
         self.assertEqual(report["arch"], "arm64")
         self.assertEqual(report["kind"], "runtime")
 
+    def test_exported_applet_directory_layout_box_and_compact(self) -> None:
+        # Stub repo using exported applet/ package (package applet + func Main()) with NO cmd/ subdir.
+        repo = self.tmp / "applet-repos" / "zteplus-plugin-lan-speed"
+        applet_dir = repo / "applet"
+        applet_dir.mkdir(parents=True)
+        (repo / "go.mod").write_text("module zteplus-plugin-lan-speed\n\ngo 1.24\n", encoding="utf-8")
+        (applet_dir / "main.go").write_text(
+            """package applet
+
+import (
+\t"flag"
+\t"fmt"
+)
+
+func Main() {
+\tmsg := flag.String("msg", "ok", "greeting")
+\tflag.Parse()
+\tfmt.Printf("applet-layout:%s\\n", *msg)
+}
+""",
+            encoding="utf-8",
+        )
+        # *_test.go must be skipped when copying applet/.
+        (applet_dir / "main_test.go").write_text("package applet\nfunc broken() { INVALID }\n", encoding="utf-8")
+
+        specs = build_box.parse_applets("lan-speed")
+        self.assertEqual(build_box.resolve_repo_dir(repo.parent, specs[0]), repo)
+
+        mod_dir = self.tmp / "applet-box-mod"
+        build_box.generate_box_module(mod_dir, repo.parent, specs)
+        self.assertFalse((mod_dir / "applets" / "lanspeed" / "main_test.go").exists())
+        rewritten = (mod_dir / "applets" / "lanspeed" / "main.go").read_text(encoding="utf-8")
+        self.assertIn("package lanspeed", rewritten)
+        self.assertIn("func Main()", rewritten)
+
+        box_bin = build_box.build_box(mod_dir, specs, self.tmp / "applet-box", arch="host", offline=True)
+        self.assertEqual(
+            subprocess.check_output([str(box_bin), "lan-speed", "-msg", "works"], text=True).strip(),
+            "applet-layout:works",
+        )
+
+        # Compact host mode also supports applet/ repos cleanly.
+        host_src = self.tmp / "applet-compact-host-src"
+        host_src.mkdir()
+        (host_src / "go.mod").write_text("module zteplus\n\ngo 1.24\n", encoding="utf-8")
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        shutil.copy2(repo_root / "src" / "zteplus" / "builtin_box.go", host_src / "builtin_box.go")
+        (host_src / "main.go").write_text(
+            """package main
+
+import (
+\t"os"
+)
+
+func main() {
+\tif handled, code := maybeDispatchBuiltinApplet(os.Args, os.Stdout, os.Stderr); handled {
+\t\tos.Exit(code)
+\t}
+}
+""",
+            encoding="utf-8",
+        )
+        compact_dir = self.tmp / "applet-compact-out"
+        build_box.generate_compact_host_module(compact_dir, host_src, repo.parent, specs)
+        self.assertFalse((compact_dir / "applets" / "lanspeed" / "main_test.go").exists())
+        compact_bin = build_box.build_compact_host(compact_dir, self.tmp / "applet-compact", arch="host", offline=True)
+        self.assertEqual(
+            subprocess.check_output([str(compact_bin), "--applet", "lan-speed", "-msg", "compact"], text=True).strip(),
+            "applet-layout:compact",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

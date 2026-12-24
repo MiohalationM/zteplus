@@ -379,6 +379,9 @@ func (m *Manifest) NormalizeAndValidate() error {
 		if m.Entry != "" {
 			return errors.New("rpkg: page plugin cannot set entry")
 		}
+		if len(m.Actions) > 0 {
+			return errors.New("rpkg: page plugin cannot declare actions")
+		}
 		if m.WebUI == nil || strings.TrimSpace(m.WebUI.StaticDir) == "" {
 			return errors.New("rpkg: page plugin requires web_ui.static_dir")
 		}

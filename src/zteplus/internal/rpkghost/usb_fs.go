@@ -1,17 +1,21 @@
 package rpkghost
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"zteplus/internal/rpkg"
 	"zteplus/internal/usbstore"
@@ -142,6 +146,80 @@ func openSubdirNoSymlink(parent *os.Root, name string, create bool) (*os.Root, e
 	return sub, nil
 }
 
+func removeAllConfined(parent *os.Root, name string) error {
+	if parent == nil {
+		return errors.New("rpkg: nil root")
+	}
+	baseInfo, err := parent.Stat(".")
+	if err != nil {
+		return err
+	}
+	baseDev, hasDev := fileDevID(baseInfo)
+	return removeAllConfinedDev(parent, name, baseDev, hasDev)
+}
+
+func removeAllConfinedDev(parent *os.Root, name string, expectedDev uint64, checkDev bool) error {
+	clean, err := rpkg.SafeRelPath(name)
+	if err != nil {
+		return err
+	}
+	info, err := parent.Lstat(clean)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if checkDev {
+		if dev, ok := fileDevID(info); !ok || dev != expectedDev {
+			return fmt.Errorf("%w: %s 跨越设备挂载边界，已拒绝递归删除", ErrUSBIntegrity, clean)
+		}
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return parent.Remove(clean)
+	}
+	sub, err := parent.OpenRoot(clean)
+	if err != nil {
+		return err
+	}
+	openedInfo, err := sub.Stat(".")
+	if err != nil {
+		_ = sub.Close()
+		return err
+	}
+	if !os.SameFile(info, openedInfo) {
+		_ = sub.Close()
+		return fmt.Errorf("%w: %s 在删除期间发生变化", ErrUSBIntegrity, clean)
+	}
+	if checkDev {
+		if dev, ok := fileDevID(openedInfo); !ok || dev != expectedDev {
+			_ = sub.Close()
+			return fmt.Errorf("%w: %s 跨越设备挂载边界，已拒绝递归删除", ErrUSBIntegrity, clean)
+		}
+	}
+	dir, err := sub.Open(".")
+	if err != nil {
+		_ = sub.Close()
+		return err
+	}
+	entries, readErr := dir.ReadDir(-1)
+	_ = dir.Close()
+	if readErr != nil {
+		_ = sub.Close()
+		return readErr
+	}
+	for _, entry := range entries {
+		if err := removeAllConfinedDev(sub, entry.Name(), expectedDev, checkDev); err != nil {
+			_ = sub.Close()
+			return err
+		}
+	}
+	if err := sub.Close(); err != nil {
+		return err
+	}
+	return parent.Remove(clean)
+}
+
 func removeUSBPluginDir(mountPoint, volID, id string) error {
 	if !rpkg.ValidID(id) {
 		return fmt.Errorf("rpkg: invalid plugin id %q", id)
@@ -156,6 +234,11 @@ func removeUSBPluginDir(mountPoint, volID, id string) error {
 	defer metaRoot.Close()
 	defer pluginsRoot.Close()
 
+	baseInfo, err := metaRoot.Stat(".")
+	if err != nil {
+		return err
+	}
+	baseDev, hasDev := fileDevID(baseInfo)
 	info, err := pluginsRoot.Lstat(id)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -166,9 +249,11 @@ func removeUSBPluginDir(mountPoint, volID, id string) error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("%w: 拒绝清理符号链接或非目录 .zteplus/plugins/%s", ErrUSBIntegrity, id)
 	}
-	return pluginsRoot.RemoveAll(id)
+	return removeAllConfinedDev(pluginsRoot, id, baseDev, hasDev)
 }
 
+// ensureUSBNoOrphanDir clears ONLY leftover pkg/ and pkg.prev/ slots from an
+// unrecorded pre-existing USB plugin directory while preserving data/ intact.
 func ensureUSBNoOrphanDir(mountPoint, volID, id string) error {
 	if !rpkg.ValidID(id) {
 		return fmt.Errorf("rpkg: invalid plugin id %q", id)
@@ -180,6 +265,11 @@ func ensureUSBNoOrphanDir(mountPoint, volID, id string) error {
 	defer metaRoot.Close()
 	defer pluginsRoot.Close()
 
+	baseInfo, err := metaRoot.Stat(".")
+	if err != nil {
+		return err
+	}
+	baseDev, hasDev := fileDevID(baseInfo)
 	info, err := pluginsRoot.Lstat(id)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -190,11 +280,39 @@ func ensureUSBNoOrphanDir(mountPoint, volID, id string) error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("%w: .zteplus/plugins/%s 不是普通目录或为符号链接", ErrUSBIntegrity, id)
 	}
-	quarantine := ".orphan-" + id + "-" + newNonce()[:8]
-	if err := pluginsRoot.Rename(id, quarantine); err != nil {
-		return pluginsRoot.RemoveAll(id)
+	pluginRoot, err := openSubdirNoSymlink(pluginsRoot, id, false)
+	if err != nil {
+		return err
 	}
-	return pluginsRoot.RemoveAll(quarantine)
+	defer pluginRoot.Close()
+
+	// Preserve data/ intact; only refuse if data/ is a symlink or non-directory.
+	if dInfo, derr := pluginRoot.Lstat("data"); derr == nil {
+		if dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
+			return fmt.Errorf("%w: .zteplus/plugins/%s/data 不是普通目录或为符号链接", ErrUSBIntegrity, id)
+		}
+	}
+	for _, sub := range []string{"pkg", "pkg.prev"} {
+		sInfo, lerr := pluginRoot.Lstat(sub)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return lerr
+		}
+		if sInfo.Mode()&os.ModeSymlink != 0 || !sInfo.IsDir() {
+			return fmt.Errorf("%w: .zteplus/plugins/%s/%s 不是普通目录或为符号链接", ErrUSBIntegrity, id, sub)
+		}
+		quarantine := ".orphan-" + sub + "-" + newNonce()[:8]
+		target := quarantine
+		if err := pluginRoot.Rename(sub, quarantine); err != nil {
+			target = sub
+		}
+		if err := removeAllConfinedDev(pluginRoot, target, baseDev, hasDev); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func readRegularFileFromRoot(root *os.Root, rel string, maxBytes int64) ([]byte, error) {
@@ -294,14 +412,278 @@ func computeEntrySHA256InRoot(slotRoot *os.Root, m rpkg.Manifest) (string, error
 	return fileSHA256InRoot(slotRoot, rel)
 }
 
+func fileSHA256InRootBounded(root *os.Root, rel string, maxBytes int64) (string, int64, error) {
+	clean, err := rpkg.SafeRelPath(rel)
+	if err != nil {
+		return "", 0, err
+	}
+	info, err := root.Lstat(clean)
+	if err != nil {
+		return "", 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("%w: %s 不是普通文件", ErrUSBIntegrity, clean)
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return "", 0, fmt.Errorf("%w: %s 超过大小上限", ErrUSBIntegrity, clean)
+	}
+	f, err := root.Open(clean)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return "", 0, err
+	}
+	if !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return "", 0, fmt.Errorf("%w: %s 在校验期间发生变化", ErrUSBIntegrity, clean)
+	}
+	h := sha256.New()
+	var n int64
+	if maxBytes > 0 {
+		n, err = io.Copy(h, io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return "", 0, err
+		}
+		if n > maxBytes {
+			return "", 0, fmt.Errorf("%w: %s 超过大小上限", ErrUSBIntegrity, clean)
+		}
+	} else {
+		n, err = io.Copy(h, f)
+		if err != nil {
+			return "", 0, err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func computeDirDigestsInRoot(slotRoot *os.Root, maxFiles int, maxTotalBytes int64) (map[string]string, error) {
+	if maxFiles <= 0 {
+		maxFiles = rpkg.DefaultMaxFiles
+	}
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = USBMaxExpanded
+	}
+	digests := map[string]string{}
+	var totalBytes int64
+	var walk func(rel string) error
+	walk = func(rel string) error {
+		d, err := slotRoot.Open(rel)
+		if err != nil {
+			return err
+		}
+		entries, readErr := d.ReadDir(-1)
+		_ = d.Close()
+		if readErr != nil {
+			return readErr
+		}
+		for _, e := range entries {
+			if e.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: 插件目录包含符号链接 %s", ErrUSBIntegrity, e.Name())
+			}
+			child := e.Name()
+			if rel != "." {
+				child = rel + "/" + e.Name()
+			}
+			clean, cerr := rpkg.SafeRelPath(child)
+			if cerr != nil {
+				return fmt.Errorf("%w: 非法文件路径 %s", ErrUSBIntegrity, child)
+			}
+			info, lerr := slotRoot.Lstat(clean)
+			if lerr != nil {
+				return lerr
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: 插件目录包含符号链接 %s", ErrUSBIntegrity, clean)
+			}
+			if info.IsDir() {
+				if err := walk(clean); err != nil {
+					return err
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%w: 插件目录包含非普通文件 %s", ErrUSBIntegrity, clean)
+			}
+			if len(digests) >= maxFiles {
+				return fmt.Errorf("%w: 插件文件数量超过上限", ErrUSBIntegrity)
+			}
+			rem := maxTotalBytes - totalBytes
+			if rem < 0 {
+				return fmt.Errorf("%w: 插件总大小超过上限", ErrUSBIntegrity)
+			}
+			sum, sz, serr := fileSHA256InRootBounded(slotRoot, clean, rem)
+			if serr != nil {
+				return serr
+			}
+			totalBytes += sz
+			digests[clean] = sum
+		}
+		return nil
+	}
+	if err := walk("."); err != nil {
+		return nil, err
+	}
+	return digests, nil
+}
+
+func stageExecFileFromRoot(ctx context.Context, slotRoot *os.Root, rel, entryMode, expectedDigest, cacheRoot string, maxBudget int64, freeFn func(string) (int64, error)) (string, string, error) {
+	if rel == "" {
+		return "", "", nil
+	}
+	isXZ := entryMode == rpkg.EntryModeXZRuntime
+	targetRel := rel
+	maxCap := int64(USBMaxExpanded)
+	if isXZ {
+		targetRel = rel + ".xz"
+		maxCap = rpkg.MaxExpanded
+	}
+	clean, err := rpkg.SafeRelPath(targetRel)
+	if err != nil {
+		return "", "", err
+	}
+	fi, err := slotRoot.Lstat(clean)
+	if err != nil {
+		return "", "", fmt.Errorf("入口程序不存在: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", "", fmt.Errorf("%w: %s 不是普通文件", ErrUSBIntegrity, clean)
+	}
+	if fi.Size() < 0 || fi.Size() > maxCap {
+		return "", "", fmt.Errorf("%w: %s 超过执行缓存大小上限", ErrUSBIntegrity, clean)
+	}
+	f, err := slotRoot.Open(clean)
+	if err != nil {
+		return "", "", err
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return "", "", err
+	}
+	if !fInfo.Mode().IsRegular() || !os.SameFile(fi, fInfo) {
+		return "", "", fmt.Errorf("%w: %s 在读取期间发生变化", ErrUSBIntegrity, clean)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxCap+1))
+	if err != nil {
+		return "", "", fmt.Errorf("读取入口程序失败: %w", err)
+	}
+	if n > maxCap {
+		return "", "", fmt.Errorf("%w: %s 超过执行缓存大小上限", ErrUSBIntegrity, clean)
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if expectedDigest != "" && sum != expectedDigest {
+		return "", "", fmt.Errorf("%w: %s 文件摘要不匹配", ErrUSBIntegrity, clean)
+	}
+	dir := filepath.Join(cacheRoot, sum)
+	target := filepath.Join(dir, filepath.Base(rel))
+	if cfi, err := os.Stat(target); err == nil && cfi.Mode().IsRegular() && cfi.Size() > 0 && (isXZ || cfi.Size() == n) {
+		if cfi.Mode().Perm()&0o111 == 0 {
+			_ = os.Chmod(target, 0o755)
+		}
+		return target, sum, nil
+	}
+	allowed, err := execCacheCopyLimit(cacheRoot, n, maxBudget, maxCap, freeFn)
+	if err != nil {
+		return "", "", err
+	}
+	if !isXZ && n > allowed {
+		return "", "", fmt.Errorf("%w: 复制入口超出执行缓存预算", ErrSpace)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", fmt.Errorf("创建执行缓存目录失败: %w", err)
+	}
+	tmpPath := target + ".tmp-" + newNonce()[:8]
+	if isXZ {
+		if err := rpkg.DecompressXZReader(ctx, f, tmpPath, allowed); err != nil {
+			_ = os.Remove(tmpPath)
+			if errors.Is(err, rpkg.ErrTooLarge) && allowed < maxCap {
+				return "", "", fmt.Errorf("%w: 解压运行时入口超出执行缓存预算", ErrSpace)
+			}
+			return "", "", fmt.Errorf("运行时解压入口失败: %w", err)
+		}
+	} else {
+		dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+		if err != nil {
+			return "", "", fmt.Errorf("复制入口至执行缓存失败: %w", err)
+		}
+		written, copyErr := io.Copy(dst, io.LimitReader(f, allowed+1))
+		closeErr := dst.Close()
+		if copyErr != nil || closeErr != nil {
+			_ = os.Remove(tmpPath)
+			return "", "", fmt.Errorf("复制入口至执行缓存失败: %w", errors.Join(copyErr, closeErr))
+		}
+		if written > allowed {
+			_ = os.Remove(tmpPath)
+			return "", "", fmt.Errorf("%w: 复制入口超出执行缓存预算", ErrSpace)
+		}
+	}
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		if cfi, statErr := os.Stat(target); statErr == nil && cfi.Mode().IsRegular() {
+			return target, sum, nil
+		}
+		return "", "", err
+	}
+	return target, sum, nil
+}
+
+func cloneManifest(m *rpkg.Manifest) *rpkg.Manifest {
+	if m == nil {
+		return nil
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return nil
+	}
+	var cp rpkg.Manifest
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return nil
+	}
+	return &cp
+}
+
 func (m *Manager) verifyUSBSlotLocked(rec *pluginRecord, slotName, expectedVer, expectedEntrySHA string) (rpkg.Manifest, error) {
+	var expManifest *rpkg.Manifest
+	var expDigests map[string]string
+	if slotName == "pkg.prev" {
+		expManifest = rec.PrevManifest
+		expDigests = rec.PrevFileDigests
+	} else {
+		if rec.TrustedManifest != nil {
+			expManifest = rec.TrustedManifest
+		} else {
+			expManifest = &rec.Manifest
+		}
+		expDigests = rec.InstalledFileDigests
+	}
+	if expManifest == nil || (expectedVer != "" && expManifest.Version != expectedVer) {
+		return rpkg.Manifest{}, fmt.Errorf("%w: 缺少受信任的内部清单记录", ErrUSBIntegrity)
+	}
+	manifest, _, err := m.verifyUSBSlotWithDigestsLocked(rec, slotName, expManifest, expDigests, expectedEntrySHA)
+	return manifest, err
+}
+
+func (m *Manager) verifyUSBSlotWithDigestsLocked(rec *pluginRecord, slotName string, expectedManifest *rpkg.Manifest, expectedDigests map[string]string, expectedEntrySHA string, requiredFiles ...string) (rpkg.Manifest, map[string]string, error) {
+	if expectedManifest == nil || len(expectedDigests) == 0 {
+		return rpkg.Manifest{}, nil, fmt.Errorf("%w: 缺少受信任的文件摘要记录", ErrUSBIntegrity)
+	}
 	mnt, _, _, ok := m.usbActiveForLocked(rec)
 	if !ok {
-		return rpkg.Manifest{}, ErrUSBUnavailable
+		return rpkg.Manifest{}, nil, ErrUSBUnavailable
 	}
 	metaRoot, pluginsRoot, pluginRoot, err := openUSBPluginRoot(mnt, rec.USBVolumeID, rec.ID, false)
 	if err != nil {
-		return rpkg.Manifest{}, fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
+		return rpkg.Manifest{}, nil, fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
 	}
 	defer metaRoot.Close()
 	defer pluginsRoot.Close()
@@ -310,40 +692,137 @@ func (m *Manager) verifyUSBSlotLocked(rec *pluginRecord, slotName, expectedVer, 
 	// Ensure data/ is not a symlink either if it exists.
 	if dInfo, derr := pluginRoot.Lstat("data"); derr == nil {
 		if dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
-			return rpkg.Manifest{}, fmt.Errorf("%w: data 不是普通目录或为符号链接", ErrUSBIntegrity)
+			return rpkg.Manifest{}, nil, fmt.Errorf("%w: data 不是普通目录或为符号链接", ErrUSBIntegrity)
 		}
 	}
 
 	slotRoot, err := openSubdirNoSymlink(pluginRoot, slotName, false)
 	if err != nil {
-		return rpkg.Manifest{}, fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
+		return rpkg.Manifest{}, nil, fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
 	}
 	defer slotRoot.Close()
 
 	manifestRaw, err := readRegularFileFromRoot(slotRoot, "manifest.json", rpkg.MaxManifestSize)
 	if err != nil {
-		return rpkg.Manifest{}, fmt.Errorf("%w: 读取 manifest.json 失败: %v", ErrUSBIntegrity, err)
+		return rpkg.Manifest{}, nil, fmt.Errorf("%w: 读取 manifest.json 失败: %v", ErrUSBIntegrity, err)
 	}
 	manifest, err := rpkg.ParseManifest(manifestRaw)
 	if err != nil {
-		return rpkg.Manifest{}, fmt.Errorf("%w: manifest.json 无效: %v", ErrUSBIntegrity, err)
+		return rpkg.Manifest{}, nil, fmt.Errorf("%w: manifest.json 无效: %v", ErrUSBIntegrity, err)
 	}
-	if manifest.ID != rec.ID || (expectedVer != "" && manifest.Version != expectedVer) {
-		return rpkg.Manifest{}, fmt.Errorf("%w: ID 或版本不匹配 (%s@%s != %s@%s)", ErrUSBIntegrity, manifest.ID, manifest.Version, rec.ID, expectedVer)
+	if manifest.ID != rec.ID || manifest.Version != expectedManifest.Version || manifest.Entry != expectedManifest.Entry || manifest.EntryMode != expectedManifest.EntryMode {
+		return rpkg.Manifest{}, nil, fmt.Errorf("%w: ID、版本或入口声明不匹配", ErrUSBIntegrity)
 	}
-	if slotName == "pkg" && (manifest.Entry != rec.Manifest.Entry || manifest.EntryMode != rec.Manifest.EntryMode) {
-		return rpkg.Manifest{}, fmt.Errorf("%w: 入口声明被篡改", ErrUSBIntegrity)
+	actualDigests, err := computeDirDigestsInRoot(slotRoot, rpkg.DefaultMaxFiles, USBMaxExpanded)
+	if err != nil {
+		return rpkg.Manifest{}, nil, fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
 	}
-	if expectedEntrySHA != "" {
-		gotSHA, err := computeEntrySHA256InRoot(slotRoot, manifest)
-		if err != nil {
-			return rpkg.Manifest{}, fmt.Errorf("%w: 读取入口文件失败: %v", ErrUSBIntegrity, err)
+	if _, hasManifest := actualDigests["manifest.json"]; !hasManifest || !maps.Equal(actualDigests, expectedDigests) {
+		return rpkg.Manifest{}, nil, fmt.Errorf("%w: 插件文件内容摘要与安装记录不一致", ErrUSBIntegrity)
+	}
+	entryRel := entryFileRel(*expectedManifest)
+	if entryRel != "" {
+		gotEntrySHA, exists := actualDigests[entryRel]
+		if !exists {
+			return rpkg.Manifest{}, nil, fmt.Errorf("%w: 入口文件缺失", ErrUSBIntegrity)
 		}
-		if gotSHA != expectedEntrySHA {
-			return rpkg.Manifest{}, fmt.Errorf("%w: 入口文件摘要不匹配", ErrUSBIntegrity)
+		if expectedEntrySHA != "" && gotEntrySHA != expectedEntrySHA {
+			return rpkg.Manifest{}, nil, fmt.Errorf("%w: 入口文件摘要不匹配", ErrUSBIntegrity)
 		}
 	}
-	return manifest, nil
+	for _, req := range requiredFiles {
+		if req == "" {
+			continue
+		}
+		clean, cerr := rpkg.SafeRelPath(req)
+		if cerr != nil {
+			return rpkg.Manifest{}, nil, fmt.Errorf("%w: 非法文件路径 %s", ErrUSBIntegrity, req)
+		}
+		if _, exists := actualDigests[clean]; !exists {
+			return rpkg.Manifest{}, nil, fmt.Errorf("%w: 目标文件 %s 不在受信任摘要记录中", ErrUSBIntegrity, clean)
+		}
+	}
+	trusted := cloneManifest(expectedManifest)
+	if trusted == nil {
+		return rpkg.Manifest{}, nil, fmt.Errorf("%w: 无法复制受信任清单", ErrUSBIntegrity)
+	}
+	return *trusted, actualDigests, nil
+}
+
+func verifyAndReadUSBFile(mountPoint, volID, id string, expectedManifest *rpkg.Manifest, expectedDigests map[string]string, expectedEntrySHA, rel string, maxBytes int64) ([]byte, time.Time, error) {
+	if expectedManifest == nil || len(expectedDigests) == 0 {
+		return nil, time.Time{}, fmt.Errorf("%w: 缺少受信任的文件摘要记录", ErrUSBIntegrity)
+	}
+	clean, err := rpkg.SafeRelPath(path.Clean(rel))
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	metaRoot, pluginsRoot, pluginRoot, err := openUSBPluginRoot(mountPoint, volID, id, false)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
+	}
+	defer metaRoot.Close()
+	defer pluginsRoot.Close()
+	defer pluginRoot.Close()
+
+	pkgRoot, err := openSubdirNoSymlink(pluginRoot, "pkg", false)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
+	}
+	defer pkgRoot.Close()
+
+	actualDigests, err := computeDirDigestsInRoot(pkgRoot, rpkg.DefaultMaxFiles, USBMaxExpanded)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
+	}
+	if _, hasManifest := actualDigests["manifest.json"]; !hasManifest || !maps.Equal(actualDigests, expectedDigests) {
+		return nil, time.Time{}, fmt.Errorf("%w: 插件文件内容摘要与安装记录不一致", ErrUSBIntegrity)
+	}
+	if entryRel := entryFileRel(*expectedManifest); entryRel != "" && expectedEntrySHA != "" && actualDigests[entryRel] != expectedEntrySHA {
+		return nil, time.Time{}, fmt.Errorf("%w: 入口文件摘要不匹配", ErrUSBIntegrity)
+	}
+	wantSHA, ok := actualDigests[clean]
+	if !ok {
+		return nil, time.Time{}, os.ErrNotExist
+	}
+	info, err := pkgRoot.Lstat(clean)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, time.Time{}, fmt.Errorf("%w: %s 不是普通文件", ErrUSBIntegrity, clean)
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return nil, time.Time{}, fmt.Errorf("%w: %s 超过大小上限", ErrUSBIntegrity, clean)
+	}
+	f, err := pkgRoot.Open(clean)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return nil, time.Time{}, fmt.Errorf("%w: %s 在读取期间发生变化", ErrUSBIntegrity, clean)
+	}
+	limit := maxBytes
+	if limit <= 0 {
+		limit = USBMaxExpanded
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, time.Time{}, fmt.Errorf("%w: %s 超过大小上限", ErrUSBIntegrity, clean)
+	}
+	sum := sha256.Sum256(raw)
+	if hex.EncodeToString(sum[:]) != wantSHA {
+		return nil, time.Time{}, fmt.Errorf("%w: %s 文件摘要不匹配", ErrUSBIntegrity, clean)
+	}
+	return raw, fInfo.ModTime(), nil
 }
 
 func isSecretField(f rpkg.UIField) bool {
@@ -450,21 +929,27 @@ func scrubValuesForSchemaUpgrade(oldVals map[string]any, oldSchema *rpkg.UISchem
 	return out
 }
 
+var sensitiveKeyTokens = []string{
+	"passphrase",
+	"credential",
+	"password",
+	"private",
+	"session",
+	"passwd",
+	"secret",
+	"cookie",
+	"bearer",
+	"token",
+	"auth",
+	"key",
+}
+
 func isSensitiveSummaryKey(key string) bool {
 	lower := strings.ToLower(strings.TrimSpace(key))
 	if lower == "" {
 		return false
 	}
-	for _, pat := range []string{
-		"token",
-		"secret",
-		"password",
-		"passwd",
-		"key",
-		"auth",
-		"cookie",
-		"credential",
-	} {
+	for _, pat := range sensitiveKeyTokens {
 		if strings.Contains(lower, pat) {
 			return true
 		}

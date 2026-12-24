@@ -554,12 +554,9 @@ func DecompressXZFile(ctx context.Context, srcPath, dstPath string, limit int64)
 	return decompressXZFile(ctx, srcPath, dstPath, limit)
 }
 
-func decompressXZFile(ctx context.Context, srcPath, dstPath string, limit int64) error {
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
+// DecompressXZReader decompresses an xz stream from src to dstPath with an upper
+// bound on expanded output bytes.
+func DecompressXZReader(ctx context.Context, src io.Reader, dstPath string, limit int64) error {
 	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 	if err != nil {
 		return err
@@ -578,7 +575,19 @@ func decompressXZFile(ctx context.Context, srcPath, dstPath string, limit int64)
 	}
 	if waitErr != nil || closeErr != nil {
 		_ = os.Remove(dstPath)
-		return fmt.Errorf("rpkg: decompress %s: %v", srcPath, errors.Join(waitErr, closeErr))
+		return fmt.Errorf("rpkg: decompress xz stream: %v", errors.Join(waitErr, closeErr))
+	}
+	return nil
+}
+
+func decompressXZFile(ctx context.Context, srcPath, dstPath string, limit int64) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if err := DecompressXZReader(ctx, src, dstPath, limit); err != nil {
+		return fmt.Errorf("rpkg: decompress %s: %w", srcPath, err)
 	}
 	return nil
 }

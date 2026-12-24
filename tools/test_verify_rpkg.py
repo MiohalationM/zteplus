@@ -343,7 +343,7 @@ class VerifyRpkgTests(unittest.TestCase):
             with self.subTest(bad_hc=bad_hc), self.assertRaises(ValueError):
                 verifier._validate_manifest(dict(svc_base, healthcheck=bad_hc))
 
-        # 4. kind == "page" strictly requires static_dir and forbids dynamic listeners (L2).
+        # 4. kind == "page" strictly requires static_dir, forbids dynamic listeners and actions (L2).
         page_base = {
             "format": 1,
             "id": "page-demo",
@@ -353,6 +353,12 @@ class VerifyRpkgTests(unittest.TestCase):
             "kind": "page",
         }
         verifier._validate_manifest(dict(page_base, web_ui={"static_dir": "web"}))
+        with self.assertRaises(ValueError):
+            verifier._validate_manifest(dict(
+                page_base,
+                web_ui={"static_dir": "web"},
+                actions=[{"id": "act", "label": "Act", "command": "bin/act.sh"}],
+            ))
         for bad_ui in (
             {"port": 9118},
             {"static_dir": "   "},
@@ -362,6 +368,49 @@ class VerifyRpkgTests(unittest.TestCase):
         ):
             with self.subTest(bad_page_ui=bad_ui), self.assertRaises(ValueError):
                 verifier._validate_manifest(dict(page_base, web_ui=bad_ui))
+
+        # 5. mcp.expose_status must be a strict boolean.
+        for bad_mcp in (
+            {"expose_status": "true"},
+            {"expose_status": 1},
+            {"expose_status": "false"},
+            "invalid",
+        ):
+            with self.subTest(bad_mcp=bad_mcp), self.assertRaises(ValueError):
+                verifier._validate_manifest(dict(svc_base, mcp=bad_mcp))
+        verifier._validate_manifest(dict(svc_base, mcp={"expose_status": True}))
+
+    def test_m31_archive_file_limit_and_block_aligned_size_overflow(self):
+        manifest = {
+            "format": 1,
+            "id": "many-files",
+            "name": "Many Files",
+            "version": "1.0.0",
+            "arch": "any",
+            "kind": "page",
+            "web_ui": {"static_dir": "web"},
+        }
+        entries = {
+            "manifest.json": json.dumps(manifest).encode("utf-8"),
+            "web/index.html": b"ok",
+        }
+        for i in range(2047):  # total 2049 files > 2048 limit
+            entries[f"web/f{i}.txt"] = b"x"
+        too_many = _make_rpkg(entries, compress="none")
+        with self.assertRaises(ValueError):
+            verifier.verify_package(too_many)
+
+        # 17 tiny files: logical < 200 B, 4 KiB block-aligned = 17 * 4096 = 69632 B > 65536 B cap.
+        small_entries = {
+            "manifest.json": json.dumps(manifest).encode("utf-8"),
+            "web/index.html": b"ok",
+        }
+        for i in range(15):
+            small_entries[f"web/s{i}.txt"] = b"1"
+        aligned_pkg = _make_rpkg(small_entries, compress="none")
+        with patch.object(verifier, "MAX_EXPANDED", 64 << 10):
+            with self.assertRaises(ValueError):
+                verifier.verify_package(aligned_pkg)
 
     def test_go_python_lint_parity(self):
         if not shutil.which("go"):
@@ -395,6 +444,16 @@ class VerifyRpkgTests(unittest.TestCase):
             ("page_unix_socket", False, {
                 "format": 1, "id": "par-page-us", "name": "Parity Page US", "version": "1.0.0",
                 "arch": "any", "kind": "page", "web_ui": {"static_dir": "web", "unix_socket": True},
+            }),
+            ("page_with_actions", False, {
+                "format": 1, "id": "par-page-act", "name": "Parity Page Act", "version": "1.0.0",
+                "arch": "any", "kind": "page", "web_ui": {"static_dir": "web"},
+                "actions": [{"id": "act", "label": "Act", "command": "bin/act.sh"}],
+            }),
+            ("mcp_expose_status_string_true", False, {
+                "format": 1, "id": "par-mcp-str", "name": "Parity MCP Str", "version": "1.0.0",
+                "arch": "any", "kind": "service", "entry": "bin/run.sh",
+                "mcp": {"expose_status": "true"},
             }),
         ]
         with tempfile.TemporaryDirectory() as tmp:
