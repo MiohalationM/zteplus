@@ -5,7 +5,7 @@ ZTEPlus 2.0 的 `.rpkg`（Router Package）坚持**“宿主提供通用能力�
 - **零胶水运行**：直接运行原生 Linux 静态二进制或 `#!/bin/sh` 脚本，无空 `chroot` 牢笼，可直接访问 `/etc/ssl/certs`、`/etc/resolv.conf`、持久可写 `${RPKG_DATA_DIR}`，stdout/stderr 实时进入面板 64 KiB 内存日志。
 - **可选签名**：官方与社区仓库可附带 Ed25519 签名（`signature.sig` + `.pub`）；个人本地自制包不签名也可直接导入安装。
 - **原生网络组合层**：同一插件可同时声明 `network.dns_port`（原生 UDP/TCP DNS 转发，ZTEPlus `v2.0.1+` 自动注入无环路 `RPKG_UPSTREAM_DNS` 复用宿主加密上游与缓存，异常毫秒回落）与 `network.redirect_tcp_port` / `redirect_udp_port`（内核 `iptables -t nat` 专属 `ZTEPLUS_PLUG_<ID>` 链 `REDIRECT`，支持可选 `network.redirect_cidrs` 按网段接管并保留非目标流量 FFE 硬件直通，重启随自启自动恢复）；高级组网场景可声明 `privileged: true` + `net_up`/`net_down` 钩子（接口级转发保护原厂 FFE 硬件加速）。
-- **原生界面 SDK 与按机型自动分发**：支持 `ui-schema.json` + 模板、`config_files` 原始配置编辑，以及 2 行接入 `/api/v1/rpkg-sdk/theme.css` + `bridge.js` 的原生亮暗色 Web 界面；社区市场与自动更新按路由器架构与 `/Plugin` 余量自动匹配完整版 / 精简版。
+- **原生界面 SDK、宿主通知桥与按机型自动分发**：支持 `ui-schema.json` + 模板、`config_files` 原始配置编辑，以及 2 行接入 `/api/v1/rpkg-sdk/theme.css` + `bridge.js` 的原生亮暗色 Web 界面；ZTEPlus `v2.0.2+` 自动注入仅本机可达的 `RPKG_NOTIFY_URL` / `RPKG_NOTIFY_TOKEN`，插件无需重复填写推送密钥即可复用路由器统一通知渠道；社区市场与自动更新按路由器架构与 `/Plugin` 余量自动匹配完整版 / 精简版。
 
 ---
 
@@ -16,9 +16,9 @@ ZTEPlus 2.0 的 `.rpkg`（Router Package）坚持**“宿主提供通用能力�
 | 官方插件仓库 | 定位与形态 | 适用平台 | 典型体积 | 说明 |
 |---|---|---|---|---|
 | [zteplus-plugin-lan-speed](https://github.com/MiohalationM/zteplus-plugin-lan-speed) | 内网测速与链路监控（纯 Go 零依赖） | Full ARM64 | `~2.1 MiB` | 免命令行浏览器一键测内网 Wi-Fi 上下行/延迟/抖动、位置对比与 2h 链路质量趋势（`non_cpu0` 绑核、纯内存零闪存磨损） |
-| [zteplus-plugin-ddns](https://github.com/MiohalationM/zteplus-plugin-ddns) | 多平台动态域名同步（纯 Go 零依赖） | Full ARM64 | `~2.1 MiB` | 支持 Cloudflare / 阿里云 / 腾讯云 DNSPod / Webhook，原生支持路由器网卡直读与 IPv6 动态前缀 + 设备后缀拼接 |
+| [zteplus-plugin-ddns](https://github.com/MiohalationM/zteplus-plugin-ddns) | 多平台动态域名同步（纯 Go 零依赖） | Full ARM64 | `~2.1 MiB` | 支持 Cloudflare / 阿里云 / 腾讯云 DNSPod / Webhook，原生支持路由器网卡直读、IPv6 动态前缀 + 设备后缀拼接与宿主通知推送 |
 | [zteplus-plugin-wireguard](https://github.com/MiohalationM/zteplus-plugin-wireguard) | WireGuard 回家组网（开源用户态核心） | Full ARM64 | `~2.3 MiB` | 内置开源用户态 WireGuard 与二维码导出，手机扫码连回家访问路由器与内网设备，接口级转发不破坏原厂 FFE 加速 |
-| [zteplus-plugin-tailscale](https://github.com/MiohalationM/zteplus-plugin-tailscale) | Tailscale 异地组网（纯 Go LocalAPI + 双变体） | Full ARM64 | 精简 `~4.3 MiB`<br />完整 `~18.5 MiB` | 免公网 IP 零配置异地组网、子网路由与出口节点，内置纯 Go 扫码绑定；Release 同发完整与精简双变体，市场按闪存自动匹配 |
+| [zteplus-plugin-tailscale](https://github.com/MiohalationM/zteplus-plugin-tailscale) | Tailscale 异地组网（纯 Go LocalAPI + 双变体） | Full ARM64 | 精简 `~4.3 MiB`<br />完整 `~18.5 MiB` | 免公网 IP 零配置异地组网、子网路由与出口节点，内置纯 Go 扫码绑定与宿主掉线/过期通知；Release 同发完整与精简双变体，市场按闪存自动匹配 |
 | [zteplus-plugin-home-dns](https://github.com/MiohalationM/zteplus-plugin-home-dns) | 家庭内网域名与 DNS 守护（纯 Go 零依赖） | Full ARM64 | `~2.0 MiB` | 给路由器/NAS 配好记的内网域名（支持通配符）、按后缀分流内网 DNS 与一键家庭守护过滤；完整示范 `network.dns_port`、`RPKG_UPSTREAM_DNS` 宿主加密上游复用与异常毫秒回落 |
 
 > 官方插件发布者 Ed25519 公钥：`rpkg-v1-public 1347a70547897558af0068c33de919750521cd34cce23a25b635b5e8a6d3a925`（随各插件 Release 的 `zteplus-official-plugins.pub` 提供）。
