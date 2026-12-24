@@ -1024,11 +1024,34 @@ func setupStaticARM64SSH(
 		}
 		Emit(emit, StepUpload, TotalSteps, "已部署静态 ARM64 Dropbear", SSH32Dir, LevelInfo, 55)
 
+		var replacedWrite Transport
+		defer func() {
+			if replacedWrite != nil {
+				_ = replacedWrite.Close()
+			}
+		}()
+		startCmd := "/bin/sh " + SSH32Dir + "/start.sh 2>&1"
 		if telnetBootstrapped {
-			_, _, _, _ = write.Run(ctx, stopDropbearCmdForProfile(profile, false))
+			if _, _, _, stopErr := write.Run(ctx, stopDropbearCmdForProfile(profile, false)); stopErr != nil && ctx.Err() == nil {
+				Emit(emit, StepSSH, TotalSteps, "Telnet 连接中断，正在自动重连", safeErr(stopErr), LevelWarn, 56)
+				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+					write = fresh
+					replacedWrite = fresh
+					_, _, _, _ = write.Run(ctx, stopDropbearCmdForProfile(profile, false))
+				}
+			}
 		}
-		if _, _, code, err := write.Run(ctx, "/bin/sh "+SSH32Dir+"/start.sh 2>&1"); err != nil {
-			return nil, err
+		_, _, code, startErr := write.Run(ctx, startCmd)
+		if startErr != nil && telnetBootstrapped && ctx.Err() == nil {
+			Emit(emit, StepSSH, TotalSteps, "启动 SSH 时 Telnet 连接中断，正在自动重连重试", safeErr(startErr), LevelWarn, 57)
+			if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+				write = fresh
+				replacedWrite = fresh
+				_, _, code, startErr = write.Run(ctx, startCmd)
+			}
+		}
+		if startErr != nil {
+			return nil, startErr
 		} else if code != 0 {
 			return nil, fmt.Errorf("workflow: dropbear 启动脚本失败（rc=%d）", code)
 		}

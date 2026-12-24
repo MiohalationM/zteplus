@@ -1732,9 +1732,40 @@ func (s *server) startWorkflow(w http.ResponseWriter, action, initialSummary str
 	return emit, done, true
 }
 
+// startQuietInspect guards concurrency for background status refreshes
+// without broadcasting SSE progress events that would overwrite an active or
+// failed workflow's progress bar and timeline on the UI, and without clobbering
+// s.lastOp / s.lastFailure or flashing Android foreground activity.
+func (s *server) startQuietInspect(w http.ResponseWriter) (workflow.ProgressFunc, func(error), bool) {
+	if !s.setRunning(true) {
+		writeError(w, http.StatusConflict, errors.New("已有任务在运行，请等待完成"))
+		return nil, nil, false
+	}
+	done := func(error) {
+		s.setRunning(false)
+	}
+	return nil, done, true
+}
+
 func (s *server) handleInspect(w http.ResponseWriter, r *http.Request) {
-	var opErr error
-	emit, done, ok := s.startWorkflow(w, "inspect", "正在检测路由器状态")
+	var body struct {
+		Quiet bool `json:"quiet"`
+	}
+	if r.Body != nil {
+		// /api/inspect accepts an empty body or optional {"quiet":true}.
+		_ = decodeJSON(r, &body)
+	}
+	var (
+		opErr error
+		emit  workflow.ProgressFunc
+		done  func(error)
+		ok    bool
+	)
+	if body.Quiet {
+		emit, done, ok = s.startQuietInspect(w)
+	} else {
+		emit, done, ok = s.startWorkflow(w, "inspect", "正在检测路由器状态")
+	}
 	if !ok {
 		return
 	}

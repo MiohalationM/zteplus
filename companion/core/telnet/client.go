@@ -103,7 +103,10 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		cfg.LoginTimeout = 20 * time.Second
 	}
 
-	dialer := &net.Dialer{Timeout: cfg.DialTimeout}
+	dialer := &net.Dialer{
+		Timeout:   cfg.DialTimeout,
+		KeepAlive: 10 * time.Second,
+	}
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {

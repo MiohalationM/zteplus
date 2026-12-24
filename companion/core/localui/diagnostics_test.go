@@ -1,12 +1,14 @@
 package localui
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"zteplus-companion/core/sshclient"
 	"zteplus-companion/core/workflow"
@@ -65,6 +67,9 @@ func TestSanitizeDiagnosticTextAndErrorClassification(t *testing.T) {
 		{sshclient.ErrHostKeyChanged, "host_key_changed"},
 		{workflow.ErrBackupRequired, "backup_required"},
 		{errors.New("telnet: login incorrect password"), "telnet_auth_failed"},
+		{errors.New("workflow: 自动固化 SSH 失败: telnet: write failed: write tcp 192.168.5.2:50308->192.168.5.1:23: write: software caused connection abort"), "telnet_connection_aborted"},
+		{errors.New("ssh: read tcp 192.168.5.2:50000->192.168.5.1:22: read: connection reset by peer"), "ssh_connection_aborted"},
+		{errors.New("write: broken pipe"), "connection_aborted"},
 		{errors.New("dial tcp 192.168.5.1:23: i/o timeout (telnet)"), "telnet_unreachable"},
 		{errors.New("原厂管理员密码错误或无法连接路由器原厂后台"), "web_auth_failed"},
 		{errors.New("下载官方清单失败：context deadline exceeded"), "cloud_download_failed"},
@@ -171,6 +176,53 @@ func TestDiagnosticReportPreservesLastFailureAcrossInspect(t *testing.T) {
 	}
 	if body2.Data.LastFailure != nil {
 		t.Fatalf("expected last_failure to clear after install succeeded, got: %+v", body2.Data.LastFailure)
+	}
+}
+
+func TestQuietInspectSkipsSSEAndPreservesFailureState(t *testing.T) {
+	srv := &server{
+		version:     "2.0.3",
+		platform:    "android",
+		cfg:         serverConfig{Host: "192.168.5.1", MirrorMode: "auto"},
+		subscribers: map[chan workflow.Event]struct{}{},
+		deps: workflow.Deps{
+			Probe: func(context.Context, string, int, time.Duration) bool { return false },
+		},
+	}
+	sub := make(chan workflow.Event, 32)
+	srv.subscribers[sub] = struct{}{}
+	defer delete(srv.subscribers, sub)
+
+	// Record a failed install operation first.
+	w1 := httptest.NewRecorder()
+	_, done1, ok := srv.startWorkflow(w1, "install", "正在安装 ZTEPlus")
+	if !ok {
+		t.Fatal("startWorkflow install failed")
+	}
+	done1(errors.New("telnet: write failed: write: software caused connection abort"))
+	// Drain any prior events.
+	for len(sub) > 0 {
+		<-sub
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/inspect", strings.NewReader(`{"quiet":true}`))
+	rec := httptest.NewRecorder()
+	srv.handleInspect(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/inspect quiet = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(sub) != 0 {
+		t.Fatalf("quiet inspect emitted %d SSE events, want 0", len(sub))
+	}
+	srv.mu.Lock()
+	lastOp := srv.lastOp
+	lastFailure := srv.lastFailure
+	srv.mu.Unlock()
+	if lastOp == nil || lastOp.Action != "install" || lastOp.Outcome != "error" {
+		t.Fatalf("quiet inspect clobbered lastOp: %+v", lastOp)
+	}
+	if lastFailure == nil || lastFailure.ErrorCode != "telnet_connection_aborted" {
+		t.Fatalf("quiet inspect clobbered lastFailure: %+v", lastFailure)
 	}
 }
 

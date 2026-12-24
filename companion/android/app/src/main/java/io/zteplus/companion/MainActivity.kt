@@ -9,6 +9,8 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -16,6 +18,7 @@ import android.os.IBinder
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.URLUtil
@@ -65,6 +68,7 @@ class MainActivity : AppCompatActivity() {
 
     private var loadedUrl: String = ""
     private var lastWifiState = WifiNetworkBinder.State.Idle
+    private var lastBusyState = false
     private var allowedLocalPort: Int = -1
     private var sessionToken: String = ""
 
@@ -212,6 +216,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null
         pendingDownload = null
@@ -356,6 +361,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderServiceState(state: CompanionService.ServiceState) {
+        if (state.busy) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (!lastBusyState && hasActiveVpn()) {
+                Toast.makeText(this, R.string.toast_vpn_active, Toast.LENGTH_LONG).show()
+            }
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        lastBusyState = state.busy
+
         // Mobile data can keep WebView online after the router Wi-Fi drops.
         // Never reload the tool or resend a request on a network transition.
         if (state.status == CompanionService.Status.Running &&
@@ -400,6 +415,20 @@ class MainActivity : AppCompatActivity() {
             CompanionService.Status.Stopped -> {
                 finish()
             }
+        }
+    }
+
+    private fun hasActiveVpn(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+        val active = cm.activeNetwork
+        if (active != null &&
+            cm.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        ) {
+            return true
+        }
+        @Suppress("DEPRECATION")
+        return cm.allNetworks.any { net ->
+            cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         }
     }
 

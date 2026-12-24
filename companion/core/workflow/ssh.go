@@ -262,9 +262,12 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 	}
 
 	// 2) Establish a write transport (reusing the verified backup if Telnet bootstrap is needed).
-	write, telnetBootstrapped, err := openWriteTransport(ctx, req, deps, backup, emit)
+	write, telnetBootstrapped, activeTelnetPW, err := openWriteTransportWithTelnetPassword(ctx, req, deps, backup, emit)
 	if err != nil {
 		return nil, err
+	}
+	if activeTelnetPW != "" && req.TelnetPassword == "" {
+		req.TelnetPassword = activeTelnetPW
 	}
 	defer func() { _ = write.Close() }()
 
@@ -495,11 +498,29 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		// When bootstrapping over Telnet, stop any stale dropbear process first
 		// (including ld-linux.so.3-launched dropbear whose /proc/<pid>/comm is
 		// "ld-linux.so.3") so start.sh launches the newly deployed binary.
+		// Long Telnet uploads on mobile/VPN links can occasionally lose the
+		// socket right before startup; re-dial the already-open Telnet session
+		// once (without rebooting) before failing.
+		startCmd := "/bin/sh " + SSH32Dir + "/start.sh 2>&1 | " + BusyBox + " tail -n 5"
 		if telnetBootstrapped {
-			_, _, _, _ = write.Run(ctx, stopDropbearBody())
+			if _, _, _, stopErr := write.Run(ctx, stopDropbearBody()); stopErr != nil && ctx.Err() == nil {
+				Emit(emit, StepSSH, TotalSteps, "Telnet 连接中断，正在自动重连", safeErr(stopErr), LevelWarn, 56)
+				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+					write = fresh
+					_, _, _, _ = write.Run(ctx, stopDropbearBody())
+				}
+			}
 		}
-		if _, _, code, err := write.Run(ctx, "/bin/sh "+SSH32Dir+"/start.sh 2>&1 | "+BusyBox+" tail -n 5"); err != nil {
-			return nil, err
+		_, _, code, startErr := write.Run(ctx, startCmd)
+		if startErr != nil && telnetBootstrapped && ctx.Err() == nil {
+			Emit(emit, StepSSH, TotalSteps, "启动 SSH 时 Telnet 连接中断，正在自动重连重试", safeErr(startErr), LevelWarn, 57)
+			if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+				write = fresh
+				_, _, code, startErr = write.Run(ctx, startCmd)
+			}
+		}
+		if startErr != nil {
+			return nil, startErr
 		} else if code != 0 {
 			return nil, fmt.Errorf("workflow: dropbear 启动脚本失败（rc=%d）", code)
 		}
@@ -634,32 +655,37 @@ var ErrSSHNotVerified = errors.New("workflow: SSH 验证失败")
 // openWriteTransport returns a working write transport, bootstrapping LAN
 // Telnet through the stock web path when neither Telnet nor SSH is available.
 func openWriteTransport(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, error) {
+	tr, telBoot, _, err := openWriteTransportWithTelnetPassword(ctx, req, deps, preBackup, emit)
+	return tr, telBoot, err
+}
+
+func openWriteTransportWithTelnetPassword(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, string, error) {
 	// SSH first: it is the preferred transport.
 	if sshTr, sshErr := deps.openSSH(ctx, req); sshErr == nil && sshTr != nil {
 		Emit(emit, StepSSH, TotalSteps, "使用 SSH 传输", "", LevelInfo, 25)
-		return sshTr, false, nil
+		return sshTr, false, "", nil
 	} else if errors.Is(sshErr, sshclient.ErrHostKeyChanged) {
 		// Never downgrade to plaintext Telnet when a pinned SSH host key changed.
-		return nil, false, fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝回退到明文 Telnet: %w", sshErr)
+		return nil, false, "", fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝回退到明文 Telnet: %w", sshErr)
 	}
 	// Telnet second: reuse an already-open LAN Telnet (via caller password or
 	// active credentials extracted from config.bin) without rebooting.
 	if tr, ok, triedCallerPW := tryReuseOpenTelnetWithInfo(ctx, req, deps, preBackup, emit); ok {
-		return tr, true, nil
+		return tr, true, req.TelnetPassword, nil
 	} else if !triedCallerPW && req.TelnetPassword != "" && deps.OpenTelnet != nil {
 		if tr, err := deps.openTelnet(ctx, req); err == nil && tr != nil {
 			Emit(emit, StepSSH, TotalSteps, "使用 Telnet 传输", "", LevelInfo, 25)
-			return tr, true, nil
+			return tr, true, req.TelnetPassword, nil
 		}
 	}
 	// Last resort: unlock Telnet through the stock web path, then dial it.
 	if req.WebPassword == "" {
-		return nil, false, fmt.Errorf("workflow: 既没有可用的 SSH/Telnet，也没有原厂管理员密码来开启 Telnet")
+		return nil, false, "", fmt.Errorf("workflow: 既没有可用的 SSH/Telnet，也没有原厂管理员密码来开启 Telnet")
 	}
 	Emit(emit, StepTelnet, TotalSteps, "先开启 LAN Telnet", "SSH 尚不可用", LevelInfo, 20)
 	result, err := setTelnet(ctx, req, deps, true, preBackup, emit)
 	if err != nil {
-		return nil, false, fmt.Errorf("workflow: 开启 Telnet 失败: %w", err)
+		return nil, false, "", fmt.Errorf("workflow: 开启 Telnet 失败: %w", err)
 	}
 	telReq := req
 	if result.TelnetPassword != "" {
@@ -680,7 +706,7 @@ func openWriteTransport(ctx context.Context, req Request, deps Deps, preBackup *
 		tr, telErr = deps.openTelnet(ctx, telReq)
 		if telErr == nil && tr != nil {
 			Emit(emit, StepTelnet, TotalSteps, "Telnet 登录成功", "临时管理通道已就绪", LevelInfo, 32)
-			return tr, true, nil
+			return tr, true, telReq.TelnetPassword, nil
 		}
 		if errors.Is(telErr, telnet.ErrAuthFailed) {
 			break
@@ -701,7 +727,24 @@ func openWriteTransport(ctx context.Context, req Request, deps Deps, preBackup *
 			}
 		}
 	}
-	return nil, true, fmt.Errorf("workflow: Telnet 已开启但超时未就绪（已重试 %d 次）: %v", maxTelnetAttempts, telErr)
+	return nil, true, telReq.TelnetPassword, fmt.Errorf("workflow: Telnet 已开启但超时未就绪（已重试 %d 次）: %v", maxTelnetAttempts, telErr)
+}
+
+// reconnectOpenTelnet re-dials an already-open LAN Telnet session without
+// rebooting the router when a long upload/start sequence hits a transient
+// socket abort (for example Android VPN/Doze ECONNABORTED).
+func reconnectOpenTelnet(ctx context.Context, current Transport, req Request, deps Deps, backup *BackupResult) (Transport, bool) {
+	if current != nil {
+		_ = current.Close()
+	}
+	if tr, ok, triedCallerPW := tryReuseOpenTelnetWithInfo(ctx, req, deps, backup, nil); ok && tr != nil {
+		return tr, true
+	} else if !triedCallerPW && req.TelnetPassword != "" && deps.OpenTelnet != nil {
+		if tr, err := deps.openTelnet(ctx, req); err == nil && tr != nil {
+			return tr, true
+		}
+	}
+	return nil, false
 }
 
 // loadOrCreateKey loads an existing key or generates a new one at path.

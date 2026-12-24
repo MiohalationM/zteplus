@@ -1867,6 +1867,19 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.48); }
   color: var(--text);
 }
 
+.stage-banner.warn {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+  color: var(--text);
+}
+
+.stage-banner.error {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-weight: 550;
+}
+
 /* v1.1 Stock Tuning calm advanced card & trouble-only Home Emergency Rescue Banner */
 .rescue-banner {
   border-color: var(--warn);

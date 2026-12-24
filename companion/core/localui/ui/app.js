@@ -248,6 +248,38 @@
     appendLog(prefix + evt.title + (evt.detail ? " — " + evt.detail : ""));
   }
 
+  function isAndroidPlatform() {
+    return !!(state.capabilities && (
+      state.capabilities.platform === "android" ||
+      state.capabilities.storage_mode === "app_internal"
+    ));
+  }
+
+  function connectionAbortHint(errMsg) {
+    var s = String(errMsg || "");
+    if (!/software caused connection abort|connection reset|broken pipe|unexpected eof|\beof\b/i.test(s)) {
+      return "";
+    }
+    if (isAndroidPlatform()) {
+      return "连接被手机系统或 VPN 中断：请先关闭手机 VPN / 双网加速，保持屏幕常亮且不要切到后台，再直接重试。";
+    }
+    return "连接在执行过程中中断：请先关闭 VPN 或网络加速工具，确认局域网连接稳定后重试。";
+  }
+
+  function showFailureStage(title, errMsg, hint) {
+    var msg = String(errMsg || "操作失败");
+    var summary = (title || "执行失败") + "：" + msg + (hint ? "（" + hint + "）" : "");
+    state.lastRunActive = true;
+    state.lastRunStage = summary;
+    var stage = $("stage-caption");
+    if (stage) {
+      stage.hidden = false;
+      stage.className = "stage-banner error";
+      stage.textContent = summary;
+    }
+    syncMobileProgress({ tone: "warn", title: title || "执行失败" });
+  }
+
   function resetRun() {
     clearMobDockTimer();
     state.timeline = Object.create(null);
@@ -1418,7 +1450,7 @@
       autoRecheckInFlight = true;
       var dockLabel = "等待设备重新上线并自动检测 (" + autoRecheckAttempts + "/" + AUTO_RECHECK_MAX + ")…";
       updateAutoRecheckAdvice("（" + dockLabel + "）", dockLabel);
-      post("/api/inspect", {}).then(function (res) {
+      post("/api/inspect", { quiet: true }).then(function (res) {
         autoRecheckInFlight = false;
         if (!state.connected || !state.reconnect || !state.reconnect.pending) {
           stopAutoRecheck();
@@ -2214,15 +2246,34 @@
       .then(function () { setBusy(false); });
   }
 
-  function quietInspect(delayMs) {
+  function quietInspect(delayMs, opts) {
+    var o = opts || {};
     return new Promise(function (resolve) {
       setTimeout(resolve, delayMs || 500);
     }).then(function () {
-      return post("/api/inspect", {});
+      return post("/api/inspect", { quiet: true });
     }).then(function (res) {
       if (res && res.ok && res.data) {
         renderStatus(res.data, res.reconnect);
-        if (state.reconnect) { setRunBadge("设备提醒", "warn"); }
+        if (o.preserveFailure) {
+          var d = res.data;
+          var telOpen = !!(d.telnet && d.telnet.enabled);
+          var sshOpen = !!(d.ssh && d.ssh.open);
+          var consoleOk = !!(d.zteplus && d.zteplus.console_ok);
+          appendLog(
+            "后台核对当前状态：Web=" + (!!d.web_ok) +
+            " Telnet=" + telOpen +
+            " SSH=" + sshOpen +
+            " 控制台=" + consoleOk
+          );
+          if (state.reconnect) {
+            setRunBadge("执行失败 · 结果待核对", "warn");
+          } else {
+            setRunBadge("执行失败", "warn");
+          }
+        } else if (state.reconnect) {
+          setRunBadge("设备提醒", "warn");
+        }
         return true;
       }
       return false;
@@ -2829,6 +2880,7 @@
         );
         if (cloudFail) {
           setRunBadge("云端拉取失败，可改用本地包", "warn");
+          showFailureStage("云端拉取失败", errMsg, "可改选本地安装包离线安装");
           appendLog("错误: " + errMsg);
           var fbBanner = $("cloud-fallback-banner");
           var fbMsg = $("cloud-fallback-msg");
@@ -2842,7 +2894,9 @@
           return;
         }
         if (err && (err.preflight || err.errorCode === "host_key_changed")) {
-          setRunBadge(err.errorCode === "host_key_changed" ? "主机指纹已变更" : "校验未通过", "warn");
+          var pfTitle = err.errorCode === "host_key_changed" ? "主机指纹已变更" : "校验未通过";
+          setRunBadge(pfTitle, "warn");
+          showFailureStage(pfTitle, errMsg, "");
           appendLog("错误: " + errMsg);
           showToast(
             err.errorCode === "host_key_changed"
@@ -2852,12 +2906,20 @@
           );
           return;
         }
+        var abortHint = connectionAbortHint(errMsg);
         setRunBadge("执行失败", "warn");
+        showFailureStage("执行失败", errMsg, abortHint);
         appendLog("错误: " + errMsg);
+        if (abortHint) {
+          appendLog("排查建议: " + abortHint);
+          showToast(abortHint, "warn");
+        } else {
+          showToast("执行失败，请查看进度与日志中的报错信息", "warn");
+        }
         if (needsReview(kind)) {
-          setRunBadge("操作未确认", "warn");
-          appendLog("请重新检测设备状态后再决定下一步。");
-          return quietInspect(500).then(function (checked) {
+          setRunBadge("执行失败 · 核对状态中", "warn");
+          appendLog("正在后台核对设备状态，请根据上方报错处理后再重试。");
+          return quietInspect(500, { preserveFailure: true }).then(function (checked) {
             if (!checked) {
               renderReconnect({ pending: true, autoRecheck: true, title: "上次操作结果待核对", advice: "检测暂未完成，工具箱会自动等待设备上线并重新检测。" });
             }

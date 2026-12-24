@@ -194,6 +194,14 @@ func classifyDiagnosticError(err error) string {
 	switch {
 	case strings.Contains(msg, "下载") || strings.Contains(msg, "manifest") || strings.Contains(msg, "镜像") || strings.Contains(msg, "release"):
 		return "cloud_download_failed"
+	case strings.Contains(msg, "software caused connection abort") || strings.Contains(msg, "connection reset by peer") || strings.Contains(msg, "broken pipe"):
+		if strings.Contains(msg, "telnet") {
+			return "telnet_connection_aborted"
+		}
+		if strings.Contains(msg, "ssh") {
+			return "ssh_connection_aborted"
+		}
+		return "connection_aborted"
 	case strings.Contains(msg, "context canceled") || strings.Contains(msg, "context deadline exceeded") || strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "超时"):
 		if strings.Contains(msg, "telnet") {
 			return "telnet_unreachable"

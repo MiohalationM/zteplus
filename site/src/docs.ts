@@ -111,7 +111,7 @@ const groups: DocGroup[] = [
       { file: 'docs/design/COMPANION-ARCHITECTURE.md', title: '工具箱架构', summary: '四端统一核心、冷备校验与离线恢复流程' },
       { file: 'web/README.md', title: 'Web 控制台', summary: 'Preact + Vite 离线构建与体积预算规范' },
       { file: 'tools/README.md', title: '离线核验与只读巡检', summary: '零 pip 依赖 Python 校验脚本与静态 Dropbear 构建' },
-      { file: 'docs/versions/v2.0.3.md', title: 'v2.0.3 发行说明', summary: '工具箱脱敏排障报告升级、OTA tmpfs 自动回收与多机指南' },
+      { file: 'docs/versions/v2.0.3.md', title: 'v2.0.3 发行说明', summary: '工具箱排障报告升级、移动端抗断流与报错修复、OTA tmpfs 自动回收' },
       { file: 'docs/versions/v2.0.2.md', title: 'v2.0.2 发行说明', summary: '插件复用宿主通知中心桥接与国内下载加速分流' },
       { file: 'docs/versions/v2.0.1.md', title: 'v2.0.1 发行说明', summary: 'SR7420 适配、宿主 DNS 桥与按网段接管' },
       { file: 'docs/versions/v2.0.0.md', title: 'v2.0.0 发行说明', summary: '完整套件、插件 Beta、AI MCP 与多机型基线' },

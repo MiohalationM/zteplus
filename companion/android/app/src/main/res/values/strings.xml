@@ -18,6 +18,7 @@
 
     <string name="toast_no_browser">未找到可用的外部浏览器</string>
     <string name="toast_wifi_lost">Wi-Fi 已断开。请连回原路由器，勿重复提交。可查看「离线恢复与说明」。</string>
+    <string name="toast_vpn_active">检测到手机已开启 VPN，若安装或连接中断请先关闭 VPN 并保持亮屏重试</string>
     <string name="toast_no_file_picker">无法打开系统文件选择器</string>
     <string name="toast_download_blocked">仅允许从本地服务导出备份文件</string>
     <string name="toast_download_saved">文件已保存并通过回读核验</string>

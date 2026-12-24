@@ -96,3 +96,79 @@ vm.runInNewContext(section("post","isSandboxStorage")+section("needsReview","ren
 		t.Fatalf("reconnect UI: %v\n%s", err, out)
 	}
 }
+
+func TestQuietInspectPreservesFailureBannerAndShowsAbortHint(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node unavailable")
+	}
+	script := `
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const js = fs.readFileSync("ui/app.js", "utf8");
+function section(start, end) {
+  const i = js.indexOf("  function " + start + "(");
+  const j = js.indexOf("  function " + end + "(", i + 1);
+  assert.ok(i >= 0 && j > i, "missing section " + start + ".." + end);
+  return js.slice(i, j);
+}
+const nodes = {};
+function node(id) {
+  return nodes[id] || (nodes[id] = { hidden: true, className: "", textContent: "" });
+}
+const logs = [];
+const badges = [];
+const posts = [];
+const state = {
+  capabilities: { platform: "android", storage_mode: "app_internal" },
+  lastPercent: 55,
+  reconnect: null,
+};
+const env = {
+  state,
+  $: node,
+  setTimeout: (fn) => fn(),
+  syncMobileProgress() {},
+  renderStatus() {},
+  setRunBadge(text, tone) { badges.push({ text, tone }); },
+  appendLog(line) { logs.push(line); },
+  post(path, body) {
+    posts.push({ path, body });
+    return Promise.resolve({
+      ok: true,
+      data: { web_ok: true, telnet: { enabled: true }, ssh: { open: false }, zteplus: { console_ok: false } },
+      reconnect: null,
+    });
+  },
+};
+vm.runInNewContext(
+  section("isAndroidPlatform", "resetRun") +
+  section("quietInspect", "renderStockTuningResult"),
+  env
+);
+(async () => {
+  const errMsg = "workflow: 自动固化 SSH 失败: telnet: write failed: write tcp 192.168.5.2:50308->192.168.5.1:23: write: software caused connection abort";
+  const hint = env.connectionAbortHint(errMsg);
+  assert.ok(hint.includes("VPN"), "expected VPN hint on Android, got: " + hint);
+  env.showFailureStage("执行失败", errMsg, hint);
+  assert.equal(node("stage-caption").hidden, false);
+  assert.equal(node("stage-caption").className, "stage-banner error");
+  assert.ok(node("stage-caption").textContent.includes("software caused connection abort"));
+
+  const ok = await env.quietInspect(1, { preserveFailure: true });
+  assert.equal(ok, true);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].path, "/api/inspect");
+  assert.equal(posts[0].body && posts[0].body.quiet, true);
+  // Failure banner and partial percent must NOT be overwritten into green 100% pass.
+  assert.equal(node("stage-caption").className, "stage-banner error");
+  assert.equal(state.lastPercent, 55);
+  assert.ok(logs.some((l) => l.includes("后台核对当前状态") && l.includes("Telnet=true") && l.includes("SSH=false")));
+  assert.equal(badges[badges.length - 1].text, "执行失败");
+})().catch((e) => { console.error(e); process.exitCode = 1; });
+`
+	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+		t.Fatalf("quietInspect failure preservation: %v\n%s", err, out)
+	}
+}

@@ -1547,18 +1547,14 @@ func readLocalInstallRecordFallbackForIdentity(workDir, host, hostKeyFP, profile
 // stopDropbearBody stops BE5100's dropbear daemon regardless of whether it was
 // launched directly or via /lib/ld-linux.so.3 (where /proc/<pid>/comm is
 // "ld-linux.so.3" so bare `killall dropbear` misses it).
-// Uses double quotes only so it can be embedded safely inside `sh -c '...'`.
+// Uses double quotes only so it can be embedded safely inside `sh -c '...'`,
+// and stays compact (~420 B) to sit comfortably under embedded telnetd line limits.
 func stopDropbearBody() string {
-	return `if [ -r /var/run/dropbear.pid ]; then kill $(cat /var/run/dropbear.pid 2>/dev/null) 2>/dev/null || true; fi; ` +
-		`for p in /proc/[0-9]*; do pid=${p#/proc/}; ` +
-		BusyBox + ` tr "\000" "\n" < "$p/cmdline" 2>/dev/null | ` + BusyBox + ` grep -Eq "(^|/)dropbear$" && kill "$pid" 2>/dev/null || true; done; ` +
-		BusyBox + ` killall dropbear 2>/dev/null || true; ` +
-		`sleep 1; ` +
-		`if [ -r /var/run/dropbear.pid ]; then kill -9 $(cat /var/run/dropbear.pid 2>/dev/null) 2>/dev/null || true; fi; ` +
-		`for p in /proc/[0-9]*; do pid=${p#/proc/}; ` +
-		BusyBox + ` tr "\000" "\n" < "$p/cmdline" 2>/dev/null | ` + BusyBox + ` grep -Eq "(^|/)dropbear$" && kill -9 "$pid" 2>/dev/null || true; done; ` +
-		BusyBox + ` killall -9 dropbear 2>/dev/null || true; ` +
-		`rm -f /var/run/dropbear.pid`
+	return `B=` + BusyBox + `; ` +
+		`k() { [ -r /var/run/dropbear.pid ] && kill $1 $(cat /var/run/dropbear.pid 2>/dev/null) 2>/dev/null || true; ` +
+		`for p in /proc/[0-9]*; do $B tr "\000" "\n" < "$p/cmdline" 2>/dev/null | $B grep -Eq "(^|/)dropbear$" && kill $1 "${p#/proc/}" 2>/dev/null || true; done; }; ` +
+		`k; $B killall dropbear 2>/dev/null || true; sleep 1; ` +
+		`k -9; $B killall -9 dropbear 2>/dev/null || true; rm -f /var/run/dropbear.pid`
 }
 
 // stopDropbearCmd returns a command that stops dropbear synchronously or in a
