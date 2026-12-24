@@ -21,8 +21,8 @@ description: 将已有静态二进制或自定义常驻服务、页面封装为 
 | 原生风格无框架界面模板 | [ui-starter](../../plugins/ui-starter/README.md) | `/api/v1/rpkg-sdk/theme.css` + `bridge.js`（亮暗主题同步、无缝画布、自动高度） |
 | 现成静态二进制 + 原生配置文件 | [ddns-go](../../plugins/ddns-go/README.md) | `entry`, `ui-schema.json` + `templates/` 或 `config_files`, `web_ui.port` |
 | 按需局域网诊断服务 | [iperf3](../../plugins/iperf3/README.md) | `restart: "never"`, `network.lan_ports` |
-| 原生 DNS 接管插件（`dns_port`） | [zteplus-plugin-home-dns](https://github.com/MiohalationM/zteplus-plugin-home-dns) | `network.dns_port`（UDP+TCP）、防环路上游校验、分设备/全屋作用域与异常毫秒回落 |
-| 透明网络 / 高级转发服务 | 见第 2 节 | `network.dns_port`、`network.redirect_tcp_port`/`redirect_udp_port`，或 `privileged: true` + `net_up`/`net_down` |
+| 原生 DNS 接管插件（`dns_port`） | [zteplus-plugin-home-dns](https://github.com/MiohalationM/zteplus-plugin-home-dns) | `network.dns_port`（UDP+TCP）、优先复用宿主 `RPKG_UPSTREAM_DNS`（`v2.0.1+`）防环路、分设备/全屋作用域与异常毫秒回落 |
+| 透明网络 / 高级转发服务 | 见第 2 节 | `network.dns_port`、`network.redirect_tcp_port`/`redirect_udp_port` + 可选 `network.redirect_cidrs`（保留非目标流量 FFE 硬件直通），或 `privileged: true` + `net_up`/`net_down` |
 
 ---
 
@@ -41,8 +41,8 @@ description: 将已有静态二进制或自定义常驻服务、页面封装为 
 4. **脚本服务接口（API）**：轻量 Shell 常驻服务除 `.rpkg` 打包外，也可通过宿主机 API 创建/维护（完整版 `POST /api/v1/rpkg/script`，Lite 单槽 `POST /api/slot/script`），支持维护 `run.sh`、可选 `stop.sh`、原始配置文件、`memory_mb` 与（完整版）`cpu_affinity`。
 5. **原生可组合网络层与紧闪存保护**：
    - **零摩擦原子默认接入**：首次安装声明 `dns_port` / `redirect_*_port` 的网络插件时，若当前无其他活跃插件占用对应能力，宿主自动将其默认设为全屋局域网（`lan`，自动跳过豁免与 `direct_clean` 设备）；若任一能力已被其他活跃插件占用，双项均安全默认为 `off`。
-   - `network.dns_port`：插件监听 `127.0.0.1:<port>` 提供标准 UDP/TCP DNS；支持 `lan` / `devices` 范围，异常毫秒级自动回落 ZTEPlus DNS。
-   - `network.redirect_tcp_port` / `redirect_udp_port`：宿主自动在 `iptables -t nat` 建 `ZTEPLUS_PLUG_<ID>` 链直转插件端口（标准 `SO_ORIGINAL_DST`），支持与 `dns_port` **同时开启并随自启恢复**；缺 `ip6table_nat` 时自动优雅降级不影响 IPv4。
+   - `network.dns_port`：插件监听 `127.0.0.1:<port>` 提供标准 UDP/TCP DNS；支持 `lan` / `devices` 范围，异常毫秒级自动回落 ZTEPlus DNS。**复用宿主加密上游（ZTEPlus `v2.0.1+`）**：宿主自动通过环境变量 `RPKG_UPSTREAM_DNS` 注入仅绑定 `127.0.0.1` 的无环路回环解析入口（跳过插件转发与广告拦截、直接复用面板测速优选后的 DoT/DoH 上游与共享 LRU 缓存）；DNS 插件应优先解析并校验该回环地址（端口非 0 且不等于自身 `dns_port` 与 `${RPKG_DNS_PORT}`），未设置时优雅回退自定义/公共上游以兼容旧版 `v2.0.0`（参考 [zteplus-plugin-home-dns](https://github.com/MiohalationM/zteplus-plugin-home-dns)）。
+   - `network.redirect_tcp_port` / `redirect_udp_port`（与可选 `network.redirect_cidrs`）：宿主自动在 `iptables -t nat` 建 `ZTEPLUS_PLUG_<ID>` 链直转插件端口（标准 `SO_ORIGINAL_DST`），支持与 `dns_port` **同时开启并随自启恢复**；缺 `ip6table_nat` 时自动优雅降级不影响 IPv4。**按目标网段接管（ZTEPlus `v2.0.1+`）**：可在 `manifest.json` 声明可选 `network.redirect_cidrs`（最多 16 个合法非 `/0` IPv4/IPv6 CIDR，如特定虚拟网段或内网服务网段），宿主仅对匹配的目标网段生成 `-d <cidr> -j REDIRECT`，其余局域网直连流量跳过规则链、完整保留原厂 FFE/NPU 硬件加速直通（未声明时保持全部非豁免目标流量接管）。
    - `privileged: true` + `network.net_up` / `net_down`：需要 TUN 网卡、异地组网或自定义策略路由时显式声明；**严禁修改全局 `/proc/sys/net/ipv4/ip_forward`**（中兴路由器保持全局 `ip_forward=0` 以维持 FFE/NPU 硬件加速），仅按接口开启 `/proc/sys/net/ipv4/conf/<tun>/forwarding=1`、`rp_filter=0` 与 `conf/br0/forwarding=1`（并通过 `${RPKG_RUNTIME_DIR}/br0-fwd.owned` 标记在 `net_down` 还原）；防火墙链须以 `ZTEPLUS_PLUG_<ID>_*` 命名且兼容老内核 `iptables 1.4.13`（用 `-m state --state RELATED,ESTABLISHED`，勿用 `-m conntrack` / `-w` / `--comment`）；停止或卸载时宿主会执行 `net_down` 并扫清所有 `ZTEPLUS_PLUG_*` 链。
    - **监听、闪存底线与紧闪存原地升级**：供局域网设备访问的监听请绑定 `${RPKG_LAN_IP}`（而非仅 `127.0.0.1`）；可再生缓存、规则包、临时工作目录与下载中间文件务必放 `${RPKG_RUNTIME_DIR}`（`tmpfs` 内存盘），持久化写入 `${RPKG_DATA_DIR}` 必须严守 `/Plugin ≥ 2.5 MiB` 余量底线。使用 `xz` 压缩内嵌二进制并在 `run.sh` 解压到 `${RPKG_RUNTIME_DIR}` 时，务必指定 `xz -9e --lzma2=dict=2MiB --check=crc32`（避免默认 64 MiB 字典在 24–32 MiB `cgroup` 中触发解压 OOM）。当 `/Plugin` 不足双槽空间时，宿主会自动在 `tmpfs` 完成 `pkg/` + `config/` + `values.json` 全量内存备份后再执行原地升级，新版本启动失败自动恢复旧版。
 6. **原生风格 Web UI SDK 与同源反代**：
