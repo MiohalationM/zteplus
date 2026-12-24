@@ -78,7 +78,7 @@ function DeviceGlyph({ device }: { device: Device }) {
             ? Smartphone
             : /pc|book|desktop|laptop|asustek|microsoft|windows/i.test(hint)
               ? Laptop
-              : device.interface?.startsWith('eth') ? Cable : device.interface?.startsWith('wlan') ? Wifi : MonitorSmartphone
+              : device.interface?.startsWith('eth') ? Cable : (device.interface?.startsWith('wlan') || /^wl\d+$/.test(device.interface || '')) ? Wifi : MonitorSmartphone
   return (
     <div class="device-glyph">
       <Icon />
