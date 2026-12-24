@@ -320,7 +320,7 @@ export type MarketAsset = {
   name: string
   size: number
   download_count?: number
-  variant?: 'full' | 'slim' | ''
+  variant?: 'full' | 'slim' | 'shared' | ''
   arch_match?: boolean
   fits_storage?: boolean
 }
@@ -337,6 +337,7 @@ export type MarketRelease = {
   host_arch?: string
   plugin_free_bytes?: number
   plugin_budget_bytes?: number
+  installed_runtimes?: string[]
   repo_topics?: string[]
   repo_topics_known?: boolean
   repo_stars?: number
@@ -648,14 +649,23 @@ export function canInstallMarketPackage(asset?: MarketAsset): boolean {
   return asset?.arch_match === true && asset.fits_storage !== false && asset.name.toLowerCase().endsWith('.rpkg')
 }
 
-export function pickRecommendedPackage(rel: Pick<MarketRelease, 'assets' | 'recommended_package_id'>): number {
+export function pickRecommendedPackage(
+  rel: Pick<MarketRelease, 'assets' | 'recommended_package_id' | 'installed_runtimes'>,
+): number {
   const candidates = rel.assets.filter(canInstallMarketPackage)
-  return candidates.find((a) => a.id === rel.recommended_package_id)?.id ?? candidates[0]?.id ?? 0
+  const byRec = candidates.find((a) => a.id === rel.recommended_package_id)
+  if (byRec) return byRec.id
+  if (rel.installed_runtimes?.length) {
+    const shared = candidates.find((a) => a.variant === 'shared')
+    if (shared) return shared.id
+  }
+  return candidates.find((a) => a.variant !== 'shared')?.id ?? candidates[0]?.id ?? 0
 }
 
 export function marketVariantLabel(variant?: MarketAsset['variant']): string {
   if (variant === 'full') return '完整版'
   if (variant === 'slim') return '精简版'
+  if (variant === 'shared') return '薄壳 · 共享运行时'
   return ''
 }
 
@@ -678,7 +688,7 @@ export function formatPackageOptionLabel(
 }
 
 export function marketPackageHint(
-  rel: Pick<MarketRelease, 'recommended_package_id' | 'recommended_reason'> & { assets?: MarketAsset[] },
+  rel: Pick<MarketRelease, 'recommended_package_id' | 'recommended_reason' | 'installed_runtimes'> & { assets?: MarketAsset[] },
   selected?: MarketAsset,
 ): { tone: 'blue' | 'amber'; text: string } | undefined {
   if (!selected) {
@@ -703,6 +713,18 @@ export function marketPackageHint(
   }
   if (selected.arch_match === false) {
     return { tone: 'amber', text: '该安装包与当前设备架构不匹配，可能无法正常运行' }
+  }
+  if (selected.variant === 'shared') {
+    const hasRuntime = (rel.installed_runtimes?.length ?? 0) > 0
+    if (rel.recommended_reason && (!rel.recommended_package_id || selected.id === rel.recommended_package_id)) {
+      return {
+        tone: hasRuntime ? 'blue' : rel.recommended_reason.includes('需配合') ? 'amber' : 'blue',
+        text: rel.recommended_reason,
+      }
+    }
+    return hasRuntime
+      ? { tone: 'blue', text: `薄壳变体需配合共享运行时（已安装 ${rel.installed_runtimes!.join('、')}）` }
+      : { tone: 'amber', text: '薄壳变体不含内置运行时，需配合共享运行时（如 zteplus-box）使用' }
   }
   if (rel.recommended_reason && (!rel.recommended_package_id || selected.id === rel.recommended_package_id)) {
     return { tone: 'blue', text: rel.recommended_reason }

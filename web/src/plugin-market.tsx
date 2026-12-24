@@ -564,7 +564,9 @@ export function ReleaseModal({
                   <div class="market-pkg-single">
                     <div class="row wrap rpkg-gap-xs">
                       {marketVariantLabel(pkgs[0].variant) && (
-                        <Badge tone="blue">{marketVariantLabel(pkgs[0].variant)}</Badge>
+                        <Badge tone={pkgs[0].variant === 'shared' ? 'green' : 'blue'}>
+                          {marketVariantLabel(pkgs[0].variant)}
+                        </Badge>
                       )}
                       <b class="market-pkg-name">{pkgs[0].name}</b>
                     </div>
@@ -580,7 +582,14 @@ export function ReleaseModal({
                   </div>
                 ) : (
                   <div class="field-group">
-                    <span class="field-label">选择插件包</span>
+                    <div class="row wrap between rpkg-gap-xs">
+                      <span class="field-label">选择插件包</span>
+                      {selectedPkg && marketVariantLabel(selectedPkg.variant) && (
+                        <Badge tone={selectedPkg.variant === 'shared' ? 'green' : 'blue'}>
+                          {marketVariantLabel(selectedPkg.variant)}
+                        </Badge>
+                      )}
+                    </div>
                     <Select
                       aria-label="选择插件包"
                       value={String(pkgId)}

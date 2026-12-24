@@ -188,6 +188,7 @@ test('market package recommendation, labels, and hints', () => {
   )
   assert.equal(marketVariantLabel('full'), '完整版')
   assert.equal(marketVariantLabel('slim'), '精简版')
+  assert.equal(marketVariantLabel('shared'), '薄壳 · 共享运行时')
   assert.equal(marketVariantLabel(''), '')
 
   assert.equal(
@@ -225,6 +226,92 @@ test('market package recommendation, labels, and hints', () => {
   )
   assert.deepEqual(
     marketPackageHint({ recommended_package_id: 10, recommended_reason: '已自动匹配本机架构' }, liteAsset),
+    { tone: 'amber', text: '该安装包与当前设备架构不匹配，可能无法正常运行' },
+  )
+})
+
+test('shared thin-shell variant labels, recommendation, and runtime dependency hints', () => {
+  const fullAsset = { id: 10, name: 'ddns-arm64.rpkg', size: 12 * 1024 * 1024, variant: 'full', arch_match: true, fits_storage: true }
+  const slimAsset = { id: 11, name: 'ddns-arm64-slim.rpkg', size: 5 * 1024 * 1024, variant: 'slim', arch_match: true, fits_storage: true }
+  const sharedAsset = { id: 12, name: 'ddns-any-shared.rpkg', size: 2048, variant: 'shared', arch_match: true, fits_storage: true }
+
+  assert.equal(marketVariantLabel('shared'), '薄壳 · 共享运行时')
+  assert.equal(
+    formatPackageOptionLabel(sharedAsset, 12, '2 KiB'),
+    '薄壳 · 共享运行时 · ddns-any-shared.rpkg · 2 KiB · 推荐',
+  )
+
+  // Honors backend recommendation when present
+  assert.equal(
+    pickRecommendedPackage({ recommended_package_id: 12, assets: [fullAsset, slimAsset, sharedAsset] }),
+    12,
+  )
+  // Without backend recommendation: prefer shared only when a shared runtime is installed
+  assert.equal(
+    pickRecommendedPackage({ installed_runtimes: ['zteplus-box'], assets: [fullAsset, slimAsset, sharedAsset] }),
+    12,
+  )
+  assert.equal(
+    pickRecommendedPackage({ assets: [sharedAsset, fullAsset, slimAsset] }),
+    10,
+  )
+  assert.equal(
+    pickRecommendedPackage({ assets: [sharedAsset] }),
+    12,
+  )
+
+  // Hints with runtime installed
+  assert.deepEqual(
+    marketPackageHint(
+      {
+        recommended_package_id: 12,
+        recommended_reason: '已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）',
+        installed_runtimes: ['zteplus-box'],
+      },
+      sharedAsset,
+    ),
+    { tone: 'blue', text: '已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）' },
+  )
+  assert.deepEqual(
+    marketPackageHint(
+      { recommended_package_id: 10, recommended_reason: '本机空间充裕，已自动匹配完整版', installed_runtimes: ['zteplus-box'] },
+      sharedAsset,
+    ),
+    { tone: 'blue', text: '薄壳变体需配合共享运行时（已安装 zteplus-box）' },
+  )
+
+  // Hints without runtime installed
+  assert.deepEqual(
+    marketPackageHint(
+      {
+        recommended_package_id: 12,
+        recommended_reason: '内置空间紧凑，推荐薄壳变体（需配合共享运行时如 zteplus-box 使用）',
+      },
+      sharedAsset,
+    ),
+    { tone: 'amber', text: '内置空间紧凑，推荐薄壳变体（需配合共享运行时如 zteplus-box 使用）' },
+  )
+  assert.deepEqual(
+    marketPackageHint(
+      { recommended_package_id: 10, recommended_reason: '本机空间充裕，已自动匹配完整版' },
+      sharedAsset,
+    ),
+    { tone: 'amber', text: '薄壳变体不含内置运行时，需配合共享运行时（如 zteplus-box）使用' },
+  )
+
+  // Storage and arch errors still take precedence over shared runtime hints
+  assert.deepEqual(
+    marketPackageHint(
+      { recommended_package_id: 10, recommended_reason: '本机空间充裕，已自动匹配完整版' },
+      { ...sharedAsset, fits_storage: false },
+    ),
+    { tone: 'amber', text: '该版本超出当前可用空间，建议改选推荐版本或先清理闲置插件' },
+  )
+  assert.deepEqual(
+    marketPackageHint(
+      { recommended_package_id: 10, recommended_reason: '本机空间充裕，已自动匹配完整版' },
+      { ...sharedAsset, arch_match: false },
+    ),
     { tone: 'amber', text: '该安装包与当前设备架构不匹配，可能无法正常运行' },
   )
 })
@@ -1355,6 +1442,89 @@ test('ReleaseModal renders structured release notes and Marketplace cards expose
     const actionWrappers = collectNodes(tree, (n) => n.props?.class === 'market-card-actions')
     assert.equal(actionWrappers.length, 2)
     marketRunner.unmount()
+  } finally {
+    globalThis.window = origWindow
+    globalThis.__pmApi = origPmApi
+    globalThis.__pmHarness = origPmHarness
+    globalThis.clearTimeout = origClearTimeout
+    globalThis.clearInterval = origClearInterval
+  }
+})
+
+test('ReleaseModal displays shared thin-shell badge and runtime hint for single and multi-asset releases', async () => {
+  const { ReleaseModal } = await loadPluginMarketHarness()
+  const origWindow = globalThis.window
+  const origPmApi = globalThis.__pmApi
+  const origPmHarness = globalThis.__pmHarness
+  const origClearTimeout = globalThis.clearTimeout
+  const origClearInterval = globalThis.clearInterval
+
+  globalThis.window = {
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    dispatchEvent: () => true,
+  }
+  globalThis.clearTimeout = () => {}
+  globalThis.clearInterval = () => {}
+
+  try {
+    // 1. Multi-asset release with installed runtime picks shared and shows green badge + blue hint
+    globalThis.__pmApi = {
+      marketSearch: async () => [],
+      marketRelease: async () => ({
+        tag_name: 'v2.1.0',
+        recommended_package_id: 3,
+        recommended_reason: '已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）',
+        installed_runtimes: ['zteplus-box'],
+        assets: [
+          { id: 1, name: 'ddns-arm64.rpkg', size: 12 * 1024 * 1024, variant: 'full', arch_match: true, fits_storage: true },
+          { id: 3, name: 'ddns-any-shared.rpkg', size: 2048, variant: 'shared', arch_match: true, fits_storage: true },
+        ],
+      }),
+      marketInstall: async () => ({}),
+      marketCancel: async () => ({ ok: true, canceled: true }),
+      marketProgress: async () => ({ active: false, downloaded_bytes: 0, total_bytes: 0 }),
+      notify: () => {},
+    }
+    const multiRunner = createHookRunner(ReleaseModal)
+    const props = {
+      repo: 'community/ddns',
+      repoMeta: { full_name: 'community/ddns', description: 'ddns', stargazers_count: 5, topics: [], topics_known: true },
+      close: () => {},
+      onInstalled: async () => {},
+      onOpenImport: () => {},
+    }
+    multiRunner.render(props)
+    await new Promise((r) => setImmediate(r))
+    multiRunner.render(props)
+    const multiBadges = collectNodes(multiRunner.getTree(), (n) => typeof n.type === 'function' && n.props?.tone === 'green')
+    assert.ok(multiBadges.some((b) => flattenText(b) === '薄壳 · 共享运行时'))
+    assert.match(flattenText(multiRunner.getTree()), /已安装共享运行时，优先推荐薄壳变体/)
+    multiRunner.unmount()
+
+    // 2. Single shared asset without runtime shows green badge + amber runtime dependency hint
+    globalThis.__pmApi = {
+      ...globalThis.__pmApi,
+      marketRelease: async () => ({
+        tag_name: 'v2.1.0',
+        recommended_package_id: 9,
+        recommended_reason: '内置空间紧凑，推荐薄壳变体（需配合共享运行时如 zteplus-box 使用）',
+        assets: [
+          { id: 9, name: 'ddns-any-shared.rpkg', size: 2048, variant: 'shared', arch_match: true, fits_storage: true },
+        ],
+      }),
+    }
+    const singleRunner = createHookRunner(ReleaseModal)
+    singleRunner.render(props)
+    await new Promise((r) => setImmediate(r))
+    singleRunner.render(props)
+    const singleBadges = collectNodes(singleRunner.getTree(), (n) => typeof n.type === 'function' && n.props?.tone === 'green')
+    assert.ok(singleBadges.some((b) => flattenText(b) === '薄壳 · 共享运行时'))
+    const amberHints = collectNodes(singleRunner.getTree(), (n) => n.type === 'div' && n.props?.class === 'hint amber')
+    assert.ok(amberHints.some((h) => /需配合共享运行时如 zteplus-box 使用/.test(flattenText(h))))
+    singleRunner.unmount()
   } finally {
     globalThis.window = origWindow
     globalThis.__pmApi = origPmApi

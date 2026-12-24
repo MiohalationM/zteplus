@@ -16,6 +16,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,7 +61,7 @@ type marketAsset struct {
 	Size        int64  `json:"size"`
 	State       string `json:"state"`
 	Downloads   int    `json:"download_count,omitempty"`
-	Variant     string `json:"variant,omitempty"` // "full" | "slim" | ""
+	Variant     string `json:"variant,omitempty"` // "full" | "slim" | "shared" | ""
 	ArchMatch   bool   `json:"arch_match"`        // matches current host arch or "any"/unspecified
 	FitsStorage bool   `json:"fits_storage"`      // fits within effective install/upgrade budget
 	sha256Hex   string `json:"-"`
@@ -102,14 +103,18 @@ type marketRelease struct {
 	HostArch             string        `json:"host_arch,omitempty"`
 	PluginFreeBytes      int64         `json:"plugin_free_bytes,omitempty"`
 	PluginBudgetBytes    int64         `json:"plugin_budget_bytes,omitempty"`
+	InstalledRuntimes    []string      `json:"installed_runtimes,omitempty"`
 	Assets               []marketAsset `json:"assets"`
 }
 
 type marketHostInfo struct {
-	Arch             string // "arm64" or "armv5" (default "arm64" for Full host)
-	PluginFreeBytes  int64  // -1 when unknown
-	PluginFloorBytes int64  // minimum free space after installation
-	ReclaimableBytes int64  // existing pkg + pkg.prev bytes when upgrading same repo
+	Arch              string            // "arm64" or "armv5" (default "arm64" for Full host)
+	PluginFreeBytes   int64             // -1 when unknown
+	PluginFloorBytes  int64             // minimum free space after installation
+	ReclaimableBytes  int64             // existing pkg + pkg.prev bytes when upgrading same repo
+	InstalledRuntimes map[string]string // installed kind=runtime plugin ID -> version
+	BuiltinApplets    []string          // optional built-in multi-call applets provided by host
+	HasSharedRuntime  bool              // true when InstalledRuntimes or BuiltinApplets is non-empty
 }
 
 func marketHostArch() string {
@@ -127,21 +132,51 @@ func unknownMarketHost() marketHostInfo {
 	}
 }
 
-func marketHostInfoFromBackend(be any, reclaimable int64) marketHostInfo {
+func collectInstalledRuntimes(items []rpkghost.Item) map[string]string {
+	var runtimes map[string]string
+	for _, item := range items {
+		if item.Manifest.Kind != rpkg.KindRuntime {
+			continue
+		}
+		id := strings.TrimSpace(item.ID)
+		if id == "" {
+			id = strings.TrimSpace(item.Manifest.ID)
+		}
+		if id == "" {
+			continue
+		}
+		if runtimes == nil {
+			runtimes = make(map[string]string)
+		}
+		runtimes[id] = item.Manifest.Version
+	}
+	return runtimes
+}
+
+func marketHostInfoWithItems(be any, reclaimable int64, items []rpkghost.Item, haveItems bool) marketHostInfo {
 	info := unknownMarketHost()
 	info.ReclaimableBytes = max(0, reclaimable)
-	sb, ok := be.(interface{ Status() model.Status })
-	if !ok {
-		return info
-	}
-	st := sb.Status().Storage
-	if st.PluginFreeBytes > 0 || st.PluginTotalBytes > 0 {
-		info.PluginFreeBytes = max(0, st.PluginFreeBytes)
-		if st.PluginFloorBytes > 0 {
-			info.PluginFloorBytes = st.PluginFloorBytes
+	if sb, ok := be.(interface{ Status() model.Status }); ok {
+		st := sb.Status().Storage
+		if st.PluginFreeBytes > 0 || st.PluginTotalBytes > 0 {
+			info.PluginFreeBytes = max(0, st.PluginFreeBytes)
+			if st.PluginFloorBytes > 0 {
+				info.PluginFloorBytes = st.PluginFloorBytes
+			}
 		}
 	}
+	if !haveItems {
+		if rb, ok := be.(interface{ RPKGList() rpkghost.Inventory }); ok {
+			items = rb.RPKGList().Items
+		}
+	}
+	info.InstalledRuntimes = collectInstalledRuntimes(items)
+	info.HasSharedRuntime = len(info.InstalledRuntimes) > 0 || len(info.BuiltinApplets) > 0
 	return info
+}
+
+func marketHostInfoFromBackend(be any, reclaimable int64) marketHostInfo {
+	return marketHostInfoWithItems(be, reclaimable, nil, false)
 }
 
 func formatCompactMiB(b int64) string {
@@ -194,6 +229,8 @@ func classifyMarketAsset(name string) (archTag, variant string) {
 			kind = "slim"
 		case "full", "complete", "plus":
 			kind = "full"
+		case "shared", "thin", "box":
+			kind = "shared"
 		}
 		if arch != "" {
 			if archTag == "" {
@@ -282,16 +319,19 @@ func selectMarketPackage(assets []marketAsset, host marketHostInfo) (annotated [
 		annotated[idx].ArchMatch = true
 	}
 
-	hasSlim, hasNonSlim := false, false
+	hasFullOrEmpty, hasSlim, hasShared := false, false, false
 	for _, idx := range compat {
-		if variants[idx] == "slim" {
+		switch variants[idx] {
+		case "slim":
 			hasSlim = true
-		} else {
-			hasNonSlim = true
+		case "shared":
+			hasShared = true
+		default:
+			hasFullOrEmpty = true
 		}
 	}
-	dualVariant := hasSlim && hasNonSlim
-	if dualVariant {
+	multiVariant := hasFullOrEmpty && (hasSlim || hasShared)
+	if multiVariant {
 		for _, idx := range compat {
 			if annotated[idx].Variant == "" {
 				annotated[idx].Variant = "full"
@@ -311,19 +351,35 @@ func selectMarketPackage(assets []marketAsset, host marketHostInfo) (annotated [
 		return annotated, marketAsset{}, reason, budget, true
 	}
 
-	var nonSlimFit, slimFit []int
+	var sharedFit, nonSlimFit, slimFit []int
 	for _, idx := range fitting {
-		if annotated[idx].Variant == "slim" {
+		switch annotated[idx].Variant {
+		case "shared":
+			sharedFit = append(sharedFit, idx)
+		case "slim":
 			slimFit = append(slimFit, idx)
-		} else {
+		default:
 			nonSlimFit = append(nonSlimFit, idx)
 		}
 	}
-	group := nonSlimFit
-	pickedSlim := false
-	if len(group) == 0 {
+	hasSharedRuntime := host.HasSharedRuntime || len(host.InstalledRuntimes) > 0 || len(host.BuiltinApplets) > 0
+	var (
+		group        []int
+		pickedSlim   bool
+		pickedShared bool
+	)
+	switch {
+	case hasSharedRuntime && len(sharedFit) > 0:
+		group = sharedFit
+		pickedShared = true
+	case len(nonSlimFit) > 0:
+		group = nonSlimFit
+	case len(slimFit) > 0:
 		group = slimFit
 		pickedSlim = true
+	case len(sharedFit) > 0:
+		group = sharedFit
+		pickedShared = true
 	}
 
 	var exact []int
@@ -341,9 +397,13 @@ func selectMarketPackage(assets []marketAsset, host marketHostInfo) (annotated [
 	rec = annotated[best]
 
 	switch {
-	case dualVariant && !pickedSlim && budget >= 0:
+	case pickedShared && hasSharedRuntime:
+		reason = "已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）"
+	case pickedShared:
+		reason = "内置空间紧凑，推荐薄壳变体（需配合共享运行时如 zteplus-box 使用）"
+	case multiVariant && !pickedSlim && budget >= 0:
 		reason = "本机空间充裕，已自动匹配完整版"
-	case pickedSlim && hasNonSlim && budget >= 0:
+	case pickedSlim && hasFullOrEmpty && budget >= 0:
 		reason = fmt.Sprintf("当前可用空间 %s，已自动匹配精简版", formatCompactMiB(budget))
 	case pickedSlim:
 		reason = "已自动匹配适配本机的精简版"
@@ -640,6 +700,9 @@ func cloneMarketRelease(in marketRelease) marketRelease {
 	}
 	if len(in.RepoTopics) > 0 {
 		in.RepoTopics = append([]string(nil), in.RepoTopics...)
+	}
+	if len(in.InstalledRuntimes) > 0 {
+		in.InstalledRuntimes = append([]string(nil), in.InstalledRuntimes...)
 	}
 	return in
 }
@@ -2452,16 +2515,20 @@ func (s *Server) logMarketFailure(q marketQuery, obs *marketObserver, err error)
 }
 
 func (s *Server) marketHostForRelease(repo string, rb rpkgBackend) marketHostInfo {
-	var reclaimable int64
+	var (
+		reclaimable int64
+		items       []rpkghost.Item
+	)
 	if rb != nil {
-		for _, item := range rb.RPKGList().Items {
+		items = rb.RPKGList().Items
+		for _, item := range items {
 			if strings.EqualFold(item.MarketRepo, repo) {
 				reclaimable = max(0, item.DiskBytes)
 				break
 			}
 		}
 	}
-	return marketHostInfoFromBackend(s.be, reclaimable)
+	return marketHostInfoWithItems(s.be, reclaimable, items, rb != nil)
 }
 
 func (s *Server) transitionMarketBeforeInstall(op *marketDownloadOp, dlCtx, reqCtx context.Context, obs *marketObserver, pkgSize int64) error {
@@ -2915,6 +2982,16 @@ func annotateMarketRelease(raw marketRelease, host marketHostInfo) marketRelease
 	}
 	if budget >= 0 {
 		rel.PluginBudgetBytes = budget
+	}
+	if len(host.InstalledRuntimes) > 0 {
+		ids := make([]string, 0, len(host.InstalledRuntimes))
+		for id := range host.InstalledRuntimes {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		rel.InstalledRuntimes = ids
+	} else {
+		rel.InstalledRuntimes = nil
 	}
 	return rel
 }

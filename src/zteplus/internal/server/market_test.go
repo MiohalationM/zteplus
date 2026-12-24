@@ -570,6 +570,17 @@ func TestClassifyMarketAsset(t *testing.T) {
 		{"demo-noarch.rpkg", "any", ""},
 		{"demo.rpkg", "", ""},
 		{"DEMO_ARM64_SLIM.RPKG", "arm64", "slim"},
+		{"demo-shared.rpkg", "", "shared"},
+		{"demo-arm64-shared.rpkg", "arm64", "shared"},
+		{"demo-any-shared.rpkg", "any", "shared"},
+		{"demo-thin.rpkg", "", "shared"},
+		{"demo-box.rpkg", "", "shared"},
+		{"demo-arm64-box.rpkg", "arm64", "shared"},
+		{"demo-thin-arm64.rpkg", "arm64", "shared"},
+		{"DEMO_ARM64_SHARED.RPKG", "arm64", "shared"},
+		{"shared-dns-arm64.rpkg", "arm64", ""},
+		{"box-dns-arm64.rpkg", "arm64", ""},
+		{"shared.rpkg", "", ""},
 	}
 	for _, tc := range cases {
 		arch, variant := classifyMarketAsset(tc.name)
@@ -727,6 +738,188 @@ func TestHandleMarketAutoDispatchReclaimable(t *testing.T) {
 	}
 	if rel.Assets[0].Variant != "full" || rel.Assets[0].FitsStorage || rel.Assets[1].Variant != "slim" || !rel.Assets[1].FitsStorage {
 		t.Fatalf("unexpected asset flags: %+v", rel.Assets)
+	}
+	if len(rel.InstalledRuntimes) != 0 {
+		t.Fatalf("expected empty installed_runtimes when no runtime installed, got %v", rel.InstalledRuntimes)
+	}
+	if strings.Contains(w.Body.String(), "installed_runtimes") {
+		t.Fatalf("expected installed_runtimes omitted when empty, got %s", w.Body.String())
+	}
+}
+
+func TestSelectMarketPackageSharedRuntime(t *testing.T) {
+	const MiB = int64(1 << 20)
+	triAssets := []marketAsset{
+		{ID: 1, Name: "ddns-arm64.rpkg", Size: 12 * MiB, State: "uploaded"},
+		{ID: 2, Name: "ddns-arm64-slim.rpkg", Size: 5 * MiB, State: "uploaded"},
+		{ID: 3, Name: "ddns-any-shared.rpkg", Size: 2 * 1024, State: "uploaded"},
+		{ID: 4, Name: "ddns-armv5-shared.rpkg", Size: 2 * 1024, State: "uploaded"},
+	}
+
+	// 1. HasSharedRuntime == true prefers shared over full and slim.
+	ann, rec, reason, _, amb := selectMarketPackage(triAssets, marketHostInfo{
+		Arch:             "arm64",
+		PluginFreeBytes:  30 * MiB,
+		PluginFloorBytes: config.DefaultFlashFloorBytes,
+		HasSharedRuntime: true,
+	})
+	if rec.ID != 3 || amb {
+		t.Fatalf("shared runtime host got rec=%+v amb=%v", rec, amb)
+	}
+	if ann[0].Variant != "full" || ann[1].Variant != "slim" || ann[2].Variant != "shared" || ann[3].ArchMatch {
+		t.Fatalf("unexpected variant annotations: %+v", ann)
+	}
+	if reason != "已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）" {
+		t.Fatalf("unexpected shared runtime reason: %q", reason)
+	}
+
+	// 2. InstalledRuntimes non-empty (even if HasSharedRuntime is false) still prefers shared.
+	_, rec, reason, _, amb = selectMarketPackage(triAssets, marketHostInfo{
+		Arch:              "arm64",
+		PluginFreeBytes:   30 * MiB,
+		PluginFloorBytes:  config.DefaultFlashFloorBytes,
+		InstalledRuntimes: map[string]string{"zteplus-box": "1.0.0"},
+	})
+	if rec.ID != 3 || amb || reason != "已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）" {
+		t.Fatalf("installed runtime host got rec=%+v amb=%v reason=%q", rec, amb, reason)
+	}
+
+	// 3. BuiltinApplets non-empty also enables shared preference.
+	_, rec, reason, _, amb = selectMarketPackage(triAssets, marketHostInfo{
+		Arch:             "arm64",
+		PluginFreeBytes:  30 * MiB,
+		PluginFloorBytes: config.DefaultFlashFloorBytes,
+		BuiltinApplets:   []string{"ddns"},
+	})
+	if rec.ID != 3 || amb || reason != "已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）" {
+		t.Fatalf("builtin applets host got rec=%+v amb=%v reason=%q", rec, amb, reason)
+	}
+
+	// 4. HasSharedRuntime == false with plentiful space still picks full (zero regression).
+	ann, rec, reason, _, amb = selectMarketPackage(triAssets, marketHostInfo{
+		Arch:             "arm64",
+		PluginFreeBytes:  30 * MiB,
+		PluginFloorBytes: config.DefaultFlashFloorBytes,
+	})
+	if rec.ID != 1 || amb || ann[0].Variant != "full" || reason != "本机空间充裕，已自动匹配完整版" {
+		t.Fatalf("no runtime big flash got rec=%+v amb=%v reason=%q ann=%+v", rec, amb, reason, ann)
+	}
+
+	// 5. Dual full + shared (no slim) with no shared runtime picks full and labels both variants.
+	dualFullShared := []marketAsset{
+		{ID: 11, Name: "wol-arm64.rpkg", Size: 8 * MiB, State: "uploaded"},
+		{ID: 12, Name: "wol-arm64-shared.rpkg", Size: 2 * 1024, State: "uploaded"},
+	}
+	ann, rec, reason, _, amb = selectMarketPackage(dualFullShared, marketHostInfo{
+		Arch:             "arm64",
+		PluginFreeBytes:  20 * MiB,
+		PluginFloorBytes: config.DefaultFlashFloorBytes,
+	})
+	if rec.ID != 11 || amb || ann[0].Variant != "full" || ann[1].Variant != "shared" || reason != "本机空间充裕，已自动匹配完整版" {
+		t.Fatalf("dual full+shared got rec=%+v amb=%v reason=%q ann=%+v", rec, amb, reason, ann)
+	}
+
+	// 6. Tight flash that fits slim (but not full) without shared runtime still picks slim.
+	_, rec, reason, _, amb = selectMarketPackage(triAssets, marketHostInfo{
+		Arch:             "arm64",
+		PluginFreeBytes:  10 * MiB,
+		PluginFloorBytes: config.DefaultFlashFloorBytes,
+	})
+	if rec.ID != 2 || amb || !strings.Contains(reason, "已自动匹配精简版") {
+		t.Fatalf("tight flash fitting slim got rec=%+v amb=%v reason=%q", rec, amb, reason)
+	}
+
+	// 7. Very tight flash where neither full nor slim fits falls back to shared with clear hint.
+	ann, rec, reason, _, amb = selectMarketPackage(triAssets, marketHostInfo{
+		Arch:             "arm64",
+		PluginFreeBytes:  3 * MiB,
+		PluginFloorBytes: config.DefaultFlashFloorBytes,
+	})
+	if rec.ID != 3 || amb || ann[0].FitsStorage || ann[1].FitsStorage || !ann[2].FitsStorage {
+		t.Fatalf("very tight flash got rec=%+v amb=%v ann=%+v", rec, amb, ann)
+	}
+	if reason != "内置空间紧凑，推荐薄壳变体（需配合共享运行时如 zteplus-box 使用）" {
+		t.Fatalf("unexpected very tight flash reason: %q", reason)
+	}
+
+	// 8. HasSharedRuntime == true when no shared asset exists falls back to full.
+	_, rec, reason, _, amb = selectMarketPackage(triAssets[:2], marketHostInfo{
+		Arch:             "arm64",
+		PluginFreeBytes:  30 * MiB,
+		PluginFloorBytes: config.DefaultFlashFloorBytes,
+		HasSharedRuntime: true,
+	})
+	if rec.ID != 1 || amb || reason != "本机空间充裕，已自动匹配完整版" {
+		t.Fatalf("shared runtime without shared asset got rec=%+v amb=%v reason=%q", rec, amb, reason)
+	}
+}
+
+func TestMarketHostInfoPopulatesInstalledRuntimes(t *testing.T) {
+	const MiB = int64(1 << 20)
+	transport := marketTransport(func(req *http.Request) (*http.Response, error) {
+		body := fmt.Sprintf(`{"tag_name":"v2.1","assets":[
+			{"state":"uploaded","id":201,"name":"ddns-arm64.rpkg","size":%d},
+			{"state":"uploaded","id":202,"name":"ddns-arm64-slim.rpkg","size":%d},
+			{"state":"uploaded","id":203,"name":"ddns-any-shared.rpkg","size":2048}
+		]}`, 12*MiB, 5*MiB)
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Body:          io.NopCloser(strings.NewReader(body)),
+			Header:        http.Header{},
+			ContentLength: int64(len(body)),
+			Request:       req,
+		}, nil
+	})
+	base := &marketGateStubBackend{
+		client: &http.Client{Transport: transport, CheckRedirect: marketRedirect},
+		status: model.Status{
+			Storage: model.StorageStatus{
+				PluginFreeBytes:  30 * MiB,
+				PluginFloorBytes: config.DefaultFlashFloorBytes,
+			},
+		},
+	}
+	be := &marketDispatchStubBackend{
+		marketGateStubBackend: base,
+		inv: rpkghost.Inventory{
+			Items: []rpkghost.Item{
+				{ID: "zteplus-box", Manifest: rpkg.Manifest{ID: "zteplus-box", Kind: rpkg.KindRuntime, Version: "1.2.0"}},
+				{ID: "alpha-rt", Manifest: rpkg.Manifest{ID: "alpha-rt", Kind: rpkg.KindRuntime, Version: "0.9.0"}},
+				{ID: "ddns", MarketRepo: "Example/DDNS", DiskBytes: 4096, Manifest: rpkg.Manifest{ID: "ddns", Kind: rpkg.KindService, Version: "1.0.0"}},
+				{ID: "cron", Manifest: rpkg.Manifest{ID: "cron", Kind: rpkg.KindTask, Version: "1.0.0"}},
+				{ID: "page", Manifest: rpkg.Manifest{ID: "page", Kind: rpkg.KindPage, Version: "1.0.0"}},
+			},
+		},
+	}
+
+	host := marketHostInfoFromBackend(be, 0)
+	if !host.HasSharedRuntime || len(host.InstalledRuntimes) != 2 ||
+		host.InstalledRuntimes["zteplus-box"] != "1.2.0" || host.InstalledRuntimes["alpha-rt"] != "0.9.0" {
+		t.Fatalf("marketHostInfoFromBackend runtimes=%+v", host)
+	}
+
+	s := &Server{be: be}
+	hostForRel := s.marketHostForRelease("example/ddns", be)
+	if !hostForRel.HasSharedRuntime || hostForRel.ReclaimableBytes != 4096 || len(hostForRel.InstalledRuntimes) != 2 {
+		t.Fatalf("marketHostForRelease=%+v", hostForRel)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"example/ddns"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.handleMarket(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleMarket failed: %d %s", w.Code, w.Body.String())
+	}
+	var rel marketRelease
+	if err := json.Unmarshal(w.Body.Bytes(), &rel); err != nil {
+		t.Fatal(err)
+	}
+	if rel.RecommendedPackageID != 203 || rel.RecommendedReason != "已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）" {
+		t.Fatalf("unexpected shared recommendation: %+v", rel)
+	}
+	if strings.Join(rel.InstalledRuntimes, ",") != "alpha-rt,zteplus-box" {
+		t.Fatalf("expected sorted installed_runtimes [alpha-rt zteplus-box], got %v", rel.InstalledRuntimes)
 	}
 }
 
