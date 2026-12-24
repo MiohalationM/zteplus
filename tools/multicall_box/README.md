@@ -1,0 +1,31 @@
+# `tools/multicall_box` — ZTEPlus 插件 Multi-call Binary PoC 工具
+
+将多个官方 Go 插件按需组合编译为单个 BusyBox 风格静态可执行文件（`zteplus-box`），通过 `argv[0]` 软链或子命令分发，同时保留 RPKG 多进程隔离与独立 `cgroup` 限额。完整设计与实测数据见 [`docs/design/MULTICALL-PLUGIN-BOX-POC.md`](../../docs/design/MULTICALL-PLUGIN-BOX-POC.md)。
+
+## 用法
+
+```bash
+# 1. 运行 100% 离线单测（无需联网，使用合成 stub applet 验证编译与分发）
+python3 -m unittest discover -s tools/multicall_box -v
+
+# 2. 按需拉取官方插件仓，编出 5 合 1 ARM64 静态二进制 + 官方参数 xz 包
+python3 tools/multicall_box/build_box.py \
+  --fetch \
+  --applets stdlib-5 \
+  --arch arm64 --xz \
+  --out /tmp/zteplus-box-arm64
+
+# 3. 自定义子集（如仅 ddns + home-dns）并生成薄壳 run.sh 示例
+python3 tools/multicall_box/build_box.py \
+  --fetch \
+  --applets ddns,home-dns \
+  --arch arm64 --xz \
+  --emit-shims /tmp/zteplus-shims \
+  --out /tmp/zteplus-box-mini
+
+# 4. 复现全部 7 插件 ARM64 体积矩阵 + Linux 5 进程 smaps_rollup PSS 对比
+python3 tools/multicall_box/build_box.py --fetch --benchmark
+```
+
+> 若已本地克隆各插件仓库（位于 `<dir>/zteplus-plugin-*`），传入 `--plugins-dir <dir>` 即可完全离线构建（不加 `--fetch`）。
+> 若包含 `wg-panel`（WireGuard）且本机 Go 模块缓存未预热，可追加 `--online-go`。
