@@ -650,6 +650,7 @@ func (a *App) Close(ctx context.Context) error {
 			if err := m.StopAll(ctx); err != nil && first == nil {
 				first = err
 			}
+			_ = m.Close()
 		}
 		a.pluginHost.mu.Unlock()
 		if a.sidestore != nil && !a.dpBlocked() {

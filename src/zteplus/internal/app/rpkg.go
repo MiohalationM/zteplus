@@ -7,10 +7,12 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"zteplus/internal/dataplane"
 	"zteplus/internal/dnsguard"
+	"zteplus/internal/model"
 	"zteplus/internal/rpkg"
 	"zteplus/internal/rpkghost"
 )
@@ -124,6 +126,36 @@ func (a *App) pluginUpstreamDNS() string {
 	return a.dns.StockUpstream()
 }
 
+func (a *App) pluginNotify(ctx context.Context, msg rpkghost.PluginNotifyMessage) error {
+	if a.notify == nil {
+		return rpkghost.ErrNotifyDisabled
+	}
+	label := strings.TrimSpace(msg.PluginName)
+	if label == "" {
+		label = msg.PluginID
+	}
+	title := "[" + label + "] " + strings.TrimSpace(msg.Title)
+	evType := "plugin:" + msg.PluginID
+	if msg.EventKey != "" {
+		evType += ":" + msg.EventKey
+	}
+	err := a.notify.SendDirect(ctx, model.Event{
+		Type:    evType,
+		Title:   title,
+		Message: msg.Message,
+		Data:    map[string]string{"plugin_id": msg.PluginID, "level": msg.Level},
+		Time:    a.now(),
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "no channel enabled") {
+			return rpkghost.ErrNotifyDisabled
+		}
+		a.log.Printf("plugin notify[%s]: %v", msg.PluginID, err)
+		return err
+	}
+	return nil
+}
+
 func (a *App) openSignedHost() (*rpkghost.Manager, error) {
 	return rpkghost.New(a.signedHostOptions())
 }
@@ -143,6 +175,7 @@ func (a *App) signedHostOptions() rpkghost.Options {
 		Guard:       a.pluginMutationError,
 		Now:         a.now,
 		Network:     appPluginNetwork{a},
+		Notify:      a.pluginNotify,
 		Event:       a.recordEvent,
 	}
 }

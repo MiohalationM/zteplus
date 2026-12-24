@@ -144,6 +144,10 @@ func expandPluginArgs(args []string, vars map[string]string) []string {
 }
 
 func (host *Manager) pluginVars(m rpkg.Manifest) map[string]string {
+	return host.pluginVarsWithNotify(m, "")
+}
+
+func (host *Manager) pluginVarsWithNotify(m rpkg.Manifest, notifyToken string) map[string]string {
 	lanIP := ""
 	if host.o.LANIP.IsValid() {
 		lanIP = host.o.LANIP.String()
@@ -152,7 +156,7 @@ func (host *Manager) pluginVars(m rpkg.Manifest) map[string]string {
 	if host.o.UpstreamDNS != nil {
 		upstreamDNS = strings.TrimSpace(host.o.UpstreamDNS())
 	}
-	return map[string]string{
+	vars := map[string]string{
 		"RPKG_ID":           m.ID,
 		"RPKG_INSTANCE":     m.ID + "-" + strconv.FormatInt(time.Now().UnixNano(), 36),
 		"RPKG_VERSION":      m.Version,
@@ -165,6 +169,11 @@ func (host *Manager) pluginVars(m rpkg.Manifest) map[string]string {
 		"RPKG_DNS_PORT":     strconv.Itoa(host.o.DNSPort),
 		"RPKG_UPSTREAM_DNS": upstreamDNS,
 	}
+	if host.notify != nil && notifyToken != "" {
+		vars["RPKG_NOTIFY_URL"] = host.notify.URL()
+		vars["RPKG_NOTIFY_TOKEN"] = notifyToken
+	}
+	return vars
 }
 
 func buildPluginEnv(m rpkg.Manifest, vars map[string]string) []string {

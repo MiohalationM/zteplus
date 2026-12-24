@@ -8,11 +8,11 @@
 
 An open-source SSH toolbox, zero-flash router dashboard, hot-reloadable plugin market, and native AI (MCP) integration for stock ZTE routers — **installable entirely from an Android phone**, keeping stock Wi-Fi 7 & hardware offload intact and fully reversible.
 
-<sub>Phone-Only Setup · Standalone SSH Toolbox · Hot-Reload Plugins · Native AI (MCP) · <code>v2.0.1</code></sub>
+<sub>Phone-Only Setup · Standalone SSH Toolbox · Hot-Reload Plugins · Native AI (MCP) · <code>v2.0.2</code></sub>
 
 <p>
   <a href="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml"><img src="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/MiohalationM/zteplus/releases"><img src="https://img.shields.io/badge/release-v2.0.1-0c8f6c" alt="v2.0.1" /></a>
+  <a href="https://github.com/MiohalationM/zteplus/releases"><img src="https://img.shields.io/badge/release-v2.0.2-0c8f6c" alt="v2.0.2" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Core-GPL--3.0-2563eb" alt="Core GPL-3.0" /></a>
   <a href="#official-plugin-ecosystem"><img src="https://img.shields.io/badge/Plugins-MIT-10b981" alt="Official Plugins MIT" /></a>
   <img src="https://img.shields.io/badge/Go-Zero_Deps-00ADD8?logo=go&logoColor=white" alt="Go Pure Stdlib" />

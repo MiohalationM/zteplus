@@ -8,11 +8,11 @@
 
 中兴原厂路由器的开源开 SSH 工具箱与免刷机增强面板——**全程一部手机即可搞定**，保留原厂 Wi-Fi 7 与硬件加速，带热加载插件市场和原生 AI（MCP）支持，随时一键还原。
 
-<sub>免电脑 · 免网线 · 独立开 SSH 工具箱 · 热加载插件 · 原生 AI (MCP) · <code>v2.0.1</code></sub>
+<sub>免电脑 · 免网线 · 独立开 SSH 工具箱 · 热加载插件 · 原生 AI (MCP) · <code>v2.0.2</code></sub>
 
 <p>
   <a href="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml"><img src="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/MiohalationM/zteplus/releases"><img src="https://img.shields.io/badge/release-v2.0.1-0c8f6c" alt="v2.0.1" /></a>
+  <a href="https://github.com/MiohalationM/zteplus/releases"><img src="https://img.shields.io/badge/release-v2.0.2-0c8f6c" alt="v2.0.2" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Core-GPL--3.0-2563eb" alt="Core GPL-3.0" /></a>
   <a href="#官方插件生态"><img src="https://img.shields.io/badge/Plugins-MIT-10b981" alt="Official Plugins MIT" /></a>
   <img src="https://img.shields.io/badge/Go-Zero_Deps-00ADD8?logo=go&logoColor=white" alt="Go Pure Stdlib" />
@@ -258,7 +258,7 @@ REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -v
 | **使用与工具箱** | [`文档总索引`](docs/README.md) · [`安装与恢复`](docs/INSTALL-AND-RESTORE.md) · [`工具箱说明`](companion/README.md) · [`Python 离线脚本`](tools/README.md) |
 | **机型与适配** | [`兼容性矩阵`](docs/COMPATIBILITY.md) · [`硬件档案`](docs/devices/README.md) · [`适配规范`](docs/DEVICE-ADAPTATION.md) · [`AI 适配 Skill`](skills/zteplus-device-adapt/SKILL.md) · [`AGENTS.md`](AGENTS.md) |
 | **架构与插件** | [`总体架构`](docs/design/ARCHITECTURE-DESIGN.md) · [`API 与 MCP 契约`](docs/design/API-CONTRACT.md) · [`插件契约 RPKG v1`](docs/design/RPKG-V1.md) · [`AI 插件 Skill`](skills/zteplus-plugin-adapt/SKILL.md) |
-| **版本与协议** | [`v2.0.1 发行说明`](docs/versions/README.md) · [`路线图`](docs/ROADMAP.md) · [`可复现构建`](SOURCE-OFFER.md) · [`第三方声明`](THIRD_PARTY_NOTICES.md) · [`贡献指南`](CONTRIBUTING.md) |
+| **版本与协议** | [`v2.0.2 发行说明`](docs/versions/README.md) · [`路线图`](docs/ROADMAP.md) · [`可复现构建`](SOURCE-OFFER.md) · [`第三方声明`](THIRD_PARTY_NOTICES.md) · [`贡献指南`](CONTRIBUTING.md) |
 
 </details>
 

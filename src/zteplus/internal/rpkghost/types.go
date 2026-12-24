@@ -13,11 +13,23 @@ import (
 )
 
 var (
-	ErrNotFound    = errors.New("未找到指定插件")
-	ErrUnavailable = errors.New("插件宿主尚未就绪")
-	ErrSpace       = errors.New("可用闪存空间不足，已拒绝写入以保护安全底线")
-	ErrBusy        = errors.New("插件正在操作中，请稍后重试")
+	ErrNotFound       = errors.New("未找到指定插件")
+	ErrUnavailable    = errors.New("插件宿主尚未就绪")
+	ErrSpace          = errors.New("可用闪存空间不足，已拒绝写入以保护安全底线")
+	ErrBusy           = errors.New("插件正在操作中，请稍后重试")
+	ErrNotifyDisabled = errors.New("未启用任何通知渠道")
 )
+
+// PluginNotifyMessage is an outbound notification requested by a running plugin
+// through the host loopback notification bridge.
+type PluginNotifyMessage struct {
+	PluginID   string
+	PluginName string
+	Title      string
+	Message    string
+	Level      string // info | warn | error
+	EventKey   string // optional category/dedup key
+}
 
 // NetworkHook wires plugin DNS upstream and native iptables REDIRECT chains
 // into ZTEPlus's dnsguard and dataplane managers.
@@ -44,6 +56,7 @@ type Options struct {
 	Guard         func() error
 	Now           func() time.Time
 	Network       NetworkHook
+	Notify        func(ctx context.Context, msg PluginNotifyMessage) error
 	Event         func(kind, result string)
 	DisableCgroup bool
 }

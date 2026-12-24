@@ -4,6 +4,7 @@
 
 | 版本 | 类型 | 核心基线 | 状态 |
 | :--- | :--- | :--- | :--- |
+| **`v2.0.2`** | 插件通知桥更新 | 打通插件 → 宿主通知中心回环桥（`RPKG_NOTIFY_URL` / `RPKG_NOTIFY_TOKEN`），插件直接复用面板配置的 Bark / Telegram / PushPlus / Server酱 / Webhook 渠道，官网接入 `dl.zteplus.org` 下载分流 | [已发布](v2.0.2.md) |
 | **`v2.0.1`** | 维护与适配更新 | 新增问天 BE7200 Max（`SR7420`）适配与 Windows 往返校验修复、宿主-插件无环路 `RPKG_UPSTREAM_DNS` 与 `network.redirect_cidrs` 硬件直通、实机内存与安全护盾状态修复 | [已发布](v2.0.1.md) |
 | **`v2.0.0`** | 正式版，插件功能同发标注 Beta | 零刷机控制面、全屋加密 DNS（DoT/DoH）与本地通用域名过滤、设备管控、家庭实用工具、全链路 AI（MCP）与原厂调优、独立全平台 `ZTEPlus-Tool` 与 RPKG v1 热加载插件平台 | [已发布](v2.0.0.md) |
 

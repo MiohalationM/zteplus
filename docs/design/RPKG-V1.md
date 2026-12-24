@@ -92,6 +92,8 @@ RPKG v1（`.rpkg`，Router Package）是 ZTEPlus 2.0 的统一扩展包格式，
 | `RPKG_LAN_BRIDGE` | 路由器局域网桥接口名（如 `br0`） |
 | `RPKG_DNS_PORT` | ZTEPlus 本地 DNS 端口 |
 | `RPKG_UPSTREAM_DNS` | 宿主无环路本机回环上游 DNS（`127.0.0.1:<port>`，复用面板优选加密上游与 LRU 缓存，跳过插件回环；未启独立解析时回落至原厂 DNS） |
+| `RPKG_NOTIFY_URL` | 宿主通知中心回环桥地址（`http://127.0.0.1:<port>/notify`，`v2.0.2+` 自动注入，仅本机可达） |
+| `RPKG_NOTIFY_TOKEN` | 本次启动或动作的一次性随机鉴权令牌（`v2.0.2+` 自动注入，停止或动作结束后立即吊销） |
 | `RPKG_ADMIN_PORT` | 声明 `web_ui.port` 时自动注入 |
 
 - **实时日志**：完整版自动捕获插件 `stdout`/`stderr` 最近 **64 KiB** 至内存环缓冲（Lite 为 **16 KiB**），直接在面板「日志」弹窗查看（支持「自动跟随 (2s)」实时轮询，页面隐藏自动暂停），零闪存写入。
@@ -104,6 +106,14 @@ RPKG v1（`.rpkg`，Router Package）是 ZTEPlus 2.0 的统一扩展包格式，
        - **刻意不支持**：`{{- ... -}}` 去空白语法、`range`、`with`、`else if`、`define`/`template`、嵌套路径（`.a.b`）、比较/算术表达式及自定义函数。
   2. `config_files`：声明式原始配置文件编辑器，适合直接编辑复杂 `YAML`/`JSON`/`TOML` 配置；首次安装支持通过字段 `default` 或包内 `defaults/<name>` 播种初始内容；
   3. **在线脚本编辑器（完整版）**：通过 `POST /api/v1/rpkg/script` 在面板直接创建或更新 `run.sh` / 可选 `stop.sh` / 原始配置文件、`memory_mb`、`cpu_affinity` 与开机自启（`GET /api/v1/rpkg/{id}/config` 同步返回 `config_files`、`run_script` 与 `stop_script`）。
+
+- **宿主通知中心复用（`v2.0.2+`）**：
+  - 插件向 `$RPKG_NOTIFY_URL` 发送 `POST` JSON（请求头带 `Authorization: Bearer $RPKG_NOTIFY_TOKEN` 或 `X-RPKG-Notify-Token: $RPKG_NOTIFY_TOKEN`，正文上限 `4 KiB`）：
+    ```json
+    {"title":"IPv6 地址已更新","message":"home.example.com -> 240e::1","level":"info","key":"ddns-v6"}
+    ```
+  - 字段说明：`message` 必填（最长 1000 字符），`title` 可选（默认 `插件通知`，最长 120 字符，宿主自动加 `[插件名]` 前缀），`level` 可选（`info` / `warn` / `error`），`key` 可选（分类标识，限字母/数字/`._-`）。
+  - 宿主通过已配置的 Bark / Telegram / PushPlus / Server酱 / Webhook 渠道直接投递并写入通知历史，插件不接触任何渠道密钥；若宿主未启用任何渠道，返回 `HTTP 200 {"ok":true,"delivered":false,"reason":"no channel enabled"}`。
 
 ---
 

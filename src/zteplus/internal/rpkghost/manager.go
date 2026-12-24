@@ -88,6 +88,7 @@ type managedPlugin struct {
 	retryAt      time.Time
 	updateStatus string
 	etag         string
+	notifyToken  string
 }
 
 // Manager supervises installed .rpkg plugins on disk and in memory.
@@ -99,6 +100,7 @@ type Manager struct {
 	quarantined int
 	snapshot    atomic.Pointer[model.PluginSummary]
 	adminHosts  atomic.Pointer[[]string]
+	notify      *notifyBridge
 }
 
 // New initializes a Manager rooted at opts.Root with ephemeral runtime under opts.Runtime.
@@ -134,11 +136,28 @@ func New(o Options) (*Manager, error) {
 		o:       o,
 		plugins: map[string]*managedPlugin{},
 	}
+	if o.Notify != nil {
+		nb, err := newNotifyBridge(o.Notify)
+		if err != nil {
+			return nil, err
+		}
+		m.notify = nb
+	}
 	if err := m.load(); err != nil {
+		_ = m.Close()
 		return nil, err
 	}
 	m.publishLocked()
 	return m, nil
+}
+
+// Close releases internal host resources such as the loopback plugin
+// notification bridge. Callers should stop running plugins via StopAll first.
+func (m *Manager) Close() error {
+	if m == nil || m.notify == nil {
+		return nil
+	}
+	return m.notify.Close()
 }
 
 func newNonce() string {
@@ -1468,16 +1487,32 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 		p.lastErr = "配置模板渲染失败: " + err.Error()
 		return err
 	}
-	vars := m.pluginVars(p.rec.Manifest)
+	notifyToken := ""
+	if m.notify != nil {
+		if p.notifyToken != "" {
+			m.notify.revoke(p.notifyToken)
+		}
+		notifyToken = m.notify.issue(p.rec.ID, p.rec.Manifest.Name)
+		p.notifyToken = notifyToken
+	}
+	vars := m.pluginVarsWithNotify(p.rec.Manifest, notifyToken)
 	targets := pluginListeners(p.rec.Manifest, vars["RPKG_LAN_IP"])
 	for _, target := range targets {
 		if err := target.checkAvailable(); err != nil {
+			if p.notifyToken != "" {
+				m.notify.revoke(p.notifyToken)
+				p.notifyToken = ""
+			}
 			p.state, p.lastErr = "failed", err.Error()
 			return fmt.Errorf("插件监听端口不可用: %w", err)
 		}
 	}
 	rp, err := startProcess(p.rec.Manifest, vars, p.logs, m.o.DisableCgroup)
 	if err != nil {
+		if p.notifyToken != "" {
+			m.notify.revoke(p.notifyToken)
+			p.notifyToken = ""
+		}
 		p.state = "failed"
 		p.lastErr = err.Error()
 		return err
@@ -1492,7 +1527,7 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 	err = rp.waitReady(boot, manifest.Kind, targets)
 	ran := false
 	if ns := manifest.Network; err == nil && rp.alive() && manifest.Privileged && ns != nil && ns.NetUp != "" {
-		res := runOneShot(boot, manifest, ns.NetUp, nil, m.pluginVars(manifest), 15*time.Second)
+		res := runOneShot(boot, manifest, ns.NetUp, nil, m.pluginVarsWithNotify(manifest, notifyToken), 15*time.Second)
 		ran = res.started
 		if res.Output != "" {
 			_, _ = logs.Write([]byte(res.Output))
@@ -1592,10 +1627,11 @@ func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 		p.netUpRan, p.startDone, p.cancelStart = <-p.startDone, nil, nil
 	}
 	err := m.detachNetworkLocked(ctx, id)
+	notifyToken := p.notifyToken
 	if p.netUpRan {
 		p.netUpRan = false
 		if net := p.rec.Manifest.Network; net != nil && net.NetDown != "" {
-			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, net.NetDown, nil, m.pluginVars(p.rec.Manifest), 15*time.Second)
+			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, net.NetDown, nil, m.pluginVarsWithNotify(p.rec.Manifest, notifyToken), 15*time.Second)
 			if res.Output != "" {
 				_, _ = p.logs.Write([]byte(res.Output))
 			}
@@ -1615,7 +1651,7 @@ func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 		if clean, pathErr := rpkg.SafeRelPath(p.rec.Manifest.Stop); pathErr != nil {
 			err = errors.Join(err, errors.New("stop 钩子路径无效"))
 		} else {
-			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, clean, nil, m.pluginVars(p.rec.Manifest), 5*time.Second)
+			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, clean, nil, m.pluginVarsWithNotify(p.rec.Manifest, notifyToken), 5*time.Second)
 			if res.Output != "" {
 				_, _ = p.logs.Write([]byte(res.Output))
 			}
@@ -1623,6 +1659,10 @@ func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 				err = errors.Join(err, fmt.Errorf("stop 钩子执行失败 (exit %d)", res.ExitCode))
 			}
 		}
+	}
+	if p.notifyToken != "" {
+		m.notify.revoke(p.notifyToken)
+		p.notifyToken = ""
 	}
 	dir := m.runtimeDir(id)
 	entries, _ := os.ReadDir(dir)
@@ -2109,8 +2149,13 @@ func (m *Manager) RunAction(ctx context.Context, id, actionID string) (ActionRes
 	if spec == nil {
 		return ActionResult{}, errors.New("未找到指定的插件动作")
 	}
+	actionTok := ""
+	if m.notify != nil {
+		actionTok = m.notify.issue(manifest.ID, manifest.Name)
+		defer m.notify.revoke(actionTok)
+	}
 	res := runOneShot(ctx, manifest, spec.Command, spec.Args,
-		m.pluginVars(manifest),
+		m.pluginVarsWithNotify(manifest, actionTok),
 		time.Duration(spec.Timeout)*time.Second)
 	return res, nil
 }

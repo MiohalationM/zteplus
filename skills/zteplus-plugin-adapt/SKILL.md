@@ -49,8 +49,9 @@ description: 将已有静态二进制或自定义常驻服务、页面封装为 
    - 声明 `web_ui.port`（HTTP 后台）或 `web_ui.static_dir`（静态页）即可经 `/api/v1/rpkg-ui/<id>/` 挂载进 ZTEPlus 面板（同源 `SAMEORIGIN` iframe，自动剔除 `Cookie`/`X-CSRF-Token`/`Set-Cookie` 并改写 `Origin`/`Location`；`mount` 支持 `panel`、`menu`、`standalone`）。
    - **局域网直连门禁**：仅当 `network.lan_ports` 显式声明了 `web_ui.port` 时，宿主才会暴露 `direct_ui_url` 新窗口直连入口；未声明时仅允许通过宿主反代访问，避免出现无法直连的死按钮。
    - **2 行接入官方界面 SDK**（详见 [plugins/ui-starter](../../plugins/ui-starter/README.md)）：在插件 `index.html` 引入 `<link rel="stylesheet" href="/api/v1/rpkg-sdk/theme.css">` 与 `<script src="/api/v1/rpkg-sdk/bridge.js" defer></script>`（脚本独立文件，满足 `script-src 'self'` CSP），即可零框架获得原生亮暗色同步、无双滚动条无缝 iframe 画布与 `window.ZTEPlusSDK.api()`。
-7. **只读 MCP 与自定义图标**：
+7. **只读 MCP、通知桥与自定义图标**：
    - 声明 `mcp.expose_status: true` 的插件首次安装默认开启只读 MCP（仍受全局 AI 开关与单插件开关控制，升级保留用户选择）；开启后暴露只读工具 `plugin_status_<id>(include_logs)`（ID 中的 `-` 转为 `_`）与诊断提示模板 `diagnose-plugin`。
+   - **复用宿主通知中心（ZTEPlus `v2.0.2+`）**：宿主自动注入仅本机可达的 `RPKG_NOTIFY_URL` 与每实例随机 `RPKG_NOTIFY_TOKEN`（停止后自动吊销）。插件只需在需要告警/状态通知时 `POST $RPKG_NOTIFY_URL`（带 `Authorization: Bearer $RPKG_NOTIFY_TOKEN`，JSON 正文 `{"title":"...","message":"...","level":"info|warn|error","key":"..."}`），即可直接复用路由器统一配置的 Bark / Telegram / PushPlus / Server酱 / Webhook 渠道（未设置环境变量时静默跳过以兼容旧版宿主）。
    - 可选在 `manifest.json` 声明 `"icon": "assets/icon.svg"`（支持 `.png` / `.webp` / `.jpg` / `.jpeg` / `.svg`，≤ `64 KiB`）；未声明时使用默认图标，机主也可在面板插件配置页自行上传或恢复自定义图标。
 8. **Lite 单槽约束**：目标 `armv5` 必须为静态 EABI5 软浮点（无 VFP/NEON、无动态链接库），包体 ≤ 4 MiB、展开 ≤ 8 MiB、内存 ≤ 32 MiB，推荐打包参数 `-format tar -xz-entry`；纯脚本服务也支持 `arch: "any"` 或直接通过 `POST /api/slot/script` 在线创建。
 

@@ -75,3 +75,45 @@ func TestNotificationFailureUsesBoundedBackoffInsteadOfFullCooldown(t *testing.T
 		t.Fatalf("hits after cooldown=%d want 3", got)
 	}
 }
+
+func TestSendDirectBypassesCooldownAndHonorsPluginPref(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	c := NewCenter(config.NotificationConfig{
+		CooldownMinutes: 10,
+		Webhook:         config.ChannelConfig{Enabled: true, URL: srv.URL},
+	}, srv.Client(), DefaultEndpoints(), func() time.Time { return now })
+
+	ev := model.Event{Type: "plugin:ddns", Title: "[DDNS] IP 已更新", Message: "v4 -> 1.2.3.4"}
+	if err := c.SendDirect(context.Background(), ev); err != nil {
+		t.Fatalf("first SendDirect: %v", err)
+	}
+	if err := c.SendDirect(context.Background(), ev); err != nil {
+		t.Fatalf("second SendDirect: %v", err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("SendDirect hits=%d want 2 (must not be suppressed by alert cooldown)", got)
+	}
+	if hist := c.History(10); len(hist) != 2 || hist[0].Event != "plugin:ddns" {
+		t.Fatalf("unexpected history: %+v", hist)
+	}
+
+	// Explicit plugin preference false suppresses plugin notifications cleanly.
+	c.Update(config.NotificationConfig{
+		CooldownMinutes: 10,
+		Webhook:         config.ChannelConfig{Enabled: true, URL: srv.URL},
+		Preferences:     map[string]bool{"plugin": false},
+	})
+	if err := c.SendDirect(context.Background(), ev); err != nil {
+		t.Fatalf("suppressed SendDirect should return nil: %v", err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("hits after plugin pref false=%d want 2", got)
+	}
+}

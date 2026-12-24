@@ -223,6 +223,44 @@ func (c *Center) Notify(ctx context.Context, e model.Event) error {
 	return nil
 }
 
+// SendDirect delivers an event immediately to every enabled channel without
+// entering the alert dedup cooldown (used for plugin-initiated notifications).
+func (c *Center) SendDirect(ctx context.Context, e model.Event) error {
+	c.mu.Lock()
+	if e.Time.IsZero() {
+		e.Time = c.now()
+	}
+	if c.cfg.Preferences != nil {
+		if enabled, ok := c.cfg.Preferences[e.Type]; ok && !enabled {
+			c.mu.Unlock()
+			return nil
+		}
+		if strings.HasPrefix(e.Type, "plugin:") {
+			if enabled, ok := c.cfg.Preferences["plugin"]; ok && !enabled {
+				c.mu.Unlock()
+				return nil
+			}
+		}
+	}
+	channels := c.enabledChannelsLocked()
+	c.mu.Unlock()
+	if len(channels) == 0 {
+		return errors.New("notify: no channel enabled")
+	}
+	var errs []string
+	for _, ch := range channels {
+		del := c.send(ctx, ch.name, e)
+		c.record(del)
+		if !del.OK {
+			errs = append(errs, ch.name+": "+del.Error)
+		}
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
 // SendTest sends a synthetic event to exactly one channel, bypassing dedup.
 func (c *Center) SendTest(ctx context.Context, channel string) error {
 	c.mu.Lock()
