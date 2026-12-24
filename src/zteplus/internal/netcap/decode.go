@@ -1328,7 +1328,7 @@ func finalizeFlowAnomalies(acc *flowAcc) {
 
 func shouldIncludeFFENote(iface string) bool {
 	low := strings.ToLower(strings.TrimSpace(iface))
-	if low == "" || low == "br0" || low == "any" {
+	if low == "" || low == "br0" || low == "br-lan" || strings.HasPrefix(low, "br-") || low == "any" {
 		return true
 	}
 	for _, pfx := range []string{"eth", "ppp", "wan", "nas", "wwan", "rmnet"} {

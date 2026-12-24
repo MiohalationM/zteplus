@@ -213,15 +213,26 @@ func (a *App) RecordAICall(ev server.AIAuditEvent) {
 	}
 }
 
+// resolveCaptureIface maps empty, "lan", or legacy "br0" aliases onto the
+// configured LAN bridge (e.g. "br-lan" on OpenWrt bridges).
+func resolveCaptureIface(requested, brIface string) string {
+	req := strings.TrimSpace(requested)
+	br := strings.TrimSpace(brIface)
+	if req == "" || strings.EqualFold(req, "lan") {
+		if br != "" {
+			return br
+		}
+		return "br0"
+	}
+	if strings.EqualFold(req, "br0") && br != "" && !strings.EqualFold(br, "br0") {
+		return br
+	}
+	return req
+}
+
 // NetCapture implements server.Backend.
 func (a *App) NetCapture(ctx context.Context, opts netcap.CaptureOpts) (netcap.CaptureReport, error) {
-	if strings.TrimSpace(opts.Iface) == "" {
-		if br := strings.TrimSpace(a.store.Get().Dataplane.BrIface); br != "" {
-			opts.Iface = br
-		} else {
-			opts.Iface = "br0"
-		}
-	}
+	opts.Iface = resolveCaptureIface(opts.Iface, a.store.Get().Dataplane.BrIface)
 	return netcap.Capture(ctx, opts)
 }
 

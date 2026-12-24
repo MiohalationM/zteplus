@@ -1373,6 +1373,10 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		curFW = stockSt.Attestation.CurrentFirmware
 	}
 	fwBaseline := model.FirmwareBaselineFor(hw.BoardType, st.Model, curFW)
+	stockTuningSupported := true
+	if capBe, ok := s.be.(interface{ StockTuningSupported() bool }); ok {
+		stockTuningSupported = capBe.StockTuningSupported()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version": model.Version, "api_version": model.APIVersion,
 		"firmware": curFW, "firmware_baseline": fwBaseline, "model": st.Model,
@@ -1383,7 +1387,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 			"real_ip_adblock_dns": true,
 			"cpk_plugins":         false, "rpkg_plugins": signed, "timeline": events,
 			"ipv6_guard": true, "wol": true,
-			"ha_bridge": true, "telemetry_sse": true, "ai_mcp": true, "stock_tuning": true,
+			"ha_bridge": true, "telemetry_sse": true, "ai_mcp": true, "stock_tuning": stockTuningSupported,
 		},
 		"limits": map[string]any{
 			"resource_tier":              hw.Tier,
