@@ -1235,15 +1235,18 @@ jobs:
       - name: Prepare Release Notes
         if: steps.sign_gate.outputs.should_publish == 'true'
         env:
+          REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           TARGET_SHA: ${{ needs.prepare.outputs.sha }}
           LITE_VERSION: ${{ steps.build.outputs.lite_version }}
           LITE_REUSED: ${{ steps.build.outputs.lite_reused }}
+          LITE_REUSE_TAG: ${{ steps.build.outputs.lite_reuse_tag }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import os
 
+          repo = os.environ["REPO"]
           tag = os.environ["TAG"]
           sha = os.environ["TARGET_SHA"]
           lite_ver = os.environ["LITE_VERSION"].strip()
@@ -1254,45 +1257,32 @@ jobs:
               lite_label += f"，沿用 `{lite_reuse_tag}`"
           ver_doc = os.path.join("docs", "versions", f"{tag}.md")
 
+          short_sha = sha[:7]
+          blob_base = f"https://github.com/{repo}/blob/{tag}"
+          details_footer = (
+              "\n---\n\n"
+              "<details>\n"
+              f"<summary>构建校验与支持平台（提交 <code>{short_sha}</code> · <code>SHA256SUMS.txt</code>）</summary>\n\n"
+              f"- **构建提交**：`{sha}`（全套 CI 离线门禁通过后构建，统一校验见 `SHA256SUMS.txt`）\n"
+              f"- **包含产物**：ARM64 控制面 `zteplus.xz`、ARMv5 轻量守护 `zteplus-lite-arm5.xz`（{lite_label}）及四端工具箱 `ZTEPlus-Tool`\n"
+              "- **实机验证**：巡天 BE3600 Pro（256M）/ BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ / AX3000 E2631 Lite，"
+              "以及 Windows (`amd64`) / macOS (`arm64`) / Android (`arm64`) 工具箱已实机验证；macOS (`amd64`) / Linux 已通过 CI 构建与单测。\n"
+              f"- **相关文档**：[安装与还原]({blob_base}/docs/INSTALL-AND-RESTORE.md) · [支持机型]({blob_base}/docs/COMPATIBILITY.md) · [第三方声明]({blob_base}/THIRD_PARTY_NOTICES.md)\n\n"
+              "</details>\n"
+          )
+
           if os.path.isfile(ver_doc) and os.path.getsize(ver_doc) > 0:
               with open(ver_doc, "r", encoding="utf-8") as fh:
                   doc_body = fh.read().strip()
-              banner = (
-                  "> **平台实机验证说明**：路由器本体（巡天 BE3600 Pro（`ZXSLC SR7011`，256M 紧凑档）/ 巡天 BE5100 / 巡天 BE5100 Pro+ / 问天 BE6800 Pro+ / 问天 BE7200 Pro+，"
-                  "以及巡天 AX3000 `ZXHN E2631` `ZTEPlus-Lite Beta`）、"
-                  "Windows (`amd64`)、macOS (Apple Silicon `arm64`) 与 Android (`arm64`) 端 `ZTEPlus-Tool` 已实机验证；"
-                  "macOS (`amd64`) / Linux 已通过 CI 自动构建与核心单测，欢迎实机测试反馈。\n"
-                  f"> **发布提交锁定**：本发行版全部产物均由全套 CI 门禁通过后的锁定提交 `{sha}` 构建生成"
-                  f"（含控制面 `zteplus.xz` 与轻量守护 `zteplus-lite-arm5.xz`（{lite_label}），不附带第三方转发核心；统一校验见 `SHA256SUMS.txt`）。\n\n"
-              )
-              notes = banner + doc_body + "\n"
+              notes = doc_body + "\n" + details_footer
           else:
               notes = (
                   f"## ZTEPlus {tag}\n\n"
-                  "> **平台实机验证说明**：路由器本体（巡天 BE3600 Pro（`ZXSLC SR7011`，256M 紧凑档）/ 巡天 BE5100 / 巡天 BE5100 Pro+ / 问天 BE6800 Pro+ / 问天 BE7200 Pro+，"
-                  "以及巡天 AX3000 `ZXHN E2631` `ZTEPlus-Lite Beta`）、"
-                  "Windows (`amd64`)、macOS (Apple Silicon `arm64`) 与 Android (`arm64`) 端 `ZTEPlus-Tool` 已实机验证；"
-                  "macOS (`amd64`) / Linux 已通过 CI 自动构建与核心单测，欢迎实机测试反馈。\n"
-                  f"> **发布提交锁定**：本发行版全部产物均由全套 CI 门禁通过后的锁定提交 `{sha}` 构建生成。\n\n"
-                  "### 本版亮点\n"
-                  "- **五机完整套件 + `ZTEPlus-Lite (Beta)`**：已在中兴巡天 **BE3600 Pro（`ZXSLC SR7011`，`V1.0.0.2B4.8000+`，256M 紧凑档）**、"
-                  "中兴巡天 **BE5100（`ZXSLC SR7100`，`V1.0.0.4B8.8000+`）**、"
-                  "中兴巡天 **BE5100 Pro+（`ZXSLC SR7110`，`V1.0.0.4B8.8000+`）**、中兴问天 **BE6800 Pro+（`ZXSLC SR7310`，`V1.0.0.4B8.8000+`）** 与中兴问天 "
-                  "**BE7200 Pro+（`ZXSLC SR7410`，`V1.0.0.7B4.8000+` / `8B4`）** 五机型完成完整 Tier 2 适配"
-                  "（加密 DNS、分档去广告、设备管控、家庭实用工具、三层多机型能力架构与原生 MCP 原厂底层联合调优；不含任何第三方转发核心或私有配置）；"
-                  f"另在无 `/Plugin` 软浮点机型中兴巡天 **AX3000（`ZXHN E2631`，`V1.0.0.7B6` / `8B8`）** 完成 **`ZTEPlus-Lite v{lite_ver}` (Beta)** 验收"
-                  "（`zteplus-lite-arm5.xz` + `dropbear-arm5.xz` 持久 SSH、`:1055` DoT/去广告/Hosts/WOL/UU 安全暂停与 `:9099` 离线控制台；不含 AI MCP 与原厂无线/硬件调优）。\n"
-                  "- **可独立使用的轻量四端工具箱 `ZTEPlus-Tool`（内嵌 Dropbear 2026.94 / MIT 与 `musl libc` / MIT，含 ARM64 与 ARMv5 软浮点双版本）**："
-                  "支持免网线纯 Wi-Fi 开箱、原厂 `config.bin` 冷备校验、开关 Telnet、一键固化永久公钥 SSH、"
-                  "关闭 4 项原厂静默升级、一键在线安装与国内镜像回退（强制 Ed25519 + SHA-256 验签）、"
-                  "免重复授权原地升级与两档可逆还原原厂。\n"
-                  f"- **完整许可证合规打包**：本 Release 附带静态 ARM64 控制面 `zteplus.xz`、"
-                  f"静态 ARMv5 软浮点轻量守护 `zteplus-lite-arm5.xz`（{lite_label}，内嵌 `ZTEPSIG1` 签名尾标）、"
-                  "`manifest.json`（含 `ZTEPLUS-MANIFEST-V1` / `V2` 签名）、`manifest.json.sig`、"
-                  f"统一校验汇总 `SHA256SUMS.txt`（覆盖含清单与独立签名在内的全部发布文件）与完整许可证合规包 `ZTEPlus-LICENSES-{tag}.tar.gz`（含 `LICENSE-musl-MIT.txt`）。\n"
-                  "- **更多详情**：安装与复原步骤见 `docs/INSTALL-AND-RESTORE.md`，"
-                  "兼容性矩阵见 `docs/COMPATIBILITY.md`，第三方许可证与可复现构建说明见 "
-                  "`THIRD_PARTY_NOTICES.md` 与 `SOURCE-OFFER.md`。\n"
+                  "面向中兴原厂路由器的零刷机开源增强套件与四端工具箱 `ZTEPlus-Tool`。\n\n"
+                  "### 升级方式\n\n"
+                  "- **已安装路由面板**：进入 **「系统与维护 → 版本更新」** 在线检查升级，或上传新版 `zteplus.xz`（Lite 为 `zteplus-lite-arm5.xz`）。\n"
+                  "- **工具箱（Win / macOS / Linux / Android）**：在「关于」页点击「立即检查更新」，或前往 [`zteplus.org/download/`](https://zteplus.org/download/) 下载覆盖安装。\n"
+                  + details_footer
               )
 
           with open("dist/release-notes.md", "w", encoding="utf-8", newline="\n") as out:

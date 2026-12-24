@@ -32,11 +32,11 @@ for (const file of readdirSync('dist', { recursive: true, encoding: 'utf8' }).fi
     const downloads = [...doc.querySelectorAll<HTMLAnchorElement>('a[data-asset]')]
     assert.equal(new Set(downloads.map((link) => link.dataset.asset)).size, 7)
     for (const link of downloads)
-      assert.equal(link.href, 'https://dl.zteplus.org/v2.0.4/' + link.dataset.asset)
+      assert.equal(link.href, 'https://dl.zteplus.org/v2.0.5/' + link.dataset.asset)
     const ghFallbacks = [...doc.querySelectorAll<HTMLAnchorElement>('a[data-github-asset]')]
     assert.equal(new Set(ghFallbacks.map((link) => link.dataset.githubAsset)).size, 7)
     for (const link of ghFallbacks)
-      assert.equal(link.href, github + '/releases/download/v2.0.4/' + link.dataset.githubAsset)
+      assert.equal(link.href, github + '/releases/download/v2.0.5/' + link.dataset.githubAsset)
   }
   const ids = [...doc.querySelectorAll('[id]')].map((el) => el.id)
   assert.equal(ids.length, new Set(ids).size, 'Duplicate IDs on ' + path)
