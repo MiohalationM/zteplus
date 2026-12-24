@@ -119,10 +119,33 @@ test('buildPlanFacts and formatSnapshotSummary format clean non-proxy backup and
     wol: 0,
   })
   const minimalMap = Object.fromEntries(minimalRows)
+  const withRecipes = Object.fromEntries(buildPlanFacts({
+    created: '2026-12-17T10:00:00Z',
+    devices: 2,
+    paused: 0,
+    lists: 1,
+    rules: 0,
+    wol: 0,
+    plugin_recipes: 3,
+  }))
+  assert.equal(withRecipes['插件配置配方'], '3 个（恢复后可在插件中心按需应用）')
+
+  const zeroRecipes = Object.fromEntries(buildPlanFacts({
+    created: '2026-12-17T10:00:00Z',
+    devices: 2,
+    paused: 0,
+    lists: 1,
+    rules: 0,
+    wol: 0,
+    plugin_recipes: 0,
+  }))
+  assert.equal('插件配置配方' in zeroRecipes, false)
+
   assert.equal('加密状态' in minimalMap, false)
   assert.equal('DNS 优选' in minimalMap, false)
   assert.equal('IPv6 放行规则' in minimalMap, false)
   assert.equal('SideStore 续签' in minimalMap, false)
+  assert.equal('插件配置配方' in minimalMap, false)
   assert.equal(minimalMap['过滤列表 / 手动规则'], '1 / 0')
 
   assert.equal(

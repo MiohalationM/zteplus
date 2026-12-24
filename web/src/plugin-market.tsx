@@ -31,6 +31,7 @@ import {
   type MarketReleaseStat,
   type MarketSourceFilter,
   type PluginItem,
+  type StorageTarget,
 } from './rpkg'
 import {
   marketCancel, marketInstall, marketProgress, marketRelease, marketSearch,
@@ -177,6 +178,7 @@ export function ReleaseModal({
   const [loadError, setLoadError] = useState('')
   const [pkgId, setPkgId] = useState(0)
   const [keyId, setKeyId] = useState(0)
+  const [storageTarget, setStorageTarget] = useState<StorageTarget>('internal')
   const [installing, setInstalling] = useState(false)
   const [backgroundInstalling, setBackgroundInstalling] = useState(false)
   const [canceling, setCanceling] = useState(false)
@@ -316,7 +318,25 @@ export function ReleaseModal({
       setRelease(rel)
       onReleaseLoadedRef.current?.(repo, rel)
       const keys = rel.assets.filter((a) => a.name.toLowerCase().endsWith('.pub'))
-      setPkgId(pickRecommendedPackage(rel))
+      let nextStorage: StorageTarget = 'internal'
+      let nextPkgId = pickRecommendedPackage(rel, 'internal')
+      if (rel.usb_bound) {
+        const recAsset = rel.assets.find(
+          (a) => a.id === rel.recommended_package_id && a.name.toLowerCase().endsWith('.rpkg'),
+        )
+        if (recAsset && recAsset.fits_storage === false && recAsset.fits_usb === true && recAsset.arch_match !== false) {
+          nextStorage = 'usb'
+          nextPkgId = recAsset.id
+        } else if (nextPkgId === 0) {
+          const usbPkgId = pickRecommendedPackage(rel, 'usb')
+          if (usbPkgId !== 0) {
+            nextStorage = 'usb'
+            nextPkgId = usbPkgId
+          }
+        }
+      }
+      setStorageTarget(nextStorage)
+      setPkgId(nextPkgId)
       setKeyId(keys.length === 1 ? keys[0].id : 0)
     } catch (e) {
       if (isRequestAborted(e)) return
@@ -340,10 +360,11 @@ export function ReleaseModal({
     }
   }, [repo])
 
+  const effectiveStorage: StorageTarget = release?.usb_bound ? storageTarget : 'internal'
   const pkgs = release?.assets.filter((a) => a.name.toLowerCase().endsWith('.rpkg')) ?? []
   const selectedPkg = pkgs.find((a) => a.id === pkgId)
-  const canInstall = canInstallMarketPackage(selectedPkg) && !installing && !backgroundInstalling
-  const pkgHint = release ? marketPackageHint(release, selectedPkg) : undefined
+  const canInstall = canInstallMarketPackage(selectedPkg, effectiveStorage) && !installing && !backgroundInstalling
+  const pkgHint = release ? marketPackageHint(release, selectedPkg, effectiveStorage) : undefined
   const cancelLocked = progress?.phase === 'installing' || progress?.phase === 'done'
   const effectiveProgress = canceling && !cancelLocked
     ? { ...(progress ?? { active: true, downloaded_bytes: 0, total_bytes: 0 }), phase: 'canceled' as const }
@@ -424,7 +445,7 @@ export function ReleaseModal({
     const controller = new AbortController()
     installAbortRef.current = controller
     try {
-      await marketInstall(repo, pkgId, keyId, { signal: controller.signal, opId })
+      await marketInstall(repo, pkgId, keyId, { signal: controller.signal, opId, storage: effectiveStorage })
       await onInstalled()
       if (!mountedRef.current) return
       dismissRef.current()
@@ -556,6 +577,39 @@ export function ReleaseModal({
 
             {notes && <MarketReleaseNotes notes={notes} />}
 
+            {release.usb_bound && (
+              <div class="field-group">
+                <span class="field-label">安装位置</span>
+                <div class="tabs rpkg-tabs" role="group" aria-label="安装位置">
+                  <Selection value={effectiveStorage} />
+                  <button
+                    type="button"
+                    aria-pressed={effectiveStorage === 'internal'}
+                    disabled={installing || backgroundInstalling}
+                    onClick={() => {
+                      setStorageTarget('internal')
+                      if (!selectedPkg) setPkgId(pickRecommendedPackage(release, 'internal'))
+                    }}
+                  >
+                    内置闪存
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={effectiveStorage === 'usb'}
+                    disabled={installing || backgroundInstalling}
+                    onClick={() => {
+                      setStorageTarget('usb')
+                      if (!selectedPkg) setPkgId(pickRecommendedPackage(release, 'usb'))
+                    }}
+                  >
+                    {typeof release.usb_free_bytes === 'number'
+                      ? `USB 扩展存储 · 剩余 ${bytes(release.usb_free_bytes)}`
+                      : 'USB 扩展存储'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {pkgs.length === 0 ? (
               <div class="hint amber"><small>该版本暂未提供可用的 .rpkg 插件包。</small></div>
             ) : (
@@ -577,7 +631,9 @@ export function ReleaseModal({
                           pkgs[0].download_count ? `${formatCount(pkgs[0].download_count)} 次下载` : '',
                         ].filter(Boolean).join(' · ')}
                       </small>
-                      {pkgs[0].fits_storage === false && <Badge tone="amber">空间不足</Badge>}
+                      {(effectiveStorage === 'usb' ? pkgs[0].fits_usb === false : pkgs[0].fits_storage === false) && (
+                        <Badge tone="amber">空间不足</Badge>
+                      )}
                     </div>
                   </div>
                 ) : (
@@ -597,12 +653,13 @@ export function ReleaseModal({
                       placeholder="暂无可安装的插件包"
                       options={pkgs.map((a) => ({
                         value: String(a.id),
-                        disabled: !canInstallMarketPackage(a),
+                        disabled: !canInstallMarketPackage(a, effectiveStorage),
                         label: formatPackageOptionLabel(
                           a,
                           release.recommended_package_id,
                           bytes(a.size),
                           a.download_count ? `${formatCount(a.download_count)} 次下载` : '',
+                          effectiveStorage,
                         ),
                       }))}
                       onChange={(v) => setPkgId(Number(v))}

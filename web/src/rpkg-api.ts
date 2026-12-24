@@ -3,35 +3,72 @@ import {
   validateIconFile,
   validateUploadFile,
   type ActionResult,
+  type BackupPluginRecipe,
   type ConfigPatch,
   type MarketAsset,
   type MarketProgress,
   type MarketRelease,
   type PluginItem,
   type RpkgReport,
+  type StorageTarget,
+  type USBStorageStatus,
 } from './rpkg'
 
 export type { MarketAsset, MarketProgress, MarketRelease, UploadProgress }
 
-function makeUploadForm(pkg: File): FormData {
-  validateUploadFile(pkg)
+function makeUploadForm(pkg: File, storage: StorageTarget = 'internal'): FormData {
+  validateUploadFile(pkg, storage)
   const form = new FormData()
   form.append('package', pkg, pkg.name)
   return form
 }
 
+function storageQuery(storage?: StorageTarget): string {
+  return storage === 'usb' ? '?storage=usb' : ''
+}
+
 export async function inspectPackage(
   pkg: File,
   onProgress?: (progress: UploadProgress) => void,
+  storage?: StorageTarget,
 ): Promise<RpkgReport> {
-  return uploadForm<RpkgReport>('/rpkg/inspect', makeUploadForm(pkg), onProgress)
+  return uploadForm<RpkgReport>(`/rpkg/inspect${storageQuery(storage)}`, makeUploadForm(pkg, storage), onProgress)
 }
 
 export async function installPackage(
   pkg: File,
   onProgress?: (progress: UploadProgress) => void,
+  storage?: StorageTarget,
 ): Promise<PluginItem> {
-  return uploadForm<PluginItem>('/rpkg/install', makeUploadForm(pkg), onProgress)
+  return uploadForm<PluginItem>(`/rpkg/install${storageQuery(storage)}`, makeUploadForm(pkg, storage), onProgress)
+}
+
+export function fetchUSBStorage(): Promise<USBStorageStatus> {
+  return api<USBStorageStatus>('/rpkg/usb')
+}
+
+export function bindUSBVolume(mountPoint: string): Promise<USBStorageStatus> {
+  return api<USBStorageStatus>('/rpkg/usb/bind', 'POST', { mount_point: mountPoint })
+}
+
+export function ejectUSBVolume(): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>('/rpkg/usb/eject', 'POST', {})
+}
+
+export function unbindUSBVolume(): Promise<USBStorageStatus> {
+  return api<USBStorageStatus>('/rpkg/usb/unbind', 'POST', {})
+}
+
+export function fetchBackupPluginRecipes(): Promise<{ recipes: BackupPluginRecipe[] }> {
+  return api<{ recipes: BackupPluginRecipe[] }>('/system/backup/plugin-recipes')
+}
+
+export function applyBackupPluginRecipe(id: string): Promise<PluginItem> {
+  return api<PluginItem>(`/system/backup/plugin-recipes/${encodeURIComponent(id)}/apply`, 'POST', {})
+}
+
+export function clearBackupPluginRecipes(): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>('/system/backup/plugin-recipes', 'DELETE')
 }
 
 export async function fetchPluginConfig(id: string): Promise<Record<string, string>> {
@@ -108,15 +145,16 @@ export function marketInstall(
   repo: string,
   pkgId: number,
   keyId = 0,
-  opts?: { signal?: AbortSignal; opId?: string },
+  opts?: { signal?: AbortSignal; opId?: string; storage?: StorageTarget },
 ): Promise<PluginItem> {
-  const body: { repo: string; package: number; key: number; install: true; op_id?: string } = {
+  const body: { repo: string; package: number; key: number; install: true; op_id?: string; storage?: StorageTarget } = {
     repo,
     package: pkgId,
     key: keyId,
     install: true,
   }
   if (opts?.opId) body.op_id = opts.opId
+  if (opts?.storage === 'usb') body.storage = 'usb'
   return api<PluginItem>(
     '/rpkg/market',
     'POST',

@@ -157,6 +157,7 @@ export type RestorePlan = {
   adblock_enabled?: boolean
   ipv6_rules?: number
   sidestore_enabled?: boolean
+  plugin_recipes?: number
 }
 export type SnapshotSummary = {
   dns_enabled?: boolean
@@ -166,6 +167,7 @@ export type SnapshotSummary = {
   rules?: number
   ipv6_rules?: number
   sidestore_enabled?: boolean
+  plugin_recipes?: number
 }
 export type ConfigSnapshot = SnapshotSummary & {
   id: string
@@ -230,6 +232,9 @@ export function buildPlanFacts(plan: RestorePlan): [Child, Child][] {
   }
   if (plan.sidestore_enabled !== undefined) {
     rows.push(['SideStore 续签', plan.sidestore_enabled ? '已开启' : '已关闭'])
+  }
+  if ((plan.plugin_recipes ?? 0) > 0) {
+    rows.push(['插件配置配方', `${plan.plugin_recipes} 个（恢复后可在插件中心按需应用）`])
   }
   rows.push(['网络唤醒', `${plan.wol} 台`])
   return rows

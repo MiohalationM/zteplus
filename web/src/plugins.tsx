@@ -1,19 +1,20 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import {
-  ArrowLeft, ArrowUpRight, FileUp, LoaderCircle, MoreHorizontal, Package, Play, RefreshCw, RotateCcw,
-  Settings, Square, Terminal, Trash2, Zap,
+  ArrowLeft, ArrowUpRight, FileUp, HardDrive, LoaderCircle, MoreHorizontal, Package, Play, RefreshCw, RotateCcw,
+  Settings, Square, Store, Terminal, Trash2, Unplug, Zap,
 } from 'lucide-preact'
 import { api, useRemote } from './api'
-import type { Device } from './model'
-import { Marketplace } from './plugin-market'
+import type { Device, HardwareProfile } from './model'
+import { Marketplace, ReleaseModal } from './plugin-market'
 import {
-  allSchemaFields, describeUploadProgress, formatCpuAffinity, hasNetworkHook, mergeReleaseStats, sigLabel,
-  type ActionResult, type MarketRelease, type MarketReleaseStat, type NetworkScope, type PluginInventory, type PluginItem,
-  type RpkgReport, type UIField,
+  allSchemaFields, describeUploadProgress, formatCpuAffinity, hasNetworkHook, mergeReleaseStats, recommendedStorageTarget, sigLabel,
+  type ActionResult, type BackupPluginRecipe, type MarketRelease, type MarketReleaseStat, type NetworkScope,
+  type PluginInventory, type PluginItem, type RpkgReport, type StorageTarget, type UIField, type USBStorageStatus,
 } from './rpkg'
 import {
-  configurePlugin, deletePluginIcon, fetchPluginConfig, fetchPluginLogs, inspectPackage, installPackage,
-  pluginControl, runCustomAction, uploadPluginIcon, type UploadProgress,
+  applyBackupPluginRecipe, bindUSBVolume, clearBackupPluginRecipes, configurePlugin, deletePluginIcon,
+  ejectUSBVolume, fetchPluginConfig, fetchPluginLogs, inspectPackage, installPackage,
+  pluginControl, runCustomAction, unbindUSBVolume, uploadPluginIcon, type UploadProgress,
 } from './rpkg-api'
 import { Badge, Button, bytes, Card, Confirm, Failure, Loader, Modal, Password, Select, Selection, Toggle, useAction, useConsole, useModalClose, type Close } from './ui'
 
@@ -54,6 +55,8 @@ type Dialog =
   | { kind: 'import'; file?: File }
   | { kind: 'config'; item: PluginItem }
   | { kind: 'logs'; item: PluginItem }
+  | { kind: 'usb' }
+  | { kind: 'market-release'; repo: string }
 
 const sameRec = (a: Record<string, unknown>, b: Record<string, unknown>) => {
   const keys = new Set([...Object.keys(a), ...Object.keys(b)])
@@ -75,12 +78,17 @@ function ImportModal({
   items,
   reload,
   initialFile,
-}: Close & { items: PluginItem[]; reload: () => Promise<void>; initialFile?: File }) {
+  usbStatus,
+}: Close & { items: PluginItem[]; reload: () => Promise<void>; initialFile?: File; usbStatus?: USBStorageStatus }) {
   const { notify } = useConsole()
   const action = useAction()
   const dismissRef = useRef(close)
   dismissRef.current = close
   const reqIdRef = useRef(0)
+  const manualStorageRef = useRef(false)
+  const usbActive = Boolean(usbStatus?.active_volume && !usbStatus.active_volume.read_only)
+  const [storage, setStorage] = useState<StorageTarget>('internal')
+  const effectiveStorage: StorageTarget = usbActive ? storage : 'internal'
   const [pkgFile, setPkgFile] = useState<File | null>(null)
   const [dragging, setDragging] = useState(false)
   const [report, setReport] = useState<RpkgReport>()
@@ -116,10 +124,10 @@ function ImportModal({
     if (!initialFile) return
     setPkgFile(initialFile)
     action.clear()
-    void runInspect(initialFile)
+    void runInspect(initialFile, effectiveStorage)
   }, [initialFile])
 
-  async function runInspect(file: File | null) {
+  async function runInspect(file: File | null, target: StorageTarget) {
     const reqId = ++reqIdRef.current
     setReport(undefined)
     setInspectError('')
@@ -132,10 +140,19 @@ function ImportModal({
     setTransferStage('inspect')
     setUploadState({ loaded: 0, total: file.size, speedBps: 0 })
     try {
-      const next = await inspectPackage(file, (p) => {
-        if (reqIdRef.current === reqId) setUploadState(p)
-      })
-      if (reqIdRef.current === reqId) setReport(next)
+      const next = await inspectPackage(
+        file,
+        (p) => {
+          if (reqIdRef.current === reqId) setUploadState(p)
+        },
+        target,
+      )
+      if (reqIdRef.current === reqId) {
+        setReport(next)
+        if (!manualStorageRef.current && usbActive && recommendedStorageTarget(next.manifest.requires?.storage, true) === 'usb') {
+          setStorage('usb')
+        }
+      }
     } catch (e) {
       if (reqIdRef.current === reqId) {
         setInspectError(e instanceof Error ? e.message : String(e))
@@ -151,7 +168,15 @@ function ImportModal({
   function selectPkg(file: File | null) {
     setPkgFile(file)
     action.clear()
-    void runInspect(file)
+    void runInspect(file, effectiveStorage)
+  }
+
+  function handleStorageChange(next: StorageTarget) {
+    if (next === effectiveStorage) return
+    manualStorageRef.current = true
+    setStorage(next)
+    action.clear()
+    if (pkgFile) void runInspect(pkgFile, next)
   }
 
   async function doInstall(startNow: boolean) {
@@ -160,7 +185,7 @@ function ImportModal({
     setTransferStage('install')
     setUploadState({ loaded: 0, total: pkgFile.size, speedBps: 0 })
     try {
-      const installed = await installPackage(pkgFile, (p) => setUploadState(p))
+      const installed = await installPackage(pkgFile, (p) => setUploadState(p), effectiveStorage)
       const shouldStart = startNow && installed.manifest.kind !== 'page'
       let startErr = ''
       if (shouldStart && !installed.running) {
@@ -191,7 +216,8 @@ function ImportModal({
   }
 
   const isPage = report?.manifest.kind === 'page'
-  const canInstall = !!pkgFile && !inspecting && !inspectError && !action.busy
+  const missingUsb = report?.manifest.requires?.storage === 'usb_required' && !usbActive
+  const canInstall = !!pkgFile && !inspecting && !inspectError && !action.busy && !missingUsb
   const progressView =
     transferStage && pkgFile
       ? describeUploadProgress(
@@ -208,6 +234,31 @@ function ImportModal({
     <Modal title={isUpgrade ? '更新插件' : '导入插件'} close={close} busy={action.busy} wide>
       <BindDismiss target={dismissRef} fallback={close} />
       <div class="stack">
+        {usbActive && usbStatus?.active_volume && (
+          <div class="field-group">
+            <span class="field-label">安装位置</span>
+            <div class="tabs rpkg-tabs" role="group" aria-label="安装位置">
+              <Selection value={effectiveStorage} />
+              <button
+                type="button"
+                aria-pressed={effectiveStorage === 'internal'}
+                disabled={action.busy}
+                onClick={() => handleStorageChange('internal')}
+              >
+                内置闪存
+              </button>
+              <button
+                type="button"
+                aria-pressed={effectiveStorage === 'usb'}
+                disabled={action.busy}
+                onClick={() => handleStorageChange('usb')}
+              >
+                USB 扩展存储 · 剩余 {bytes(usbStatus.active_volume.free_bytes)}
+              </button>
+            </div>
+          </div>
+        )}
+
         <div
           class={`drop rpkg-drop ${dragging ? 'over' : ''}`}
           onDragOver={(e) => {
@@ -232,7 +283,7 @@ function ImportModal({
           ) : (
             <>
               <b>点击或拖拽 .rpkg 插件包到这里</b>
-              <small>单个插件包不超过 32 MB</small>
+              <small>{effectiveStorage === 'usb' ? '单个插件包不超过 128 MB（USB）' : '单个插件包不超过 32 MB'}</small>
             </>
           )}
           <input
@@ -297,6 +348,11 @@ function ImportModal({
               体积 {bytes(report.package_bytes)}
               {report.signature_status !== 'verified' && ' · 未通过签名校验，仍允许安装，请确认来源可信'}
             </small>
+            {missingUsb && (
+              <div class="hint amber">
+                <small>该插件需要绑定 USB 扩展存储后安装</small>
+              </div>
+            )}
             {!!report.warnings?.length && (
               <div class="hint amber stack tight">
                 {report.warnings.map((w) => <small key={w}>{w}</small>)}
@@ -1330,12 +1386,165 @@ function PluginCard({
   )
 }
 
+function USBStorageModal({
+  close,
+  usb,
+  reload,
+}: Close & { usb?: USBStorageStatus; reload: () => Promise<void> }) {
+  const action = useAction()
+  const [busyOp, setBusyOp] = useState('')
+  const [confirmUnbind, setConfirmUnbind] = useState(false)
+  const volumes = usb?.volumes ?? []
+  const active = usb?.active_volume
+
+  function runUSB(op: string, task: () => Promise<unknown>, message?: string) {
+    setBusyOp(op)
+    void action.run(async () => {
+      try {
+        await task()
+        await reload()
+      } finally {
+        setBusyOp('')
+      }
+    }, message)
+  }
+
+  return (
+    <Modal title="USB 扩展存储（Beta）" close={close} busy={action.busy} wide>
+      <div class="stack">
+        <div class="hint">
+          <small>仅管理挂载卷内 .zteplus/ 隔离目录，不格式化 U 盘、不卸载原厂 Samba/FTP 共享。</small>
+        </div>
+        <div class="row wrap between rpkg-gap-sm">
+          <small class="muted">{active ? '当前已绑定可用的 USB 扩展卷' : usb?.bound_volume_id ? '已绑定卷暂未接入' : '尚未绑定 USB 扩展卷'}</small>
+          <Button
+            icon={<RefreshCw />}
+            busy={busyOp === 'refresh'}
+            disabled={action.busy}
+            onClick={() => runUSB('refresh', async () => {})}
+          >
+            刷新
+          </Button>
+        </div>
+
+        {usb?.bound_volume_id && (
+          active ? (
+            <div class="inset stack tight">
+              <div class="row wrap between rpkg-gap-sm">
+                <div class="row wrap rpkg-gap-xs">
+                  <b>{active.mount_point}</b>
+                  <Badge tone={active.exec_capable ? 'green' : 'amber'}>
+                    {active.exec_capable ? '原生可执行' : '通过内存缓存执行'}
+                  </Badge>
+                  {active.read_only && <Badge tone="amber">只读</Badge>}
+                </div>
+                <div class="row wrap rpkg-gap-xs">
+                  <Button
+                    icon={<Unplug />}
+                    busy={busyOp === 'eject'}
+                    disabled={action.busy}
+                    onClick={() => runUSB('eject', ejectUSBVolume, '已停止 USB 插件，可安全拔出 U 盘')}
+                  >
+                    安全弹出
+                  </Button>
+                  <Button
+                    kind="danger"
+                    disabled={action.busy}
+                    onClick={() => setConfirmUnbind(true)}
+                  >
+                    解除绑定
+                  </Button>
+                </div>
+              </div>
+              <small class="muted">
+                {active.device} · {active.fs_type} · 剩余 {bytes(active.free_bytes)} / {bytes(active.total_bytes)}
+              </small>
+            </div>
+          ) : (
+            <div class="hint amber stack tight">
+              <small>已绑定的 USB 扩展卷等待重新接入（{usb.bound_volume_id}）。请插回原 U 盘，或解除绑定后重新选择。</small>
+              <div class="row">
+                <Button kind="danger" disabled={action.busy} onClick={() => setConfirmUnbind(true)}>
+                  解除绑定
+                </Button>
+              </div>
+            </div>
+          )
+        )}
+
+        <div class="stack tight">
+          <b>已发现的挂载卷 ({volumes.length})</b>
+          {volumes.length === 0 ? (
+            <div class="hint"><small>暂未检测到 USB 存储挂载卷，请插入 U 盘并等待原厂挂载后点击刷新。</small></div>
+          ) : (
+            volumes.map((vol) => (
+              <div class="inset row wrap between rpkg-gap-sm" key={vol.mount_point}>
+                <div class="stack tight" style={{ gap: '2px', minWidth: 0 }}>
+                  <div class="row wrap rpkg-gap-xs">
+                    <b>{vol.mount_point}</b>
+                    {vol.bound && <Badge tone="green">已绑定</Badge>}
+                    {vol.read_only && <Badge tone="amber">只读</Badge>}
+                    <Badge tone={vol.exec_capable ? 'green' : 'muted'}>
+                      {vol.exec_capable ? '原生可执行' : '内存缓存执行'}
+                    </Badge>
+                  </div>
+                  <small class="muted">
+                    {vol.device} · {vol.fs_type} · 剩余 {bytes(vol.free_bytes)} / {bytes(vol.total_bytes)}
+                  </small>
+                  {vol.read_only && (
+                    <small class="amber">该挂载卷当前为只读状态，无法作为扩展存储写入。</small>
+                  )}
+                </div>
+                {!vol.bound && !vol.read_only && (
+                  <Button
+                    kind="primary"
+                    busy={busyOp === `bind:${vol.mount_point}`}
+                    disabled={action.busy}
+                    onClick={() => runUSB(`bind:${vol.mount_point}`, () => bindUSBVolume(vol.mount_point), '已绑定为 USB 扩展存储')}
+                  >
+                    绑定为扩展盘
+                  </Button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+
+        <Failure error={action.error} />
+        <div class="modal-foot">
+          <Button disabled={action.busy} onClick={close}>关闭</Button>
+        </div>
+      </div>
+
+      {confirmUnbind && (
+        <Confirm
+          title="解除 USB 扩展存储绑定"
+          danger
+          close={() => setConfirmUnbind(false)}
+          success="已解除 USB 扩展存储绑定"
+          task={async () => {
+            await unbindUSBVolume()
+            await reload()
+          }}
+        >
+          解除绑定会先安全停止运行在 U 盘上的插件，但不会删除 U 盘内的 .zteplus/ 数据，也不会卸载原厂 Samba/FTP 共享。
+        </Confirm>
+      )}
+    </Modal>
+  )
+}
+
 export default function PluginsPage() {
   const { status, tab, reload: reloadConsole, notify } = useConsole()
   const source = useRemote<PluginInventory>('/rpkg', 10000)
+  const usbSource = useRemote<USBStorageStatus>('/rpkg/usb', 15000)
+  const recipesSource = useRemote<{ recipes: BackupPluginRecipe[] }>('/system/backup/plugin-recipes', 0)
+  const sysInfo = useRemote<{ hardware?: HardwareProfile }>('/system/info', 0)
   const uiAction = useAction()
+  const recipeAction = useAction()
+  const [recipeBusyId, setRecipeBusyId] = useState('')
   const refreshAll = async () => {
-    await Promise.all([source.reload(), reloadConsole()])
+    await Promise.all([source.reload(), reloadConsole(), usbSource.reload(), recipesSource.reload()])
   }
   const syncKey = `${status.update_pending ? 1 : 0}:${status.plugins?.installed ?? 0}:${status.plugins?.running ?? 0}`
   const prevSyncKey = useRef(syncKey)
@@ -1354,6 +1563,14 @@ export default function PluginsPage() {
   const pageDragDepth = useRef(0)
   const inv = source.data
   const items = inv?.items ?? []
+  const usbStatus = usbSource.data
+  const showUSBButton = Boolean(
+    status.hardware?.usb?.present ||
+    sysInfo.data?.hardware?.usb?.present ||
+    usbStatus?.bound_volume_id ||
+    (usbStatus?.volumes?.length ?? 0) > 0,
+  )
+  const recipes = recipesSource.data?.recipes ?? []
 
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const [frameHeight, setFrameHeight] = useState<number | null>(null)
@@ -1504,6 +1721,16 @@ export default function PluginsPage() {
         </div>
 
         <div class="rpkg-topbar-actions">
+          {showUSBButton && (
+            <Button icon={<HardDrive />} onClick={() => setDialog({ kind: 'usb' })}>
+              USB 存储
+              {usbStatus?.bound_volume_id && (
+                <Badge tone={usbStatus.active_volume ? 'green' : 'amber'}>
+                  {usbStatus.active_volume ? '已绑定' : '未接入'}
+                </Badge>
+              )}
+            </Button>
+          )}
           <Button kind="primary" icon={<FileUp />} onClick={() => setDialog({ kind: 'import' })}>
             导入插件
           </Button>
@@ -1519,6 +1746,89 @@ export default function PluginsPage() {
 
       {view === 'installed' ? (
         <>
+          {recipes.length > 0 && (
+            <Card
+              title={`待恢复的插件配置配方 (${recipes.length})`}
+              side={
+                <Button
+                  kind="ghost"
+                  class="inline-btn"
+                  busy={recipeBusyId === '__clear__'}
+                  disabled={recipeAction.busy}
+                  onClick={() => {
+                    setRecipeBusyId('__clear__')
+                    void recipeAction.run(async () => {
+                      try {
+                        await clearBackupPluginRecipes()
+                        await recipesSource.reload()
+                      } finally {
+                        setRecipeBusyId('')
+                      }
+                    }, '已忽略全部待恢复配方')
+                  }}
+                >
+                  忽略全部
+                </Button>
+              }
+            >
+              <div class="stack tight">
+                <small class="muted">备份恢复不会自动联网下载插件；请先安装对应插件，再一键应用配置（不会覆盖本机密钥）</small>
+                <Failure error={recipeAction.error} />
+                {recipes.map((r) => {
+                  const installed = items.some((i) => i.id === r.id)
+                  return (
+                    <div class="inset row wrap between rpkg-gap-sm" key={r.id}>
+                      <div class="stack tight" style={{ gap: '2px', minWidth: 0 }}>
+                        <div class="row wrap rpkg-gap-xs">
+                          <b>{r.name || r.id}</b>
+                          <span class="rpkg-ver">v{r.version}</span>
+                          <Badge tone="muted">{r.kind}</Badge>
+                          {r.storage_location === 'usb' && <Badge tone="teal">USB 存储</Badge>}
+                        </div>
+                        {r.market_repo && <small class="muted">{r.market_repo}</small>}
+                      </div>
+                      {installed ? (
+                        <Button
+                          kind="primary"
+                          busy={recipeBusyId === r.id}
+                          disabled={recipeAction.busy || !inv?.available}
+                          onClick={() => {
+                            setRecipeBusyId(r.id)
+                            void recipeAction.run(async () => {
+                              try {
+                                await applyBackupPluginRecipe(r.id)
+                                await Promise.all([source.reload(), recipesSource.reload(), reloadConsole()])
+                              } finally {
+                                setRecipeBusyId('')
+                              }
+                            }, `已应用 ${r.name || r.id} 的配置配方`)
+                          }}
+                        >
+                          应用配置
+                        </Button>
+                      ) : r.market_repo ? (
+                        <Button
+                          icon={<Store />}
+                          disabled={recipeAction.busy}
+                          onClick={() => setDialog({ kind: 'market-release', repo: r.market_repo! })}
+                        >
+                          市场安装
+                        </Button>
+                      ) : (
+                        <Button
+                          icon={<FileUp />}
+                          disabled={recipeAction.busy}
+                          onClick={() => setDialog({ kind: 'import' })}
+                        >
+                          导入安装包
+                        </Button>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </Card>
+          )}
           {source.error && <Failure error={source.error} retry={source.reload} />}
           {!inv && !source.error ? (
             <div class="empty"><Loader /></div>
@@ -1563,10 +1873,29 @@ export default function PluginsPage() {
       )}
 
       {dialog?.kind === 'import' && (
-        <ImportModal close={() => setDialog(undefined)} items={items} reload={refreshAll} initialFile={dialog.file} />
+        <ImportModal
+          close={() => setDialog(undefined)}
+          items={items}
+          reload={refreshAll}
+          initialFile={dialog.file}
+          usbStatus={usbStatus}
+        />
       )}
       {dialog?.kind === 'config' && <ConfigModal item={dialog.item} close={() => setDialog(undefined)} reload={refreshAll} />}
       {dialog?.kind === 'logs' && <LogsModal item={dialog.item} close={() => setDialog(undefined)} />}
+      {dialog?.kind === 'usb' && (
+        <USBStorageModal close={() => setDialog(undefined)} usb={usbStatus} reload={refreshAll} />
+      )}
+      {dialog?.kind === 'market-release' && (
+        <ReleaseModal
+          repo={dialog.repo}
+          installed={items.find((i) => i.market_repo?.toLowerCase() === dialog.repo.toLowerCase())}
+          close={() => setDialog(undefined)}
+          onInstalled={refreshAll}
+          onOpenImport={() => setDialog({ kind: 'import' })}
+          onReleaseLoaded={handleReleaseLoaded}
+        />
+      )}
     </div>
   )
 }

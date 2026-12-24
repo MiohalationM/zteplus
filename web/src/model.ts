@@ -247,6 +247,7 @@ export interface Status {
     active_hooks?: PluginHookBadge[]
   }
   storage: Storage
+  hardware?: HardwareProfile
   stewards?: StewardStatus[]
   alerts?: Alert[]
   onboarding?: {

@@ -7,9 +7,10 @@ import {
   describeUploadProgress, devicePluginBadges, formatCpuAffinity, formatHookLabel,
   formatPackageOptionLabel, formatTransferBytes, hasNetworkHook, isOfficialMarketRepo,
   MARKET_CATEGORIES, marketCategoryLabel, marketHardwareTags, marketHotScore,
-  marketPackageHint, marketReleasePageUrl, marketVariantLabel, menuPlacements,
+  marketPackageHint, marketReleasePageUrl, marketVariantLabel, MAX_INTERNAL_PACKAGE_BYTES,
+  MAX_USB_PACKAGE_BYTES, menuPlacements,
   mergeMarketProgress, mergeReleaseStats, newMarketOpId,
-  parseMarketRepoInput, pickRecommendedPackage, reconcileAmbiguousInstallError,
+  parseMarketRepoInput, pickRecommendedPackage, recommendedStorageTarget, reconcileAmbiguousInstallError,
   sigLabel, sortMarketRepos,
   validateIconFile, validateUploadFile, visibleMarketTopics,
 } from '../src/rpkg.ts'
@@ -838,7 +839,10 @@ async function loadRpkgApiModule() {
             globalThis.__rpkgApiCalls.push({ path, method, body, opts })
             return Promise.resolve({ ok: true, canceled: true, status: 'canceled', op_id: body?.op_id })
           }
-          export const uploadForm = () => Promise.resolve({})
+          export const uploadForm = (path, form, onProgress, opts) => {
+            globalThis.__rpkgApiCalls.push({ upload: true, path, form, opts })
+            return Promise.resolve({})
+          }
         `,
         loader: 'js',
       }))
@@ -880,6 +884,49 @@ test('marketCancel requires non-empty opId and marketInstall uses 810s timeout',
       body: { repo: 'owner/demo', package: 7, key: 2, install: true, op_id: 'op-123' },
       opts: { timeoutMs: 810_000, signal: undefined },
     })
+
+    await rpkgApi.marketInstall('owner/demo', 7, 2, { opId: 'op-usb', storage: 'usb' })
+    assert.deepEqual(calls[2], {
+      path: '/rpkg/market',
+      method: 'POST',
+      body: { repo: 'owner/demo', package: 7, key: 2, install: true, op_id: 'op-usb', storage: 'usb' },
+      opts: { timeoutMs: 810_000, signal: undefined },
+    })
+
+    const largeFile = { name: 'big.rpkg', size: 60 * 1024 * 1024 }
+    const origFormData = globalThis.FormData
+    globalThis.FormData = class {
+      constructor() { this.entries = [] }
+      append(k, v, n) { this.entries.push([k, v, n]) }
+    }
+    try {
+      await assert.rejects(() => rpkgApi.inspectPackage(largeFile, undefined, 'internal'), /32 MiB/)
+      await rpkgApi.inspectPackage(largeFile, undefined, 'usb')
+      await rpkgApi.installPackage(largeFile, undefined, 'usb')
+      assert.equal(calls[3].upload, true)
+      assert.equal(calls[3].path, '/rpkg/inspect?storage=usb')
+      assert.equal(calls[4].upload, true)
+      assert.equal(calls[4].path, '/rpkg/install?storage=usb')
+    } finally {
+      globalThis.FormData = origFormData
+    }
+
+    await rpkgApi.fetchUSBStorage()
+    await rpkgApi.bindUSBVolume('/mnt/usb1_1')
+    await rpkgApi.ejectUSBVolume()
+    await rpkgApi.unbindUSBVolume()
+    await rpkgApi.fetchBackupPluginRecipes()
+    await rpkgApi.applyBackupPluginRecipe('my/plugin')
+    await rpkgApi.clearBackupPluginRecipes()
+    assert.deepEqual(calls.slice(5).map((c) => [c.method ?? 'GET', c.path, c.body]), [
+      ['GET', '/rpkg/usb', undefined],
+      ['POST', '/rpkg/usb/bind', { mount_point: '/mnt/usb1_1' }],
+      ['POST', '/rpkg/usb/eject', {}],
+      ['POST', '/rpkg/usb/unbind', {}],
+      ['GET', '/system/backup/plugin-recipes', undefined],
+      ['POST', '/system/backup/plugin-recipes/my%2Fplugin/apply', {}],
+      ['DELETE', '/system/backup/plugin-recipes', undefined],
+    ])
   } finally {
     globalThis.__rpkgApiCalls = prevCalls
   }
@@ -1525,6 +1572,220 @@ test('ReleaseModal displays shared thin-shell badge and runtime hint for single 
     const amberHints = collectNodes(singleRunner.getTree(), (n) => n.type === 'div' && n.props?.class === 'hint amber')
     assert.ok(amberHints.some((h) => /需配合共享运行时如 zteplus-box 使用/.test(flattenText(h))))
     singleRunner.unmount()
+  } finally {
+    globalThis.window = origWindow
+    globalThis.__pmApi = origPmApi
+    globalThis.__pmHarness = origPmHarness
+    globalThis.clearTimeout = origClearTimeout
+    globalThis.clearInterval = origClearInterval
+  }
+})
+
+test('validateUploadFile, recommendedStorageTarget, and USB market helpers handle internal vs usb', () => {
+  assert.equal(MAX_INTERNAL_PACKAGE_BYTES, 32 * 1024 * 1024)
+  assert.equal(MAX_USB_PACKAGE_BYTES, 128 * 1024 * 1024)
+
+  assert.doesNotThrow(() => validateUploadFile({ name: 'ok.rpkg', size: MAX_INTERNAL_PACKAGE_BYTES }))
+  assert.doesNotThrow(() => validateUploadFile({ name: 'ok.rpkg', size: MAX_INTERNAL_PACKAGE_BYTES }, 'internal'))
+  assert.throws(() => validateUploadFile({ name: 'too-big.rpkg', size: MAX_INTERNAL_PACKAGE_BYTES + 1 }), /32 MiB/)
+  assert.throws(() => validateUploadFile({ name: 'too-big.rpkg', size: MAX_INTERNAL_PACKAGE_BYTES + 1 }, 'internal'), /32 MiB/)
+  assert.doesNotThrow(() => validateUploadFile({ name: 'usb.rpkg', size: 64 * 1024 * 1024 }, 'usb'))
+  assert.doesNotThrow(() => validateUploadFile({ name: 'usb.rpkg', size: MAX_USB_PACKAGE_BYTES }, 'usb'))
+  assert.throws(() => validateUploadFile({ name: 'usb.rpkg', size: MAX_USB_PACKAGE_BYTES + 1 }, 'usb'), /128 MiB/)
+  assert.throws(() => validateUploadFile({ name: 'bad.zip', size: 1024 }, 'usb'), /128 MiB/)
+
+  assert.equal(recommendedStorageTarget(undefined, true), 'internal')
+  assert.equal(recommendedStorageTarget('any', true), 'internal')
+  assert.equal(recommendedStorageTarget('usb_preferred', false), 'internal')
+  assert.equal(recommendedStorageTarget('usb_preferred', true), 'usb')
+  assert.equal(recommendedStorageTarget('usb_required', false), 'internal')
+  assert.equal(recommendedStorageTarget('usb_required', true), 'usb')
+
+  const bigUSBOnly = {
+    id: 20,
+    name: 'media-arm64.rpkg',
+    size: 48 * 1024 * 1024,
+    arch_match: true,
+    fits_storage: false,
+    fits_usb: true,
+  }
+  const hugeNoFit = {
+    id: 21,
+    name: 'huge-arm64.rpkg',
+    size: 120 * 1024 * 1024,
+    arch_match: true,
+    fits_storage: false,
+    fits_usb: false,
+  }
+  const archUnknown = { id: 22, name: 'unknown.rpkg', size: 1024, fits_usb: true }
+  const archWrong = { id: 23, name: 'arm5.rpkg', size: 1024, arch_match: false, fits_usb: true }
+
+  assert.equal(canInstallMarketPackage(bigUSBOnly), false)
+  assert.equal(canInstallMarketPackage(bigUSBOnly, 'internal'), false)
+  assert.equal(canInstallMarketPackage(bigUSBOnly, 'usb'), true)
+  assert.equal(canInstallMarketPackage(hugeNoFit, 'usb'), false)
+  assert.equal(canInstallMarketPackage(archUnknown, 'internal'), false)
+  assert.equal(canInstallMarketPackage(archUnknown, 'usb'), true)
+  assert.equal(canInstallMarketPackage(archWrong, 'usb'), false)
+  assert.equal(canInstallMarketPackage({ id: 24, name: 'key.pub', size: 64, arch_match: true, fits_usb: true }, 'usb'), false)
+
+  assert.equal(pickRecommendedPackage({ assets: [bigUSBOnly] }, 'internal'), 0)
+  assert.equal(pickRecommendedPackage({ assets: [bigUSBOnly] }, 'usb'), 20)
+  assert.equal(formatPackageOptionLabel(bigUSBOnly, 20, '48 MiB', '', 'internal'), 'media-arm64.rpkg · 48 MiB · 空间不足')
+  assert.equal(formatPackageOptionLabel(bigUSBOnly, 20, '48 MiB', '', 'usb'), 'media-arm64.rpkg · 48 MiB · 推荐')
+
+  const relWithUSB = {
+    usb_bound: true,
+    usb_free_bytes: 512 * 1024 * 1024,
+    usb_budget_bytes: 80 * 1024 * 1024,
+    assets: [bigUSBOnly],
+  }
+  assert.deepEqual(
+    marketPackageHint(relWithUSB, bigUSBOnly, 'internal'),
+    { tone: 'amber', text: '内置闪存空间不足，可切换安装目标为 USB 扩展存储' },
+  )
+  assert.deepEqual(
+    marketPackageHint(relWithUSB, undefined, 'internal'),
+    { tone: 'amber', text: '内置闪存空间不足，可切换安装目标为 USB 扩展存储' },
+  )
+  assert.equal(marketPackageHint(relWithUSB, bigUSBOnly, 'usb'), undefined)
+  assert.deepEqual(
+    marketPackageHint(relWithUSB, hugeNoFit, 'usb'),
+    { tone: 'amber', text: '当前 USB 扩展盘剩余空间不足（约 80 MiB）' },
+  )
+  assert.deepEqual(
+    marketPackageHint({ ...relWithUSB, assets: [hugeNoFit] }, undefined, 'usb'),
+    { tone: 'amber', text: '当前 USB 扩展盘剩余空间不足（约 80 MiB）' },
+  )
+  assert.deepEqual(
+    marketPackageHint(relWithUSB, { ...archWrong, fits_storage: false }, 'internal'),
+    { tone: 'amber', text: '该版本超出当前可用空间，请先清理闲置插件' },
+  )
+
+  const sharedAsset = { id: 30, name: 'tool-shared.rpkg', size: 2048, variant: 'shared', arch_match: true, fits_storage: true }
+  assert.deepEqual(
+    marketPackageHint({ builtin_applets: ['curl', 'jq'] }, sharedAsset),
+    { tone: 'blue', text: '薄壳变体需配合共享运行时（内置支持 curl、jq）' },
+  )
+  assert.deepEqual(
+    marketPackageHint({ installed_runtimes: ['zteplus-box'], builtin_applets: ['curl'] }, sharedAsset),
+    { tone: 'blue', text: '薄壳变体需配合共享运行时（已安装 zteplus-box，内置支持 curl）' },
+  )
+  assert.deepEqual(
+    marketPackageHint(
+      { recommended_package_id: 30, recommended_reason: '优先推荐薄壳变体', builtin_applets: ['curl'] },
+      sharedAsset,
+    ),
+    { tone: 'blue', text: '优先推荐薄壳变体 · 宿主已内置支持 curl' },
+  )
+})
+
+test('ReleaseModal renders USB storage selector when usb_bound and auto-selects USB for USB-only packages', async () => {
+  const { ReleaseModal } = await loadPluginMarketHarness()
+  const origWindow = globalThis.window
+  const origPmApi = globalThis.__pmApi
+  const origPmHarness = globalThis.__pmHarness
+  const origClearTimeout = globalThis.clearTimeout
+  const origClearInterval = globalThis.clearInterval
+
+  globalThis.window = {
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    dispatchEvent: () => true,
+  }
+  globalThis.clearTimeout = () => {}
+  globalThis.clearInterval = () => {}
+
+  try {
+    const installCalls = []
+    globalThis.__pmApi = {
+      marketSearch: async () => [],
+      marketRelease: async () => ({
+        tag_name: 'v1.0.0',
+        usb_bound: true,
+        usb_free_bytes: 2 * 1024 * 1024 * 1024,
+        assets: [
+          {
+            id: 55,
+            name: 'big-plugin-arm64.rpkg',
+            size: 48 * 1024 * 1024,
+            arch_match: true,
+            fits_storage: false,
+            fits_usb: true,
+          },
+        ],
+      }),
+      marketInstall: async (repo, pkgId, keyId, opts) => {
+        installCalls.push({ repo, pkgId, keyId, storage: opts?.storage })
+        return {}
+      },
+      marketCancel: async () => ({ ok: true, canceled: true }),
+      marketProgress: async () => ({ active: false, downloaded_bytes: 0, total_bytes: 0 }),
+      notify: () => {},
+    }
+
+    const runner = createHookRunner(ReleaseModal)
+    const props = {
+      repo: 'community/big-plugin',
+      repoMeta: { full_name: 'community/big-plugin', description: 'big', stargazers_count: 1, topics: ['zteplus-usb'], topics_known: true },
+      close: () => {},
+      onInstalled: async () => {},
+      onOpenImport: () => {},
+    }
+    runner.render(props)
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+
+    const targetGroup = collectNodes(
+      runner.getTree(),
+      (n) => n.type === 'div' && n.props?.['aria-label'] === '安装位置',
+    )[0]
+    assert.ok(targetGroup, 'USB storage selector should render when usb_bound is true')
+    const targetBtns = collectNodes(targetGroup, (n) => n.type === 'button')
+    assert.equal(targetBtns.length, 2)
+    assert.equal(targetBtns[0].props['aria-pressed'], false)
+    assert.equal(targetBtns[1].props['aria-pressed'], true)
+    assert.match(flattenText(targetBtns[1]), /USB 扩展存储/)
+
+    const primaryBtn = collectNodes(
+      runner.getTree(),
+      (n) => typeof n.type === 'function' && n.props?.kind === 'primary',
+    )[0]
+    assert.equal(primaryBtn.props.disabled, false)
+    primaryBtn.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(installCalls, [{ repo: 'community/big-plugin', pkgId: 55, keyId: 0, storage: 'usb' }])
+
+    // Switching back to internal disables install and shows hint to switch to USB
+    targetBtns[0].props.onClick()
+    runner.render(props)
+    assert.match(flattenText(runner.getTree()), /可切换安装目标为 USB 扩展存储/)
+    const primaryInternal = collectNodes(
+      runner.getTree(),
+      (n) => typeof n.type === 'function' && n.props?.kind === 'primary',
+    )[0]
+    assert.equal(primaryInternal.props.disabled, true)
+    runner.unmount()
+
+    // Non-USB release hides storage selector completely
+    globalThis.__pmApi = {
+      ...globalThis.__pmApi,
+      marketRelease: async () => ({
+        tag_name: 'v1.0.0',
+        assets: [{ id: 1, name: 'small-arm64.rpkg', size: 1024, arch_match: true, fits_storage: true }],
+      }),
+    }
+    const nonUsbRunner = createHookRunner(ReleaseModal)
+    nonUsbRunner.render(props)
+    await new Promise((r) => setImmediate(r))
+    nonUsbRunner.render(props)
+    assert.equal(
+      collectNodes(nonUsbRunner.getTree(), (n) => n.type === 'div' && n.props?.['aria-label'] === '安装位置').length,
+      0,
+    )
+    nonUsbRunner.unmount()
   } finally {
     globalThis.window = origWindow
     globalThis.__pmApi = origPmApi

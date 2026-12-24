@@ -263,9 +263,56 @@ export function menuPlacements(list: Placement[]): Placement[] {
   return (list ?? []).filter((p) => p.mount === 'menu' && (p.running || p.kind === 'page'))
 }
 
-export function validateUploadFile(pkg?: File): void {
-  if (!pkg || !/\.rpkg$/i.test(pkg.name) || pkg.size <= 0 || pkg.size > 32 * 1024 * 1024) {
-    throw new Error('请选择有效的 .rpkg 安装包（不超过 32 MiB）')
+export type StorageTarget = 'internal' | 'usb'
+
+export type USBVolume = {
+  mount_point: string
+  device: string
+  fs_type: string
+  total_bytes: number
+  free_bytes: number
+  read_only: boolean
+  no_exec: boolean
+  exec_capable: boolean
+  volume_id?: string
+  bound: boolean
+}
+
+export type USBStorageStatus = {
+  bound_volume_id?: string
+  active_volume?: USBVolume
+  volumes: USBVolume[]
+  beta: boolean
+}
+
+export type BackupPluginRecipe = {
+  id: string
+  name: string
+  version: string
+  kind: string
+  market_repo?: string
+  publisher?: string
+  signature_status?: string
+  autostart?: boolean
+  mcp_enabled?: boolean
+  auto_update?: boolean
+  storage_location?: string
+  network?: { dns_scope?: string; redirect_scope?: string; devices?: string[] }
+  values?: Record<string, unknown>
+}
+
+export const MAX_INTERNAL_PACKAGE_BYTES = 32 * 1024 * 1024
+export const MAX_USB_PACKAGE_BYTES = 128 * 1024 * 1024
+
+export function recommendedStorageTarget(reqStorage?: string, usbBound?: boolean): StorageTarget {
+  return usbBound && (reqStorage === 'usb_preferred' || reqStorage === 'usb_required') ? 'usb' : 'internal'
+}
+
+export function validateUploadFile(pkg?: File, storage: StorageTarget = 'internal'): void {
+  const limit = storage === 'usb' ? MAX_USB_PACKAGE_BYTES : MAX_INTERNAL_PACKAGE_BYTES
+  const limitLabel = storage === 'usb' ? '128 MiB' : '32 MiB'
+  if (!pkg || !/\.rpkg$/i.test(pkg.name) || pkg.size <= 0 || pkg.size > limit) {
+    throw new Error(`请选择有效的 .rpkg 安装包（不超过 ${limitLabel}）`)
   }
 }
 
@@ -325,6 +372,7 @@ export type MarketAsset = {
   variant?: 'full' | 'slim' | 'shared' | ''
   arch_match?: boolean
   fits_storage?: boolean
+  fits_usb?: boolean
 }
 
 export type MarketRelease = {
@@ -339,7 +387,11 @@ export type MarketRelease = {
   host_arch?: string
   plugin_free_bytes?: number
   plugin_budget_bytes?: number
+  usb_bound?: boolean
+  usb_free_bytes?: number
+  usb_budget_bytes?: number
   installed_runtimes?: string[]
+  builtin_applets?: string[]
   repo_topics?: string[]
   repo_topics_known?: boolean
   repo_stars?: number
@@ -647,14 +699,17 @@ export function marketReleasePageUrl(
   return undefined
 }
 
-export function canInstallMarketPackage(asset?: MarketAsset): boolean {
-  return asset?.arch_match === true && asset.fits_storage !== false && asset.name.toLowerCase().endsWith('.rpkg')
+export function canInstallMarketPackage(asset?: MarketAsset, storage: StorageTarget = 'internal'): boolean {
+  if (!asset || !asset.name.toLowerCase().endsWith('.rpkg')) return false
+  if (storage === 'usb') return asset.arch_match !== false && asset.fits_usb !== false
+  return asset.arch_match === true && asset.fits_storage !== false
 }
 
 export function pickRecommendedPackage(
   rel: Pick<MarketRelease, 'assets' | 'recommended_package_id' | 'installed_runtimes'>,
+  storage: StorageTarget = 'internal',
 ): number {
-  const candidates = rel.assets.filter(canInstallMarketPackage)
+  const candidates = rel.assets.filter((a) => canInstallMarketPackage(a, storage))
   const byRec = candidates.find((a) => a.id === rel.recommended_package_id)
   if (byRec) return byRec.id
   if (rel.installed_runtimes?.length) {
@@ -676,12 +731,15 @@ export function formatPackageOptionLabel(
   recommendedId: number | undefined,
   sizeText: string,
   downloadsText = '',
+  storage: StorageTarget = 'internal',
 ): string {
   const variant = marketVariantLabel(asset.variant)
   const parts = [variant, asset.name, sizeText, downloadsText].filter(Boolean)
-  if (asset.arch_match !== true) {
+  const archMismatch = storage === 'usb' ? asset.arch_match === false : asset.arch_match !== true
+  const outOfSpace = storage === 'usb' ? asset.fits_usb === false : asset.fits_storage === false
+  if (archMismatch) {
     parts.push('架构不匹配')
-  } else if (asset.fits_storage === false) {
+  } else if (outOfSpace) {
     parts.push('空间不足')
   } else if (recommendedId && asset.id === recommendedId) {
     parts.push('推荐')
@@ -689,43 +747,88 @@ export function formatPackageOptionLabel(
   return parts.join(' · ')
 }
 
+function formatUSBFitHint(rel: Pick<MarketRelease, 'usb_budget_bytes' | 'usb_free_bytes'>): string {
+  const freeBytes = rel.usb_budget_bytes ?? rel.usb_free_bytes
+  return typeof freeBytes === 'number' && Number.isFinite(freeBytes)
+    ? `当前 USB 扩展盘剩余空间不足（约 ${formatTransferBytes(freeBytes)}）`
+    : '当前 USB 扩展盘剩余空间不足'
+}
+
 export function marketPackageHint(
-  rel: Pick<MarketRelease, 'recommended_package_id' | 'recommended_reason' | 'installed_runtimes'> & { assets?: MarketAsset[] },
+  rel: Pick<
+    MarketRelease,
+    | 'recommended_package_id'
+    | 'recommended_reason'
+    | 'installed_runtimes'
+    | 'builtin_applets'
+    | 'usb_bound'
+    | 'usb_free_bytes'
+    | 'usb_budget_bytes'
+  > & { assets?: MarketAsset[] },
   selected?: MarketAsset,
+  storage: StorageTarget = 'internal',
 ): { tone: 'blue' | 'amber'; text: string } | undefined {
   if (!selected) {
     const pkgs = rel.assets?.filter((a) => a.name.toLowerCase().endsWith('.rpkg'))
     if (!pkgs?.length) return undefined
-    if (!pkgs.some((a) => a.arch_match === true)) {
+    const hasArch = pkgs.some((a) => (storage === 'usb' ? a.arch_match !== false : a.arch_match === true))
+    if (!hasArch) {
       return { tone: 'amber', text: '当前版本暂无适配本机架构的插件包，无法安装' }
     }
-    if (!pkgs.some(canInstallMarketPackage)) {
+    if (!pkgs.some((a) => canInstallMarketPackage(a, storage))) {
+      if (storage === 'usb') {
+        return { tone: 'amber', text: formatUSBFitHint(rel) }
+      }
+      if (rel.usb_bound && pkgs.some((a) => canInstallMarketPackage(a, 'usb'))) {
+        return { tone: 'amber', text: '内置闪存空间不足，可切换安装目标为 USB 扩展存储' }
+      }
       return { tone: 'amber', text: rel.recommended_reason || '当前可用空间不足，请先清理闲置插件' }
     }
     return undefined
   }
-  if (selected.fits_storage === false) {
-    if (selected.id === rel.recommended_package_id && rel.recommended_reason) {
-      return { tone: 'amber', text: rel.recommended_reason }
+  if (storage === 'usb') {
+    if (selected.fits_usb === false) {
+      return { tone: 'amber', text: formatUSBFitHint(rel) }
     }
-    if (rel.recommended_package_id && rel.recommended_package_id !== selected.id) {
-      return { tone: 'amber', text: '该版本超出当前可用空间，建议改选推荐版本或先清理闲置插件' }
+    if (selected.arch_match === false) {
+      return { tone: 'amber', text: '该安装包与当前设备架构不匹配，可能无法正常运行' }
     }
-    return { tone: 'amber', text: '该版本超出当前可用空间，请先清理闲置插件' }
-  }
-  if (selected.arch_match === false) {
-    return { tone: 'amber', text: '该安装包与当前设备架构不匹配，可能无法正常运行' }
+  } else {
+    if (selected.fits_storage === false) {
+      if (rel.usb_bound && selected.fits_usb && selected.arch_match !== false) {
+        return { tone: 'amber', text: '内置闪存空间不足，可切换安装目标为 USB 扩展存储' }
+      }
+      if (selected.id === rel.recommended_package_id && rel.recommended_reason) {
+        return { tone: 'amber', text: rel.recommended_reason }
+      }
+      if (rel.recommended_package_id && rel.recommended_package_id !== selected.id) {
+        return { tone: 'amber', text: '该版本超出当前可用空间，建议改选推荐版本或先清理闲置插件' }
+      }
+      return { tone: 'amber', text: '该版本超出当前可用空间，请先清理闲置插件' }
+    }
+    if (selected.arch_match === false) {
+      return { tone: 'amber', text: '该安装包与当前设备架构不匹配，可能无法正常运行' }
+    }
   }
   if (selected.variant === 'shared') {
     const hasRuntime = (rel.installed_runtimes?.length ?? 0) > 0
+    const hasBuiltin = (rel.builtin_applets?.length ?? 0) > 0
+    const hasSupport = hasRuntime || hasBuiltin
+    const runtimeParts = [
+      hasRuntime ? `已安装 ${rel.installed_runtimes!.join('、')}` : '',
+      hasBuiltin ? `内置支持 ${rel.builtin_applets!.join('、')}` : '',
+    ].filter(Boolean)
     if (rel.recommended_reason && (!rel.recommended_package_id || selected.id === rel.recommended_package_id)) {
+      const text = hasBuiltin && !rel.recommended_reason.includes('内置')
+        ? `${rel.recommended_reason} · 宿主已内置支持 ${rel.builtin_applets!.join('、')}`
+        : rel.recommended_reason
       return {
-        tone: hasRuntime ? 'blue' : rel.recommended_reason.includes('需配合') ? 'amber' : 'blue',
-        text: rel.recommended_reason,
+        tone: hasSupport ? 'blue' : rel.recommended_reason.includes('需配合') ? 'amber' : 'blue',
+        text,
       }
     }
-    return hasRuntime
-      ? { tone: 'blue', text: `薄壳变体需配合共享运行时（已安装 ${rel.installed_runtimes!.join('、')}）` }
+    return hasSupport
+      ? { tone: 'blue', text: `薄壳变体需配合共享运行时（${runtimeParts.join('，')}）` }
       : { tone: 'amber', text: '薄壳变体不含内置运行时，需配合共享运行时（如 zteplus-box）使用' }
   }
   if (rel.recommended_reason && (!rel.recommended_package_id || selected.id === rel.recommended_package_id)) {
