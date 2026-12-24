@@ -22,18 +22,33 @@ func ethernetLinks(fs FS) []EthernetLink {
 	var links []EthernetLink
 	for _, iface := range []string{"eth0", "eth1", "eth2", "eth3", "eth4"} {
 		dir := "/sys/class/net/" + iface + "/"
-		read := func(name string) string {
+		readRaw := func(name string) (string, error) {
 			b, err := fs.ReadFile(dir + name)
 			if err != nil || len(b) > 32 {
-				return ""
+				return "", err
 			}
-			return strings.TrimSpace(string(b))
+			return strings.TrimSpace(string(b)), nil
 		}
-		carrier := read("carrier")
+		read := func(name string) string {
+			v, _ := readRaw(name)
+			return v
+		}
+		carrier, carrierErr := readRaw("carrier")
+		downViaOperstate := false
 		if carrier != "0" && carrier != "1" {
-			continue
+			// Linux returns EINVAL when reading carrier on an administratively
+			// DOWN interface. Keep explicitly down interfaces instead of
+			// dropping them, while still ignoring unreadable or invalid values.
+			if carrierErr == nil {
+				continue
+			}
+			oper := strings.ToLower(read("operstate"))
+			if oper != "down" && oper != "lowerlayerdown" {
+				continue
+			}
+			downViaOperstate = true
 		}
-		link := EthernetLink{Interface: iface, Carrier: carrier == "1"}
+		link := EthernetLink{Interface: iface, Carrier: !downViaOperstate && carrier == "1"}
 		if link.Carrier {
 			// Drivers can report -1 / SPEED_UNKNOWN, or retain the last speed after link-down.
 			if speed, err := strconv.ParseUint(read("speed"), 10, 31); err == nil {
@@ -55,7 +70,12 @@ func ethernetLinks(fs FS) []EthernetLink {
 		link.RXDropped = counter("rx_dropped")
 		link.TXDropped = counter("tx_dropped")
 		// Avoid combining two different link states during negotiation.
-		if read("carrier") == carrier {
+		if downViaOperstate {
+			oper := strings.ToLower(read("operstate"))
+			if oper == "down" || oper == "lowerlayerdown" {
+				links = append(links, link)
+			}
+		} else if read("carrier") == carrier {
 			links = append(links, link)
 		}
 	}

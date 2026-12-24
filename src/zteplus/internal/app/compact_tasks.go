@@ -139,15 +139,16 @@ func (g *compactGate) release() {
 
 func (a *App) compactTier() bool { return a.hw.Tier == hwprofile.TierCompact }
 
-// Neither full-table merges nor multi-target probes have a measured peak.
-// Keep the original floor and guard even if the latest window looks healthy.
-// Extra per-resource budgets are exercised in offline replay, not guessed.
+// Compact (256 MiB) routers like BE3600 Pro typically sit at 60–75 MiB
+// MemAvailable when idle (and ~45–55 MiB with a compact plugin), so they use
+// compactHeavyMemoryFloor (40 MiB, still above the 32 MiB low-memory floor)
+// instead of the 96 MiB floor calibrated for 512 MiB+ models.
 func (a *App) checkCompactHeavy() (time.Time, string) {
 	if !a.compactTier() {
 		return time.Time{}, ""
 	}
 	window := a.Live(healthWindow + compactRecovery - 1)
-	budget := compactBudget{memory: taskResource{floor: heavyMemoryFloor}}
+	budget := compactBudget{memory: taskResource{floor: a.heavyMemoryFloor()}}
 	if d := budget.check(window, a.now()); d.state != "allowed" {
 		return time.Time{}, d.reason
 	}

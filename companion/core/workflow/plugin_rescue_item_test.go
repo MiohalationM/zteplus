@@ -270,7 +270,7 @@ func TestRescueScriptPluginProbes(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(directProbe, `^/[^[:space:]]*/rpkg-v1/`) || !strings.Contains(liteStoppedCheck, `*/rpkg-v1/*`) || !strings.Contains(liteStoppedCheck, `^/[^[:space:]]*/rpkg-v1/`) {
+	if !strings.Contains(directProbe, `^/[^[:space:]]*/rpkg-v1/`) || !strings.Contains(liteStoppedCheck, `*/rpkg-v1/*`) || !strings.Contains(liteStoppedCheck, `/*/rpkg-v1/*`) {
 		t.Fatal("missing rpkg-v1 script probe guards")
 	}
 
@@ -348,6 +348,48 @@ func TestRescueScriptPluginProbes(t *testing.T) {
 			err := c.Run()
 			if (err == nil) != tc.wantOK {
 				t.Fatalf("got err=%v, wantOK=%v", err, tc.wantOK)
+			}
+		})
+	}
+
+	// Simulate BusyBox v1.17.2 without readlink and without grep -x: PATH holds
+	// only ls, tr, and sed; /proc/<pid>/exe is resolved via `ls -l` symlinks.
+	minBin := t.TempDir()
+	for _, tool := range []string{"ls", "tr", "sed"} {
+		src, lookErr := exec.LookPath(tool)
+		if lookErr != nil {
+			t.Skipf("requires %s in PATH: %v", tool, lookErr)
+		}
+		if err := os.Symlink(src, filepath.Join(minBin, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		exe     string
+		cmdline string
+		wantOK  bool
+	}{
+		{name: "clean-sh", exe: "/bin/sh", cmdline: "/bin/sh\x00-c\x00sleep 10\x00", wantOK: true},
+		{name: "self-probe", exe: "/bin/sh", cmdline: "/bin/sh\x00-c\x00" + liteStoppedCheck + "\x00", wantOK: true},
+		{name: "exe-lite", exe: "/tmp/zteplus-lite/bin/zteplus-lite", cmdline: "zteplus-lite\x00", wantOK: false},
+		{name: "exe-status-rpkg", exe: "/status/zteplus-lite/rpkg-v1/pkg/bin/main", cmdline: "main\x00", wantOK: false},
+		{name: "script-status-rpkg", exe: "/bin/sh", cmdline: "/bin/sh\x00/status/zteplus-lite/rpkg-v1/pkg/bin/run.sh\x00", wantOK: false},
+		{name: "script-supervise", exe: "/bin/sh", cmdline: "/bin/sh\x00/tmp/zteplus-lite/supervise.sh\x00", wantOK: false},
+	} {
+		t.Run("liteStoppedCheck/no-readlink-no-grep/"+tc.name, func(t *testing.T) {
+			dir := makeProc(t, tc.cmdline)
+			_ = os.Remove(filepath.Join(dir, "1", "exe"))
+			if err := os.Symlink(tc.exe, filepath.Join(dir, "1", "exe")); err != nil {
+				t.Fatal(err)
+			}
+			probe := strings.ReplaceAll(strings.ReplaceAll(liteStoppedCheck, "/proc/self/cmdline", "./1/cmdline"), "/proc/", "./")
+			c := exec.Command(shell, "-c", probe)
+			c.Dir = dir
+			c.Env = []string{"PATH=" + minBin}
+			err := c.Run()
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("no-readlink/no-grep got err=%v, wantOK=%v", err, tc.wantOK)
 			}
 		})
 	}

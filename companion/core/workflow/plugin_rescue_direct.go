@@ -52,7 +52,7 @@ func checkDirect(ctx context.Context, tr Transport, lite bool) bool {
 func probeDirect(ctx context.Context, tr Transport, lite bool, cmd string) bool {
 	if !lite {
 		cmd += "check_rules iptables -t mangle || exit 4\n"
-		cmd += `if ip6tables -t nat -S PREROUTING >/dev/null 2>&1 || grep -qx nat /proc/net/ip6_tables_names 2>/dev/null; then
+		cmd += `if ip6tables -t nat -S PREROUTING >/dev/null 2>&1 || grep -q '^nat$' /proc/net/ip6_tables_names 2>/dev/null; then
  check_rules ip6tables -t nat || exit 5
 fi
 `

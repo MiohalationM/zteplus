@@ -1193,8 +1193,8 @@ func TestLiteScriptsSafeAgainstSelfKillAndReextract(t *testing.T) {
 		"flushLiteFirewallCmd":  flushLiteFirewallCmd(),
 		"liteResidueCheckCmd":   liteResidueCheckCommand(),
 	} {
-		// E2631 stock BusyBox v1.17.2 lacks `head`, `tail`, `mktemp`, `stat`, `base64`, `sha256sum`.
-		for _, banned := range []string{"| head", "head -", "tail -", "mktemp ", "stat -", "base64", "sha256sum"} {
+		// E2631 stock BusyBox v1.17.2 lacks `head`, `tail`, `mktemp`, `stat`, `base64`, `sha256sum`, `grep -qx`, and unconditional `readlink`.
+		for _, banned := range []string{"| head", "head -", "tail -", "mktemp ", "stat -", "base64", "sha256sum", "grep -qx", "command -v readlink >/dev/null || exit"} {
 			if strings.Contains(body, banned) {
 				t.Fatalf("%s uses BusyBox v1.17.2-absent applet %q", name, banned)
 			}

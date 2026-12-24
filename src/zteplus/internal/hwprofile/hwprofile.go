@@ -390,9 +390,13 @@ func Probe(ctx context.Context, fs FSReader, cmd CmdRunner) Profile {
 		}
 	}
 
-	// 5. Ethernet ports (/proc/capability/ethernetmac).
+	// 5. Ethernet ports (/proc/capability/ethernetmac, falling back to /sys/class/net/eth*
+	//    when the vendor proc file is absent or uses an unrecognized format).
 	if b, err := fs.ReadFile("/proc/capability/ethernetmac"); err == nil {
 		p.Ports = parseEthernetMac(b)
+	}
+	if len(p.Ports) == 0 {
+		p.Ports = probeSysfsPorts(fs)
 	}
 
 	// 6. Wi-Fi vendor, MLO, and ARMv8 AES-CE crypto detection.
@@ -432,8 +436,16 @@ func RefreshDynamic(ctx context.Context, p *Profile, fs FSReader, cmd CmdRunner)
 		fs = OSReader{}
 	}
 	for i := range p.Ports {
-		b, err := fs.ReadFile(filepath.Join("/sys/class/net", p.Ports[i].Name, "carrier"))
+		dir := filepath.Join("/sys/class/net", p.Ports[i].Name)
+		b, err := fs.ReadFile(filepath.Join(dir, "carrier"))
 		p.Ports[i].LinkUp = err == nil && strings.TrimSpace(string(b)) == "1"
+		if p.Ports[i].LinkUp && p.Ports[i].MaxSpeedMbps == 0 {
+			if sb, serr := fs.ReadFile(filepath.Join(dir, "speed")); serr == nil {
+				if spd := parseSysfsSpeedMbps(sb); spd > 0 {
+					p.Ports[i].MaxSpeedMbps = spd
+				}
+			}
+		}
 	}
 	if p.USB.Present {
 		p.USB.ConnectedDevices = countUSBDevices(fs)
@@ -614,9 +626,8 @@ func parseEthernetMac(b []byte) []EthPort {
 		if len(f) < 2 || !strings.HasPrefix(f[0], "eth") {
 			continue
 		}
-		spd := strings.TrimSuffix(strings.ToUpper(f[1]), "MBPS")
-		mbps, err := strconv.Atoi(spd)
-		if err != nil || mbps <= 0 {
+		mbps := parsePortSpeedMbps(f[1])
+		if mbps <= 0 {
 			continue
 		}
 		ports = append(ports, EthPort{
@@ -629,6 +640,76 @@ func parseEthernetMac(b []byte) []EthPort {
 		if ports[i].Name == "eth"+strconv.Itoa(wanLPort) {
 			ports[i].Role = "wan"
 		}
+	}
+	return ports
+}
+
+func parsePortSpeedMbps(raw string) int {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	s = strings.TrimSuffix(s, "BPS")
+	switch {
+	case strings.HasSuffix(s, "G"):
+		val, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(s, "G")), 64)
+		if err != nil || val <= 0 || val > 100 {
+			return 0
+		}
+		return int(val*1000 + 0.5)
+	case strings.HasSuffix(s, "M"):
+		s = strings.TrimSpace(strings.TrimSuffix(s, "M"))
+	}
+	mbps, err := strconv.Atoi(s)
+	if err != nil || mbps <= 0 || mbps > 100000 {
+		return 0
+	}
+	return mbps
+}
+
+func parseSysfsSpeedMbps(raw []byte) int {
+	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || n <= 0 || n > 100000 {
+		return 0
+	}
+	return n
+}
+
+func probeSysfsPorts(fs FSReader) []EthPort {
+	entries, err := fs.ReadDir("/sys/class/net")
+	if err != nil {
+		return nil
+	}
+	type numberedPort struct {
+		idx  int
+		name string
+	}
+	var found []numberedPort
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "eth") || len(name) <= 3 {
+			continue
+		}
+		suffix := name[3:]
+		n, err := strconv.Atoi(suffix)
+		if err != nil || n < 0 || strconv.Itoa(n) != suffix {
+			continue
+		}
+		found = append(found, numberedPort{idx: n, name: name})
+	}
+	sort.Slice(found, func(i, j int) bool { return found[i].idx < found[j].idx })
+	ports := make([]EthPort, 0, len(found))
+	for _, item := range found {
+		role := "lan"
+		if item.idx == 0 {
+			role = "wan"
+		}
+		var spd int
+		if sb, err := fs.ReadFile(filepath.Join("/sys/class/net", item.name, "speed")); err == nil {
+			spd = parseSysfsSpeedMbps(sb)
+		}
+		ports = append(ports, EthPort{
+			Name:         item.name,
+			MaxSpeedMbps: spd,
+			Role:         role,
+		})
 	}
 	return ports
 }

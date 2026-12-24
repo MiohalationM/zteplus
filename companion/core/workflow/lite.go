@@ -1142,9 +1142,10 @@ func stopLiteDropbearCmd(detached bool) string {
 
 // Check the live process table, not a removable pidfile. Include the
 // supervisor since it may otherwise launch another daemon during repair.
-// readlink is optional: some BusyBox v1.17.2 builds do not ship it. Fall back
-// to cmdline scanning for the daemon as well as the supervisor and plugins.
-const liteStoppedCheck = `test -r /proc/self/cmdline || exit 1; has_readlink=0; if command -v readlink >/dev/null 2>&1; then has_readlink=1; fi; for d in /proc/[0-9]*; do if [ "$has_readlink" = 1 ]; then case "$(readlink "$d/exe" 2>/dev/null)" in /tmp/zteplus-lite/bin/zteplus-lite*|*/rpkg-v1/*) exit 1;; esac; fi; pid=${d##*/}; if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "$d/cmdline" ]; then arg=$(tr "\000" "\n" < "$d/cmdline" 2>/dev/null | sed -n '1,2p'); if printf '%s\n' "$arg" | grep -qx '/tmp/zteplus-lite/supervise.sh' || printf '%s\n' "$arg" | grep -qE '^/[^[:space:]]*/rpkg-v1/' || printf '%s\n' "$arg" | grep -qE '(^|/)zteplus-lite$'; then exit 1; fi; fi; done; true`
+// BusyBox v1.17.2 on ZTE routers omits readlink and grep -x: fall back to
+// `ls -l` for /proc/<pid>/exe when available, and match daemon, supervisor,
+// and plugin cmdline arguments with POSIX case.
+const liteStoppedCheck = `test -r /proc/self/cmdline || exit 1; tab=$(printf '\t'); for d in /proc/[0-9]*; do [ -d "$d" ] || continue; if command -v readlink >/dev/null 2>&1; then exe=$(readlink "$d/exe" 2>/dev/null); elif command -v ls >/dev/null 2>&1; then entry=$(ls -l "$d/exe" 2>/dev/null); case "$entry" in *" -> "*) exe=${entry#* -> };; *) exe=;; esac; else exe=; fi; case "$exe" in /tmp/zteplus-lite/bin/zteplus-lite*|*/rpkg-v1/*) exit 1;; esac; pid=${d##*/}; if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "$d/cmdline" ]; then tr "\000" "\n" < "$d/cmdline" 2>/dev/null | sed -n "1,2p" | while IFS= read -r a || [ -n "$a" ]; do case "$a" in /tmp/zteplus-lite/supervise.sh|/tmp/zteplus-lite/bin/zteplus-lite) exit 1;; /*/rpkg-v1/*) case "$a" in *" "*|*"$tab"*) ;; *) exit 1;; esac;; esac; done || exit 1; fi; done; true`
 
 func stopLiteDaemonCmd() string {
 	killPass := func(sig string) string {
@@ -1165,8 +1166,15 @@ func stopLiteDaemonCmd() string {
 				`case "$pid" in ""|*[!0-9]*) ;; *) if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "/proc/$pid/cmdline" ]; then `+
 				`arg0=$(tr "\000" "\n" < "/proc/$pid/cmdline" 2>/dev/null | sed -n 1p); `+
 				`case "$arg0" in /tmp/zteplus-lite/bin/zteplus-lite|*/zteplus-lite|zteplus-lite) kill %s "$pid" 2>/dev/null || true ;; esac; fi ;; esac; done; `+
+				`for p in /proc/[0-9]*; do pid=${p#/proc/}; `+
+				`if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "$p/cmdline" ]; then `+
+				`arg12=$(tr "\000" "\n" < "$p/cmdline" 2>/dev/null | sed -n "1,2p"); `+
+				`arg0=$(printf "%%s\n" "$arg12" | sed -n 1p); `+
+				`arg1=$(printf "%%s\n" "$arg12" | sed -n 2p); `+
+				`case "$arg0" in /tmp/zteplus-lite/bin/zteplus-lite|*/zteplus-lite|zteplus-lite|/tmp/zteplus-lite/supervise.sh) kill %s "$pid" 2>/dev/null || true ;; esac; `+
+				`case "$arg1" in /tmp/zteplus-lite/supervise.sh) kill %s "$pid" 2>/dev/null || true ;; esac; fi; done; `+
 				`killall %s zteplus-lite 2>/dev/null || true`,
-			sig, sig, sig, sig, sig)
+			sig, sig, sig, sig, sig, sig, sig)
 	}
 	return `if [ -x /status/zteplus-lite/bin/stop.sh ]; then /bin/sh /status/zteplus-lite/bin/stop.sh 2>/dev/null || true; fi; ` +
 		killPass("-TERM") + "; sleep 1; " + killPass("-KILL") + "; rm -f /var/run/zteplus-lite-sup.pid /var/run/zteplus-lite.pid; " + liteStoppedCheck

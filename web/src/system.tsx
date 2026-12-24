@@ -124,6 +124,7 @@ const wifiVendorLabel: Record<string, string> = {
 }
 
 function formatPortSpeed(mbps: number): string {
+  if (!Number.isFinite(mbps) || mbps <= 0) return ''
   return mbps >= 2500 ? `${mbps / 1000}G` : mbps >= 1000 ? '1G' : `${mbps}M`
 }
 
@@ -1166,12 +1167,16 @@ export default function System() {
                             [
                               '物理网口',
                               <div class="row wrap">
-                                {hw.ports.map((p) => (
-                                  <Badge key={p.name} tone={p.link_up ? 'green' : 'muted'}>
-                                    {p.name} {p.role === 'wan' ? 'WAN ' : ''}
-                                    {formatPortSpeed(p.max_speed_mbps)}
-                                  </Badge>
-                                ))}
+                                {hw.ports.map((p) => {
+                                  const spd = formatPortSpeed(p.max_speed_mbps)
+                                  return (
+                                    <Badge key={p.name} tone={p.link_up ? 'green' : 'muted'}>
+                                      {p.name}
+                                      {p.role === 'wan' ? ' WAN' : ''}
+                                      {spd ? ` ${spd}` : ''}
+                                    </Badge>
+                                  )
+                                })}
                               </div>,
                             ] as [Child, Child],
                           ]
