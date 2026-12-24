@@ -3,6 +3,10 @@ package sshclient
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -11,6 +15,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +29,7 @@ type testServer struct {
 
 	ln         net.Listener
 	hostKey    ssh.Signer
+	hostKeys   []ssh.Signer
 	authorized map[string]bool
 
 	mu    sync.Mutex
@@ -96,7 +102,13 @@ func (s *testServer) config() *ssh.ServerConfig {
 			return &ssh.Permissions{}, nil
 		},
 	}
-	cfg.AddHostKey(s.hostKey)
+	if len(s.hostKeys) > 0 {
+		for _, hk := range s.hostKeys {
+			cfg.AddHostKey(hk)
+		}
+	} else {
+		cfg.AddHostKey(s.hostKey)
+	}
 	return cfg
 }
 
@@ -903,4 +915,274 @@ func TestMarshalSSHString(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Fatalf("marshalSSHString = % x", got)
 	}
+}
+
+func newTestServerWithHostKeys(t *testing.T, authorized []ssh.PublicKey, hostKeys ...ssh.Signer) *testServer {
+	t.Helper()
+	if len(hostKeys) == 0 {
+		t.Fatal("hostKeys must not be empty")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	s := &testServer{
+		t:            t,
+		ln:           ln,
+		hostKey:      hostKeys[0],
+		hostKeys:     append([]ssh.Signer(nil), hostKeys...),
+		authorized:   map[string]bool{},
+		files:        map[string][]byte{},
+		commands:     map[string]testResult{},
+		allowUsers:   map[string]bool{"root": true, "Z500_w9bZ": true},
+		streams:      map[string][]byte{},
+		hangCommands: map[string]bool{},
+	}
+	for _, key := range authorized {
+		s.authorized[string(key.Marshal())] = true
+	}
+	go s.serve()
+	t.Cleanup(func() { _ = ln.Close() })
+	return s
+}
+
+func generateTestRSAHostKey(t *testing.T) ssh.Signer {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("ssh.NewSignerFromKey(rsa): %v", err)
+	}
+	return signer
+}
+
+func generateTestECDSAHostKey(t *testing.T) ssh.Signer {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("ssh.NewSignerFromKey(ecdsa): %v", err)
+	}
+	return signer
+}
+
+// brokenRSASigner advertises RSA host-key algorithms (rsa-sha2-256, rsa-sha2-512,
+// ssh-rsa) via ssh.AlgorithmSigner, but fails immediately if chosen to sign —
+// reproducing Dropbear 2022.83's `Failed assertion (rsa.c:164): key != NULL`
+// disconnect when only an Ed25519 host key is loaded.
+type brokenRSASigner struct {
+	pub       ssh.PublicKey
+	signCalls atomic.Int32
+}
+
+func (b *brokenRSASigner) PublicKey() ssh.PublicKey { return b.pub }
+
+func (b *brokenRSASigner) Sign(_ io.Reader, _ []byte) (*ssh.Signature, error) {
+	b.signCalls.Add(1)
+	return nil, errors.New("simulated dropbear NULL rsa host key")
+}
+
+func (b *brokenRSASigner) SignWithAlgorithm(_ io.Reader, _ []byte, _ string) (*ssh.Signature, error) {
+	b.signCalls.Add(1)
+	return nil, errors.New("simulated dropbear NULL rsa host key")
+}
+
+func TestDialHostKeyAlgorithmsPreferEd25519OverBrokenRSA(t *testing.T) {
+	kp, err := GenerateEd25519Keypair("dropbear-compat")
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	edHost, err := GenerateEd25519Keypair("host-ed25519")
+	if err != nil {
+		t.Fatalf("ed25519 host key: %v", err)
+	}
+	rsaHost := generateTestRSAHostKey(t)
+	brokenRSA := &brokenRSASigner{pub: rsaHost.PublicKey()}
+
+	// Register broken RSA first and valid Ed25519 second so the server
+	// advertises rsa-sha2-256, rsa-sha2-512, ssh-rsa, ssh-ed25519.
+	s := newTestServerWithHostKeys(t, []ssh.PublicKey{kp.PublicKey}, brokenRSA, edHost.Signer)
+	host, port := s.addr()
+	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+
+	// Sanity-check: default golang.org/x/crypto/ssh without HostKeyAlgorithms
+	// picks rsa-sha2-256 over ssh-ed25519 and hits the broken RSA signer.
+	rawCfg := &ssh.ClientConfig{
+		User:            "root",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(kp.Signer)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         3 * time.Second,
+	}
+	if rawClient, rawErr := ssh.Dial("tcp", addr, rawCfg); rawErr == nil {
+		_ = rawClient.Close()
+		t.Fatal("expected default x/crypto/ssh HostKeyAlgorithms to fail against broken RSA")
+	}
+	if brokenRSA.signCalls.Load() == 0 {
+		t.Fatal("expected raw x/crypto/ssh dial to select broken RSA signer")
+	}
+
+	// Reset counter: sshclient.Dial must negotiate ssh-ed25519 without touching RSA.
+	brokenRSA.signCalls.Store(0)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, Config{Host: host, Port: port, Signer: kp.Signer, Timeout: 3 * time.Second})
+	if err != nil {
+		t.Fatalf("Dial against Dropbear-style broken-RSA + Ed25519 server failed: %v", err)
+	}
+	defer c.Close()
+
+	if brokenRSA.signCalls.Load() != 0 {
+		t.Fatalf("broken RSA signer called %d times, want 0", brokenRSA.signCalls.Load())
+	}
+	if c.HostKeyFingerprint() != edHost.Fingerprint {
+		t.Fatalf("HostKeyFingerprint = %q, want Ed25519 %q", c.HostKeyFingerprint(), edHost.Fingerprint)
+	}
+}
+
+func TestDialHostKeyAlgorithmsPreferEd25519AndFallbackRSAECDSA(t *testing.T) {
+	kp, err := GenerateEd25519Keypair("multi-algo")
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	edHost, err := GenerateEd25519Keypair("host-ed25519")
+	if err != nil {
+		t.Fatalf("ed25519 host key: %v", err)
+	}
+	rsaHost := generateTestRSAHostKey(t)
+	ecdsaHost := generateTestECDSAHostKey(t)
+	rsaFP := ssh.FingerprintSHA256(rsaHost.PublicKey())
+	ecdsaFP := ssh.FingerprintSHA256(ecdsaHost.PublicKey())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("dual_valid_prefers_ed25519", func(t *testing.T) {
+		s := newTestServerWithHostKeys(t, []ssh.PublicKey{kp.PublicKey}, ecdsaHost, rsaHost, edHost.Signer)
+		host, port := s.addr()
+		c, err := Dial(ctx, Config{Host: host, Port: port, Signer: kp.Signer, Timeout: 3 * time.Second})
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer c.Close()
+		if c.HostKeyFingerprint() != edHost.Fingerprint {
+			t.Fatalf("HostKeyFingerprint = %q, want Ed25519 %q", c.HostKeyFingerprint(), edHost.Fingerprint)
+		}
+	})
+
+	t.Run("rsa_only_fallback", func(t *testing.T) {
+		s := newTestServerWithHostKeys(t, []ssh.PublicKey{kp.PublicKey}, rsaHost)
+		host, port := s.addr()
+		c, err := Dial(ctx, Config{Host: host, Port: port, Signer: kp.Signer, Timeout: 3 * time.Second})
+		if err != nil {
+			t.Fatalf("Dial RSA-only: %v", err)
+		}
+		defer c.Close()
+		if c.HostKeyFingerprint() != rsaFP {
+			t.Fatalf("HostKeyFingerprint = %q, want RSA %q", c.HostKeyFingerprint(), rsaFP)
+		}
+	})
+
+	t.Run("ecdsa_only_fallback", func(t *testing.T) {
+		s := newTestServerWithHostKeys(t, []ssh.PublicKey{kp.PublicKey}, ecdsaHost)
+		host, port := s.addr()
+		c, err := Dial(ctx, Config{Host: host, Port: port, Signer: kp.Signer, Timeout: 3 * time.Second})
+		if err != nil {
+			t.Fatalf("Dial ECDSA-only: %v", err)
+		}
+		defer c.Close()
+		if c.HostKeyFingerprint() != ecdsaFP {
+			t.Fatalf("HostKeyFingerprint = %q, want ECDSA %q", c.HostKeyFingerprint(), ecdsaFP)
+		}
+	})
+}
+
+func TestDialLegacyPinnedHostKeyFallback(t *testing.T) {
+	kp, err := GenerateEd25519Keypair("legacy-pin")
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	edHost, err := GenerateEd25519Keypair("host-ed25519")
+	if err != nil {
+		t.Fatalf("ed25519 host key: %v", err)
+	}
+	rsaHost := generateTestRSAHostKey(t)
+	rsaFP := ssh.FingerprintSHA256(rsaHost.PublicKey())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("pinned_rsa_on_dual_key_server_with_user_fallback", func(t *testing.T) {
+		s := newTestServerWithHostKeys(t, []ssh.PublicKey{kp.PublicKey}, rsaHost, edHost.Signer)
+		s.mu.Lock()
+		s.allowUsers = map[string]bool{"root": true}
+		s.mu.Unlock()
+		host, port := s.addr()
+
+		var observed []string
+		c, err := Dial(ctx, Config{
+			Host:               host,
+			Port:               port,
+			Signer:             kp.Signer,
+			HostKeyFingerprint: rsaFP,
+			Timeout:            3 * time.Second,
+			OnHostKey: func(fp string) {
+				observed = append(observed, fp)
+			},
+		})
+		if err != nil {
+			t.Fatalf("Dial with legacy pinned RSA fingerprint failed: %v", err)
+		}
+		defer c.Close()
+		if c.User() != "root" {
+			t.Fatalf("User = %q, want root", c.User())
+		}
+		if c.HostKeyFingerprint() != rsaFP {
+			t.Fatalf("HostKeyFingerprint = %q, want %q", c.HostKeyFingerprint(), rsaFP)
+		}
+		if len(observed) != 1 || observed[0] != rsaFP {
+			t.Fatalf("OnHostKey = %v, want [%q]", observed, rsaFP)
+		}
+	})
+
+	t.Run("wrong_pin_on_dual_key_server_still_rejected", func(t *testing.T) {
+		s := newTestServerWithHostKeys(t, []ssh.PublicKey{kp.PublicKey}, rsaHost, edHost.Signer)
+		host, port := s.addr()
+		callbacks := 0
+		_, err := Dial(ctx, Config{
+			Host:               host,
+			Port:               port,
+			Signer:             kp.Signer,
+			HostKeyFingerprint: "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+			Timeout:            3 * time.Second,
+			OnHostKey:          func(string) { callbacks++ },
+		})
+		if !errors.Is(err, ErrHostKeyChanged) {
+			t.Fatalf("Dial with wrong pin = %v, want ErrHostKeyChanged", err)
+		}
+		if callbacks != 0 {
+			t.Fatalf("OnHostKey invoked %d times on mismatch, want 0", callbacks)
+		}
+	})
+
+	t.Run("wrong_pin_on_broken_rsa_server_preserves_host_key_changed", func(t *testing.T) {
+		brokenRSA := &brokenRSASigner{pub: rsaHost.PublicKey()}
+		s := newTestServerWithHostKeys(t, []ssh.PublicKey{kp.PublicKey}, brokenRSA, edHost.Signer)
+		host, port := s.addr()
+		_, err := Dial(ctx, Config{
+			Host:               host,
+			Port:               port,
+			Signer:             kp.Signer,
+			HostKeyFingerprint: "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+			Timeout:            3 * time.Second,
+		})
+		if !errors.Is(err, ErrHostKeyChanged) {
+			t.Fatalf("Dial with wrong pin on broken-RSA server = %v, want ErrHostKeyChanged", err)
+		}
+	})
 }
