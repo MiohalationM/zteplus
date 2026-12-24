@@ -1358,12 +1358,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	if stockSt := s.be.StockTuningStatus(); stockSt.Attestation.CurrentFirmware != "" {
 		curFW = stockSt.Attestation.CurrentFirmware
 	}
-	fwBaseline := model.FirmwareBaseline
-	ident := strings.ToUpper(hw.BoardType + " " + st.Model)
-	isBE5100Base := strings.Contains(ident, "SR7100") || (strings.Contains(ident, "BE5100") && !strings.Contains(ident, "BE5100 PRO") && !strings.Contains(ident, "SR7110") && !strings.Contains(ident, "E3710P"))
-	if curFW != "" && !isBE5100Base {
-		fwBaseline = curFW
-	}
+	fwBaseline := model.FirmwareBaselineFor(hw.BoardType, st.Model, curFW)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version": model.Version, "api_version": model.APIVersion,
 		"firmware": curFW, "firmware_baseline": fwBaseline, "model": st.Model,

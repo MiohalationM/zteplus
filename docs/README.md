@@ -9,7 +9,7 @@
 | 你想做什么 | 推荐入口 |
 | :--- | :--- |
 | **新手装机 / 卸载 / 还原原厂** | [`README.md`](../README.md) → [`ZTEPlus 工具箱说明`](../companion/README.md) → [`安装与恢复指南`](INSTALL-AND-RESTORE.md) |
-| **查看自己手里的路由器是否支持** | [`兼容性矩阵`](COMPATIBILITY.md) · [`6 款已验证真机硬件档案`](devices/README.md) |
+| **查看自己手里的路由器是否支持** | [`兼容性矩阵`](COMPATIBILITY.md) · [`真机硬件档案`](devices/README.md) |
 | **为其他中兴路由器提交适配 PR（支持 AI 辅助）** | [`新机型适配与 PR 规范`](DEVICE-ADAPTATION.md) → [`BE7200 Pro+ 实战案例`](devices/CASE-STUDY-SR7410.md) → [`AI 适配技能`](../skills/zteplus-device-adapt/SKILL.md) & [`AGENTS.md`](../AGENTS.md) |
 | **让 AI 助手通过 MCP 运维路由器** | [`AI 运维技能手册`](../skills/zteplus-router/SKILL.md) · [`原厂底层联合调优设计`](design/MCP-STOCK-TUNING-DESIGN.md) · [`API 与 MCP 契约`](design/API-CONTRACT.md) |
 | **参与前后端或工具箱开发** | [`总体架构设计`](design/ARCHITECTURE-DESIGN.md) · [`四端工具箱架构`](design/COMPANION-ARCHITECTURE.md) · [`Web 控制台开发`](../web/README.md) · [`贡献指南`](../CONTRIBUTING.md) |
@@ -33,15 +33,16 @@ docs/
 ├── ROADMAP.md                         # v2.0.0 基线与演进路线图
 │
 ├── devices/                           # 真机硬件档案与适配实战案例（按型号独立归档）
-│   ├── README.md                      # 6 款已验证真机硬件横评与架构分层速查表
+│   ├── README.md                      # 真机硬件横评与架构分层速查表
 │   ├── SR7100.md                      # 中兴巡天 BE5100（ZXSLC SR7100）
 │   ├── SR7110.md                      # 中兴巡天 BE5100 Pro+（ZXSLC SR7110 / E3710P）
 │   ├── SR7011.md                      # 中兴巡天 BE3600 Pro（ZXSLC SR7011 · 紧凑档 256M）
 │   ├── SR7310.md                      # 中兴问天 BE6800 Pro+（ZXSLC SR7310）
 │   ├── SR7410.md                      # 中兴问天 BE7200 Pro+（ZXSLC SR7410）
+│   ├── SR7420.md                      # 中兴问天 BE7200 Max（ZXSLC SR7420）
 │   ├── E2631.md                       # 中兴巡天 AX3000（ZXHN E2631 · ZTEPlus-Lite Beta）
 │   ├── CASE-STUDY-SR7410.md           # 问天 BE7200 Pro+ 双阶段适配与三层架构实战案例
-│   └── profiles-contract.json         # 6 款已验证机型公开白名单契约（供离线一致性校验）
+│   └── profiles-contract.json         # 机型公开白名单契约（供离线一致性校验）
 │
 ├── design/                            # 总体架构、接口契约与子系统设计
 │   ├── ARCHITECTURE-DESIGN.md         # 路由器端总体架构、DNS/过滤数据面与安全护栏

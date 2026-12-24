@@ -179,11 +179,9 @@ def verify_backup_dir(
         with open(cfg, "rb") as fh:
             blob = fh.read()
         try:
-            key_str, iv_str = zte_cfg.discover_key(blob)
-            xml, chunk, _ = zte_cfg.decode(blob, key_str, iv_str)
-            identical = zte_cfg.encode(xml, key_str, iv_str, chunk) == blob
-            check("config decode", True, "key_len=%d / %d B xml" % (len(key_str), len(xml)))
-            check("config re-encode identical", identical)
+            report, xml = zte_cfg.roundtrip_report(blob)
+            check("config decode", True, "key_len=%d / %d B xml" % (len(report["key"]), len(xml)))
+            check("config re-encode identical", report["byte_identical"])
             plain = os.path.join(backup_dir, "config.xml")
             if os.path.isfile(plain):
                 with open(plain, "rb") as pfh:

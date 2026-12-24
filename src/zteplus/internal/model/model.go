@@ -4,7 +4,10 @@
 // rename a field without updating the contract and the Web frontend together.
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Version is the zteplus product version.
 var Version = "2.0.0"
@@ -14,6 +17,23 @@ const APIVersion = "v1"
 
 // FirmwareBaseline is the verified BE5100 firmware baseline.
 const FirmwareBaseline = "V1.0.0.4B8.8000"
+
+// FirmwareBaselineFor keeps system info and exported diagnostics consistent.
+// Prefer an explicit board code to a configurable display name.
+func FirmwareBaselineFor(board, name, current string) string {
+	board = strings.ToUpper(strings.TrimSpace(board))
+	name = strings.ToUpper(strings.TrimSpace(name))
+	if board == "SR7420" || (board == "" && (name == "ZXSLC SR7420" || name == "BE7200 MAX / ZXSLC SR7420")) {
+		return "V1.0.0.2B4.8000"
+	}
+	ident := board + " " + name
+	isBE5100 := strings.Contains(ident, "SR7100") || (strings.Contains(ident, "BE5100") &&
+		!strings.Contains(ident, "BE5100 PRO") && !strings.Contains(ident, "SR7110") && !strings.Contains(ident, "E3710P"))
+	if current != "" && !isBE5100 {
+		return current
+	}
+	return FirmwareBaseline
+}
 
 // Mode is a legacy dataplane mode (public builds run bypass only).
 type Mode string

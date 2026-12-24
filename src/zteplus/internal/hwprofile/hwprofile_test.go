@@ -381,6 +381,34 @@ func TestProbeSR7410ProTier(t *testing.T) {
 	}
 }
 
+func TestProbeSR7420ProPorts(t *testing.T) {
+	fs := &fakeFS{
+		files: map[string]string{
+			"/proc/capability/boardtype": "type: SR7420\ncpuname: ZX279133\ncpuprocess: 2\ntotalram: 1024M\nflashsize: 256M\n",
+			"/proc/meminfo":              "MemTotal: 679284 kB\n",
+			"/proc/capability/ethernetmac": "IfName Speed Duplex\n" +
+				"eth0 2500Mbps full\neth1 2500Mbps full\neth2 2500Mbps full\neth3 2500Mbps full\neth4 10000Mbps full\nwan_lport: 0\n",
+			"/sys/class/net/eth4/carrier": "0\n",
+		},
+		stats: map[string]bool{"/sbin/apstats": true, "/sbin/wlanconfig": true, "/sys/class/net/mld0": true},
+	}
+	p := Probe(context.Background(), fs, nil)
+	if p.BoardType != "SR7420" || p.Tier != TierPro || p.WiFiVendor != "qualcomm" || !p.HasMLO {
+		t.Fatalf("unexpected Max hardware profile: %+v", p)
+	}
+	if len(p.Ports) != 5 {
+		t.Fatalf("Max ports: %+v", p.Ports)
+	}
+	for i, want := range []int{2500, 2500, 2500, 2500, 10000} {
+		if p.Ports[i].MaxSpeedMbps != want {
+			t.Errorf("Max port %d: got %d Mbps, want %d", i, p.Ports[i].MaxSpeedMbps, want)
+		}
+	}
+	if p.Ports[4].LinkUp {
+		t.Error("the 10 GbE port's maximum speed is not evidence of a live link")
+	}
+}
+
 func TestClassifyTierFallbackWithoutBoardType(t *testing.T) {
 	if got := ClassifyTier(0, 413<<20); got != TierStandard {
 		t.Fatalf("413 MiB MemTotal = %q, want standard", got)

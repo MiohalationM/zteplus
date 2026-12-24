@@ -1027,6 +1027,14 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	// A shared backup format (e.g. SR7410/SR7420) cannot validate a manual
+	// selection. Reject a known mismatch even when auto-backup is disabled.
+	if res.WebOK && pinned {
+		if live, ok := ztecfg.ProfileByBoardOrModel(res.Model, boardTypeFromInspect(res)); ok && live.ID != inspectProfileID {
+			writeError(w, http.StatusConflict, fmt.Errorf("选择的机型档案 %s 与检测到的 %s（%s）不符，请改用自动识别", inspectProfileID, live.DisplayName, live.ID))
+			return
+		}
+	}
 	s.setLastInspect(res)
 	if !res.WebOK {
 		msg := "原厂管理员密码错误或无法连接路由器原厂后台"

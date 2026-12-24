@@ -11,7 +11,7 @@ const images = new Set<string>()
 for (const file of readdirSync('dist', { recursive: true, encoding: 'utf8' }).filter((f) =>
   f.endsWith('.html'),
 )) {
-  const path = '/' + file.replace(/index\.html$/, '')
+  const path = '/' + file.replaceAll('\\', '/').replace(/index\.html$/, '')
   const doc = new JSDOM(read('dist/' + file)).window.document
   if (path === '/demo/console.html') {
     const scripts = [...doc.scripts]

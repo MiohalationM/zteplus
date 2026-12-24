@@ -26,10 +26,10 @@
 | 晴天 BE5100 Pro+ | ZXSLC SR7115 | V1.0.0.3B7 / 4B8+ | 🟡 同平台推断 | ⚪ 待实测 | 同一 CSP 固件族、同系 Type-4 密钥前缀；欢迎提交实测 PR |
 | **问天 BE7200 Pro+** | **ZXSLC SR7410** | **V1.0.0.7B4.8000+**（实测 `7B4` / `8B4`） | ✅ **真机验证** | ✅ **真机验证** | 已完成 `7B4` 与 `8B4` 全链路真机验收：Type-4 冷备往返校验、纯原厂 Web 开 Telnet、独立 `PluginInfo` 永久 SSH 与 `:9099` 双冷启自启、`7B4 → 8B4` 官方直连跨槽升级自启、高通 Wi-Fi 7 `wlanconfig`/`apstats` 识别、`96 MiB` tmpfs 及 `standard` / `full` 零残留还原原厂（安装后 `/Plugin` 仍余 `30.6–31.4 MiB`），详见 [`docs/devices/SR7410.md`](devices/SR7410.md) 与 [`docs/devices/CASE-STUDY-SR7410.md`](devices/CASE-STUDY-SR7410.md) |
 | **巡天 AX3000** | **ZXHN E2631**（主板 `E1630`） | **V1.0.0.7B6.8000+**（实测 `7B6` / `8B8`） | ✅ **真机验证（`lite_beta`）**<br /><sub>冷备 / 开关 Telnet / 静态 ARMv5 持久 SSH / 还原</sub> | 🧪 **`ZTEPlus-Lite (Beta)`**<br /><sub>✅ 真机验证</sub> | Wi-Fi 6 代际平台（32 位 `armv7l` 软浮点 `ZX279128S` 无 VFP/NEON + `256 MiB` DDR + `Linux 4.1.25` 无 `cgroups` + uClibc `0.9.33.2` + 无独立 `/Plugin` 分区与 `PluginInfo`）；已完成 `7B6` 与 `8B8` 双版本全链路实测：`E2631Key13515211` 往返校验、免重启关断 `:23`、`/status/zteplus-lite/ssh` 静态 Dropbear（`musl libc` MIT）、`ZTEPlus-Lite`（安装后 `/status` 余 `2.76 MiB`；双核解锁、1970 时钟护栏、严格无 `'unsafe-inline'` CSP、DoT DNS、在线设备 + `bypass_macs`、定时自动刷新广告规则、Hosts、WOL、UU 安全暂停开关）及两档零残留还原。**诚实边界**：不支持 AI MCP、原厂无线与 FFE 调优及 `cgroups` 硬隔离。详见 [`docs/devices/E2631.md`](devices/E2631.md) |
-| 问天 BE7200 MAX | ZXSLC SR7420 | V1.0.0.2B4.8000 | 🔵 上游已验 | ⚪ 待评估 | 社区项目已验证 4 字段改法（mouzhi/zte-sr7420-telnet），欢迎按规范提交 Tier 1 PR |
+| **问天 BE7200 Max** | **ZXSLC SR7420** | **V1.0.0.2B4.8000** | 🟡 冷备与公钥 SSH 已实测 | 🟡 完整版安装、重启自启已实测 | 与 SR7410 共用容器格式，需结合原厂 Web 和 `DevInfo` 识别。1 GiB RAM、4×2.5G 与 1×10G，`/Plugin` 64 MiB。卸载和彻底还原待验，详见 [SR7420 真机档案](devices/SR7420.md) |
 | 其他 ZTE CSP 4B8+ 机型 | — | 4B8+ | ⚪ 欢迎提交 PR | ⚪ 欢迎提交 PR | 可通过 `companion/core/ztecfg/profile.go` 的 `DeviceProfile` 扩展，详见 [`docs/DEVICE-ADAPTATION.md`](DEVICE-ADAPTATION.md) |
 
-图例：✅ 本项目真机验证 · 🔵 他人真机验证（引用） · 🟡 同平台推断 · ⚪ 未评估 / 待社区 PR
+图例：✅ 本项目真机验证 · 🔵 他人真机验证（引用） · 🟡 部分实测或同平台推断（见各行说明） · ⚪ 未评估 / 待社区 PR
 
 > **想为自己的中兴路由器提交适配（欢迎人工或 AI 辅助）？**
 > 完整 PR 规范、数据采集命令与真机验收清单见 **[`docs/DEVICE-ADAPTATION.md`](DEVICE-ADAPTATION.md)**、**[`AGENTS.md`](../AGENTS.md)** 与 **[`CONTRIBUTING.md`](../CONTRIBUTING.md)**；不熟悉开发也可直接提交 [机型适配申请 Issue](../.github/ISSUE_TEMPLATE/device_adaptation.yml)。

@@ -27,6 +27,9 @@ type DeviceProfile struct {
 	Aliases []string
 	// Keys lists the candidate container keys in discovery order.
 	Keys []KeyPair
+	// DeclaredKeysOnly disables board-prefix inference for a model whose
+	// verified container format is shared with a differently named board.
+	DeclaredKeysOnly bool
 	// ChunkSize is the preferred plaintext chunk size for fresh encodes.
 	ChunkSize uint32
 	// FirmwareMin is the oldest supported firmware version.
@@ -293,6 +296,21 @@ var defaultProfiles = []DeviceProfile{
 		DirectFlashELF:      true,
 		BusyBoxPath:         "/bin/busybox",
 	},
+	{
+		ID:          "sr7420",
+		DisplayName: "中兴问天 BE7200 Max（ZXSLC SR7420）",
+		Model:       "BE7200 Max / ZXSLC SR7420",
+		BoardType:   "SR7420",
+		Aliases:     []string{"BE7200Max"},
+		// 2B4 exports use the Pro+ format. Keep sr7410 first for key-only
+		// lookups and let Web identity or DevInfo distinguish the Max.
+		Keys: []KeyPair{
+			{Key: "SR7410Key80748010", IV: "SR7410Iv80748010"},
+		},
+		DeclaredKeysOnly: true,
+		ChunkSize:        64 * 1024,
+		FirmwareMin:      "V1.0.0.2B4.8000",
+	},
 }
 
 // DefaultProfiles returns the built-in profile registry. The first entry is the
@@ -356,6 +374,7 @@ func ProfileByBoardOrModel(model, boardType string) (DeviceProfile, bool) {
 	profiles := DefaultProfiles()
 
 	matchLongest := func(haystack string, tokensFn func(DeviceProfile) []string) (DeviceProfile, bool) {
+		hasBoardCode := explicitBoardCodeRE.MatchString(haystack)
 		var (
 			best    DeviceProfile
 			bestLen int
@@ -363,6 +382,11 @@ func ProfileByBoardOrModel(model, boardType string) (DeviceProfile, bool) {
 		for _, p := range profiles {
 			for _, rawTok := range tokensFn(p) {
 				tok := strings.ToUpper(strings.TrimSpace(rawTok))
+				// A compact marketing alias such as BE7200Max must not override
+				// a different or unsupported explicit board code in the same label.
+				if hasBoardCode && !explicitBoardCodeRE.MatchString(tok) {
+					continue
+				}
 				if tok != "" && len(tok) > bestLen && containsTokenBounded(haystack, tok) {
 					best = p
 					bestLen = len(tok)
@@ -420,7 +444,7 @@ func (p DeviceProfile) AcceptsKey(keyStr string) bool {
 		return true
 	}
 	bt := strings.ToUpper(strings.TrimSpace(p.BoardType))
-	if bt != "" && strings.HasPrefix(wantUpper, bt) {
+	if !p.DeclaredKeysOnly && bt != "" && strings.HasPrefix(wantUpper, bt) {
 		return true
 	}
 	for _, kp := range p.Keys {
@@ -461,7 +485,7 @@ func ProfileByKey(keyStr string) (DeviceProfile, bool) {
 	// 2) Exact BoardType prefix match (e.g. SR7100Key* -> be5100, SR7410Key* -> sr7410).
 	for _, p := range profiles {
 		bt := strings.ToUpper(strings.TrimSpace(p.BoardType))
-		if bt != "" && strings.HasPrefix(wantUpper, bt) {
+		if !p.DeclaredKeysOnly && bt != "" && strings.HasPrefix(wantUpper, bt) {
 			return p, true
 		}
 	}

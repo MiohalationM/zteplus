@@ -450,7 +450,7 @@ func syntheticConfigBlob(t *testing.T, kp ztecfg.KeyPair, devInfoDMs string) []b
 	return blob
 }
 
-func TestListBackupsSharedKeySR7310AndStaleSR7410(t *testing.T) {
+func TestListBackupsSharedKeyAndStaleManifests(t *testing.T) {
 	wd := t.TempDir()
 	beProf, ok := ztecfg.ProfileByID("be5100")
 	if !ok {
@@ -517,6 +517,14 @@ func TestListBackupsSharedKeySR7310AndStaleSR7410(t *testing.T) {
 			blob:       syntheticConfigBlob(t, beProf.Keys[0], ""),
 			wantID:     "be5100",
 			wantModel:  beProf.DisplayName,
+		},
+		{
+			dir:         "20261220-010007-sr7420-stale-sr7410",
+			manifestID:  "sr7410",
+			manifestMod: sr74Prof.DisplayName,
+			blob:        syntheticConfigBlob(t, sr74Prof.Keys[0], `<DM name="HostName" val="ZXSLC SR7420-test"/>`),
+			wantID:      "sr7420",
+			wantModel:   "中兴问天 BE7200 Max（ZXSLC SR7420）",
 		},
 	}
 
@@ -642,6 +650,24 @@ func TestFindExistingVerifiedBackupForProfileIsolatesSharedKeySiblings(t *testin
 	})
 }
 
+func TestConnectRejectsPinnedProPlusOnMaxWithoutAutoBackup(t *testing.T) {
+	srv := newTestServer(t)
+	srv.baseWorkDir = t.TempDir()
+	srv.enableProfileStore(t.TempDir())
+	web := &sr7410ConnectFakeWeb{wantPassword: "test-pw", model: "ZXSLC SR7420", firmware: "V1.0.0.2B4.8000"}
+	srv.deps = offlineDeps()
+	srv.deps.NewWeb = func(workflow.Request) workflow.WebAPI { return web }
+	headers := map[string]string{"X-ZTEPlus-Token": srv.token, "Content-Type": "application/json"}
+	req := strings.NewReader(`{"profile_id":"sr7410","web_password":"test-pw","auto_backup":false}`)
+	rec := do(t, srv.routes(), http.MethodPost, "/api/connect", req, headers)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "sr7420") {
+		t.Fatalf("expected Max profile conflict, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if srv.config().ProfilePinned || srv.config().WebPassword != "" {
+		t.Fatal("a conflicting connection must not persist a profile or password")
+	}
+}
+
 func TestUIContainsSR7310FallbackProfileOptions(t *testing.T) {
 	htmlBytes, err := uiFiles.ReadFile("ui/index.html")
 	if err != nil {
@@ -664,7 +690,11 @@ func TestUIContainsSR7310FallbackProfileOptions(t *testing.T) {
 	if got := strings.Count(html, wantOpt7011); got != 1 {
 		t.Fatalf("expected 1 sr7011 fallback option in index.html, got %d", got)
 	}
-	const wantAuto = `<option value="auto">自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / AX3000）</option>`
+	const wantOpt7420 = `<option value="sr7420">中兴问天 BE7200 Max（ZXSLC SR7420）</option>`
+	if got := strings.Count(html, wantOpt7420); got != 1 {
+		t.Fatalf("expected 1 sr7420 fallback option in index.html, got %d", got)
+	}
+	const wantAuto = `<option value="auto">自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / AX3000）</option>`
 	if got := strings.Count(html, wantAuto); got != 1 {
 		t.Fatalf("expected 1 updated auto option in index.html, got %d", got)
 	}
@@ -674,6 +704,9 @@ func TestUIContainsSR7310FallbackProfileOptions(t *testing.T) {
 	}
 	if !strings.Contains(string(jsBytes), "BE5100 Pro+") {
 		t.Fatal("app.js auto option fallback missing BE5100 Pro+")
+	}
+	if !strings.Contains(string(jsBytes), "BE7200 Max") {
+		t.Fatal("app.js auto option fallback missing BE7200 Max")
 	}
 }
 

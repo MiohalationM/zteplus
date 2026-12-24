@@ -56,6 +56,16 @@
       "min_firmware": "V1.0.0.2B4.8000",
       "support_tier": "full",
       "autostart": "qduu"
+    },
+    {
+      "id": "sr7420",
+      "board": "SR7420",
+      "aliases": [
+        "BE7200Max"
+      ],
+      "min_firmware": "V1.0.0.2B4.8000",
+      "support_tier": "full",
+      "autostart": "plugininfo"
     }
   ]
 }
