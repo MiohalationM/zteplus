@@ -106,6 +106,20 @@ func isMaxBytesError(err error) bool {
 	return errors.As(err, &maxErr)
 }
 
+func ensureSafeUSBStageDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if err == nil {
+		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return errors.New("USB 暂存目录异常，拒绝写入符号链接或非目录")
+		}
+		return nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return os.MkdirAll(dir, 0o755)
+	}
+	return err
+}
+
 func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, install bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	storageTarget := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("storage")))
@@ -147,8 +161,8 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 			writeError(w, http.StatusConflict, "usb_unavailable", err.Error())
 			return
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			writeError(w, http.StatusServiceUnavailable, "temp_unavailable", "无法创建 USB 暂存目录")
+		if err := ensureSafeUSBStageDir(dir); err != nil {
+			writeError(w, http.StatusConflict, "usb_unavailable", "无法创建或校验 USB 暂存目录")
 			return
 		}
 		stageDir = dir
@@ -322,13 +336,20 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 		item rpkghost.Item
 		ierr error
 	)
-	if storageTarget == rpkghost.StorageUSB {
+	switch storageTarget {
+	case rpkghost.StorageUSB:
 		if optBe, ok := s.be.(rpkgInstallOptsBackend); ok {
 			item, ierr = optBe.RPKGInstallWithOptions(r.Context(), tmp, pkgSize, pubKey, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB})
 		} else {
 			ierr = rpkghost.ErrUSBUnavailable
 		}
-	} else {
+	case rpkghost.StorageInternal:
+		if optBe, ok := s.be.(rpkgInstallOptsBackend); ok {
+			item, ierr = optBe.RPKGInstallWithOptions(r.Context(), tmp, pkgSize, pubKey, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageInternal})
+		} else {
+			item, ierr = b.RPKGInstall(r.Context(), tmp, pkgSize, pubKey, "", 0)
+		}
+	default:
 		item, ierr = b.RPKGInstall(r.Context(), tmp, pkgSize, pubKey, "", 0)
 	}
 	if ierr != nil {

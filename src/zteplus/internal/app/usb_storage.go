@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,6 +28,7 @@ type USBStorageStatus struct {
 
 type usbProbeCacheEntry struct {
 	mu      sync.Mutex
+	gen     uint64
 	checked time.Time
 	vols    []usbstore.Volume
 }
@@ -34,26 +37,35 @@ func (a *App) discoverUSBVolumes(force bool) []usbstore.Volume {
 	c := &a.usbProbe
 	now := a.now()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !force && !c.checked.IsZero() && now.Sub(c.checked) < 2*time.Second {
 		out := make([]usbstore.Volume, len(c.vols))
 		copy(out, c.vols)
+		c.mu.Unlock()
 		return out
 	}
+	gen := c.gen
+	c.mu.Unlock()
+
 	vols, err := usbstore.DiscoverVolumes(nil, nil)
 	if err != nil {
 		vols = nil
 	}
-	c.vols = vols
-	c.checked = now
+	done := a.now()
 	out := make([]usbstore.Volume, len(vols))
 	copy(out, vols)
+	c.mu.Lock()
+	if c.gen == gen {
+		c.vols = vols
+		c.checked = done
+	}
+	c.mu.Unlock()
 	return out
 }
 
 func (a *App) invalidateUSBCache() {
 	c := &a.usbProbe
 	c.mu.Lock()
+	c.gen++
 	c.checked = time.Time{}
 	c.vols = nil
 	c.mu.Unlock()
@@ -108,14 +120,36 @@ func (a *App) USBStorageStatus() USBStorageStatus {
 	return st
 }
 
-// ActiveUSBStageDir returns a writable staging directory on the active bound USB
-// volume so large USB plugin uploads never exhaust /tmp tmpfs.
+// ActiveUSBStageDir re-probes and verifies the bound USB volume live, ensures
+// .stage exists inside the confined .zteplus root (rejecting symlinks), and
+// returns its path so large USB plugin uploads never exhaust /tmp tmpfs.
 func (a *App) ActiveUSBStageDir() (string, error) {
-	mnt, _, _ := a.activeUSBVolume()
-	if mnt == "" {
+	boundID := strings.TrimSpace(a.store.Get().Plugins.USBVolumeID)
+	if boundID == "" {
 		return "", rpkghost.ErrUSBUnavailable
 	}
-	return filepath.Join(mnt, usbstore.MetaDir, ".stage"), nil
+	vols := a.discoverUSBVolumes(true)
+	vol, ok := usbstore.ResolveBoundVolume(vols, boundID)
+	if !ok || vol.ReadOnly {
+		return "", rpkghost.ErrUSBUnavailable
+	}
+	root, err := usbstore.VerifyVolumeAt(vol.MountPoint, boundID)
+	if err != nil {
+		return "", rpkghost.ErrUSBUnavailable
+	}
+	defer root.Close()
+	if fi, err := root.Lstat(".stage"); err == nil {
+		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("USB 暂存目录异常，拒绝写入符号链接或非目录")
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if err := root.Mkdir(".stage", 0o755); err != nil {
+			return "", fmt.Errorf("无法创建 USB 暂存目录: %w", err)
+		}
+	} else {
+		return "", fmt.Errorf("检查 USB 暂存目录失败: %w", err)
+	}
+	return filepath.Join(vol.MountPoint, usbstore.MetaDir, ".stage"), nil
 }
 
 // BindUSBVolume verifies that mountPoint is a discovered writable USB volume,
@@ -160,9 +194,7 @@ func (a *App) BindUSBVolume(mountPoint string) (USBStorageStatus, error) {
 	return a.USBStorageStatus(), nil
 }
 
-// EjectUSBVolume gracefully stops all USB-resident plugins before physical removal
-// without unmounting stock firmware Samba/FTP shares.
-func (a *App) EjectUSBVolume(ctx context.Context) error {
+func (a *App) ejectUSBVolumeWithWork(ctx context.Context) error {
 	h := &a.pluginHost
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -171,9 +203,22 @@ func (a *App) EjectUSBVolume(ctx context.Context) error {
 		return nil
 	}
 	err := m.EjectUSB(ctx)
-	m.PublishHostEvent("usb_detached", map[string]any{"ejected": true})
+	m.PublishHostEvent("usb_detached", map[string]any{"ejected": err == nil})
 	a.invalidateUSBCache()
 	return err
+}
+
+// EjectUSBVolume gracefully stops all USB-resident plugins before physical removal
+// without unmounting stock firmware Samba/FTP shares. It enforces lock order
+// packageWork -> pluginHost.mu -> m.mu and returns rpkghost.ErrBusy while a
+// package upload or download is active.
+func (a *App) EjectUSBVolume(ctx context.Context) error {
+	release, ok := a.TryPackageWork()
+	if !ok {
+		return rpkghost.ErrBusy
+	}
+	defer release()
+	return a.ejectUSBVolumeWithWork(ctx)
 }
 
 // UnbindUSBVolume stops USB-resident plugins and clears the saved USB volume ID.
@@ -181,7 +226,12 @@ func (a *App) UnbindUSBVolume(ctx context.Context) (USBStorageStatus, error) {
 	if err := a.pluginMutationError(); err != nil {
 		return USBStorageStatus{}, err
 	}
-	if err := a.EjectUSBVolume(ctx); err != nil {
+	release, ok := a.TryPackageWork()
+	if !ok {
+		return USBStorageStatus{}, rpkghost.ErrBusy
+	}
+	defer release()
+	if err := a.ejectUSBVolumeWithWork(ctx); err != nil {
 		return USBStorageStatus{}, err
 	}
 	if err := a.store.Update(func(c *config.Config) error {

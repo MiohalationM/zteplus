@@ -30,6 +30,7 @@ import (
 	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
 	"zteplus/internal/platform"
+	"zteplus/internal/rpkghost"
 	"zteplus/internal/server"
 	"zteplus/internal/stewards"
 	"zteplus/internal/stocktune"
@@ -160,8 +161,9 @@ type App struct {
 	deviceReads chan struct{}
 
 	// modeMu serialises every operation that changes capture/DNS state.
-	// Lock hierarchy: snapMu -> feedMu -> modeMu -> dnsSyncMu -> leaf locks.
-	// Code holding dnsSyncMu must never acquire modeMu.
+	// Lock hierarchy: snapMu -> feedMu -> pluginHost.mu -> m.mu -> modeMu -> dnsSyncMu -> leaf locks.
+	// Code holding dnsSyncMu must never acquire modeMu. Code holding modeMu
+	// must never acquire pluginHost.mu or m.mu.
 	modeMu       sync.Mutex
 	dnsSyncMu    sync.Mutex
 	pauseMu      sync.RWMutex
@@ -193,8 +195,16 @@ type App struct {
 	installedBytes              int64
 	health                      healthMonitor
 
-	teleMu   sync.Mutex
-	teleSubs map[chan model.TrafficSample]struct{}
+	teleMu     sync.Mutex
+	teleSubs   map[chan model.TrafficSample]struct{}
+	hostEvents struct {
+		mu           sync.Mutex
+		primedDevs   bool
+		onlineByMAC  map[string]bool
+		primedWAN    bool
+		lastWANIface string
+		lastWANUp    bool
+	}
 
 	binDir   string
 	freeFunc func(string) (int64, error)
@@ -471,7 +481,7 @@ func New(opts Options) (*App, error) {
 	a.initPluginHost()
 	if opts.StockTune != nil {
 		a.stock = opts.StockTune
-	} else {
+	} else if a.plat == nil || a.plat.SupportsStockTuning() {
 		stOpts := stocktune.Options{
 			ConfigDir:       filepath.Dir(store.Path()),
 			RouterIP:        resolveStockRouterIP(cfg.Dataplane.BrIface, bindAddr, cfg.Dataplane.LanCIDR),
@@ -569,6 +579,7 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 	// Prime the first telemetry sample immediately so /status reports WAN and
 	// estimated device rates without waiting for the background ticker.
 	a.mon.Tick()
+	a.publishWANEvent(a.mon.WAN())
 	a.applyDeviceTraffic(devs, true)
 	if !dpBlocked {
 		a.syncAccess(ctx, true)
@@ -1091,6 +1102,7 @@ func (a *App) discoverDevices() []model.Device {
 	started := time.Now()
 	devs := a.devs.Refresh()
 	a.dns.ObserveDevices(devs, started)
+	a.publishDeviceEvents(devs)
 	return devs
 }
 
@@ -1264,6 +1276,7 @@ func (a *App) raiseAlert(al model.Alert) {
 }
 
 func (a *App) publishTelemetry(s model.TrafficSample) {
+	a.publishWANEvent(a.mon.WAN())
 	a.teleMu.Lock()
 	defer a.teleMu.Unlock()
 	for ch := range a.teleSubs {
@@ -1271,6 +1284,106 @@ func (a *App) publishTelemetry(s model.TrafficSample) {
 		case ch <- s:
 		default: // drop rather than block the sampler
 		}
+	}
+}
+
+func (a *App) publishDeviceEvents(devs []model.Device) {
+	type devEvt struct {
+		kind    string
+		payload map[string]any
+	}
+	var events []devEvt
+	seen := make(map[string]bool, len(devs))
+	a.hostEvents.mu.Lock()
+	if !a.hostEvents.primedDevs {
+		a.hostEvents.primedDevs = true
+		a.hostEvents.onlineByMAC = make(map[string]bool, len(devs))
+		for _, d := range devs {
+			if d.Internal || d.MAC == "" {
+				continue
+			}
+			a.hostEvents.onlineByMAC[d.MAC] = d.Online
+		}
+		a.hostEvents.mu.Unlock()
+		return
+	}
+	if a.hostEvents.onlineByMAC == nil {
+		a.hostEvents.onlineByMAC = make(map[string]bool, len(devs))
+	}
+	for _, d := range devs {
+		if d.Internal || d.MAC == "" {
+			continue
+		}
+		seen[d.MAC] = true
+		prev, known := a.hostEvents.onlineByMAC[d.MAC]
+		if (!known && d.Online) || (known && prev != d.Online) {
+			kind := "device_offline"
+			if d.Online {
+				kind = "device_online"
+			}
+			events = append(events, devEvt{
+				kind: kind,
+				payload: map[string]any{
+					"mac":      d.MAC,
+					"ip":       d.IP,
+					"hostname": rpkghost.SanitizeMCPError(d.Hostname),
+					"online":   d.Online,
+				},
+			})
+		}
+		a.hostEvents.onlineByMAC[d.MAC] = d.Online
+	}
+	for mac, wasOnline := range a.hostEvents.onlineByMAC {
+		if !seen[mac] {
+			if wasOnline {
+				events = append(events, devEvt{
+					kind: "device_offline",
+					payload: map[string]any{
+						"mac":    mac,
+						"online": false,
+					},
+				})
+			}
+			delete(a.hostEvents.onlineByMAC, mac)
+		}
+	}
+	a.hostEvents.mu.Unlock()
+
+	if len(events) == 0 {
+		return
+	}
+	m := a.pluginHost.signed.Load()
+	if m == nil {
+		return
+	}
+	for _, ev := range events {
+		m.PublishHostEvent(ev.kind, ev.payload)
+	}
+}
+
+func (a *App) publishWANEvent(wan model.WANStatus) {
+	iface := strings.TrimSpace(wan.Iface)
+	up := iface != "" && iface != "br0" && !wan.UpdatedAt.IsZero()
+	var emit bool
+	a.hostEvents.mu.Lock()
+	if !a.hostEvents.primedWAN {
+		a.hostEvents.primedWAN = true
+		a.hostEvents.lastWANIface = iface
+		a.hostEvents.lastWANUp = up
+	} else if iface != a.hostEvents.lastWANIface || up != a.hostEvents.lastWANUp {
+		a.hostEvents.lastWANIface = iface
+		a.hostEvents.lastWANUp = up
+		emit = true
+	}
+	a.hostEvents.mu.Unlock()
+	if !emit {
+		return
+	}
+	if m := a.pluginHost.signed.Load(); m != nil {
+		m.PublishHostEvent("wan_changed", map[string]any{
+			"iface": iface,
+			"up":    up,
+		})
 	}
 }
 

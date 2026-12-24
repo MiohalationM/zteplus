@@ -111,7 +111,7 @@ func (s *Server) pluginTools() []mcp.ToolDef {
 							CrashCount:     current.CrashCount,
 							LastError:      rpkghost.SanitizeMCPError(current.LastError),
 							HealthState:    current.HealthState,
-							RuntimeSummary: current.RuntimeSummary,
+							RuntimeSummary: rpkghost.SanitizeMCPSummary(current.RuntimeSummary),
 							Network:        current.Network,
 						}
 						if args.IncludeLogs {

@@ -84,6 +84,11 @@ func (s *Server) handleRPKGUSBEject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "not_supported", "当前环境不支持安全弹出 USB")
 		return
 	}
+	if !s.rpkgGate.TryLock() {
+		writeError(w, http.StatusConflict, "busy", "已有插件正在安装或下载，请稍后再弹出 USB")
+		return
+	}
+	defer s.rpkgGate.Unlock()
 	if err := b.EjectUSBVolume(r.Context()); err != nil {
 		writeError(w, http.StatusConflict, "usb_eject_failed", err.Error())
 		return
@@ -100,6 +105,11 @@ func (s *Server) handleRPKGUSBUnbind(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "not_supported", "当前环境不支持解绑 USB 扩展存储")
 		return
 	}
+	if !s.rpkgGate.TryLock() {
+		writeError(w, http.StatusConflict, "busy", "已有插件正在安装或下载，请稍后再弹出 USB")
+		return
+	}
+	defer s.rpkgGate.Unlock()
 	st, err := b.UnbindUSBVolumeAny(r.Context())
 	if err != nil {
 		writeError(w, http.StatusConflict, "usb_unbind_failed", err.Error())

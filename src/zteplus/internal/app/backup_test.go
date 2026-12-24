@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"zteplus/internal/config"
 	"zteplus/internal/model"
@@ -602,4 +603,287 @@ func TestPendingPluginRecipesConcurrency(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+type slowModeNetHook struct {
+	a *App
+}
+
+func (h slowModeNetHook) AttachPluginDNS(id string, port int, scope string, devs []string) error {
+	h.a.modeMu.Lock()
+	time.Sleep(2 * time.Millisecond)
+	h.a.modeMu.Unlock()
+	return nil
+}
+func (h slowModeNetHook) DetachPluginDNS(string) {
+	h.a.modeMu.Lock()
+	time.Sleep(2 * time.Millisecond)
+	h.a.modeMu.Unlock()
+}
+func (h slowModeNetHook) PluginDNSStats(string) (bool, uint64, uint64) { return false, 0, 0 }
+func (h slowModeNetHook) AttachPluginRedirect(context.Context, string, int, int, string, []string, []string) (string, bool, error) {
+	return "", false, nil
+}
+func (h slowModeNetHook) DetachPluginRedirect(context.Context, string) error { return nil }
+func (h slowModeNetHook) PluginRedirectState(string) (bool, string, bool)    { return false, "", false }
+
+func TestPreviewAndRestoreSnapshotConcurrentWithRPKGStopNoDeadlock(t *testing.T) {
+	ctx := t.Context()
+	a := newTestApp(t)
+	cfg := a.store.Get()
+	m, err := rpkghost.New(rpkghost.Options{
+		Root:          filepath.Join(cfg.Plugins.Dir, "rpkg-v1"),
+		Runtime:       filepath.Join(cfg.RuntimeDir, "rpkg-v1"),
+		Floor:         0,
+		HostVersion:   model.Version,
+		HostVendor:    "zte",
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		DisableCgroup: true,
+		Network:       slowModeNetHook{a: a},
+	})
+	if err != nil {
+		t.Fatalf("rpkghost.New: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	a.pluginHost.signed.Store(m)
+
+	svcBytes := demoServicePkg(t)
+	if _, err := m.Install(ctx, bytes.NewReader(svcBytes), int64(len(svcBytes)), nil, "example/zeta-service", 1); err != nil {
+		t.Fatal(err)
+	}
+	netCfg := rpkghost.NetworkConfig{DNSScope: "lan"}
+	if _, err := m.Configure(ctx, "zeta-service", rpkghost.ConfigPatch{Network: &netCfg}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := a.CreateSnapshot(ctx, server.SnapshotCreateRequest{Name: "concurrent-test"})
+	if err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				if _, err := a.PreviewSnapshot(ctx, snap.ID, ""); err != nil {
+					t.Errorf("PreviewSnapshot: %v", err)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				if _, err := a.RPKGStop(ctx, "zeta-service"); err != nil {
+					t.Errorf("RPKGStop: %v", err)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if _, err := a.RestoreSnapshot(ctx, snap.ID, ""); err != nil {
+					t.Errorf("RestoreSnapshot: %v", err)
+					return
+				}
+			}
+		}()
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock detected between PreviewSnapshot/RestoreSnapshot and RPKGStop")
+	}
+}
+
+func TestBackupRestorePersistsPendingPluginRecipesAcrossExec(t *testing.T) {
+	ctx := t.Context()
+	src := newTestApp(t)
+	srcMgr := attachTestRPKGHost(t, src)
+	svcBytes := demoServicePkg(t)
+	rtBytes := demoRuntimePkg(t)
+	if _, err := srcMgr.Install(ctx, bytes.NewReader(svcBytes), int64(len(svcBytes)), nil, "example/zeta-service", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srcMgr.Install(ctx, bytes.NewReader(rtBytes), int64(len(rtBytes)), nil, "example/alpha-runtime", 2); err != nil {
+		t.Fatal(err)
+	}
+	exp, err := src.Backup(ctx, server.BackupRequest{Action: "export", Password: "exec-test-password"})
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config", "config.json")
+	runDir := filepath.Join(dir, "run")
+	newAtSameDir := func() *App {
+		t.Helper()
+		appInst, err := New(Options{
+			DataDir:    dir,
+			ConfigPath: cfgPath,
+			RuntimeDir: runDir,
+			Plane:      &fakePlane{},
+			FreeSpace:  func(string) (int64, error) { return 64 << 20, nil },
+		})
+		if err != nil {
+			t.Fatalf("New at same dataDir: %v", err)
+		}
+		t.Cleanup(func() { _ = appInst.Close(context.Background()) })
+		return appInst
+	}
+
+	dst1 := newAtSameDir()
+	prev, err := dst1.Backup(ctx, server.BackupRequest{Action: "preview", Password: "exec-test-password", Data: exp.Data})
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	if _, err := dst1.Backup(ctx, server.BackupRequest{Action: "restore", Password: "exec-test-password", Data: exp.Data, Confirm: prev.Confirm}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	recipePath := filepath.Join(filepath.Dir(dst1.store.Path()), "pending-plugin-recipes.json")
+	fi, err := os.Stat(recipePath)
+	if err != nil {
+		t.Fatalf("pending-plugin-recipes.json missing after restore: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("pending-plugin-recipes.json mode=%o, want 0600", fi.Mode().Perm())
+	}
+	raw, err := os.ReadFile(recipePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk persistedPluginRecipes
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		t.Fatalf("invalid persisted JSON: %v", err)
+	}
+	if disk.RestoreID == "" || disk.RestoreID != dst1.store.Get().RestoreID || len(disk.Recipes) != 2 {
+		t.Fatalf("unexpected persisted payload: %+v (config RestoreID=%q)", disk, dst1.store.Get().RestoreID)
+	}
+
+	// Simulate syscall.Exec restart with a brand new App pointing at the same dataDir.
+	dst2 := newAtSameDir()
+	dst2Mgr := attachTestRPKGHost(t, dst2)
+	got := dst2.PendingPluginRecipes()
+	if len(got) != 2 || got[0].ID != "alpha-runtime" || got[1].ID != "zeta-service" {
+		t.Fatalf("brand new App lost pending recipes across exec: %+v", got)
+	}
+
+	// Applying one recipe updates the persisted file atomically to the remaining recipe.
+	if _, err := dst2Mgr.Install(ctx, bytes.NewReader(svcBytes), int64(len(svcBytes)), nil, "example/zeta-service", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst2.ApplyPluginRecipeConfig(ctx, "zeta-service"); err != nil {
+		t.Fatalf("ApplyPluginRecipeConfig: %v", err)
+	}
+	raw2, err := os.ReadFile(recipePath)
+	if err != nil {
+		t.Fatalf("recipe file missing after partial apply: %v", err)
+	}
+	var disk2 persistedPluginRecipes
+	if err := json.Unmarshal(raw2, &disk2); err != nil || len(disk2.Recipes) != 1 || disk2.Recipes[0].ID != "alpha-runtime" {
+		t.Fatalf("unexpected persisted recipes after partial apply: err=%v payload=%+v", err, disk2)
+	}
+
+	// ClearPendingPluginRecipes removes the persisted file.
+	dst2.ClearPendingPluginRecipes()
+	if _, err := os.Stat(recipePath); !os.IsNotExist(err) {
+		t.Fatalf("expected persisted file removed after ClearPendingPluginRecipes, err=%v", err)
+	}
+
+	// Corrupt file is quarantined cleanly without failing App startup.
+	if err := os.WriteFile(recipePath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dst3 := newAtSameDir()
+	if len(dst3.PendingPluginRecipes()) != 0 {
+		t.Fatalf("expected empty pending recipes after corrupt file quarantine, got %+v", dst3.PendingPluginRecipes())
+	}
+	if _, err := os.Stat(recipePath + ".corrupt"); err != nil {
+		t.Fatalf("expected corrupt file quarantined to .corrupt: %v", err)
+	}
+}
+
+func TestApplyPluginRecipeAtomicUpgradeAndMissingSchema(t *testing.T) {
+	ctx := t.Context()
+	a := newTestApp(t)
+	m := attachTestRPKGHost(t, a)
+
+	// Target plugin upgraded field "note" from text to secret.
+	upgradedPkg := packBackupTestPlugin(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "upgrade-plug",
+		Name:    "Upgrade Plug",
+		Version: "2.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindService,
+		Entry:   "bin/run.sh",
+	}, &rpkg.UISchema{
+		Fields: []rpkg.UIField{
+			{Key: "mode", Label: "Mode", Type: "text", Default: "normal"},
+			{Key: "note", Label: "Note", Type: "secret", Secret: true},
+		},
+	}, map[string]string{"bin/run.sh": "#!/bin/sh\nexit 0\n"})
+	if _, err := m.Install(ctx, bytes.NewReader(upgradedPkg), int64(len(upgradedPkg)), nil, "example/upgrade", 1); err != nil {
+		t.Fatal(err)
+	}
+	const targetSecret = "target-upgraded-secret-xyz"
+	if _, err := m.Configure(ctx, "upgrade-plug", rpkghost.ConfigPatch{
+		Values: map[string]any{"mode": "normal", "note": targetSecret},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Schema-less runtime plugin.
+	rtBytes := demoRuntimePkg(t)
+	if _, err := m.Install(ctx, bytes.NewReader(rtBytes), int64(len(rtBytes)), nil, "example/alpha-runtime", 2); err != nil {
+		t.Fatal(err)
+	}
+
+	a.setPendingPluginRecipes([]PluginRecipe{
+		{
+			ID:     "upgrade-plug",
+			Name:   "Upgrade Plug",
+			Kind:   rpkg.KindService,
+			Values: map[string]any{"mode": "fast", "note": "old-plaintext-value"},
+		},
+		{
+			ID:     "alpha-runtime",
+			Name:   "Alpha Runtime",
+			Kind:   rpkg.KindRuntime,
+			Values: map[string]any{"k": "v"},
+		},
+	})
+
+	if _, err := a.ApplyPluginRecipeConfig(ctx, "upgrade-plug"); err != nil {
+		t.Fatalf("ApplyPluginRecipeConfig upgrade-plug: %v", err)
+	}
+	valRaw, err := os.ReadFile(filepath.Join(a.store.Get().Plugins.Dir, "rpkg-v1", "upgrade-plug", "values.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(valRaw, []byte(targetSecret)) || bytes.Contains(valRaw, []byte("old-plaintext-value")) || !bytes.Contains(valRaw, []byte("fast")) {
+		t.Fatalf("upgraded secret field was not preserved: %s", valRaw)
+	}
+
+	// Missing schema with non-empty recipe values must fail and keep recipe pending.
+	if _, err := a.ApplyPluginRecipeConfig(ctx, "alpha-runtime"); err == nil {
+		t.Fatal("expected error applying recipe values to schema-less plugin")
+	}
+	rem := a.PendingPluginRecipes()
+	if len(rem) != 1 || rem[0].ID != "alpha-runtime" {
+		t.Fatalf("failed missing-schema apply dropped pending recipe: %+v", rem)
+	}
+}
+
+func TestCaptureSettingsWithRecipesValidatesAtExport(t *testing.T) {
+	a := newTestApp(t)
+	if _, err := a.captureSettingsWithRecipes(a.store.Get(), []PluginRecipe{{ID: "../bad-id"}}); err == nil {
+		t.Fatal("expected export-time validation error for invalid plugin recipe ID")
+	}
 }

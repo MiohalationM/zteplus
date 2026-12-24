@@ -67,6 +67,13 @@ func cloneIPv6Rules(rules []config.IPv6Rule) []config.IPv6Rule {
 }
 
 func (a *App) captureSettings(cfg config.Config) (portableSettings, error) {
+	return a.captureSettingsWithRecipes(cfg, a.capturePluginRecipes())
+}
+
+func (a *App) captureSettingsWithRecipes(cfg config.Config, recipes []PluginRecipe) (portableSettings, error) {
+	if err := validatePluginRecipes(recipes); err != nil {
+		return portableSettings{}, err
+	}
 	a.adsMetaMu.RLock()
 	curLists := normalizeAdLists(a.ads.Lists)
 	a.adsMetaMu.RUnlock()
@@ -139,7 +146,7 @@ func (a *App) captureSettings(cfg config.Config) (portableSettings, error) {
 		AdblockRefreshHours: &adblockRefreshHours,
 		IPv6:                &ipv6Rules,
 		SideStoreEnabled:    &sideStoreEnabled,
-		PluginRecipes:       a.capturePluginRecipes(),
+		PluginRecipes:       clonePluginRecipes(recipes),
 	}, nil
 }
 
@@ -320,17 +327,25 @@ func (a *App) Backup(ctx context.Context, req server.BackupRequest) (server.Back
 	if req.Action != "export" && req.Action != "preview" && req.Action != "restore" {
 		return info, errors.New("未知备份操作")
 	}
-	a.feedMu.Lock()
-	defer a.feedMu.Unlock()
-	if a.restorePending {
-		return info, errors.New("正在恢复配置")
-	}
 	if req.Action == "export" {
-		p, err := a.captureSettings(a.store.Get())
+		// Capture plugin recipes before taking feedMu so lock order stays clean
+		// and callers never invoke m.List() under modeMu.
+		recipes := a.capturePluginRecipes()
+		a.feedMu.Lock()
+		defer a.feedMu.Unlock()
+		if a.restorePending {
+			return info, errors.New("正在恢复配置")
+		}
+		p, err := a.captureSettingsWithRecipes(a.store.Get(), recipes)
 		if err != nil {
 			return info, err
 		}
 		return req.Seal(p)
+	}
+	a.feedMu.Lock()
+	defer a.feedMu.Unlock()
+	if a.restorePending {
+		return info, errors.New("正在恢复配置")
 	}
 	if err := req.Open(&p); err != nil {
 		return info, err
@@ -355,12 +370,15 @@ func (a *App) Backup(ctx context.Context, req server.BackupRequest) (server.Back
 	a.restoreToken = ""
 	// Serialize the commit and the pending flag with plugin starts and writes.
 	a.pluginHost.mu.Lock()
-	defer a.pluginHost.mu.Unlock()
+	installed := a.installedPluginIDs()
 	if err := a.commitRestore(&p); err != nil {
+		a.pluginHost.mu.Unlock()
 		return info, err
 	}
 	a.restorePending = true
 	a.restorePendingFlag.Store(true)
+	a.pluginHost.mu.Unlock()
+	a.emitRestoredPluginRecipesAlert(p.PluginRecipes, installed)
 	return info, nil
 }
 
@@ -378,7 +396,11 @@ func (a *App) recoverRestore() error {
 	dir := a.restoreDir()
 	raw, err := os.ReadFile(filepath.Join(dir, "journal"))
 	if os.IsNotExist(err) {
-		return os.RemoveAll(dir)
+		if rmErr := os.RemoveAll(dir); rmErr != nil {
+			return rmErr
+		}
+		a.loadPendingPluginRecipes("")
+		return nil
 	}
 	if err != nil {
 		return err
@@ -387,16 +409,24 @@ func (a *App) recoverRestore() error {
 	if json.Unmarshal(raw, &journal) != nil || journal.ID == "" {
 		return errors.New("恢复记录损坏")
 	}
-	if journal.ID != a.store.Get().RestoreID && journal.Changed {
-		if journal.Existed {
-			if err = os.Rename(filepath.Join(dir, "adblock.old"), a.feedPath("adblock")); err != nil && !os.IsNotExist(err) {
+	discardRestoreID := ""
+	if journal.ID != a.store.Get().RestoreID {
+		discardRestoreID = journal.ID
+		if journal.Changed {
+			if journal.Existed {
+				if err = os.Rename(filepath.Join(dir, "adblock.old"), a.feedPath("adblock")); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			} else if err = os.Remove(a.feedPath("adblock")); err != nil && !os.IsNotExist(err) {
 				return err
 			}
-		} else if err = os.Remove(a.feedPath("adblock")); err != nil && !os.IsNotExist(err) {
-			return err
 		}
 	}
-	return os.RemoveAll(dir)
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	a.loadPendingPluginRecipes(discardRestoreID)
+	return nil
 }
 
 func (a *App) commitRestore(p *portableSettings) error {
@@ -426,6 +456,9 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 			}
 		}
 	}()
+	if err := validatePluginRecipes(p.PluginRecipes); err != nil {
+		return err
+	}
 	cfg := a.store.Get()
 	p.apply(&cfg)
 	cfg.DNS.CacheSize = a.clampDNSCacheSize(cfg.DNS.CacheSize)
@@ -433,11 +466,22 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 	if err != nil {
 		return err
 	}
+	var recipeBytes int64
+	if len(p.PluginRecipes) > 0 {
+		rawRecipes, rErr := json.Marshal(persistedPluginRecipes{
+			RestoreID: journal.ID,
+			Recipes:   p.PluginRecipes,
+		})
+		if rErr != nil {
+			return rErr
+		}
+		recipeBytes = int64(len(rawRecipes))
+	}
 	freeFn := a.freeFunc
 	if freeFn == nil {
 		freeFn = util.FreeSpace
 	}
-	floor := max(5<<20, cfg.Plugins.FlashFloorBytes) + int64(len(configData)) + 65536
+	floor := max(5<<20, cfg.Plugins.FlashFloorBytes) + int64(len(configData)) + recipeBytes + 65536
 	adData, err := json.Marshal(adStore{Version: 1, Lists: p.Lists})
 	if err != nil {
 		return err
@@ -491,6 +535,5 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 	if err != nil {
 		return err
 	}
-	a.recordRestoredPluginRecipes(p.PluginRecipes)
-	return nil
+	return a.commitPendingPluginRecipes(journal.ID, p.PluginRecipes)
 }

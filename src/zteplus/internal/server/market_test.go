@@ -4032,17 +4032,17 @@ func TestMarketUSBStorageAndBuiltinApplets(t *testing.T) {
 		hits.Add(1)
 		var body []byte
 		switch req.URL.Path {
-		case "/repos/example/suite/releases/latest":
+		case "/repos/example/ddns/releases/latest":
 			body = []byte(fmt.Sprintf(`{"tag_name":"v2.1.0","assets":[
-				{"state":"uploaded","id":1,"name":"suite-arm64.rpkg","size":%d},
-				{"state":"uploaded","id":2,"name":"suite-arm64-slim.rpkg","size":%d},
-				{"state":"uploaded","id":3,"name":"suite-any-shared.rpkg","size":%d},
-				{"state":"uploaded","id":4,"name":"suite-big-arm64.rpkg","size":%d},
-				{"state":"uploaded","id":5,"name":"suite-demo-arm64.rpkg","size":%d}
+				{"state":"uploaded","id":1,"name":"ddns-arm64.rpkg","size":%d},
+				{"state":"uploaded","id":2,"name":"ddns-arm64-slim.rpkg","size":%d},
+				{"state":"uploaded","id":3,"name":"ddns-any-shared.rpkg","size":%d},
+				{"state":"uploaded","id":4,"name":"ddns-big-arm64.rpkg","size":%d},
+				{"state":"uploaded","id":5,"name":"ddns-demo-arm64.rpkg","size":%d}
 			]}`, 12*MiB, 5*MiB, 2*1024, 40*MiB, len(pkgBytes)))
-		case "/repos/example/suite/releases/assets/5":
+		case "/repos/example/ddns/releases/assets/5":
 			body = pkgBytes
-		case "/repos/example/suite/releases/assets/4":
+		case "/repos/example/ddns/releases/assets/4":
 			t.Fatalf("oversized internal download should fail before fetching asset")
 		default:
 			t.Fatalf("unexpected route: %s", req.URL.Path)
@@ -4094,7 +4094,7 @@ func TestMarketUSBStorageAndBuiltinApplets(t *testing.T) {
 
 	// 2. Release metadata exposes sorted builtin_applets, prefers -shared.rpkg,
 	//    and reports USB budget + fits_usb=true while fits_storage=false for 40 MiB package.
-	w = call(`{"repo":"example/suite"}`)
+	w = call(`{"repo":"example/ddns"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("release fetch failed: %d %s", w.Code, w.Body.String())
 	}
@@ -4131,7 +4131,7 @@ func TestMarketUSBStorageAndBuiltinApplets(t *testing.T) {
 
 	// 3. Internal flash rejects >32 MiB package with clear USB hint before downloading.
 	tmpFreeSpace = func(string) (int64, error) { return 256 * MiB, nil }
-	w = call(`{"repo":"example/suite","package":4,"install":true}`)
+	w = call(`{"repo":"example/ddns","package":4,"install":true}`)
 	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "USB") {
 		t.Fatalf("oversized internal install got %d %s, want USB guidance", w.Code, w.Body.String())
 	}
@@ -4143,7 +4143,7 @@ func TestMarketUSBStorageAndBuiltinApplets(t *testing.T) {
 		checkedDir = dir
 		return 256 * MiB, nil
 	}
-	w = call(`{"repo":"example/suite","package":5,"install":true,"storage":"usb"}`)
+	w = call(`{"repo":"example/ddns","package":5,"install":true,"storage":"usb"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("usb install failed: %d %s", w.Code, w.Body.String())
 	}
@@ -4163,9 +4163,19 @@ func TestMarketUSBStorageAndBuiltinApplets(t *testing.T) {
 		t.Fatalf("USB stage file must be cleaned up after install, entries=%v err=%v", entries, err)
 	}
 
+	// 4b. Explicit storage="internal" passes InstallOptions{Storage: "internal"} (M22).
+	stub.installedOpts = nil
+	w = call(`{"repo":"example/ddns","package":5,"install":true,"storage":"internal"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("explicit internal install failed: %d %s", w.Code, w.Body.String())
+	}
+	if stub.installedOpts == nil || stub.installedOpts.Storage != rpkghost.StorageInternal {
+		t.Fatalf("explicit internal installedOpts=%+v want Storage=internal", stub.installedOpts)
+	}
+
 	// 5. storage="usb" with install=false runs InspectWithLimits cleanly.
 	checkedDir = ""
-	w = call(`{"repo":"example/suite","package":5,"install":false,"storage":"usb"}`)
+	w = call(`{"repo":"example/ddns","package":5,"install":false,"storage":"usb"}`)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"signed_unverified"`) || checkedDir != usbStage {
 		t.Fatalf("usb inspect failed: %d checkedDir=%q body=%s", w.Code, checkedDir, w.Body.String())
 	}
@@ -4173,14 +4183,14 @@ func TestMarketUSBStorageAndBuiltinApplets(t *testing.T) {
 	// 6. storage="usb" without RPKGInstallWithOptions returns ErrUSBUnavailable.
 	plainUSB := &marketGateStubBackend{client: hc}
 	err := serveMarketWithBackend(t.Context(), httptest.NewRecorder(), hc, marketQuery{
-		Repo: "example/suite", Package: 5, Install: true, Storage: "usb",
+		Repo: "example/ddns", Package: 5, Install: true, Storage: "usb",
 	}, plainUSB, nil, unknownMarketHost(), nil, nil, &rel)
 	if !errors.Is(err, rpkghost.ErrUSBUnavailable) {
 		t.Fatalf("expected ErrUSBUnavailable without ActiveUSBStageDir, got %v", err)
 	}
 
 	err = serveMarketWithBackend(t.Context(), httptest.NewRecorder(), hc, marketQuery{
-		Repo: "example/suite", Package: 5, Install: true, Storage: "usb",
+		Repo: "example/ddns", Package: 5, Install: true, Storage: "usb",
 	}, &stageOnlyStub{dir: usbStage}, nil, unknownMarketHost(), nil, nil, &rel)
 	if !errors.Is(err, rpkghost.ErrUSBUnavailable) {
 		t.Fatalf("expected ErrUSBUnavailable without RPKGInstallWithOptions, got %v", err)
@@ -4189,10 +4199,74 @@ func TestMarketUSBStorageAndBuiltinApplets(t *testing.T) {
 	// 7. Insufficient USB free space fails cleanly before downloading.
 	tmpFreeSpace = func(string) (int64, error) { return rpkghost.USBFloorBytes - 1, nil }
 	err = serveMarketWithBackend(t.Context(), httptest.NewRecorder(), hc, marketQuery{
-		Repo: "example/suite", Package: 5, Install: true, Storage: "usb",
+		Repo: "example/ddns", Package: 5, Install: true, Storage: "usb",
 	}, stub, nil, unknownMarketHost(), nil, nil, &rel)
 	if err == nil || !strings.Contains(err.Error(), "USB") {
 		t.Fatalf("expected USB space error, got %v", err)
+	}
+
+	// 8. Unbound USB always serializes "fits_usb":false in raw JSON (M23).
+	stub.usbBound = false
+	w = call(`{"repo":"example/ddns","refresh":true}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"fits_usb":false`) {
+		t.Fatalf("expected raw JSON to contain \"fits_usb\":false, got %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestSelectMarketPackageUnrelatedRuntimeIgnored(t *testing.T) {
+	const MiB = int64(1 << 20)
+	triAssets := []marketAsset{
+		{ID: 1, Name: "ddns-arm64.rpkg", Size: 12 * MiB, State: "uploaded"},
+		{ID: 2, Name: "ddns-arm64-slim.rpkg", Size: 5 * MiB, State: "uploaded"},
+		{ID: 3, Name: "ddns-any-shared.rpkg", Size: 2 * 1024, State: "uploaded"},
+	}
+
+	// Unrelated third-party runtime must NOT trigger shared preference over full.
+	_, rec, _, _, _ := selectMarketPackage(triAssets, marketHostInfo{
+		Arch:              "arm64",
+		Repo:              "example/zteplus-plugin-ddns",
+		PluginFreeBytes:   30 * MiB,
+		PluginFloorBytes:  config.DefaultFlashFloorBytes,
+		InstalledRuntimes: map[string]string{"other-runtime": "1.0.0"},
+	})
+	if rec.ID != 1 {
+		t.Fatalf("unrelated runtime picked %d, want 1 (full)", rec.ID)
+	}
+
+	// Unrelated BuiltinApplets must NOT trigger shared preference over full.
+	_, rec, _, _, _ = selectMarketPackage(triAssets, marketHostInfo{
+		Arch:             "arm64",
+		Repo:             "example/zteplus-plugin-ddns",
+		PluginFreeBytes:  30 * MiB,
+		PluginFloorBytes: config.DefaultFlashFloorBytes,
+		BuiltinApplets:   []string{"home-dns"},
+	})
+	if rec.ID != 1 {
+		t.Fatalf("unrelated builtin applet picked %d, want 1 (full)", rec.ID)
+	}
+
+	// Matching BuiltinApplets triggers shared.
+	_, rec, _, _, _ = selectMarketPackage(triAssets, marketHostInfo{
+		Arch:             "arm64",
+		Repo:             "example/zteplus-plugin-ddns",
+		PluginFreeBytes:  30 * MiB,
+		PluginFloorBytes: config.DefaultFlashFloorBytes,
+		BuiltinApplets:   []string{"ddns"},
+	})
+	if rec.ID != 3 {
+		t.Fatalf("matching builtin applet picked %d, want 3 (shared)", rec.ID)
+	}
+
+	// Matching runtime ID by repo slug triggers shared.
+	_, rec, _, _, _ = selectMarketPackage(triAssets, marketHostInfo{
+		Arch:              "arm64",
+		Repo:              "example/zteplus-plugin-ddns",
+		PluginFreeBytes:   30 * MiB,
+		PluginFloorBytes:  config.DefaultFlashFloorBytes,
+		InstalledRuntimes: map[string]string{"ddns": "1.0.0"},
+	})
+	if rec.ID != 3 {
+		t.Fatalf("matching runtime slug picked %d, want 3 (shared)", rec.ID)
 	}
 }
 

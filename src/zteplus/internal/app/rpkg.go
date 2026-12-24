@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -203,20 +204,23 @@ func (a *App) openSignedHost() (*rpkghost.Manager, error) {
 func (a *App) signedHostOptions() rpkghost.Options {
 	cfg := a.store.Get()
 	return rpkghost.Options{
-		Root:             filepath.Join(cfg.Plugins.Dir, "rpkg-v1"),
-		Runtime:          filepath.Join(cfg.RuntimeDir, "rpkg-v1"),
-		Floor:            cfg.Plugins.FlashFloorBytes,
-		MemoryCapMB:      a.hwLimits.PluginMemoryCapMB,
-		HostVersion:      model.Version,
-		HostVendor:       a.hostVendor(),
-		HWTier:           string(a.hw.Tier),
-		LANIP:            a.pluginIP,
-		LANBridge:        cfg.Dataplane.BrIface,
-		DNSPort:          cfg.DNS.EffectiveRealDNSPort(),
-		UpstreamDNS:      a.pluginUpstreamDNS,
-		EnableHostBridge: true,
-		USBActiveVolume:  a.activeUSBVolume,
-		BuiltinBoxPath:   a.builtinBoxPath,
+		Root:                filepath.Join(cfg.Plugins.Dir, "rpkg-v1"),
+		Runtime:             filepath.Join(cfg.RuntimeDir, "rpkg-v1"),
+		Floor:               cfg.Plugins.FlashFloorBytes,
+		MemoryCapMB:         a.hwLimits.PluginMemoryCapMB,
+		HostVersion:         model.Version,
+		HostVendor:          a.hostVendor(),
+		HWTier:              string(a.hw.Tier),
+		HostRAMMB:           a.hw.RAMMB,
+		HostCapabilities:    slices.Clone(a.hw.Capabilities),
+		HostCapabilitiesSet: a.hw.RAMMB > 0 || len(a.hw.Capabilities) > 0 || a.hw.BoardType != "",
+		LANIP:               a.pluginIP,
+		LANBridge:           cfg.Dataplane.BrIface,
+		DNSPort:             cfg.DNS.EffectiveRealDNSPort(),
+		UpstreamDNS:         a.pluginUpstreamDNS,
+		EnableHostBridge:    true,
+		USBActiveVolume:     a.activeUSBVolume,
+		BuiltinBoxPath:      a.builtinBoxPath,
 		DevicesSnapshot: func() any {
 			return a.Devices()
 		},

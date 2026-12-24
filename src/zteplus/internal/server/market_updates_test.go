@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -388,5 +390,156 @@ func TestCheckReleaseUsesMirrorsWithDigest(t *testing.T) {
 	}
 	if strings.Join(hits, ",") != "mirror,direct" {
 		t.Fatalf("hits=%v want mirror,direct", hits)
+	}
+}
+
+type usbUpdateStub struct {
+	client        *http.Client
+	status        model.Status
+	usbBound      bool
+	usbFree       int64
+	stageDir      string
+	locked        bool
+	pickedID      int64
+	pickedSize    int64
+	installedPath string
+}
+
+func (b *usbUpdateStub) MarketClient() *http.Client { return b.client }
+func (b *usbUpdateStub) Status() model.Status       { return b.status }
+func (b *usbUpdateStub) ActiveUSBFreeSpace() (int64, bool) {
+	if !b.usbBound {
+		return 0, false
+	}
+	return b.usbFree, true
+}
+func (b *usbUpdateStub) ActiveUSBStageDir() (string, error) {
+	if b.stageDir == "" {
+		return "", rpkghost.ErrUSBUnavailable
+	}
+	return b.stageDir, nil
+}
+func (b *usbUpdateStub) TryPackageWork() (func(), bool) {
+	b.locked = true
+	return func() { b.locked = false }, true
+}
+func (b *usbUpdateStub) PluginUpdateTargets() []rpkghost.UpdateTarget     { return nil }
+func (b *usbUpdateStub) PluginUpdateStatus(rpkghost.UpdateTarget, string) {}
+func (b *usbUpdateStub) PluginAutoInstall(_ context.Context, _ rpkghost.UpdateTarget, id int64, f io.ReaderAt, n int64) error {
+	b.pickedID = id
+	b.pickedSize = n
+	if file, ok := f.(*os.File); ok {
+		b.installedPath = file.Name()
+	}
+	return nil
+}
+
+func TestCheckReleaseUSBAware(t *testing.T) {
+	const MiB = int64(1 << 20)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+
+	tmpDir := t.TempDir()
+	usbStage := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	var checkedDir string
+	tmpFreeSpace = func(dir string) (int64, error) {
+		checkedDir = dir
+		return 256 * MiB, nil
+	}
+
+	// 1. Installed >32 MiB USB asset returns "current".
+	bigSize := 34 * MiB
+	bigPayload := make([]byte, bigSize)
+	relJSON := fmt.Sprintf(`{"tag_name":"v2","assets":[{"state":"uploaded","name":"big-arm64.rpkg","id":50,"size":%d}]}`, bigSize)
+	client := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/example/big/releases/latest":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(relJSON)), Request: req}, nil
+		case "/repos/example/big/releases/assets/50":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(bigPayload)), ContentLength: bigSize, Request: req}, nil
+		default:
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+			return nil, nil
+		}
+	})}
+	stub := &usbUpdateStub{
+		client:   client,
+		usbBound: true,
+		usbFree:  256 * MiB,
+		stageDir: usbStage,
+		status: model.Status{
+			Storage: model.StorageStatus{
+				PluginFreeBytes:  1 * MiB,
+				PluginFloorBytes: config.DefaultFlashFloorBytes,
+			},
+		},
+	}
+	tCurrent := rpkghost.UpdateTarget{
+		ID:              "big",
+		Repo:            "example/big",
+		AssetID:         50,
+		Auto:            true,
+		Verified:        true,
+		DiskBytes:       bigSize,
+		StorageLocation: rpkghost.StorageUSB,
+	}
+	if got := checkRelease(t.Context(), client, stub, tCurrent); got != "current" || stub.locked {
+		t.Fatalf("installed >32 MiB USB asset got %s (locked=%v), want current", got, stub.locked)
+	}
+
+	// 2. USB auto-update stages in ActiveUSBStageDir (not /tmp), ignores internal flash scarcity,
+	//    and cleans up the staged file.
+	tUpgrade := tCurrent
+	tUpgrade.AssetID = 49
+	if got := checkRelease(t.Context(), client, stub, tUpgrade); got != "updated" || stub.pickedID != 50 || stub.locked {
+		t.Fatalf("USB auto-update got %s picked=%d locked=%v, want updated/50", got, stub.pickedID, stub.locked)
+	}
+	if checkedDir != usbStage || filepath.Dir(stub.installedPath) != usbStage {
+		t.Fatalf("USB update used checkedDir=%q installedPath=%q, want usbStage=%q", checkedDir, stub.installedPath, usbStage)
+	}
+	if entries, err := os.ReadDir(tmpDir); err != nil || len(entries) != 0 {
+		t.Fatalf("TMPDIR must remain empty during USB auto-update: %v %v", entries, err)
+	}
+	if entries, err := os.ReadDir(usbStage); err != nil || len(entries) != 0 {
+		t.Fatalf("USB stage file leaked: %v %v", entries, err)
+	}
+
+	// 3. Unbound USB returns "manual" without downloading.
+	stub.usbBound = false
+	stub.pickedID = 0
+	if got := checkRelease(t.Context(), client, stub, tUpgrade); got != "manual" || stub.pickedID != 0 {
+		t.Fatalf("unbound USB auto-update got %s picked=%d, want manual/0", got, stub.pickedID)
+	}
+
+	// 4. Standalone plugin must NOT silently auto-switch to a -shared-only release.
+	sharedOnlyJSON := `{"tag_name":"v2","assets":[{"state":"uploaded","name":"demo-any-shared.rpkg","id":77,"size":2048}]}`
+	sharedClient := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/repos/example/demo/releases/latest" {
+			t.Fatalf("should not download shared asset for standalone plugin: %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sharedOnlyJSON)), Request: req}, nil
+	})}
+	standaloneStub := &usbUpdateStub{
+		client: sharedClient,
+		status: model.Status{
+			Storage: model.StorageStatus{
+				PluginFreeBytes:  30 * MiB,
+				PluginFloorBytes: config.DefaultFlashFloorBytes,
+			},
+		},
+	}
+	tStandalone := rpkghost.UpdateTarget{
+		ID:                    "demo",
+		Repo:                  "example/demo",
+		AssetID:               1,
+		Auto:                  true,
+		Verified:              true,
+		StorageLocation:       rpkghost.StorageInternal,
+		RequiresSharedRuntime: false,
+	}
+	if got := checkRelease(t.Context(), sharedClient, standaloneStub, tStandalone); got != "manual" || standaloneStub.pickedID != 0 {
+		t.Fatalf("standalone auto-update picked shared release: got %s picked=%d, want manual/0", got, standaloneStub.pickedID)
 	}
 }

@@ -59,14 +59,22 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 	if metaErr != nil || rel.Tag == "" {
 		return "failed"
 	}
+	isUSB := t.StorageLocation == rpkghost.StorageUSB
+	maxPkgCap := int64(rpkg.MaxPackage)
+	if isUSB {
+		maxPkgCap = rpkghost.USBMaxPackage
+	}
 	var rpkgs []marketAsset
 	for _, a := range rel.Assets {
 		name := strings.ToLower(a.Name)
-		if a.State != "uploaded" || a.ID <= 0 || !strings.HasSuffix(name, ".rpkg") || a.Size <= 0 || a.Size > rpkg.MaxPackage {
+		if a.State != "uploaded" || a.ID <= 0 || !strings.HasSuffix(name, ".rpkg") || a.Size <= 0 {
 			continue
 		}
 		if a.ID == t.AssetID {
 			return "current"
+		}
+		if a.Size > maxPkgCap {
+			continue
 		}
 		rpkgs = append(rpkgs, a)
 	}
@@ -76,9 +84,37 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 	if !t.Auto || !t.Verified {
 		return "available"
 	}
-	host := marketHostInfoFromBackend(b, t.DiskBytes)
-	_, rec, _, _, ambiguous := selectMarketPackage(rpkgs, host)
-	if rec.ID <= 0 || !rec.ArchMatch || !rec.FitsStorage || ambiguous {
+	candidates := rpkgs
+	if !t.RequiresSharedRuntime {
+		filtered := make([]marketAsset, 0, len(rpkgs))
+		for _, a := range rpkgs {
+			if _, vTag := classifyMarketAsset(a.Name); vTag == "shared" {
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		candidates = filtered
+		if len(candidates) == 0 {
+			return "manual"
+		}
+	}
+	internalReclaimable := t.DiskBytes
+	if isUSB {
+		internalReclaimable = 0
+	}
+	host := marketHostInfoWithRepo(b, internalReclaimable, nil, false, t.Repo)
+	if isUSB {
+		if !host.USBBound || host.USBFreeBytes < 0 {
+			return "manual"
+		}
+		host.USBFreeBytes += max(0, t.DiskBytes)
+	}
+	_, rec, _, _, ambiguous := selectMarketPackageWithTarget(candidates, host, isUSB)
+	fits := rec.FitsStorage
+	if isUSB {
+		fits = rec.FitsUSB
+	}
+	if rec.ID <= 0 || !rec.ArchMatch || !fits || ambiguous {
 		return "manual"
 	}
 	a := rec
@@ -87,10 +123,29 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 		return "available"
 	}
 	defer release()
-	if free, e := tmpFreeSpace(os.TempDir()); e != nil || free < a.Size+config.DefaultFlashFloorBytes {
+	stageDir := ""
+	freeCheckDir := os.TempDir()
+	floor := int64(config.DefaultFlashFloorBytes)
+	if isUSB {
+		usbStageBe, ok := b.(interface{ ActiveUSBStageDir() (string, error) })
+		if !ok {
+			return "manual"
+		}
+		dir, err := usbStageBe.ActiveUSBStageDir()
+		if err != nil || strings.TrimSpace(dir) == "" {
+			return "manual"
+		}
+		if err := ensureSafeUSBStageDir(dir); err != nil {
+			return "manual"
+		}
+		stageDir = dir
+		freeCheckDir = dir
+		floor = rpkghost.USBFloorBytes
+	}
+	if free, e := tmpFreeSpace(freeCheckDir); e != nil || free < a.Size+floor {
 		return "manual"
 	}
-	f, e := os.CreateTemp("", "zteplus-market-*.rpkg")
+	f, e := os.CreateTemp(stageDir, "zteplus-market-*.rpkg")
 	if e != nil {
 		return "failed"
 	}

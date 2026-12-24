@@ -65,7 +65,7 @@ type marketAsset struct {
 	Variant     string `json:"variant,omitempty"` // "full" | "slim" | "shared" | ""
 	ArchMatch   bool   `json:"arch_match"`        // matches current host arch or "any"/unspecified
 	FitsStorage bool   `json:"fits_storage"`      // fits within effective internal flash budget
-	FitsUSB     bool   `json:"fits_usb,omitempty"`
+	FitsUSB     bool   `json:"fits_usb"`
 	sha256Hex   string `json:"-"`
 	downloadURL string `json:"-"`
 }
@@ -115,6 +115,7 @@ type marketRelease struct {
 
 type marketHostInfo struct {
 	Arch              string            // "arm64" or "armv5" (default "arm64" for Full host)
+	Repo              string            // optional target GitHub repo (owner/name) for matching shared runtimes/applets
 	PluginFreeBytes   int64             // -1 when unknown
 	PluginFloorBytes  int64             // minimum free space after installation
 	ReclaimableBytes  int64             // existing pkg + pkg.prev bytes when upgrading same repo
@@ -122,7 +123,7 @@ type marketHostInfo struct {
 	USBFreeBytes      int64             // -1 when unknown or unbound
 	InstalledRuntimes map[string]string // installed kind=runtime plugin ID -> version
 	BuiltinApplets    []string          // optional built-in multi-call applets provided by host
-	HasSharedRuntime  bool              // true when InstalledRuntimes or BuiltinApplets is non-empty
+	HasSharedRuntime  bool              // true when a matching shared runtime or builtin applet is available
 }
 
 func marketHostArch() string {
@@ -162,8 +163,49 @@ func collectInstalledRuntimes(items []rpkghost.Item) map[string]string {
 	return runtimes
 }
 
+func marketRepoSlug(repo string) string {
+	repo = strings.TrimSpace(repo)
+	if repo == "" {
+		return ""
+	}
+	if _, name, ok := strings.Cut(repo, "/"); ok {
+		repo = name
+	}
+	slug := strings.ToLower(strings.TrimSpace(repo))
+	return strings.TrimPrefix(slug, "zteplus-plugin-")
+}
+
+func hasMatchingSharedRuntime(host marketHostInfo) bool {
+	if host.HasSharedRuntime {
+		return true
+	}
+	if host.InstalledRuntimes["zteplus-box"] != "" {
+		return true
+	}
+	slug := marketRepoSlug(host.Repo)
+	if slug != "" {
+		for id, ver := range host.InstalledRuntimes {
+			if ver != "" && strings.EqualFold(id, slug) {
+				return true
+			}
+		}
+		for _, applet := range host.BuiltinApplets {
+			if strings.EqualFold(strings.TrimSpace(applet), slug) {
+				return true
+			}
+		}
+		return false
+	}
+	return len(host.BuiltinApplets) > 0
+}
+
 func marketHostInfoWithItems(be any, reclaimable int64, items []rpkghost.Item, haveItems bool) marketHostInfo {
+	return marketHostInfoWithRepo(be, reclaimable, items, haveItems, "")
+}
+
+func marketHostInfoWithRepo(be any, reclaimable int64, items []rpkghost.Item, haveItems bool, repo string) marketHostInfo {
 	info := unknownMarketHost()
+	info.Repo = strings.TrimSpace(repo)
 	info.ReclaimableBytes = max(0, reclaimable)
 	if sb, ok := be.(interface{ Status() model.Status }); ok {
 		st := sb.Status().Storage
@@ -193,7 +235,7 @@ func marketHostInfoWithItems(be any, reclaimable int64, items []rpkghost.Item, h
 		}
 	}
 	info.InstalledRuntimes = collectInstalledRuntimes(items)
-	info.HasSharedRuntime = len(info.InstalledRuntimes) > 0 || len(info.BuiltinApplets) > 0
+	info.HasSharedRuntime = hasMatchingSharedRuntime(info)
 	return info
 }
 
@@ -297,6 +339,10 @@ func marketUSBBudget(host marketHostInfo) int64 {
 }
 
 func selectMarketPackage(assets []marketAsset, host marketHostInfo) (annotated []marketAsset, rec marketAsset, reason string, budget int64, ambiguous bool) {
+	return selectMarketPackageWithTarget(assets, host, false)
+}
+
+func selectMarketPackageWithTarget(assets []marketAsset, host marketHostInfo, forUSB bool) (annotated []marketAsset, rec marketAsset, reason string, budget int64, ambiguous bool) {
 	arch := host.Arch
 	if arch == "" {
 		arch = marketHostArch()
@@ -372,13 +418,21 @@ func selectMarketPackage(assets []marketAsset, host marketHostInfo) (annotated [
 
 	var fitting []int
 	for _, idx := range compat {
-		if annotated[idx].FitsStorage {
+		fits := annotated[idx].FitsStorage
+		if forUSB {
+			fits = annotated[idx].FitsUSB
+		}
+		if fits {
 			fitting = append(fitting, idx)
 		}
 	}
 	if len(fitting) == 0 {
 		best := pickSmallestMarketAsset(annotated, compat)
-		reason = fmt.Sprintf("当前可用空间不足（需约 %s），请先清理闲置插件", formatCompactMiB(annotated[best].Size))
+		if forUSB {
+			reason = fmt.Sprintf("当前 USB 可用空间不足（需约 %s），请先清理空间", formatCompactMiB(annotated[best].Size))
+		} else {
+			reason = fmt.Sprintf("当前可用空间不足（需约 %s），请先清理闲置插件", formatCompactMiB(annotated[best].Size))
+		}
 		return annotated, marketAsset{}, reason, budget, true
 	}
 
@@ -393,7 +447,7 @@ func selectMarketPackage(assets []marketAsset, host marketHostInfo) (annotated [
 			nonSlimFit = append(nonSlimFit, idx)
 		}
 	}
-	hasSharedRuntime := host.HasSharedRuntime || len(host.InstalledRuntimes) > 0 || len(host.BuiltinApplets) > 0
+	hasSharedRuntime := hasMatchingSharedRuntime(host)
 	var (
 		group        []int
 		pickedSlim   bool
@@ -2562,7 +2616,7 @@ func (s *Server) marketHostForRelease(repo string, rb rpkgBackend) marketHostInf
 			}
 		}
 	}
-	return marketHostInfoWithItems(s.be, reclaimable, items, rb != nil)
+	return marketHostInfoWithRepo(s.be, reclaimable, items, rb != nil, repo)
 }
 
 func (s *Server) transitionMarketBeforeInstall(op *marketDownloadOp, dlCtx, reqCtx context.Context, obs *marketObserver, pkgSize int64) error {
@@ -3135,9 +3189,9 @@ func serveMarketWithBackend(ctx context.Context, w http.ResponseWriter, c *http.
 			}
 			return rpkghost.ErrUSBUnavailable
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := ensureSafeUSBStageDir(dir); err != nil {
 			obs.recordCause(err)
-			return errors.New("无法创建 USB 暂存目录")
+			return errors.New("无法创建或校验 USB 暂存目录")
 		}
 		free, err := tmpFreeSpace(dir)
 		if err != nil || free < pkg.Size+rpkghost.USBFloorBytes {
@@ -3242,13 +3296,23 @@ func serveMarketWithBackend(ctx context.Context, w http.ResponseWriter, c *http.
 			item rpkghost.Item
 			err  error
 		)
-		if useUSB {
+		switch storage {
+		case rpkghost.StorageUSB:
 			optBe, ok := hostBe.(rpkgInstallOptsBackend)
 			if !ok {
 				return rpkghost.ErrUSBUnavailable
 			}
 			item, err = optBe.RPKGInstallWithOptions(installCtx, tmp, n, pubKey, q.Repo, pkg.ID, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB})
-		} else {
+		case rpkghost.StorageInternal:
+			if optBe, ok := hostBe.(rpkgInstallOptsBackend); ok {
+				item, err = optBe.RPKGInstallWithOptions(installCtx, tmp, n, pubKey, q.Repo, pkg.ID, rpkghost.InstallOptions{Storage: rpkghost.StorageInternal})
+			} else {
+				if rb == nil {
+					return errors.New("插件宿主尚未就绪")
+				}
+				item, err = rb.RPKGInstall(installCtx, tmp, n, pubKey, q.Repo, pkg.ID)
+			}
+		default:
 			if rb == nil {
 				return errors.New("插件宿主尚未就绪")
 			}

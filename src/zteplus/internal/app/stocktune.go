@@ -15,7 +15,9 @@ func (a *App) ensureStockEngine() error {
 }
 
 // StockTuningSupported reports whether the host stock tuning engine is available.
-func (a *App) StockTuningSupported() bool { return a.stock != nil }
+func (a *App) StockTuningSupported() bool {
+	return a.stock != nil && (a.plat == nil || a.plat.SupportsStockTuning())
+}
 
 // StockTuningStatus implements server.Backend.
 func (a *App) StockTuningStatus() stocktune.Status {

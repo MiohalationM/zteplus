@@ -24,7 +24,7 @@ func (a *App) AIAuthConfig() server.AIAuthConfig {
 	allowStock := false
 	lockedReason := ""
 	if allowWrite {
-		if a.stock == nil {
+		if !a.StockTuningSupported() {
 			lockedReason = "原厂底层调优引擎未初始化"
 		} else if ai.AllowStockTuning {
 			allowStock = true
@@ -59,7 +59,7 @@ func (a *App) AIStatus() server.AIStatus {
 	}
 	allowWrite := ai.AllowWriteEnabled()
 	stStatus := a.StockTuningStatus()
-	allowStock := allowWrite && ai.AllowStockTuning && a.stock != nil
+	allowStock := allowWrite && ai.AllowStockTuning && a.StockTuningSupported()
 	tools, cleanDisabled, enabledRead, enabledWrite := server.BuildAIToolStates(allowWrite, allowStock, ai.DisabledTools)
 	return server.AIStatus{
 		Enabled:           ai.Enabled,
@@ -114,7 +114,7 @@ func (a *App) UpdateAI(patch server.AIPatch) (server.AIStatus, error) {
 				if !c.AI.AllowWriteEnabled() {
 					return errors.New("请先开启「允许 AI 修改配置」，再启用原厂底层联合调优")
 				}
-				if a.stock == nil {
+				if !a.StockTuningSupported() {
 					return errors.New("原厂底层调优引擎未初始化")
 				}
 				c.AI.AllowStockTuning = true

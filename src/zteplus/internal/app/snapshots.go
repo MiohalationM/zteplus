@@ -334,9 +334,10 @@ func (a *App) CreateSnapshot(ctx context.Context, req server.SnapshotCreateReque
 	a.snapMu.Lock()
 	defer a.snapMu.Unlock()
 
+	recipes := a.capturePluginRecipes()
 	a.feedMu.Lock()
 	cfg := a.store.Get()
-	portable, err := a.captureSettings(cfg)
+	portable, err := a.captureSettingsWithRecipes(cfg, recipes)
 	a.feedMu.Unlock()
 	if err != nil {
 		return server.ConfigSnapshot{}, err
@@ -530,10 +531,13 @@ func (a *App) PreviewSnapshot(ctx context.Context, id, clientIP string) (server.
 		return server.SnapshotPreviewResult{}, err
 	}
 
+	// Capture plugin recipes before taking feedMu/modeMu to uphold
+	// snapMu -> feedMu -> pluginHost.mu -> m.mu -> modeMu lock order.
+	recipes := a.capturePluginRecipes()
 	a.feedMu.Lock()
 	a.modeMu.Lock()
 	curCfg := a.store.Get()
-	curPort, _ := a.captureSettings(curCfg)
+	curPort, _ := a.captureSettingsWithRecipes(curCfg, recipes)
 	summary, checkErr := a.checkBackup(ctx, &target, clientIP)
 	a.modeMu.Unlock()
 	a.feedMu.Unlock()
@@ -593,134 +597,139 @@ func (a *App) RestoreSnapshot(ctx context.Context, id, clientIP string) (outcome
 	}
 
 	var (
-		beforeCfg config.Config
-		afterCfg  config.Config
-		summary   server.BackupResult
-		changes   []string
-		warnings  []string
+		beforeCfg    config.Config
+		afterCfg     config.Config
+		summary      server.BackupResult
+		changes      []string
+		warnings     []string
+		installedIDs map[string]bool
 	)
 
-	a.feedMu.Lock()
-	if a.restorePending {
-		a.feedMu.Unlock()
-		return server.SnapshotRestoreResult{}, errors.New("正在恢复配置")
-	}
-	a.modeMu.Lock()
+	// Lock hierarchy: snapMu -> feedMu -> pluginHost.mu -> m.mu -> modeMu.
+	// Capture plugin recipes and installed IDs outside modeMu so m.List()
+	// never runs while holding modeMu.
+	err = func() error {
+		a.feedMu.Lock()
+		defer a.feedMu.Unlock()
+		if a.restorePending {
+			return errors.New("正在恢复配置")
+		}
+		a.pluginHost.mu.Lock()
+		defer a.pluginHost.mu.Unlock()
+		beforeRecipes := a.capturePluginRecipes()
+		installedIDs = a.installedPluginIDs()
 
-	beforeCfg = a.store.Get()
-	beforePort, captureErr := a.captureSettings(beforeCfg)
-	summary, err = a.checkBackup(ctx, &target, clientIP)
-	if err != nil {
-		a.modeMu.Unlock()
-		a.feedMu.Unlock()
-		return server.SnapshotRestoreResult{}, err
-	}
-	changes = diffSnapshotChanges(beforeCfg, beforePort, target)
+		a.modeMu.Lock()
+		defer a.modeMu.Unlock()
 
-	var autoSnap server.ConfigSnapshot
-	var autoData []byte
-	if captureErr != nil {
-		warnings = append(warnings, "恢复前自动保护快照捕获失败")
-	} else {
-		autoSnap, autoData, captureErr = a.prepareSnapshotLocked(beforePort, server.SnapshotCreateRequest{
-			Name:   "auto-before-restore",
-			Note:   "恢复快照前自动保护",
-			Source: "auto",
-		})
+		beforeCfg = a.store.Get()
+		beforePort, captureErr := a.captureSettingsWithRecipes(beforeCfg, beforeRecipes)
+		var checkErr error
+		summary, checkErr = a.checkBackup(ctx, &target, clientIP)
+		if checkErr != nil {
+			return checkErr
+		}
+		changes = diffSnapshotChanges(beforeCfg, beforePort, target)
+
+		var autoSnap server.ConfigSnapshot
+		var autoData []byte
 		if captureErr != nil {
-			warnings = append(warnings, "恢复前自动保护快照创建失败")
-		}
-	}
-
-	// snapMu -> feedMu -> modeMu -> pluginHost.mu. Serialize the protection
-	// snapshot and restore together through application of the new settings.
-	a.pluginHost.mu.Lock()
-	defer a.pluginHost.mu.Unlock()
-	var commitAuto, rollbackAuto func() error
-	if captureErr == nil {
-		cfn, rfn, autoErr := a.stageSnapshotLocked(autoSnap, autoData, snap.ID)
-		if autoErr != nil {
-			warnings = append(warnings, "恢复前自动保护快照创建失败")
+			warnings = append(warnings, "恢复前自动保护快照捕获失败")
 		} else {
-			commitAuto, rollbackAuto = cfn, rfn
-			a.log.Printf("snapshots: staged auto-before-restore (%s) protecting %s", autoSnap.ID, snap.ID)
+			autoSnap, autoData, captureErr = a.prepareSnapshotLocked(beforePort, server.SnapshotCreateRequest{
+				Name:   "auto-before-restore",
+				Note:   "恢复快照前自动保护",
+				Source: "auto",
+			})
+			if captureErr != nil {
+				warnings = append(warnings, "恢复前自动保护快照创建失败")
+			}
 		}
-	}
 
-	if err = a.commitRestoreHot(&target); err != nil {
-		if rollbackAuto != nil {
-			err = errors.Join(err, rollbackAuto())
+		var commitAuto, rollbackAuto func() error
+		if captureErr == nil {
+			cfn, rfn, autoErr := a.stageSnapshotLocked(autoSnap, autoData, snap.ID)
+			if autoErr != nil {
+				warnings = append(warnings, "恢复前自动保护快照创建失败")
+			} else {
+				commitAuto, rollbackAuto = cfn, rfn
+				a.log.Printf("snapshots: staged auto-before-restore (%s) protecting %s", autoSnap.ID, snap.ID)
+			}
 		}
-		a.modeMu.Unlock()
-		a.feedMu.Unlock()
+
+		if cErr := a.commitRestoreHot(&target); cErr != nil {
+			if rollbackAuto != nil {
+				cErr = errors.Join(cErr, rollbackAuto())
+			}
+			return cErr
+		}
+		// Verify committed config is re-readable before deleting the old target snapshot.
+		if _, rErr := a.store.ValidateFile(); rErr != nil {
+			if rollbackAuto != nil {
+				rErr = errors.Join(rErr, rollbackAuto())
+			}
+			return fmt.Errorf("恢复后配置重读校验失败（原快照已保留）: %w", rErr)
+		}
+		if commitAuto != nil {
+			if cErr := commitAuto(); cErr != nil {
+				warnings = append(warnings, "快照索引未能更新，已保留原快照")
+			}
+		}
+		afterCfg = a.store.Get()
+
+		a.restoreFeeds(afterCfg)
+
+		a.manualMu.Lock()
+		a.dns.SetManualRules(afterCfg.Adblock.Whitelist, afterCfg.Adblock.Blacklist)
+		a.manualMu.Unlock()
+
+		if dErr := a.applyDNS(afterCfg); dErr != nil {
+			warnings = append(warnings, "DNS 配置热加载失败")
+		}
+		a.syncDNSAutoProbeSchedule(afterCfg)
+
+		if beforeCfg.Dataplane.AntiDOT != afterCfg.Dataplane.AntiDOT || beforeCfg.Dataplane.QuicReject != afterCfg.Dataplane.QuicReject {
+			if guardSetter, ok := a.dp.(interface {
+				SetBypassGuards(context.Context, bool, bool) error
+			}); ok {
+				if gErr := guardSetter.SetBypassGuards(ctx, afterCfg.Dataplane.AntiDOT, afterCfg.Dataplane.QuicReject); gErr != nil {
+					warnings = append(warnings, "防绕过规则更新失败")
+				}
+			}
+		}
+
+		a.devs.ReplaceOverrides(afterCfg.Devices)
+		if !a.dpBlocked() {
+			if p, ok := a.dp.(accessPlane); ok {
+				now := time.Now()
+				targetPaused := a.effectivePausedLocked(afterCfg, now)
+				if sErr := p.SyncAccess(ctx, targetPaused); sErr != nil {
+					a.accessDirty = true
+					warnings = append(warnings, "设备上网暂停规则同步失败")
+				} else {
+					_, v6 := a.accessStatus()
+					a.accessDirty = v6 == "failed"
+					if a.accessDirty || (len(targetPaused) > 0 && v6 == "unavailable") {
+						warnings = append(warnings, "IPv4 暂停规则已同步，IPv6 未确认，请检查设备策略")
+					}
+					a.pruneExpiredTemporaryLocked(now)
+				}
+			}
+		}
+
+		a.dns.SetFiltering(afterCfg.Adblock.Enabled)
+		if afterCfg.Adblock.Enabled {
+			a.dns.Resume()
+		}
+		if sErr := a.syncLocalDNSLocked(ctx, afterCfg); sErr != nil {
+			warnings = append(warnings, "本地 DNS 与设备策略同步失败")
+		}
+		return nil
+	}()
+	if err != nil {
 		return server.SnapshotRestoreResult{}, err
 	}
-	// Verify committed config is re-readable before deleting the old target snapshot.
-	if _, rErr := a.store.ValidateFile(); rErr != nil {
-		if rollbackAuto != nil {
-			rErr = errors.Join(rErr, rollbackAuto())
-		}
-		a.modeMu.Unlock()
-		a.feedMu.Unlock()
-		return server.SnapshotRestoreResult{}, fmt.Errorf("恢复后配置重读校验失败（原快照已保留）: %w", rErr)
-	}
-	if commitAuto != nil {
-		if err := commitAuto(); err != nil {
-			warnings = append(warnings, "快照索引未能更新，已保留原快照")
-		}
-	}
-	afterCfg = a.store.Get()
-
-	a.restoreFeeds(afterCfg)
-
-	a.manualMu.Lock()
-	a.dns.SetManualRules(afterCfg.Adblock.Whitelist, afterCfg.Adblock.Blacklist)
-	a.manualMu.Unlock()
-
-	if err := a.applyDNS(afterCfg); err != nil {
-		warnings = append(warnings, "DNS 配置热加载失败")
-	}
-	a.syncDNSAutoProbeSchedule(afterCfg)
-
-	if beforeCfg.Dataplane.AntiDOT != afterCfg.Dataplane.AntiDOT || beforeCfg.Dataplane.QuicReject != afterCfg.Dataplane.QuicReject {
-		if guardSetter, ok := a.dp.(interface {
-			SetBypassGuards(context.Context, bool, bool) error
-		}); ok {
-			if err := guardSetter.SetBypassGuards(ctx, afterCfg.Dataplane.AntiDOT, afterCfg.Dataplane.QuicReject); err != nil {
-				warnings = append(warnings, "防绕过规则更新失败")
-			}
-		}
-	}
-
-	a.devs.ReplaceOverrides(afterCfg.Devices)
-	if !a.dpBlocked() {
-		if p, ok := a.dp.(accessPlane); ok {
-			now := time.Now()
-			targetPaused := a.effectivePausedLocked(afterCfg, now)
-			if err := p.SyncAccess(ctx, targetPaused); err != nil {
-				a.accessDirty = true
-				warnings = append(warnings, "设备上网暂停规则同步失败")
-			} else {
-				_, v6 := a.accessStatus()
-				a.accessDirty = v6 == "failed"
-				if a.accessDirty || (len(targetPaused) > 0 && v6 == "unavailable") {
-					warnings = append(warnings, "IPv4 暂停规则已同步，IPv6 未确认，请检查设备策略")
-				}
-				a.pruneExpiredTemporaryLocked(now)
-			}
-		}
-	}
-
-	a.dns.SetFiltering(afterCfg.Adblock.Enabled)
-	if afterCfg.Adblock.Enabled {
-		a.dns.Resume()
-	}
-	if err := a.syncLocalDNSLocked(ctx, afterCfg); err != nil {
-		warnings = append(warnings, "本地 DNS 与设备策略同步失败")
-	}
-
-	a.modeMu.Unlock()
-	a.feedMu.Unlock()
+	a.emitRestoredPluginRecipesAlert(target.PluginRecipes, installedIDs)
 
 	if a.ip6 != nil && !ipv6RulesEqual(beforeCfg.IPv6, afterCfg.IPv6) {
 		if a.dpBlocked() {
