@@ -137,7 +137,7 @@ if (filter) {
     buttons.forEach((b) => pressed(b, b.dataset.tier === selected))
     const statusEl = one('.results [role=status]')
     statusEl.textContent =
-      verified < n ? `共 ${n} 款支持机型（${verified} 款全链路验证）` : `共 ${n} 款全链路验证机型`
+      verified < n ? `共 ${n} 款支持机型（${verified} 款真机实测）` : `共 ${n} 款真机实测机型`
     one('#empty').hidden = n > 0
   }
   filter.oninput = update

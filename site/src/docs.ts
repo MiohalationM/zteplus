@@ -239,7 +239,7 @@ const englishSkills: Record<
     steps: [
       ['先核对规范并脱敏采集', '先看中文《新机型适配规范》，按只读命令采集目标机型的脱敏硬件信息（切勿粘贴 SN/MAC/密码/真实 config.bin）。'],
       ['把本 Skill 交给 AI 助手', '复制下方英文 Skill 或在本地克隆 ZTEPlus 仓库，让 Claude Code / Codex / Cursor 自动读取 skills/zteplus-device-adapt/SKILL.md。'],
-      ['离线验通后真机验收提 PR', 'AI 按三层架构补齐机型档案和离线单测后，在真机跑完冷备、SSH、安装与还原闭环即可提交 PR。'],
+      ['离线验通后真机验收提 PR', 'AI 按三层架构补齐机型档案和离线单测后，在真机跑完冷备、SSH、安装与还原实测即可提交 PR。'],
     ],
     rawLabel: 'AI 新机型适配工作流原文（English · 供 AI 编程助手加载）',
   },
@@ -249,7 +249,7 @@ function renderDocsHub(search: SearchItem[]): { html: string; toc: string; descr
   const verifiedCount = devices.filter((d) => d.verified).length
   const quickCards: [string, string, string, string][] = [
     ['rocket', '第一次安装', '从原厂冷备、开 SSH 到两档还原原厂', '/docs/install-and-restore/'],
-    ['router', '核对机型与固件', `已支持 ${devices.length} 款机型（${verifiedCount} 款全链路验证）`, '/docs/compatibility/'],
+    ['router', '核对机型与固件', `已支持 ${devices.length} 款机型（${verifiedCount} 款真机实测）`, '/docs/compatibility/'],
     ['sparkles', '接入 AI 运维', '通过 MCP 用自然语言诊断网络与调优', '/docs/skills/zteplus-router/'],
     ['blocks', '安装与开发插件', '热加载插件使用、救援与 RPKG v1 封装', '/docs/plugin-beta/'],
   ]

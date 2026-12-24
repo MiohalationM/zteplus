@@ -282,7 +282,7 @@ export function home() {
       <div class="row"><h2>需要什么，就装什么</h2>${textLink('/plugins/', '探索插件生态')}</div>
       <p>插件安装、换图标、启停和卸载都无需重启，市场按架构和剩余空间自动匹配版本。无需固件 SDK，也欢迎用 AI 辅助封装你自己的插件。</p>${pluginCards()}</div></section>
     <section class="wrap space"><div class="eyebrow">${icon('router')}支持机型</div>
-      <div class="row"><h2>已支持 ${devices.length} 款路由器（${verifiedCount} 款全链路验证）</h2>${textLink('/devices/', '查询固件与硬件')}</div>
+      <div class="row"><h2>已支持 ${devices.length} 款路由器（${verifiedCount} 款真机实测）</h2>${textLink('/devices/', '查询固件与硬件')}</div>
       <div class="model-list">${devices.map((d) => `<a href="${d.path}"><strong>${d.name}</strong><span>${d.code}</span><small>${d.statusLabel}</small>${icon('chevron-right')}</a>`).join('')}</div>
       ${benchmarkSection(true)}
     </section>
@@ -297,7 +297,7 @@ export function devicePage() {
   <p>在原厂管理页查看设备型号和固件版本，然后与下方的实测档案核对。</p></div>
   <div class="filter"><label>${icon('search')}<input type="search" placeholder="搜索机型或板号，如 BE5100、E3710P" aria-label="搜索机型或板号"></label>
     <div class="switcher" role="group" aria-label="支持档位">${tiers.map((t, i) => `<button aria-pressed="${!i}" data-tier="${i ? t : ''}">${t}</button>`).join('')}</div></div>
-  <div class="row results"><span role="status">共 ${devices.length} 款支持机型（${verifiedCount} 款全链路验证）</span>${textLink('/docs/compatibility/', '完整兼容性矩阵')}</div>
+  <div class="row results"><span role="status">共 ${devices.length} 款支持机型（${verifiedCount} 款真机实测）</span>${textLink('/docs/compatibility/', '完整兼容性矩阵')}</div>
   <h2 class="sr-only">支持机型列表</h2>
   <div class="models">${devices
     .map(

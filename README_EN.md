@@ -6,9 +6,9 @@
 
 **Zero-flash enhancement for stock ZTE routers.**
 
-An open-source router control suite, standalone SSH toolbox, hot-reloadable plugin ecosystem, and full-chain AI (MCP) stack — **installable entirely from an Android phone**, keeping stock Wi-Fi 7 & hardware offload intact and fully reversible.
+An open-source SSH toolbox, zero-flash router dashboard, hot-reloadable plugin market, and native AI (MCP) integration for stock ZTE routers — **installable entirely from an Android phone**, keeping stock Wi-Fi 7 & hardware offload intact and fully reversible.
 
-<sub>Phone-Only Setup · Standalone Cross-Platform Toolbox · Full-Chain AI (MCP) · Hot-Reload Plugins · <code>v2.0.1</code></sub>
+<sub>Phone-Only Setup · Standalone SSH Toolbox · Hot-Reload Plugins · Native AI (MCP) · <code>v2.0.1</code></sub>
 
 <p>
   <a href="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml"><img src="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -24,7 +24,7 @@ An open-source router control suite, standalone SSH toolbox, hot-reloadable plug
 
 <p>
   <a href="#why-zteplus">Highlights</a> ·
-  <a href="#full-chain-ai-ecosystem">AI &amp; MCP</a> ·
+  <a href="#ai--mcp">AI &amp; MCP</a> ·
   <a href="#official-plugin-ecosystem">Plugins</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -49,16 +49,16 @@ An open-source router control suite, standalone SSH toolbox, hot-reloadable plug
 
 - **📱 Phone-Only Setup**: No PC or Ethernet cable needed. Connect an Android phone to router Wi-Fi to cold-backup `config.bin`, unlock persistent SSH, and install the dashboard — the web console is also natively mobile-friendly.
 - **🧰 Standalone Cross-Platform Toolbox**: `ZTEPlus-Tool` works completely independently from the dashboard. Even without installing ZTEPlus, you can use it on phone or desktop to backup/verify `config.bin`, toggle Telnet, persist key-based SSH, disable silent firmware updates, and restore stock.
-- **🤖 Full-Chain AI Ecosystem**: Connects everyday router management, stock hardware tuning, plugin integration, and new-device adaptation through a built-in LAN MCP server and AI Skills — third-party plugins plug into router MCP automatically.
+- **🤖 Native AI (MCP & Skills)**: Manage the dashboard, diagnose issues, and tune stock Wi-Fi or hardware offload directly with AI; installed plugins plug into router MCP automatically, and bundled AI Skills help build new plugins or adapt new ZTE models.
 - **⚡ Zero-Flash, Multi-Core Scheduling & Full Hardware Offload**: Never touches read-only stock firmware partitions. Stock Wi-Fi 7 drivers, FFE/NPU hardware offload, stock admin panel, and official app remain intact. Automatically lifts the stock launcher's CPU0-only affinity pin so the console, DNS engine, and plugins use all online cores (avoiding contention with CPU0 network IRQs). Caches and logs live strictly in RAM (`tmpfs`), with automatic direct fallback on faults.
 - **🧩 Hot-Reload Plugins & Smart Market**: Install, configure, upload custom icons, start/stop, and uninstall `.rpkg` plugins without rebooting. The built-in market auto-dispatches variants by CPU architecture and flash headroom with Ed25519 signature verification.
 - **🛡️ Ready-to-Use Home Network Suite**: Built-in encrypted DNS (DoT/DoH), local privacy/ad/tracker domain filtering, per-device QoS & game-console direct bypass, Wake-on-LAN, IPv6 suffix firewalling, and Home Assistant integration.
 
 ---
 
-## Full-Chain AI Ecosystem
+## AI & MCP
 
-ZTEPlus ships a built-in LAN **MCP (Model Context Protocol)** server compatible with mainstream AI coding/chat clients, paired with structured AI Skills in [`skills/`](skills/):
+ZTEPlus ships a built-in LAN **MCP (Model Context Protocol)** server compatible with mainstream AI coding/chat clients, paired with practical AI guides in [`skills/`](skills/) for both daily management and extending the project:
 
 - **Dashboard Control & Diagnostics**: Query live throughput, connected clients, DNS latency, and filter hits or apply per-device policies in natural language. Read-only by default, with granular permission gates, pre-write snapshots, and one-click rollback.
 - **Stock Router Low-Level Tuning**: After verifying a matching-firmware cold backup in `ZTEPlus-Tool` and passing explicit confirmation, AI can diagnose and tune stock Wi-Fi channels/txpower, hardware acceleration (FFE/NPU), DHCP leases, and port forwarding — with automatic rollback if unconfirmed.
