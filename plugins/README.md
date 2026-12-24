@@ -5,7 +5,8 @@ ZTEPlus 2.0 的 `.rpkg`（Router Package）坚持**“宿主提供通用能力�
 - **零胶水运行**：直接运行原生 Linux 静态二进制或 `#!/bin/sh` 脚本，无空 `chroot` 牢笼，可直接访问 `/etc/ssl/certs`、`/etc/resolv.conf`、持久可写 `${RPKG_DATA_DIR}`，stdout/stderr 实时进入面板 64 KiB 内存日志。
 - **可选签名**：官方与社区仓库可附带 Ed25519 签名（`signature.sig` + `.pub`）；个人本地自制包不签名也可直接导入安装。
 - **原生网络组合层**：同一插件可同时声明 `network.dns_port`（原生 UDP/TCP DNS 转发，ZTEPlus `v2.0.1+` 自动注入无环路 `RPKG_UPSTREAM_DNS` 复用宿主加密上游与缓存，异常毫秒回落）与 `network.redirect_tcp_port` / `redirect_udp_port`（内核 `iptables -t nat` 专属 `ZTEPLUS_PLUG_<ID>` 链 `REDIRECT`，支持可选 `network.redirect_cidrs` 按网段接管并保留非目标流量 FFE 硬件直通，重启随自启自动恢复）；高级组网场景可声明 `privileged: true` + `net_up`/`net_down` 钩子（接口级转发保护原厂 FFE 硬件加速）。
-- **原生界面 SDK、宿主通知桥与按机型自动分发**：支持 `ui-schema.json` + 模板、`config_files` 原始配置编辑，以及 2 行接入 `/api/v1/rpkg-sdk/theme.css` + `bridge.js` 的原生亮暗色 Web 界面；ZTEPlus `v2.0.2+` 自动注入仅本机可达的 `RPKG_NOTIFY_URL` / `RPKG_NOTIFY_TOKEN`，插件无需重复填写推送密钥即可复用路由器统一通知渠道；社区市场与自动更新按路由器架构与 `/Plugin` 余量自动匹配完整版 / 精简版。
+- **原生界面 SDK、宿主能力桥与按机型自动分发**：支持 `ui-schema.json` + 模板、`config_files` 原始配置编辑，以及 2 行接入 `/api/v1/rpkg-sdk/theme.css` + `bridge.js`（含 `ZTEPlusSDK.context()` 与 `ZTEPlusSDK.toast()`）的原生亮暗色 Web 界面；`v2.0.2+` 自动注入 `RPKG_NOTIFY_URL` / `RPKG_NOTIFY_TOKEN`，`v2.1+` 扩展为按 `manifest.host_api` 权限令牌强校验的宿主能力桥（`RPKG_HOST_API` / `RPKG_HOST_TOKEN`，涵盖通知、在线设备、网络快照、SSE 事件与 `/v1/summary` 内存摘要）；社区市场与自动更新按路由器架构、已装共享运行时（`zteplus-box` / 内建 `builtin_applets`）及目标存储（`/Plugin` 或已绑定 USB 外置卷）余量自动匹配最优变体。
+- **共享运行时与 USB 外置存储（`v2.1+`）**：7 合 1 共享运行时 **`zteplus-box`**（`2.35 MiB` `xz`）可将 7 款官方插件闪存占用降低 **`-82.4%`**、5 进程并发物理内存 `PSS` 降低 **`-60.5%`**，配合约 `~6 KiB`（极简薄壳约 `2 KiB`）的 **`-shared.rpkg`** 薄壳插件兼顾多进程隔离与小闪存友好；小闪存宿主 **`zteplus-compact`** 内嵌 5 个纯标准库插件仅增 **`+213.5 KiB`**（`xz`）。完整实测见 [`MULTICALL-PLUGIN-BOX-POC.md`](../docs/design/MULTICALL-PLUGIN-BOX-POC.md)。
 
 ---
 
@@ -13,16 +14,18 @@ ZTEPlus 2.0 的 `.rpkg`（Router Package）坚持**“宿主提供通用能力�
 
 官方 7 款正式插件均维护在各自的独立公开 GitHub 仓库中（独立 CI、源码、详细文档、Ed25519 签名 Release 与 `zteplus-plugin` Topic），与主仓 `src/zteplus/go.mod` 完全解耦：
 
-| 官方插件仓库 | 分类 Topic | 定位与形态 | 适用平台 | 典型体积 | 说明 |
+| 官方插件仓库 | 分类 Topic | 定位与形态 | 适用平台 | 独立体积 / 共享薄壳 | 说明 |
 |---|---|---|---|---|---|
-| [zteplus-plugin-lan-speed](https://github.com/MiohalationM/zteplus-plugin-lan-speed) | `zteplus-cat-monitor`（监控与诊断） | 内网测速与链路监控（纯 Go 零依赖） | Full ARM64 | `~2.1 MiB` | 免命令行浏览器一键测内网 Wi-Fi 上下行/延迟/抖动、位置对比与 2h 链路质量趋势（`non_cpu0` 绑核、纯内存零闪存磨损） |
-| [zteplus-plugin-ddns](https://github.com/MiohalationM/zteplus-plugin-ddns) | `zteplus-cat-network`（网络与互联） | 多平台动态域名同步（纯 Go 零依赖） | Full ARM64 | `~2.1 MiB` | 支持 Cloudflare / 阿里云 / 腾讯云 DNSPod / Webhook，原生支持路由器网卡直读、IPv6 动态前缀 + 设备后缀拼接与宿主通知推送 |
-| [zteplus-plugin-wireguard](https://github.com/MiohalationM/zteplus-plugin-wireguard) | `zteplus-cat-network`（网络与互联） | WireGuard 回家组网（开源用户态核心） | Full ARM64 | `~2.3 MiB` | 内置开源用户态 WireGuard 与二维码导出，手机扫码连回家访问路由器与内网设备，接口级转发不破坏原厂 FFE 加速 |
-| [zteplus-plugin-tailscale](https://github.com/MiohalationM/zteplus-plugin-tailscale) | `zteplus-cat-network`（网络与互联） | Tailscale 异地组网（纯 Go LocalAPI + 双变体） | Full ARM64 | 精简 `~4.3 MiB`<br />完整 `~18.5 MiB` | 免公网 IP 零配置异地组网、子网路由与出口节点，内置纯 Go 扫码绑定与宿主掉线/过期通知；Release 同发完整与精简双变体，市场按闪存自动匹配 |
-| [zteplus-plugin-home-dns](https://github.com/MiohalationM/zteplus-plugin-home-dns) | `zteplus-cat-dns`（DNS 与过滤） | 家庭内网域名与 DNS 守护（纯 Go 零依赖） | Full ARM64 | `~2.0 MiB` | 给路由器/NAS 配好记的内网域名（支持通配符）、按后缀分流内网 DNS 与一键家庭守护过滤；完整示范 `network.dns_port`、`RPKG_UPSTREAM_DNS` 宿主加密上游复用与异常毫秒回落 |
-| [zteplus-plugin-net-capture](https://github.com/MiohalationM/zteplus-plugin-net-capture) | `zteplus-cat-monitor`（监控与诊断） | 全屋抓包与流量分析（纯 Go 零依赖） | Full ARM64 | `~2.0 MiB` | 基于 `AF_PACKET` 与内核 BPF 的全屋局域网抓包：按设备透视协议、DNS/HTTP/TLS/QUIC v1 域名与异常，短时纯内存环形抓包并一键导出 Wireshark `.pcap`，不改原厂 FFE 加速、零闪存磨损 |
-| [zteplus-plugin-smart-qos](https://github.com/MiohalationM/zteplus-plugin-smart-qos) | `zteplus-cat-network`（网络与互联） | 智能流控与单设备限速（纯 Go 零依赖） | Full ARM64 | `~2.1 MiB` | 基于原厂 `tc` HTB + 纯 Go Netlink `fq_codel` 抗缓冲膨胀，默认仅上行 SQM 与游戏/ACK 优先，双向模式内网互传 `2500mbit` 旁路零限速，保留原厂 FFE 加速、停机自动清理 |
+| [zteplus-plugin-lan-speed](https://github.com/MiohalationM/zteplus-plugin-lan-speed) | `zteplus-cat-monitor`（监控与诊断） | 内网测速与链路监控（纯 Go 零依赖） | Full ARM64 | `~2.1 MiB` / 薄壳 `~6 KiB` | 免命令行浏览器一键测内网 Wi-Fi 上下行/延迟/抖动、位置对比与 2h 链路质量趋势（`non_cpu0` 绑核、纯内存零闪存磨损） |
+| [zteplus-plugin-ddns](https://github.com/MiohalationM/zteplus-plugin-ddns) | `zteplus-cat-network`（网络与互联） | 多平台动态域名同步（纯 Go 零依赖） | Full ARM64 | `~2.1 MiB` / 薄壳 `~6 KiB` | 支持 Cloudflare / 阿里云 / 腾讯云 DNSPod / Webhook，原生支持路由器网卡直读、IPv6 动态前缀 + 设备后缀拼接与宿主通知推送 |
+| [zteplus-plugin-wireguard](https://github.com/MiohalationM/zteplus-plugin-wireguard) | `zteplus-cat-network`（网络与互联） | WireGuard 回家组网（开源用户态核心） | Full ARM64 | `~2.3 MiB` / 薄壳 `~6 KiB` | 内置开源用户态 WireGuard 与二维码导出，手机扫码连回家访问路由器与内网设备，接口级转发不破坏原厂 FFE 加速 |
+| [zteplus-plugin-tailscale](https://github.com/MiohalationM/zteplus-plugin-tailscale) | `zteplus-cat-network`（网络与互联） | Tailscale 异地组网（纯 Go LocalAPI + 双变体） | Full ARM64 | 精简 `~4.3 MiB` / 完整 `~18.5 MiB`（UI 薄壳 `~6 KiB`） | 免公网 IP 零配置异地组网、子网路由与出口节点，内置纯 Go 扫码绑定与宿主掉线/过期通知；Release 同发完整与精简变体，外部 `tailscaled` 另计 |
+| [zteplus-plugin-home-dns](https://github.com/MiohalationM/zteplus-plugin-home-dns) | `zteplus-cat-dns`（DNS 与过滤） | 家庭内网域名与 DNS 守护（纯 Go 零依赖） | Full ARM64 | `~2.0 MiB` / 薄壳 `~6 KiB` | 给路由器/NAS 配好记的内网域名（支持通配符）、按后缀分流内网 DNS 与一键家庭守护过滤；完整示范 `network.dns_port`、`RPKG_UPSTREAM_DNS` 宿主加密上游复用与异常毫秒回落 |
+| [zteplus-plugin-net-capture](https://github.com/MiohalationM/zteplus-plugin-net-capture) | `zteplus-cat-monitor`（监控与诊断） | 全屋抓包与流量分析（纯 Go 零依赖） | Full ARM64 | `~2.0 MiB` / 薄壳 `~6 KiB` | 基于 `AF_PACKET` 与内核 BPF 的全屋局域网抓包：按设备透视协议、DNS/HTTP/TLS/QUIC v1 域名与异常，短时纯内存环形抓包并一键导出 Wireshark `.pcap`，不改原厂 FFE 加速、零闪存磨损 |
+| [zteplus-plugin-smart-qos](https://github.com/MiohalationM/zteplus-plugin-smart-qos) | `zteplus-cat-network`（网络与互联） | 智能流控与单设备限速（纯 Go 零依赖） | Full ARM64 | `~2.1 MiB` / 薄壳 `~6 KiB` | 基于原厂 `tc` HTB + 纯 Go Netlink `fq_codel` 抗缓冲膨胀，默认仅上行 SQM 与游戏/ACK 优先，双向模式内网互传 `2500mbit` 旁路零限速，保留原厂 FFE 加速、停机自动清理 |
 
+> **共享运行时 `zteplus-box` 与小闪存 `zteplus-compact`**：以上 7 款插件共用的 7 合 1 共享运行时 `zteplus-box` 仅 **`2.35 MiB` `xz`**（较 7 个独立包节省 **`-82.4%`** Flash 与 **`-82.0%`** `tmpfs`，5 进程并发物理内存 `PSS` 降低 **`-60.5%`**）；小闪存机型还可通过 [`tools/multicall_box/build_box.py`](../tools/multicall_box/build_box.py) 将 5 款纯标准库插件以仅 **`+213.5 KiB`** 编入 `zteplus-compact`。实测详情见 [`docs/design/MULTICALL-PLUGIN-BOX-POC.md`](../docs/design/MULTICALL-PLUGIN-BOX-POC.md)。
+>
 > 官方插件发布者 Ed25519 公钥：`rpkg-v1-public 1347a70547897558af0068c33de919750521cd34cce23a25b635b5e8a6d3a925`（随各插件 Release 的 `zteplus-official-plugins.pub` 提供）。
 
 ---
@@ -60,17 +63,25 @@ ZTEPlus 控制台「插件 → 社区插件市场」直接通过 GitHub Topics�
 2. **多变体按机型自动分发与升级**：同一插件若面向不同架构或闪存容量提供多个构建，直接上传至同一个 Release 并保持相同 `manifest.id`（后续发版升级时严格递增 `manifest.revision` 即可触发自动更新提示）：
    - `<id>-arm64.rpkg`：ARM64 完整版（空间充裕机型如 BE7200 Pro+ 自动优先匹配）；
    - `<id>-arm64-slim.rpkg`：ARM64 精简版（紧凑闪存机型如 BE5100 空间不足时自动匹配）；
+   - `<id>-arm64-shared.rpkg`：ARM64 共享运行时薄壳（配合 `zteplus-box` 或内建 `builtin_applets` 的 `zteplus-compact` 使用，典型约 `~6 KiB`，极简脚本薄壳约 `2 KiB`）；
    - `<id>-armv5.rpkg`：Lite ARMv5 单槽版本；
    - `<id>-any.rpkg`：纯脚本 / 静态页（`arch: "any"`）。
 
-> **USB 外部存储扩展预留**：`zteplus-cat-storage` 与 `zteplus-usb` 面向带 USB 接口机型（如 BE7200 Pro+ 及后续带 USB 机型）在市场元数据层预先保留，用于标识依赖外接存储的扩展插件并在无 USB 机型给出提示。无论是否外接存储，所有插件仍必须严守路由器内置存储剩余空间底线（完整版 `/Plugin ≥ 2.5 MiB`，Lite 单槽 `/status ≥ 2.50 MiB`），不得将大体积下载、媒体或缓存写入内置闪存。
+> **USB 外部存储（`v2.1` Beta）**：完整版宿主现已支持只读发现 `/proc/mounts`、按 `.zteplus/volume-id` 隔离绑定外置 USB 存储（绝不调用 `umount`，对原厂 Samba/FTP 零干扰）。USB 插件包体上限 `128 MiB`、展开上限 `256 MiB`、保留 `≥ 64 MiB` 可用底线，`FAT32`/`exFAT`/`NTFS` 自动经 `tmpfs` `.exec-cache` 透明暂存执行；内置闪存仍严格维持 `/Plugin ≥ 2.5 MiB`、Lite `/status ≥ 2.50 MiB`。详见 [`docs/design/RPKG-V1.md`](../docs/design/RPKG-V1.md)。
 
 ---
 
-## 四、快速打包与离线校验
+## 四、零路由器开发、打包与离线校验
 
 ```bash
+# 0. v2.1+ 零路由器脚手架与本地模拟宿主（script | go | page | runtime）
+cd src/zteplus
+go run ./cmd/rpkg init -template go -id my-plugin -name "我的插件" -out /tmp/my-plugin
+go run ./cmd/rpkg dev  -dir /tmp/my-plugin -listen 127.0.0.1:9098 -theme light
+# 模拟宿主自动注入 SDK 主题/桥接/上下文、CSP (script-src 'self')、64 KiB 日志环与 $RPKG_HOST_API
+
 # 1. Go / Python RPKG v1 双端离线互操作校验
+cd ../..
 REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -p 'test_rpkg_interop.py' -v
 
 # 2. 最简 10 秒纯 Shell 脚本插件打包（无需 Go 或 cmd/rpkg）
@@ -90,4 +101,4 @@ go run ./cmd/rpkg verify -in /tmp/ddns-go.rpkg -pub /tmp/publisher.pub
 python3 -I ../../tools/verify_rpkg.py --in /tmp/ddns-go.rpkg --pub /tmp/publisher.pub
 ```
 
-完整契约详见 [docs/design/RPKG-V1.md](../docs/design/RPKG-V1.md) 与 AI 插件适配指南 [skills/zteplus-plugin-adapt/SKILL.md](../skills/zteplus-plugin-adapt/SKILL.md)。
+完整契约详见 [docs/design/RPKG-V1.md](../docs/design/RPKG-V1.md)、共享运行时基准 [docs/design/MULTICALL-PLUGIN-BOX-POC.md](../docs/design/MULTICALL-PLUGIN-BOX-POC.md) 与 AI 插件适配指南 [skills/zteplus-plugin-adapt/SKILL.md](../skills/zteplus-plugin-adapt/SKILL.md)。

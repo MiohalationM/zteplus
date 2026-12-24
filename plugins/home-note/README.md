@@ -1,6 +1,6 @@
 # 家庭网络备忘（`home-note`）
 
-这是纯静态页面（`kind: "page"`、`arch: "any"`）示例插件，零后台进程、零内存占用。编辑 [index.html](assets/index.html) 即可自定义页面内容，菜单入口由 [manifest.json](manifest.json) 的 `web_ui.mount` 控制。
+这是纯静态页面（`kind: "page"`、`arch: "any"`）示例插件，零后台进程、零内存占用、零内联 `<script>`（严格满足 `web_ui.static_dir` 纯静态约束与 `script-src 'self'` CSP）。编辑 [index.html](assets/index.html) 即可自定义页面内容，菜单入口由 [manifest.json](manifest.json) 的 `web_ui.mount` 控制；如需调用 `ZTEPlusSDK.context()` 或 `ZTEPlusSDK.toast()`，请将脚本置于外部 `app.js` 中（参考 [ui-starter](../ui-starter/)）。
 
 ## 打包与离线验证
 

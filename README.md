@@ -81,7 +81,8 @@
 
 **自己做插件很简单（非常欢迎用 AI 辅助开发）：**
 
-- **无固件 SDK 门槛**：无需复杂固件编译环境，只需 `manifest.json` + 静态程序（甚至纯 HTML / Shell 脚本），鉴权、Web 反代、主题同步、网络接入与 AI MCP 均由宿主自动托管。
+- **无固件 SDK 门槛，免真机本地联调**：只需 `manifest.json` + 静态程序（甚至纯 HTML / Shell 脚本），鉴权、Web 反代、主题同步、网络接入与 AI MCP 均由宿主自动托管；支持 `rpkg init` 一键脚手架与 `rpkg dev` 本地模拟宿主，不连路由器也能完成界面与宿主能力桥调试。
+- **共享运行时 & USB 扩展（`v2.1` 开发分支）**：支持 `-shared.rpkg` 薄壳配合 `zteplus-box` 7 合 1 共享运行时（闪存 `-82.4%`、5 进程并发内存 `PSS` `-60.5%`）、小闪存 `zteplus-compact`（5 插件净增 `+213.5 KiB`）以及只读发现、零干扰原厂共享的 USB 外置存储插件托管（Beta，详见 [`RPKG-V1.md`](docs/design/RPKG-V1.md) 与 [`MULTICALL-PLUGIN-BOX-POC.md`](docs/design/MULTICALL-PLUGIN-BOX-POC.md)）。
 - **AI 开箱即用**：把 [`插件适配 Skill`](skills/zteplus-plugin-adapt/SKILL.md)、起步模板（[`ui-starter`](plugins/ui-starter/README.md) / [`home-note`](plugins/home-note/README.md)）和上面任意一款 MIT 官方插件喂给 AI 编程助手，即可快速封装现有开源工具并通过离线校验。
 - **独立发布分享**：在自己的 GitHub 仓库发布 Release，就能直接贴进面板插件市场安装更新，无需向主仓提审；也欢迎来 [Discussions](https://github.com/MiohalationM/zteplus/discussions) 分享作品。
 

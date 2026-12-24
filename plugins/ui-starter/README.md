@@ -24,7 +24,11 @@
    - 暴露 `window.ZTEPlusSDK`：
      - `apiBase()`：返回当前插件路径 `/api/v1/rpkg-ui/<id>`（独立打开时为空字符串）。
      - `api(path, opts)`：附带同源凭证发起请求并自动解析 JSON / 文本；`/api/` 开头路径直连宿主 API，其余路径自动拼接到 `apiBase()`。
+     - `context(force)`：读取 `/api/v1/rpkg-sdk/context`（含 `version`、`vendor`、`hw_tier`、`lan_bridge`、`usb_present`、`usb_connected`、`usb_bound` 等跨品牌环境上下文；默认缓存，`force = true` 时强制刷新）。
+     - `toast(message, tone)`：嵌入面板时向父窗口发送统一风格提示消息（`tone` 支持 `'ok'` / `'err'` 等，独立打开时不抛错）。
      - `syncHeight()`：在动态展开/收起内容后主动触发一次高度同步。
+
+> **本地零路由器预览**：使用 `cd src/zteplus && go run ./cmd/rpkg dev -dir <你的插件目录>` 即可在本机验证 `script-src 'self'` CSP、`ZTEPlusSDK.context()` 与 `ZTEPlusSDK.toast()`。
 
 ## 复制使用
 

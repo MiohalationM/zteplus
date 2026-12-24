@@ -21,13 +21,18 @@
       <div class="metrics">
         <div class="metric"><small>已安装插件</small><strong id="plugin-count">-</strong></div>
         <div class="metric"><small>当前运行模式</small><strong id="run-mode">-</strong></div>
+        <div class="metric"><small>宿主环境</small><strong id="host-ctx">-</strong></div>
+        <div class="metric"><small>LAN 网桥 / USB</small><strong id="net-ctx">-</strong></div>
       </div>
       <div class="row wrap between" style="margin-top:14px">
         <span id="api-base" class="badge muted">standalone</span>
-        <button id="refresh-btn" class="btn primary" type="button">刷新状态</button>
+        <div class="row wrap">
+          <button id="toast-btn" class="btn" type="button">测试提示</button>
+          <button id="refresh-btn" class="btn primary" type="button">刷新状态</button>
+        </div>
       </div>
     </section>
-    <p id="hint" class="hint blue">点击「刷新状态」测试 ZTEPlusSDK.api() 调用。</p>
+    <p id="hint" class="hint blue">点击「刷新状态」测试 ZTEPlusSDK.context() 与 ZTEPlusSDK.api() 调用。</p>
   </main>
 </body>
 </html>

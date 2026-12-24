@@ -58,7 +58,8 @@
 | **基础离线工具链与安全门禁** | Type-4 配置容器往返编解码（含 `plain_size % 16 == 0` 满块补零修复）、`/Plugin` 备份校验、静默升级闭锁与暴露面巡检 | ✅ 已完成 |
 | **三层多机型架构与 6 款真机验收** | `DeviceProfile` + `hwprofile`（`compact`/`standard`/`pro`/`ultra` + ARMv8 `aes_ce` 探测）+ `internal/wifi`（联发科 `iw` / 高通 `wlanconfig`+`apstats`）+ `internal/stocktune`（TR-181 `NatPtMapping` / `FWPM`），完成 `SR7100`、`SR7110`、`SR7011`（256M 紧凑档 + Direct-ELF + `QDCfg`）、`SR7310`、`SR7410`（`7B4`/`8B4`）与 `ZXHN E2631`（`ZTEPlus-Lite Beta`，`7B6`/`8B8`）全链路验收 | ✅ 已验证 |
 | **三级 AI MCP 与双端回滚** | 历史版本的 `30 + 6` 工具权限隔离（2.0 取消六项工具箱本机 AI 操作，当前保留 30 路由器工具）、同固件真实冷备门禁、双端免责确认、两阶段射频就绪自动回滚与 `:9099` 失联 SSH 救援回滚 | ✅ 已验证 |
-| **`v2.0.0` 公开发行基线** | 设备端已切换至 RPKG，完整版多插件与 Lite 单槽采用独立宿主。核心升级和救援门禁已接入 | 离线验证中 |
+| **`v2.0.0–v2.0.5` 公开发行基线** | 完整版多插件与 Lite 单槽独立宿主、7 大市场分类、弱网断点续传、`dl.zteplus.org` 加速、宿主通知桥与 `redirect_cidrs` 按网段接管 | ✅ 已发布 |
+| **`v2.1` 插件运行时与架构演进** | RPKG v1.1（`runtime`/软复用/`xz_runtime`/定时 `task`/`reload`/`healthcheck`/`host_api` 权限桥/动态端口与 Unix Socket）、`zteplus-box` 共享运行时与 `zteplus-compact`、USB 外置存储（Beta）、`internal/platform` 多品牌适配接口、无密钥 `.zteplus` 备份插件配方、`rpkg init` / `rpkg dev` 零路由器开发流 | 🚧 离线全绿（待真机验收与发版） |
 
 ## 3. `v2.0.0` 首发范围与实施顺序
 
@@ -135,9 +136,19 @@
 - [ ] **机主补验**。在授权的隔离设备按[宿主 H1–H4](design/PLUGIN-DESIGN.md)验证安装、3 次冷启、至少 24 小时运行、带载更新、故障恢复、卸载与原厂功能。另记 Android 纯 Wi-Fi 全流程，不用桌面结果代替。
 - [ ] **按证据更新状态**。核对机型、固件、宿主、插件、场景和恢复证据，逐项决定能否转稳定。未覆盖的组合继续标 Beta 或待验。发现影响核心的回归时，优先提供停用、救援和修复办法。
 
-## 5. 首发后的方向
+## 5. `v2.1` 已落地架构项与后续方向
+
+当前开发分支已完成下列 `v2.1` 核心架构实现并保持离线回归全绿（尚未发布 `v2.1.0` GitHub Release，待带 USB 机型等真机验收后发版）：
+
+- **RPKG v1.1 宿主增强**：新增 `kind: "runtime"` 共享运行时、1 层 `requires_pkg`（含 `optional: true` 软复用）、`entry_mode: "xz_runtime"`、`tmpfs` `.exec-cache`、0 常驻内存定时 `schedule` 任务、`reload` 热重载、`healthcheck` 探活自愈、`auto_port` / `unix_socket` 与最小权限 `host_api` 能力桥（详细契约见 [`RPKG-V1.md`](design/RPKG-V1.md)）。
+- **多调用共享运行时（`zteplus-box` / `zteplus-compact`）**：7 合 1 共享运行时将 Flash (`xz`) 占用降低 `-82.4%`、5 进程并发物理内存 `PSS` 降低 `-60.5%`，小闪存 `zteplus-compact` 内嵌 5 个纯 stdlib 插件仅增 `+213.5 KiB`（见 [`MULTICALL-PLUGIN-BOX-POC.md`](design/MULTICALL-PLUGIN-BOX-POC.md)）。
+- **USB 外部存储（Beta）**：只读发现 `/proc/mounts`、`.zteplus/volume-id` 隔离、不执行 `umount` 零干扰原厂共享、`128 MiB` / `256 MiB` / `64 MiB` 保护底线、非 POSIX 分区透明 `.exec-cache` 暂存与 `waiting_usb` / `usb_detached` / `EjectUSB` 生命周期。
+- **跨品牌适配接缝与无密钥备份配方**：抽出 `internal/platform` 厂商适配器注册接口（`zte` / `generic`）；`.zteplus` 便携备份支持导出/恢复不含密钥的插件配置配方（零自动联网下载、始终保留本机密钥）。
+- **零路由器开发体验**：新增 `rpkg init`（`script`/`go`/`page`/`runtime` 脚手架）与 `rpkg dev` 本地模拟宿主（含 CSP `script-src 'self'`、SDK 上下文与模拟能力桥）。
+
+### 后续规划
 
 - **更多升级与规则管理场景**。扩大经过验证的原厂跨版本组合，评估多来源定期变更摘要与跨设备策略管理。
-- **更多设备与实机验证**。按脱敏能力档案补充机型，跟进新固件网络工具、IPv6 和双 WAN 共存，补齐更多桌面平台实机记录。
+- **更多设备与实机验证**。按脱敏能力档案补充机型（含 BE7200 Pro+ / Max 等带 USB 机型外置存储真机验收），跟进新固件网络工具、IPv6 和双 WAN 共存，补齐更多桌面平台实机记录。
 - **生态与平台复用**。根据实际供需评估在线目录和社区分发。第二个真实宿主出现后，再决定是否独立发布通用面板、RPKG 运行时及测试工具。首发保留本地安装与自主发布能力。
 - **高级研究**。内核和容器实验保持独立，须有单独恢复条件和风险评估，不改变稳定产品的零刷机边界。

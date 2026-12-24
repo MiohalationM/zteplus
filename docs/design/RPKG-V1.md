@@ -1,6 +1,6 @@
-# RPKG v1 包格式与宿主契约
+# RPKG v1 / v1.1 包格式与宿主契约
 
-RPKG v1（`.rpkg`，Router Package）是 ZTEPlus 2.0 的统一扩展包格式，面向**零刷机路由器上的真实原生服务与工具**设计。核心原则是：**宿主提供通用能力与运维安全底线，开发者决定功能实现，机主自主选择信任与安装。**
+RPKG v1（`.rpkg`，Router Package，向后兼容 v1.1 扩展字段）是 ZTEPlus 2.0 / 2.1 的统一扩展包格式，面向**零刷机路由器上的真实原生服务与工具**设计。核心原则是：**宿主提供通用能力与运维安全底线，开发者决定功能实现，机主自主选择信任与安装。**
 
 ---
 
@@ -64,8 +64,8 @@ RPKG v1（`.rpkg`，Router Package）是 ZTEPlus 2.0 的统一扩展包格式，
 - `id`：小写字母、数字、连字符，长度 2–32（`^[a-z0-9][a-z0-9-]{1,31}$`）。
 - `icon`（可选）：包内相对图标路径（支持 `.png` / `.webp` / `.jpg` / `.jpeg` / `.svg`，不超过 `64 KiB`）；未声明时在面板使用默认占位图标，机主亦可在面板插件「配置」中随时上传或重置自定义图标（经 `/api/v1/rpkg/{id}/icon` 以 `sandbox` CSP 安全返回并同步展示于卡片与左侧菜单）。
 - `arch`：`arm64`、`armv5` 或 `any`（兼容别名 `linux-arm64` / `aarch64`、`linux-armv5-soft` / `arm5`）。
-- **多变体 Release 自动分发命名约定**：同一插件仓库可在单个 GitHub Release 同时上传多个架构或体积变体（如 `<id>-arm64.rpkg` 完整版、`<id>-arm64-slim.rpkg` 精简版、`<id>-armv5.rpkg` Lite 版；变体共用相同 `manifest.id` 以保持配置与状态平滑互通）。ZTEPlus 社区市场与自动更新会根据路由器本机架构与 `/Plugin` 可用空间（含同仓库原地升级可回收空间）自动推荐与分发最优变体：空间充裕机型默认选中完整版，空间紧凑机型自动回落至精简版。
-- `kind`：`service`（常驻服务）、`task`（单次或定时任务）、`page`（纯静态网页，零后台进程，需声明 `web_ui.static_dir`）或 `runtime`（`v2.1+` 共享运行时包：不常驻、零 `privileged` 权限、禁止网络钩子，供其他插件通过 `requires_pkg` 单层复用）。
+- **多变体 Release 自动分发命名约定**：同一插件仓库可在单个 GitHub Release 同时上传多个架构或体积变体（如 `<id>-arm64.rpkg` 完整版、`<id>-arm64-slim.rpkg` 精简版、`<id>-arm64-shared.rpkg` 共享运行时薄壳、`<id>-armv5.rpkg` Lite 版；变体共用相同 `manifest.id` 以保持配置与状态平滑互通）。ZTEPlus 社区市场与自动更新会根据路由器本机架构、已安装的共享运行时（如 `zteplus-box` / 内建 `builtin_applets`）及 `/Plugin`（或已绑定 USB 卷）可用空间（含同仓库原地升级可回收空间）自动推荐与分发最优变体：空间充裕机型默认选中完整版，紧凑机型自动回落至精简版，已命中共享运行时/内建 applet 时优先推荐薄壳版。
+- `kind`：`service`（常驻服务）、`task`（单次或定时任务）、`page`（纯静态网页，零后台进程；**严格仅限静态托管**：必须声明 `web_ui.static_dir`，且禁止声明 `web_ui.port`、`web_ui.auto_port` 或 `web_ui.unix_socket`）或 `runtime`（`v2.1+` 共享运行时包：不常驻、零 `privileged` 权限、禁止网络钩子，供其他插件通过 `requires_pkg` 单层复用）。
 - `min_host_version`（`v2.1+` 可选）：要求宿主最低版本号（如 `"2.1.0"`），低于该版本时宿主与市场拒绝安装并提示升级。
 - `requires_pkg`（`v2.1+` 可选）：声明单个共享运行时依赖（`{ "id", "min_version", "repo", "optional" }`），严格限制为 **1 层扁平依赖**（`runtime` 包不可再声明 `requires_pkg`，无传递依赖与环路）；启动时宿主自动注入 `RPKG_DEP_DIR` 与 `RPKG_DEP_BIN`，强依赖（`optional: false`）在仍有依赖插件安装时禁止卸载该运行时；独立完整包可设 `optional: true` 实现“未装运行时照常独立跑、已装运行时自动共享代码页”。
 - `requires`（`v2.1+` 可选）：声明硬件与存储门禁（`{ "min_ram_mb", "capabilities": ["usb", ...], "storage": "any" | "usb_preferred" | "usb_required" }`）。
@@ -99,9 +99,19 @@ ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/relea
   - `zteplus-usb` — 依赖外接 USB 存储扩展（如 BE7200 Pro+ 等带 USB 接口机型），市场卡片与安装详情自动展示「需 USB 存储」提示，避免无 USB 机型误装。
 - **渲染与兼容规则**：未携带 `zteplus-cat-*` 的历史仓库自动回退至关键词分类；控制台自动隐藏空分类 Tab（社区新增匹配插件后自动显示，无需更新宿主固件），并过滤 `zteplus-plugin`、`zteplus-cat-*`、`zteplus`、`router`、`golang` 等通用噪声标签。
 
-### USB 外部存储扩展预留（Future-Proofing）
+### USB 外部存储（v2.1 Beta）
 
-当前 RPKG v1 完整版宿主将插件包体与持久数据驻留于路由器内置 `/Plugin`（严格维持 `≥ 2.5 MiB` 剩余空间底线；Lite 单槽机型驻留 `/status` 并维持 `≥ 2.50 MiB` 余量），并将临时文件与可再生缓存置于 `${RPKG_RUNTIME_DIR}`（`tmpfs` 内存盘）。`zteplus-cat-storage` 与 `zteplus-usb` 目前仅在市场元数据层面向带 USB 接口机型（如 BE7200 Pro+）预先保留，便于后续宿主版本平滑引入外接 USB 存储挂载能力，同时保持现有 `manifest.json` 契约与社区市场 Topics 完全向后兼容。
+完整版宿主在保留内置 `/Plugin`（严格维持 `≥ 2.5 MiB` 剩余空间底线；Lite 单槽机型驻留 `/status` 并维持 `≥ 2.50 MiB` 余量）的前提下，新增只读发现、隔离绑定的 **USB 外部存储插件托管（Beta）**：
+
+- **零干扰发现与隔离标识**：仅解析 `/proc/mounts` 发现可移动/USB 挂载点（自动过滤系统伪文件系统与内置闪存分区），**绝不调用 `umount`、不改动原厂挂载点，对原厂 Samba/FTP 零干扰**。绑定时仅在卷根目录创建隔离的 `.zteplus/` 与随机十六进制 `.zteplus/volume-id` 标记，插件包与持久化 `data/` 均位于 `.zteplus/plugins/<id>/`。
+- **空间上限与安全底线**：单个 USB 插件包体上限 **`128 MiB`**（`USBMaxPackage`），展开上限 **`256 MiB`**（`USBMaxExpanded`），绑定及每次安装均要求卷可用空间保留 **`≥ 64 MiB`**（`USBFloorBytes` / `MinBindBytes`）底线；临时文件与可再生缓存仍置于 `${RPKG_RUNTIME_DIR}`（`tmpfs`）。
+- **文件系统执行分级**：
+  - `ext4` / `ext3` / `f2fs` / `btrfs` / `xfs` 且未带 `ro` / `noexec` 挂载选项时，直接原生执行。
+  - `FAT32` / `exFAT` / `NTFS`（或带 `noexec` 挂载）时，宿主自动将入口二进制与脚本按 SHA-256 原子暂存至 `tmpfs` 内容寻址 `.exec-cache/<sha256>/` 目录执行，对插件代码完全透明。
+- **插拔生命周期与零误报**：
+  - 冷启动时 U 盘未接入或 `volume-id` 不匹配，自启插件进入 **`waiting_usb`** 状态（不计崩溃次数、不报 `failed`）；
+  - 运行期热拔出或执行 **`EjectUSB`**（`POST /api/v1/rpkg/usb/eject`；若仍有安装或自定义动作在途则返回忙碌冲突 `ErrBusy`）时，趁卷仍可访问先行触发 `stop` 清理钩子并切至 **`usb_detached`**（不触发崩溃退避），强依赖（`optional: false`）的内置插件同步安全停机，软依赖（`optional: true`）插件不受影响继续运行；
+  - 市场卡片与 `zteplus-cat-storage` / `zteplus-usb` Topic 联动，标注存储目标并结合 `fits_usb` 校验空间预算。
 
 ---
 
@@ -129,12 +139,16 @@ ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/relea
 | `RPKG_HOST_VENDOR` | 宿主路由器平台标识（如 `zte` / `generic`，`v2.1+`） |
 | `RPKG_HW_TIER` | 宿主资源档位（`compact` / `standard` / `pro` / `ultra`，`v2.1+`） |
 | `RPKG_STORAGE_TIER` | 当前插件所处存储层（`flash` / `usb`，`v2.1+`） |
+| `RPKG_USB_DIR` | 当前已绑定且就绪的外置 USB 存储卷挂载点（未绑定或未接入时不注入，`v2.1+`） |
+| `RPKG_BUILTIN_BOX` | 当宿主以 `zteplus-compact` 形态构建并内嵌纯标准库 applet 时注入的宿主可执行文件路径（薄壳可通过 `"$RPKG_BUILTIN_BOX" --applet --has <name>` 与 `--applet <name>` 调用，`v2.1+`） |
 | `RPKG_DEP_DIR` | 声明 `requires_pkg` 时注入的共享运行时解包目录（`v2.1+`） |
 | `RPKG_DEP_BIN` | 共享运行时声明 `entry` 时注入的就绪可执行路径（含 `xz_runtime` 内容寻址缓存路径，`v2.1+`） |
 | `RPKG_ADMIN_PORT` | 声明 `web_ui.port` 或 `web_ui.auto_port: true` 时自动注入 |
 | `RPKG_ADMIN_SOCKET` | 声明 `web_ui.unix_socket: true` 时注入的本机 Unix Socket 路径（`v2.1+`） |
 | `RPKG_PLUGIN_DNS_PORT` | 声明 `network.dns_port` 或 `network.auto_dns_port: true` 时注入的实际 DNS 端口（`v2.1+`） |
 | `RPKG_REDIRECT_TCP_PORT` / `RPKG_REDIRECT_UDP_PORT` | 声明静态或 `auto_redirect_*` 时注入的实际透明转发端口（`v2.1+`） |
+
+> **内建 applet 探测说明**：宿主并未向插件进程注入 `RPKG_BUILTIN_APPLETS` 环境变量；内建 applet 清单在控制台市场接口（`POST /api/v1/rpkg/market`）的 `builtin_applets` 字段中返回，插件运行时可直接执行 `"$RPKG_BUILTIN_BOX" --applet --list` 或 `"$RPKG_BUILTIN_BOX" --applet --has <name>` 查询。
 
 - **实时日志**：完整版自动捕获插件 `stdout`/`stderr` 最近 **64 KiB** 至内存环缓冲（Lite 为 **16 KiB**），直接在面板「日志」弹窗查看（支持「自动跟随 (2s)」实时轮询，页面隐藏自动暂停），零闪存写入。
 - **配置与在线脚本方式**：
@@ -182,10 +196,19 @@ ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/relea
 ## 5. 插件界面与 MCP
 
 - **静态页面与 HTTP 后台反代（`web_ui`）**：
-  - 声明 `static_dir` 时由宿主经 `/api/v1/rpkg-ui/<id>/` 直接提供静态资源；
-  - 声明静态 `port`、`auto_port: true`（宿主动态分配回环高端口）或 `unix_socket: true`（宿主通过 `${RPKG_RUNTIME_DIR}/ui.sock` 代理，彻底消除端口冲突）时，由宿主经 `/api/v1/rpkg-ui/<id>/` 反向代理（支持实时 SSE / WebSocket 流式透传，自动剔除请求 `Cookie`/`X-CSRF-Token` 与响应 `Set-Cookie`，改写 `Origin` 为目标地址并修正绝对路径 `Location` 重定向），在面板内以同源 `SAMEORIGIN` iframe 挂载；原生界面 SDK `/api/v1/rpkg-sdk/bridge.js` 提供 `ZTEPlusSDK.context()`（读取 `/api/v1/rpkg-sdk/context` 跨品牌环境上下文）与 `ZTEPlusSDK.toast(msg, tone)`。
+  - 声明 `static_dir` 时由宿主经 `/api/v1/rpkg-ui/<id>/` 直接提供静态资源；`kind: "page"` 必须使用 `static_dir` 且禁止设置 `port`、`auto_port` 或 `unix_socket`；
+  - 控制台对静态与内嵌插件页面下发严格 CSP（含 `script-src 'self'`），**禁止内联 `<script>` 标签**，脚本须放在独立外部文件（如 `app.js`）并通过 `<script src="app.js" defer></script>` 引入（参考 [`plugins/ui-starter/`](../../plugins/ui-starter/)）；
+  - 声明静态 `port`、`auto_port: true`（宿主动态分配回环高端口）或 `unix_socket: true`（宿主通过 `${RPKG_RUNTIME_DIR}/ui.sock` 代理，彻底消除端口冲突）时，由宿主经 `/api/v1/rpkg-ui/<id>/` 反向代理（支持实时 SSE / WebSocket 流式透传，自动剔除请求 `Cookie`/`X-CSRF-Token` 与响应 `Set-Cookie`，改写 `Origin` 为目标地址并修正绝对路径 `Location` 重定向），在面板内以同源 `SAMEORIGIN` iframe 挂载；原生界面 SDK `/api/v1/rpkg-sdk/bridge.js` 提供 `ZTEPlusSDK.context(force)`（读取 `/api/v1/rpkg-sdk/context` 跨品牌环境上下文）与 `ZTEPlusSDK.toast(msg, tone)`（向父窗口弹出统一风格提示）。
 - **只读 MCP（`mcp.expose_status`）**：声明 `mcp.expose_status: true` 的插件首次安装默认开启只读 MCP（仍受全局 AI 开关与单插件开关控制，升级时保留用户设定）；暴露只读状态工具 `plugin_status_<id>(include_logs)`（ID 中 `-` 转为 `_`，可按需附带内存环缓冲日志片段）及诊断提示模板 `diagnose-plugin`，不泄露配置与凭据。
 - **状态徽章联动**：`GET /api/v1/status` 返回 `plugins.active_hooks`，控制台总览与广告拦截页顶部作用域栏展示活跃插件接管徽章，设备列表与设备详情页展示当前设备命中的插件接管状态（自动豁免 `direct_clean`、UU 共存与已暂停设备）。
+
+### Web UI 登录态与第三方账号持久化契约
+
+由于插件界面以同源 iframe 挂载于 `/api/v1/rpkg-ui/<id>/`，反向代理**刻意剥离入站 `Cookie` / `X-CSRF-Token` 与出站 `Set-Cookie`**：既防止路由器管理会话 Cookie 泄露给第三方插件后端，也避免多插件 Cookie 与主控会话冲突覆盖。需要登录态或第三方账号持久化的插件应采用以下三种受支持模式之一：
+
+1. **后端持久化（推荐）**：登录凭据、Refresh Token 或会话文件由插件后端加密/受控保存于 `${RPKG_DATA_DIR}`（文件权限 `0600`），或通过 `ui-schema.json` 的 `secret: true` 字段录入（自动排除出便携 `.zteplus` 备份配方，绝不随明文导出）。前端无需二次 Cookie 登录，直接经 `/api/v1/rpkg-ui/<id>/` 调用受宿主管理会话保护的接口。
+2. **`Authorization: Bearer` + 命名空间 `localStorage`**：确需前端维护会话状态时，由后端签发可吊销的 Bearer 令牌（反代原样透传 `Authorization` 请求头），前端按 `zteplus.plugin.<id>.*` 前缀命名空间读写 `localStorage`，防止不同插件间键名碰撞。
+3. **直连未改动第三方 Cookie Web UI**：对于强依赖自身 Cookie 会话且不便改造前端的第三方应用，在 `manifest.json` 的 `network.lan_ports` 中声明对应 TCP 端口；宿主自动暴露 `direct_ui_url`（`http://<lan_ip>:<port><path>`），机主可从面板新窗口直接访问该独立 Origin 后台并完整保留其原生 Cookie 行为。
 
 ---
 
@@ -200,7 +223,26 @@ ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/relea
 
 ---
 
-## 7. 打包与独立校验工具链
+## 7. 打包、开发脚手架与独立校验工具链
+
+### 开发者 CLI（`rpkg init` 与 `rpkg dev`）
+
+`v2.1+` 新增两项零路由器本地开发子命令，无需准备真机即可完成项目创建、CSP 检查、SDK 联调与宿主能力桥测试：
+
+```bash
+cd src/zteplus
+
+# 1. 一键生成可直接通过 lint 的插件脚手架（template: script | go | page | runtime）
+go run ./cmd/rpkg init -template go -id my-tool -name "我的工具" -out /tmp/my-tool
+# runtime 模板内嵌最小占位 .xz，无外部 xz 命令也可直接通过 rpkg lint
+
+# 2. 启动本地模拟宿主控制台（默认 127.0.0.1:9098，可选 -theme light|dark）
+go run ./cmd/rpkg dev -dir /tmp/my-tool -listen 127.0.0.1:9098 -theme light
+```
+
+`rpkg dev` 在本机提供与真机一致的宿主契约：`/api/v1/rpkg-sdk/{theme.css,bridge.js,context}`、强制 `script-src 'self'` CSP、静态目录/`auto_port`/`unix_socket` 反代、`64 KiB` 实时内存日志环，以及模拟 `$RPKG_HOST_API`（`notify`、`/v1/devices`、`/v1/network`、`/v1/events` SSE 与 `/v1/summary`）。
+
+### 签名、打包与双端校验
 
 ```bash
 # 打包、检查与验签（Go CLI）
@@ -214,3 +256,14 @@ go run ./cmd/rpkg verify -in /tmp/ddns-go.rpkg -pub /tmp/dev.pub
 python3 -I tools/verify_rpkg.py --in /tmp/ddns-go.rpkg --pub /tmp/dev.pub
 python3 -I tools/verify_rpkg.py --in /tmp/ddns-go-v2.rpkg --pub /tmp/dev.pub --current /tmp/ddns-go.rpkg
 ```
+
+---
+
+## 8. 多调用共享运行时（`zteplus-box` / `-shared.rpkg` / `zteplus-compact`）
+
+多个独立静态 Go 插件重复打包 Go `runtime` 与标准库，会同时放大闪存、`tmpfs` 解压缓存与每进程代码页内存。`v2.1+` 引入基于 `kind: "runtime"` 与 `entry_mode: "xz_runtime"` 的 **Multi-call 共享运行时**（保留独立进程、独立权限与独立 `cgroup` 边界；详细基准与脚本见 [`MULTICALL-PLUGIN-BOX-POC.md`](MULTICALL-PLUGIN-BOX-POC.md) 与 [`tools/multicall_box/README.md`](../../tools/multicall_box/README.md)）：
+
+- **`zteplus-box` 7 合 1 共享运行时**：`8.00 MiB` raw / **`2.35 MiB` `xz`**（对比 7 个独立包 `44.44 / 13.39 MiB`，闪存节省 **`-82.4%`**、`tmpfs` 节省 **`-82.0%`**）；5 合 1 纯标准库组合仅 `7.13 / 2.13 MiB`（`-77.3%`）。
+- **并发物理内存共享（Linux `smaps_rollup`）**：5 个并发服务进程总 `PSS` 从 `34.90 MiB` 降至 **`13.80 MiB`（`-60.5%`）**，其中可执行代码页 `Pss_File` 从 `29.10 MiB` 降至 **`6.81 MiB`（`-76.6%`）**。
+- **`-shared.rpkg` 极薄插件壳**：仅携带 `manifest.json`、`bin/run.sh`、脚本与静态界面资产（极简薄壳约 `2 KiB`，含界面与图标典型约 `~6 KiB`），按 `RPKG_DEP_BIN` → `RPKG_SHARED_BOX` → `RPKG_BUILTIN_BOX --applet` 顺序解析共享可执行文件，未命中时清晰提示或回退独立版。
+- **`zteplus-compact` 小闪存单文件宿主**：通过 [`tools/multicall_box/build_box.py`](../../tools/multicall_box/build_box.py) `--compact-host-src` 在临时目录内将纯标准库 applet 编入主程序（5 个插件净增量仅 **`+213.5 KiB` `xz`**），宿主通过 `RPKG_BUILTIN_BOX` 注入自身路径并响应 `--applet [--list | --has <name> | <name> [args...]]`。
