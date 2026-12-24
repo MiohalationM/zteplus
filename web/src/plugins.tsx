@@ -7,8 +7,8 @@ import { api, useRemote } from './api'
 import type { Device } from './model'
 import { Marketplace } from './plugin-market'
 import {
-  allSchemaFields, describeUploadProgress, formatCpuAffinity, hasNetworkHook, sigLabel,
-  type ActionResult, type NetworkScope, type PluginInventory, type PluginItem,
+  allSchemaFields, describeUploadProgress, formatCpuAffinity, hasNetworkHook, mergeReleaseStats, sigLabel,
+  type ActionResult, type MarketRelease, type MarketReleaseStat, type NetworkScope, type PluginInventory, type PluginItem,
   type RpkgReport, type UIField,
 } from './rpkg'
 import {
@@ -1190,6 +1190,10 @@ export default function PluginsPage() {
   }, [syncKey, source.reload])
   const [dialog, setDialog] = useState<Dialog>()
   const [view, setView] = useState<'installed' | 'market'>('installed')
+  const [releaseStats, setReleaseStats] = useState<Record<string, MarketReleaseStat>>({})
+  const handleReleaseLoaded = (repoName: string, rel: MarketRelease) => {
+    setReleaseStats((prev) => mergeReleaseStats(prev, repoName, rel))
+  }
   const [pageDragging, setPageDragging] = useState(false)
   const pageDragDepth = useRef(0)
   const inv = source.data
@@ -1387,6 +1391,8 @@ export default function PluginsPage() {
       ) : (
         <Marketplace
           installedItems={items}
+          releaseStats={releaseStats}
+          onReleaseLoaded={handleReleaseLoaded}
           onInstalled={refreshAll}
           onOpenImport={() => setDialog({ kind: 'import' })}
         />

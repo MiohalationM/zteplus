@@ -3,10 +3,13 @@ package server
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"zteplus/internal/config"
 	"zteplus/internal/model"
@@ -200,5 +203,145 @@ func TestCheckReleaseMachineAware(t *testing.T) {
 		`]}`
 	if got, id := run(30*MiB, 0, ambJSON, map[string][]byte{}); got != "manual" || id != 0 {
 		t.Fatalf("ambiguous=(%s,%d) want (manual,0)", got, id)
+	}
+}
+
+func TestCheckReleaseRangeResume(t *testing.T) {
+	saveMarketKnobs(t)
+	marketRetryBackoff = 5 * time.Millisecond
+	marketIdleStallTimeout = 200 * time.Millisecond
+
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+
+	payload := bytes.Repeat([]byte("z"), 4096)
+	release := `{"tag_name":"v3","assets":[{"state":"uploaded","name":"demo-arm64.rpkg","id":15,"size":4096}]}`
+	var attempts atomic.Int32
+	b := new(updateStub)
+	b.client = &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/repos/example/sample/releases/latest" {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(release)), Request: req}, nil
+		}
+		if attempts.Add(1) == 1 {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Body:          &failAfterReadCloser{data: payload[:1024], err: io.ErrUnexpectedEOF},
+				Header:        http.Header{"Etag": {`"upd-etag"`}},
+				ContentLength: int64(len(payload)),
+				Request:       req,
+			}, nil
+		}
+		if req.Header.Get("Range") != "bytes=1024-" || req.Header.Get("If-Range") != `"upd-etag"` {
+			t.Fatalf("unexpected resume headers: Range=%q If-Range=%q", req.Header.Get("Range"), req.Header.Get("If-Range"))
+		}
+		rest := payload[1024:]
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Body:       io.NopCloser(bytes.NewReader(rest)),
+			Header: http.Header{
+				"Etag":          {`"upd-etag"`},
+				"Content-Range": {fmt.Sprintf("bytes 1024-4095/%d", len(payload))},
+			},
+			ContentLength: int64(len(rest)),
+			Request:       req,
+		}, nil
+	})}
+	target := rpkghost.UpdateTarget{ID: "demo", Repo: "example/sample", AssetID: 12, Auto: true, Verified: true}
+	if got := checkRelease(t.Context(), b.client, b, target); got != "updated" || !b.installed || b.locked || attempts.Load() != 2 {
+		t.Fatalf("checkRelease resume=(%s,installed=%v,locked=%v,attempts=%d)", got, b.installed, b.locked, attempts.Load())
+	}
+}
+
+type installBudgetStub struct {
+	client    *http.Client
+	onInstall func(context.Context) error
+	locked    bool
+}
+
+func (b *installBudgetStub) MarketClient() *http.Client { return b.client }
+func (b *installBudgetStub) TryPackageWork() (func(), bool) {
+	b.locked = true
+	return func() { b.locked = false }, true
+}
+func (b *installBudgetStub) PluginUpdateTargets() []rpkghost.UpdateTarget     { return nil }
+func (b *installBudgetStub) PluginUpdateStatus(rpkghost.UpdateTarget, string) {}
+func (b *installBudgetStub) PluginAutoInstall(ctx context.Context, _ rpkghost.UpdateTarget, _ int64, _ io.ReaderAt, _ int64) error {
+	return b.onInstall(ctx)
+}
+
+func TestCheckReleaseSeparateInstallBudget(t *testing.T) {
+	saveMarketKnobs(t)
+	marketMetaTimeout = 100 * time.Millisecond
+	marketDownloadMaxTimeout = 80 * time.Millisecond
+	marketInstallTimeout = 400 * time.Millisecond
+	marketIdleStallTimeout = 500 * time.Millisecond
+
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+
+	payload := bytes.Repeat([]byte("z"), 4096)
+	release := `{"tag_name":"v3","assets":[{"state":"uploaded","name":"demo-arm64.rpkg","id":15,"size":4096}]}`
+	client := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/repos/example/sample/releases/latest" {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(release)), Request: req}, nil
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Body:          &slowChunkReader{data: payload, chunk: len(payload), interval: 55 * time.Millisecond},
+			ContentLength: int64(len(payload)),
+			Request:       req,
+		}, nil
+	})}
+
+	// 1. Slow download near marketDownloadMaxTimeout still gives PluginAutoInstall its own marketInstallTimeout budget.
+	target := rpkghost.UpdateTarget{ID: "demo", Repo: "example/sample", AssetID: 12, Auto: true, Verified: true}
+	var remainingAtInstall time.Duration
+	b := &installBudgetStub{
+		client: client,
+		onInstall: func(ctx context.Context) error {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				return fmt.Errorf("missing install deadline")
+			}
+			remainingAtInstall = time.Until(dl)
+			// Exceeds the ~25ms left on dlCtx, well within marketInstallTimeout (400ms).
+			select {
+			case <-time.After(110 * time.Millisecond):
+				return ctx.Err()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
+	checkCtx, checkCancel := context.WithTimeout(t.Context(), marketMetaTimeout+marketDownloadMaxTimeout+marketInstallTimeout)
+	defer checkCancel()
+	if got := checkRelease(checkCtx, client, b, target); got != "updated" || b.locked {
+		t.Fatalf("checkRelease separate install budget got=%s locked=%v remaining=%v", got, b.locked, remainingAtInstall)
+	}
+	if remainingAtInstall < 250*time.Millisecond {
+		t.Fatalf("installCtx did not receive independent marketInstallTimeout budget: remaining=%v", remainingAtInstall)
+	}
+
+	// 2. Parent ctx cancellation still cancels PluginAutoInstall promptly.
+	parentCtx, parentCancel := context.WithCancel(t.Context())
+	defer parentCancel()
+	var installSawCancel atomic.Bool
+	b2 := &installBudgetStub{
+		client: client,
+		onInstall: func(ctx context.Context) error {
+			parentCancel()
+			select {
+			case <-ctx.Done():
+				installSawCancel.Store(true)
+				return ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+				return nil
+			}
+		},
+	}
+	if got := checkRelease(parentCtx, client, b2, target); got != "manual" || !installSawCancel.Load() || b2.locked {
+		t.Fatalf("parent cancel propagation got=%s sawCancel=%v locked=%v", got, installSawCancel.Load(), b2.locked)
 	}
 }

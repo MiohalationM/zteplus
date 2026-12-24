@@ -44,9 +44,21 @@ export function parseApiError(status: number, raw: string, retryAfterHeader?: st
   return new ApiError(code, message, Number(retryAfterHeader), status)
 }
 
+export class RequestAbortedError extends Error {
+  constructor(message = '请求已取消') {
+    super(message)
+    this.name = 'RequestAbortedError'
+  }
+}
+
+export function isRequestAborted(err: unknown): boolean {
+  return err instanceof RequestAbortedError || (err instanceof Error && err.name === 'RequestAbortedError')
+}
+
 type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT'
 export interface ApiOptions {
   timeoutMs?: number
+  signal?: AbortSignal
 }
 export interface UploadProgress {
   loaded: number
@@ -70,8 +82,16 @@ export async function api<T = void>(
   if (token && method !== 'GET') headers.set('X-CSRF-Token', token)
   const upload = data instanceof FormData || data instanceof Blob
   if (data !== undefined && !upload) headers.set('Content-Type', 'application/json')
+  const externalSignal = options?.signal
+  if (externalSignal?.aborted) throw new RequestAbortedError()
   const abort = new AbortController()
-  const timer = window.setTimeout(() => abort.abort(), timeoutMs)
+  let timedOut = false
+  const onExternalAbort = () => abort.abort()
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
+  const timer = window.setTimeout(() => {
+    timedOut = true
+    abort.abort()
+  }, timeoutMs)
   try {
     const res = await fetch(`/api/v1${path}`, {
       method,
@@ -98,10 +118,12 @@ export async function api<T = void>(
     return JSON.parse(raw)
   } catch (error) {
     if (error instanceof ApiError) throw error
-    if (abort.signal.aborted) throw new Error(t.timedOut)
+    if (externalSignal?.aborted && !timedOut) throw new RequestAbortedError()
+    if (timedOut || abort.signal.aborted) throw new Error(t.timedOut)
     throw new Error(error instanceof SyntaxError ? t.invalid : t.disconnected)
   } finally {
     clearTimeout(timer)
+    externalSignal?.removeEventListener('abort', onExternalAbort)
   }
 }
 

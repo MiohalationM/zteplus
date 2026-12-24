@@ -73,6 +73,28 @@ RPKG v1（`.rpkg`，Router Package）是 ZTEPlus 2.0 的统一扩展包格式，
 - `config_files` 与 `defaults/`：首次安装某 `config_files` 条目且 `${RPKG_CONFIG_DIR}/<name>` 不存在时，优先使用清单内非空 `default` 文本，其次从包内 `defaults/<name>` 复制初始种子（权限 `0600`）；升级插件时保留用户已有配置，不覆盖。
 - `privileged`：默认 `false`；设为 `true` 时允许使用 `network.net_up` / `network.net_down` 自定义钩子脚本及宿主原生网络能力（如 `/dev/net/tun`），面板安装预览会醒目标注高权限。
 
+### 去中心化社区市场 Topics 契约（Market v2）
+
+ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/releases/latest` 动态发现，**无中心化注册表、无官方审核、无遥测上报**：
+
+- **发现 Topic（必选）**：`zteplus-plugin`（配合公开且未归档仓库及正式非 Draft/Pre-release 的 Release）。
+- **标准分类 Topics（7 选 1，长期固定，优先级高于关键词回退）**：
+  - `zteplus-cat-network` — **网络与互联**（WireGuard、Tailscale、DDNS、智能流控、内网穿透、组网与流量转发等）
+  - `zteplus-cat-dns` — **DNS 与过滤**（内网域名解析、加密 DNS、广告/追踪过滤、自定义解析等）
+  - `zteplus-cat-security` — **安全与管控**（家长控制/上网时段管控、设备隔离、防火墙审计、ACME 证书管理等）
+  - `zteplus-cat-monitor` — **监控与诊断**（全屋抓包、内网测速、流量/延迟监控、诊断与指标采集等）
+  - `zteplus-cat-smarthome` — **智能家居与通知**（米家、Home Assistant、MQTT、在离家联动、消息推送、WOL 等）
+  - `zteplus-cat-storage` — **存储与下载**（USB 挂载、SMB/WebDAV/文件索引、轻下载、文件同步与备份等；面向带 USB 接口机型预留）
+  - `zteplus-cat-tools` — **实用工具**（纯前端页面插件、快捷脚本、终端工具、通用小组件等；未命中前 6 类时默认归入）
+- **可选硬件能力 Topics**：
+  - `zteplus-lite` — 明确提供 `armv5` 或 `any` 构建并兼容 `ZTEPlus-Lite` 单槽机型（如 E2631 Lite），市场卡片自动展示「兼容 Lite」微标。
+  - `zteplus-usb` — 依赖外接 USB 存储扩展（如 BE7200 Pro+ 等带 USB 接口机型），市场卡片与安装详情自动展示「需 USB 存储」提示，避免无 USB 机型误装。
+- **渲染与兼容规则**：未携带 `zteplus-cat-*` 的历史仓库自动回退至关键词分类；控制台自动隐藏空分类 Tab（社区新增匹配插件后自动显示，无需更新宿主固件），并过滤 `zteplus-plugin`、`zteplus-cat-*`、`zteplus`、`router`、`golang` 等通用噪声标签。
+
+### USB 外部存储扩展预留（Future-Proofing）
+
+当前 RPKG v1 完整版宿主将插件包体与持久数据驻留于路由器内置 `/Plugin`（严格维持 `≥ 2.5 MiB` 剩余空间底线；Lite 单槽机型驻留 `/status` 并维持 `≥ 2.50 MiB` 余量），并将临时文件与可再生缓存置于 `${RPKG_RUNTIME_DIR}`（`tmpfs` 内存盘）。`zteplus-cat-storage` 与 `zteplus-usb` 目前仅在市场元数据层面向带 USB 接口机型（如 BE7200 Pro+）预先保留，便于后续宿主版本平滑引入外接 USB 存储挂载能力，同时保持现有 `manifest.json` 契约与社区市场 Topics 完全向后兼容。
+
 ---
 
 ## 3. 运行时环境（无空 `chroot` 牢笼）

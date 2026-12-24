@@ -1,10 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { fileURLToPath } from 'node:url'
+import * as esbuild from 'esbuild'
 import {
-  allSchemaFields, canInstallMarketPackage, describeMarketProgress, describeUploadProgress,
-  devicePluginBadges, formatCpuAffinity, formatHookLabel, formatPackageOptionLabel,
-  formatTransferBytes, hasNetworkHook, marketPackageHint, marketVariantLabel,
-  menuPlacements, pickRecommendedPackage, sigLabel, validateIconFile, validateUploadFile,
+  allSchemaFields, canInstallMarketPackage, classifyMarketRepo, describeMarketProgress,
+  describeUploadProgress, devicePluginBadges, formatCpuAffinity, formatHookLabel,
+  formatPackageOptionLabel, formatTransferBytes, hasNetworkHook, isOfficialMarketRepo,
+  MARKET_CATEGORIES, marketCategoryLabel, marketHardwareTags, marketHotScore,
+  marketPackageHint, marketReleasePageUrl, marketVariantLabel, menuPlacements,
+  mergeMarketProgress, mergeReleaseStats, newMarketOpId,
+  parseMarketRepoInput, pickRecommendedPackage, reconcileAmbiguousInstallError,
+  sigLabel, sortMarketRepos,
+  validateIconFile, validateUploadFile, visibleMarketTopics,
 } from '../src/rpkg.ts'
 
 test('signature labels and upload validation', () => {
@@ -283,4 +290,870 @@ test('market and local upload transfer progress formatting', () => {
 
   const starting = describeUploadProgress('start', 'demo.rpkg', 1024, 1024, 0, 5)
   assert.match(starting.label, /启动插件/)
+})
+
+test('classifyMarketRepo handles explicit category precedence, all 7 categories, and official plugins', () => {
+  assert.equal(MARKET_CATEGORIES.length, 7)
+  assert.deepEqual(
+    MARKET_CATEGORIES.map((c) => c.id),
+    ['network', 'dns', 'security', 'monitor', 'smarthome', 'storage', 'tools'],
+  )
+  assert.equal(marketCategoryLabel('all'), '全部分类')
+  assert.equal(marketCategoryLabel('network'), '网络与互联')
+  assert.equal(marketCategoryLabel('dns'), 'DNS 与过滤')
+  assert.equal(marketCategoryLabel('security'), '安全与管控')
+  assert.equal(marketCategoryLabel('monitor'), '监控与诊断')
+  assert.equal(marketCategoryLabel('smarthome'), '智能家居与通知')
+  assert.equal(marketCategoryLabel('storage'), '存储与下载')
+  assert.equal(marketCategoryLabel('tools'), '实用工具')
+
+  // Explicit zteplus-cat-* topic always wins, including zteplus-cat-tools
+  assert.equal(
+    classifyMarketRepo({ full_name: 'demo/zteplus-plugin-dns-guard', topics: ['dns', 'zteplus-cat-tools'] }),
+    'tools',
+  )
+  assert.equal(
+    classifyMarketRepo({ full_name: 'demo/zteplus-plugin-tailscale', topics: ['tailscale', 'zteplus-cat-security'] }),
+    'security',
+  )
+
+  // Precedence prevents network from swallowing home-dns or net-capture
+  assert.equal(
+    classifyMarketRepo({ full_name: 'demo/net-tool', topics: ['networking', 'home-dns'] }),
+    'dns',
+  )
+  assert.equal(
+    classifyMarketRepo({ full_name: 'demo/net-tool', topics: ['networking', 'net-capture'] }),
+    'monitor',
+  )
+
+  // Fallback by repo topics & names for all 7 categories
+  assert.equal(classifyMarketRepo({ full_name: 'community/zteplus-plugin-wireguard' }), 'network')
+  assert.equal(classifyMarketRepo({ full_name: 'community/zteplus-plugin-adguard' }), 'dns')
+  assert.equal(classifyMarketRepo({ full_name: 'community/zteplus-plugin-acme-cert' }), 'security')
+  assert.equal(classifyMarketRepo({ full_name: 'community/zteplus-plugin-iperf3' }), 'monitor')
+  assert.equal(classifyMarketRepo({ full_name: 'community/zteplus-plugin-mqtt-notify' }), 'smarthome')
+  assert.equal(classifyMarketRepo({ full_name: 'community/zteplus-plugin-webdav-sync' }), 'storage')
+  assert.equal(classifyMarketRepo({ full_name: 'community/zteplus-plugin-hello-world' }), 'tools')
+
+  // Official 7 plugins (exact public repositories from plugins/README.md)
+  assert.equal(classifyMarketRepo({ full_name: 'MiohalationM/zteplus-plugin-lan-speed' }), 'monitor')
+  assert.equal(classifyMarketRepo({ full_name: 'MiohalationM/zteplus-plugin-ddns' }), 'network')
+  assert.equal(classifyMarketRepo({ full_name: 'MiohalationM/zteplus-plugin-wireguard' }), 'network')
+  assert.equal(classifyMarketRepo({ full_name: 'MiohalationM/zteplus-plugin-tailscale' }), 'network')
+  assert.equal(classifyMarketRepo({ full_name: 'MiohalationM/zteplus-plugin-home-dns' }), 'dns')
+  assert.equal(classifyMarketRepo({ full_name: 'MiohalationM/zteplus-plugin-net-capture' }), 'monitor')
+  assert.equal(classifyMarketRepo({ full_name: 'MiohalationM/zteplus-plugin-smart-qos' }), 'network')
+
+  // Synthetic community plugins covering smarthome and security fallback
+  assert.equal(classifyMarketRepo({ full_name: 'community/zteplus-plugin-mihome-bridge' }), 'smarthome')
+  assert.equal(classifyMarketRepo({ full_name: 'community/zteplus-plugin-parental-control' }), 'security')
+
+  // Reserved discovery/hardware topics (including zteplus-usb and zteplus-lite) must not override fallback classification
+  assert.equal(
+    classifyMarketRepo({
+      full_name: 'community/zteplus-plugin-wireguard',
+      topics: ['zteplus-plugin', 'zteplus-usb'],
+    }),
+    'network',
+  )
+  assert.equal(
+    classifyMarketRepo({
+      full_name: 'community/custom-helper',
+      topics: ['zteplus-plugin', 'zteplus-usb', 'zteplus-lite'],
+    }),
+    'tools',
+  )
+
+  // Avoid false substring matches (e.g. notice != iot, native != nat)
+  assert.equal(classifyMarketRepo({ full_name: 'demo/native-notice', topics: ['native'] }), 'tools')
+})
+
+test('isOfficialMarketRepo, marketHardwareTags, and visibleMarketTopics', () => {
+  assert.equal(isOfficialMarketRepo('MiohalationM/zteplus-plugin-tailscale'), true)
+  assert.equal(isOfficialMarketRepo('miohalationm/demo'), true)
+  assert.equal(isOfficialMarketRepo('other-MiohalationM/demo'), false)
+  assert.equal(isOfficialMarketRepo('community/demo'), false)
+  assert.equal(isOfficialMarketRepo('MiohalationM'), false)
+
+  assert.deepEqual(marketHardwareTags(['zteplus-plugin', 'ZTEPlus-Lite', 'zteplus-usb']), ['lite', 'usb'])
+  assert.deepEqual(marketHardwareTags(['zteplus-usb']), ['usb'])
+  assert.deepEqual(marketHardwareTags(['zteplus-plugin']), [])
+  assert.deepEqual(marketHardwareTags(undefined), [])
+
+  assert.deepEqual(
+    visibleMarketTopics([
+      'zteplus-plugin', 'zteplus', 'zteplus-lite', 'zteplus-usb', 'zteplus-cat-network',
+      'router', 'zte', 'rpkg', 'plugin', 'plugins', 'golang', 'go', 'linux', 'arm64', 'armv5',
+      'WireGuard', 'wireguard', 'mesh', 'extra-tag',
+    ]),
+    ['WireGuard', 'mesh'],
+  )
+  assert.deepEqual(visibleMarketTopics(['a', 'b', 'c'], 3), ['a', 'b', 'c'])
+  assert.deepEqual(visibleMarketTopics(['a', 'b'], 0), [])
+})
+
+test('parseMarketRepoInput accepts slugs and GitHub URLs while rejecting keywords and other hosts', () => {
+  assert.equal(parseMarketRepoInput('MiohalationM/zteplus-plugin-tailscale'), 'MiohalationM/zteplus-plugin-tailscale')
+  assert.equal(parseMarketRepoInput('  owner/repo.git  '), 'owner/repo')
+  assert.equal(parseMarketRepoInput('https://github.com/owner/repo'), 'owner/repo')
+  assert.equal(parseMarketRepoInput('http://github.com/owner/repo/releases/tag/v1.2.3'), 'owner/repo')
+  assert.equal(parseMarketRepoInput('https://www.github.com/owner/repo.git?tab=readme#top'), 'owner/repo')
+  assert.equal(parseMarketRepoInput('github.com/owner/my-plugin/'), 'owner/my-plugin')
+
+  assert.equal(parseMarketRepoInput(''), undefined)
+  assert.equal(parseMarketRepoInput('tailscale vpn'), undefined)
+  assert.equal(parseMarketRepoInput('https://gitlab.com/owner/repo'), undefined)
+  assert.equal(parseMarketRepoInput('https://github.com/onlyowner'), undefined)
+  assert.equal(parseMarketRepoInput('owner/repo/extra'), undefined)
+  assert.equal(parseMarketRepoInput('owner/..'), undefined)
+})
+
+test('marketHotScore and sortMarketRepos balance stars and recency deterministically', () => {
+  const now = Date.parse('2026-12-24T00:00:00Z')
+  const repos = [
+    { full_name: 'a/old-huge', stargazers_count: 100, forks_count: 10, pushed_at: '2025-01-01T00:00:00Z' },
+    { full_name: 'b/fresh-mid', stargazers_count: 45, forks_count: 8, pushed_at: '2026-12-23T00:00:00Z' },
+    { full_name: 'c/fresh-tiny', stargazers_count: 5, forks_count: 0, pushed_at: '2026-12-24T00:00:00Z' },
+  ]
+  assert.ok(marketHotScore(repos[1], now) > marketHotScore(repos[2], now))
+  assert.ok(marketHotScore(repos[0], now) > marketHotScore(repos[2], now))
+
+  const byHot = sortMarketRepos(repos, 'hot', now)
+  assert.deepEqual(
+    byHot.map((r) => r.full_name),
+    repos.slice().sort((a, b) => marketHotScore(b, now) - marketHotScore(a, now)).map((r) => r.full_name),
+  )
+  // Original array must not be mutated
+  assert.deepEqual(repos.map((r) => r.full_name), ['a/old-huge', 'b/fresh-mid', 'c/fresh-tiny'])
+
+  assert.deepEqual(
+    sortMarketRepos([repos[2], repos[0], repos[1]], 'stars', now).map((r) => r.full_name),
+    ['a/old-huge', 'b/fresh-mid', 'c/fresh-tiny'],
+  )
+  assert.deepEqual(
+    sortMarketRepos([repos[2], repos[1], repos[0]], 'updated', now).map((r) => r.full_name),
+    ['c/fresh-tiny', 'b/fresh-mid', 'a/old-huge'],
+  )
+  assert.deepEqual(
+    sortMarketRepos([repos[2], repos[0], repos[1]], 'best', now).map((r) => r.full_name),
+    ['c/fresh-tiny', 'a/old-huge', 'b/fresh-mid'],
+  )
+})
+
+test('marketReleasePageUrl validates GitHub HTTPS URLs and builds tag fallbacks', () => {
+  assert.equal(
+    marketReleasePageUrl(
+      'owner/repo',
+      { html_url: 'https://github.com/owner/repo/releases/tag/v1.0.0', tag_name: 'v1.0.0' },
+      'https://github.com/owner/repo',
+    ),
+    'https://github.com/owner/repo/releases/tag/v1.0.0',
+  )
+  // Reject non-GitHub or non-HTTPS release html_url and fall back to constructed tag URL
+  assert.equal(
+    marketReleasePageUrl(
+      'owner/repo',
+      { html_url: 'https://evil.example/owner/repo/releases/tag/v1.0.0', tag_name: 'v1.0 rc1' },
+      'http://github.com/owner/repo',
+    ),
+    'https://github.com/owner/repo/releases/tag/v1.0%20rc1',
+  )
+  assert.equal(
+    marketReleasePageUrl('owner/repo', undefined, 'https://github.com/owner/repo'),
+    'https://github.com/owner/repo',
+  )
+  assert.equal(
+    marketReleasePageUrl('owner/repo'),
+    'https://github.com/owner/repo',
+  )
+  assert.equal(
+    marketReleasePageUrl('not a repo', { html_url: 'javascript:alert(1)' }, 'https://example.com'),
+    undefined,
+  )
+})
+
+test('describeMarketProgress covers resuming, stalled download, resume count, and canceled phases', () => {
+  const resuming = describeMarketProgress(
+    {
+      active: true,
+      phase: 'resuming',
+      file_name: 'tailscale-arm64.rpkg',
+      downloaded_bytes: 512 * 1024,
+      total_bytes: 1024 * 1024,
+      resumes: 2,
+      max_resumes: 5,
+    },
+    '',
+    12,
+  )
+  assert.equal(resuming.indeterminate, false)
+  assert.equal(resuming.ratio, 0.5)
+  assert.match(resuming.label, /正在自动断点续传（第 2\/5 次）…/)
+  assert.match(resuming.detail, /512 KiB \/ 1 MiB/)
+  assert.match(resuming.detail, /50%/)
+  assert.match(resuming.detail, /已耗时 12s/)
+
+  const resumingNoMax = describeMarketProgress(
+    { active: true, phase: 'resuming', downloaded_bytes: 0, total_bytes: 0, resumes: 1 },
+    'demo.rpkg',
+    2,
+  )
+  assert.equal(resumingNoMax.indeterminate, true)
+  assert.match(resumingNoMax.label, /正在自动断点续传（第 1 次）…/)
+
+  const stalled = describeMarketProgress(
+    {
+      active: true,
+      phase: 'downloading',
+      file_name: 'demo.rpkg',
+      downloaded_bytes: 256 * 1024,
+      total_bytes: 1024 * 1024,
+      speed_bps: 64 * 1024,
+      stalled_sec: 4,
+      resumes: 1,
+    },
+    '',
+    9,
+  )
+  assert.match(stalled.detail, /等待数据 4s/)
+  assert.doesNotMatch(stalled.detail, /64 KiB\/s/)
+  assert.match(stalled.detail, /已续传 1 次/)
+
+  const fastResumed = describeMarketProgress(
+    {
+      active: true,
+      phase: 'downloading',
+      file_name: 'demo.rpkg',
+      downloaded_bytes: 512 * 1024,
+      total_bytes: 1024 * 1024,
+      speed_bps: 128 * 1024,
+      stalled_sec: 2,
+      resumes: 2,
+    },
+    '',
+    5,
+  )
+  assert.match(fastResumed.detail, /128 KiB\/s/)
+  assert.doesNotMatch(fastResumed.detail, /等待数据/)
+  assert.match(fastResumed.detail, /已续传 2 次/)
+
+  const canceled = describeMarketProgress(
+    { active: false, phase: 'canceled', downloaded_bytes: 1024, total_bytes: 2048 },
+    'demo.rpkg',
+    7,
+  )
+  assert.equal(canceled.indeterminate, true)
+  assert.match(canceled.label, /正在取消下载并清理临时文件…/)
+  assert.match(canceled.detail, /demo\.rpkg/)
+  assert.match(canceled.detail, /已耗时 7s/)
+})
+
+test('newMarketOpId generates unique valid identifiers', () => {
+  const opIdRe = /^[a-zA-Z0-9._-]{1,64}$/
+  const a = newMarketOpId()
+  const b = newMarketOpId()
+  assert.match(a, opIdRe)
+  assert.match(b, opIdRe)
+  assert.notEqual(a, b)
+})
+
+test('mergeMarketProgress correlates by op_id and enforces monotonic installing/done states', () => {
+  const ctx = { opId: 'op-2', repo: 'owner/demo', pkgId: 42 }
+  const dl = {
+    active: true,
+    op_id: 'op-2',
+    repo: 'owner/demo',
+    package_id: 42,
+    phase: 'downloading',
+    downloaded_bytes: 512,
+    total_bytes: 1024,
+  }
+  const staleOp = { ...dl, op_id: 'op-1', phase: 'installing', downloaded_bytes: 1024 }
+  assert.equal(mergeMarketProgress(undefined, staleOp, ctx), undefined)
+  assert.deepEqual(mergeMarketProgress(undefined, dl, ctx), dl)
+
+  const installing = { ...dl, phase: 'installing', downloaded_bytes: 1024 }
+  assert.deepEqual(mergeMarketProgress(dl, installing, ctx), installing)
+  // Older downloading/resuming/metadata snapshots for the same op_id must not regress installing
+  assert.deepEqual(mergeMarketProgress(installing, dl, ctx), installing)
+  assert.deepEqual(mergeMarketProgress(installing, { ...dl, phase: 'resuming' }, ctx), installing)
+  assert.deepEqual(mergeMarketProgress(installing, { ...dl, phase: 'metadata' }, ctx), installing)
+  assert.deepEqual(mergeMarketProgress(installing, { ...dl, phase: 'canceled' }, ctx), installing)
+
+  const done = { ...installing, active: false, phase: 'done' }
+  assert.deepEqual(mergeMarketProgress(installing, done, ctx), done)
+  assert.deepEqual(mergeMarketProgress(done, installing, ctx), done)
+  assert.deepEqual(mergeMarketProgress(done, dl, ctx), done)
+
+  // Backward compatibility when op_id is omitted: require matching repo, pkgId, and active=true
+  const legacyActive = {
+    active: true,
+    repo: 'OWNER/DEMO',
+    package_id: 42,
+    phase: 'downloading',
+    downloaded_bytes: 256,
+    total_bytes: 1024,
+  }
+  assert.deepEqual(mergeMarketProgress(undefined, legacyActive, ctx), legacyActive)
+  assert.equal(mergeMarketProgress(undefined, { ...legacyActive, active: false }, ctx), undefined)
+  assert.equal(mergeMarketProgress(undefined, { ...legacyActive, package_id: 99 }, ctx), undefined)
+})
+
+test('mergeReleaseStats clears prior downloads when release tag changes and preserves zero', () => {
+  const initial = mergeReleaseStats({}, 'Owner/Demo', { tag_name: 'v1.0.0', total_downloads: 42 })
+  assert.deepEqual(initial, { 'owner/demo': { tag: 'v1.0.0', downloads: 42 } })
+
+  // Same tag without download field keeps prior count
+  assert.equal(mergeReleaseStats(initial, 'owner/demo', { tag_name: 'v1.0.0' }), initial)
+
+  // Tag change without downloads clears stale count instead of carrying it over
+  const tagBumpUnknown = mergeReleaseStats(initial, 'owner/demo', { tag_name: 'v2.0.0' })
+  assert.deepEqual(tagBumpUnknown, { 'owner/demo': { tag: 'v2.0.0', downloads: -1 } })
+
+  // Tag change with 0 downloads records 0 accurately
+  const tagBumpZero = mergeReleaseStats(initial, 'owner/demo', { tag_name: 'v2.0.0', total_downloads: 0 })
+  assert.deepEqual(tagBumpZero, { 'owner/demo': { tag: 'v2.0.0', downloads: 0 } })
+})
+
+test('reconcileAmbiguousInstallError handles matched phases, mismatched op_id, and missing snapshots', () => {
+  const base = { active: false, op_id: 'op-42', downloaded_bytes: 1024, total_bytes: 1024 }
+  const fallback = new Error('连接已中断')
+
+  assert.deepEqual(
+    reconcileAmbiguousInstallError('op-42', { ...base, phase: 'done' }, fallback),
+    { kind: 'done' },
+  )
+  assert.deepEqual(
+    reconcileAmbiguousInstallError('op-42', { ...base, active: true, phase: 'installing' }, fallback),
+    {
+      kind: 'installing',
+      error: '下载已完成，路由器仍在后台写入安装，请稍后刷新「已安装」列表确认，暂勿重复安装',
+    },
+  )
+  assert.deepEqual(
+    reconcileAmbiguousInstallError('op-42', { ...base, active: false, phase: 'installing' }, fallback),
+    { kind: 'error', error: '连接已中断' },
+  )
+  assert.deepEqual(
+    reconcileAmbiguousInstallError('op-42', { ...base, phase: 'canceled' }, fallback),
+    { kind: 'canceled' },
+  )
+  assert.deepEqual(
+    reconcileAmbiguousInstallError('op-42', { ...base, phase: 'error', error: '签名校验失败' }, fallback),
+    { kind: 'error', error: '签名校验失败' },
+  )
+  assert.deepEqual(
+    reconcileAmbiguousInstallError('op-42', { ...base, phase: 'error' }, fallback),
+    { kind: 'error', error: '连接已中断' },
+  )
+  assert.deepEqual(
+    reconcileAmbiguousInstallError('op-42', { ...base, op_id: 'op-99', phase: 'done' }, fallback),
+    { kind: 'error', error: '连接已中断' },
+  )
+  assert.deepEqual(
+    reconcileAmbiguousInstallError('op-42', undefined, fallback),
+    { kind: 'error', error: '连接已中断' },
+  )
+  assert.deepEqual(
+    reconcileAmbiguousInstallError('op-42', undefined, '网络超时'),
+    { kind: 'error', error: '网络超时' },
+  )
+  assert.deepEqual(
+    reconcileAmbiguousInstallError('   ', { ...base, op_id: '   ', phase: 'done' }, fallback),
+    { kind: 'error', error: '连接已中断' },
+  )
+})
+
+async function loadRpkgApiModule() {
+  const entry = fileURLToPath(new URL('../src/rpkg-api.ts', import.meta.url))
+  const stubPlugin = {
+    name: 'stub-rpkg-api-deps',
+    setup(build) {
+      build.onResolve({ filter: /^\.\/api$/ }, (args) => ({
+        path: args.path,
+        namespace: 'stub',
+      }))
+      build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+        contents: `
+          export const api = (path, method, body, opts) => {
+            globalThis.__rpkgApiCalls.push({ path, method, body, opts })
+            return Promise.resolve({ ok: true, canceled: true, status: 'canceled', op_id: body?.op_id })
+          }
+          export const uploadForm = () => Promise.resolve({})
+        `,
+        loader: 'js',
+      }))
+    },
+  }
+  const built = await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    plugins: [stubPlugin],
+  })
+  const code = built.outputFiles[0].text
+  return import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`)
+}
+
+test('marketCancel requires non-empty opId and marketInstall uses 810s timeout', async () => {
+  const prevCalls = globalThis.__rpkgApiCalls
+  const calls = []
+  globalThis.__rpkgApiCalls = calls
+  try {
+    const rpkgApi = await loadRpkgApiModule()
+    await assert.rejects(() => rpkgApi.marketCancel(''), /缺少当前下载操作标识/)
+    await assert.rejects(() => rpkgApi.marketCancel('   '), /缺少当前下载操作标识/)
+    assert.equal(calls.length, 0)
+
+    await rpkgApi.marketCancel('  op-123  ')
+    assert.deepEqual(calls[0], {
+      path: '/rpkg/market/cancel',
+      method: 'POST',
+      body: { op_id: 'op-123' },
+      opts: { timeoutMs: 5000 },
+    })
+
+    await rpkgApi.marketInstall('owner/demo', 7, 2, { opId: 'op-123' })
+    assert.deepEqual(calls[1], {
+      path: '/rpkg/market',
+      method: 'POST',
+      body: { repo: 'owner/demo', package: 7, key: 2, install: true, op_id: 'op-123' },
+      opts: { timeoutMs: 810_000, signal: undefined },
+    })
+  } finally {
+    globalThis.__rpkgApiCalls = prevCalls
+  }
+})
+
+async function loadApiModule() {
+  const entry = fileURLToPath(new URL('../src/api.ts', import.meta.url))
+  const stubPlugin = {
+    name: 'stub-api-deps',
+    setup(build) {
+      build.onResolve({ filter: /^(preact\/hooks|\.\/i18n)$/ }, (args) => ({
+        path: args.path,
+        namespace: 'stub',
+      }))
+      build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+        contents: `
+          export const useCallback = (fn) => fn, useEffect = () => {}, useRef = () => ({}), useState = () => [null, () => {}]
+          export const t = { errors: {}, timedOut: 'REQUEST_TIMEOUT', invalid: 'INVALID', disconnected: 'DISCONNECTED' }
+        `,
+        loader: 'js',
+      }))
+    },
+  }
+  const built = await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    plugins: [stubPlugin],
+  })
+  const code = built.outputFiles[0].text
+  return import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`)
+}
+
+test('api() external AbortSignal throws RequestAbortedError distinct from internal timeout', async () => {
+  const apiMod = await loadApiModule()
+  const origWindow = globalThis.window
+  const origFetch = globalThis.fetch
+  const origClearTimeout = globalThis.clearTimeout
+  const timers = new Map()
+  let nextTimerId = 1
+
+  globalThis.window = {
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++
+      timers.set(id, { fn, ms })
+      return id
+    },
+    clearTimeout: (id) => {
+      timers.delete(id)
+    },
+    dispatchEvent: () => true,
+  }
+  globalThis.clearTimeout = (id) => {
+    timers.delete(id)
+  }
+
+  try {
+    // 1. Pre-aborted signal rejects immediately without calling fetch
+    let fetchCalls = 0
+    globalThis.fetch = async () => {
+      fetchCalls++
+      throw new Error('should not fetch')
+    }
+    const preAborted = new AbortController()
+    preAborted.abort()
+    await assert.rejects(
+      () => apiMod.api('/rpkg/market', 'POST', { query: '' }, { signal: preAborted.signal }),
+      (err) => err instanceof apiMod.RequestAbortedError && apiMod.isRequestAborted(err) && err.message === '请求已取消',
+    )
+    assert.equal(fetchCalls, 0)
+
+    // 2. In-flight external abort throws RequestAbortedError and removes timers/listeners
+    globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => {
+        const abortErr = new Error('aborted')
+        abortErr.name = 'AbortError'
+        reject(abortErr)
+      }, { once: true })
+    })
+    const controller = new AbortController()
+    const pending = apiMod.api('/rpkg/market', 'POST', { query: 'dns' }, { signal: controller.signal, timeoutMs: 10_000 })
+    controller.abort()
+    await assert.rejects(
+      () => pending,
+      (err) => err instanceof apiMod.RequestAbortedError && apiMod.isRequestAborted(err),
+    )
+    assert.equal(timers.size, 0)
+
+    // 3. Internal timeout throws t.timedOut (NOT RequestAbortedError)
+    const activeController = new AbortController()
+    const timeoutPending = apiMod.api('/rpkg/market', 'POST', { query: 'slow' }, { signal: activeController.signal, timeoutMs: 500 })
+    const [entry] = [...timers.values()]
+    assert.equal(entry.ms, 500)
+    entry.fn()
+    await assert.rejects(
+      () => timeoutPending,
+      (err) => err instanceof Error && err.message === 'REQUEST_TIMEOUT' && !apiMod.isRequestAborted(err),
+    )
+    assert.equal(timers.size, 0)
+  } finally {
+    globalThis.window = origWindow
+    globalThis.fetch = origFetch
+    globalThis.clearTimeout = origClearTimeout
+  }
+})
+
+async function loadPluginMarketHarness() {
+  const entry = fileURLToPath(new URL('../src/plugin-market.tsx', import.meta.url))
+  const stubPlugin = {
+    name: 'stub-plugin-market',
+    setup(build) {
+      build.onResolve({ filter: /^(preact\/hooks|preact\/jsx-runtime|lucide-preact|\.\/rpkg-api|\.\/ui)$/ }, (args) => ({
+        path: args.path,
+        namespace: 'stub',
+      }))
+      build.onLoad({ filter: /^preact\/hooks$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const useCallback = (fn) => fn
+          export const useState = (init) => globalThis.__pmHarness.useState(init)
+          export const useRef = (init) => globalThis.__pmHarness.useRef(init)
+          export const useEffect = (fn, deps) => globalThis.__pmHarness.useEffect(fn, deps)
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^preact\/jsx-runtime$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const Fragment = 'Fragment'
+          export const jsx = (type, props) => ({ type, props })
+          export const jsxs = (type, props) => ({ type, props })
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^lucide-preact$/, namespace: 'stub' }, () => ({
+        contents: `
+          const Icon = (name) => (props) => ({ type: name, props })
+          export const ArrowUpRight = Icon('ArrowUpRight')
+          export const Clock = Icon('Clock')
+          export const Download = Icon('Download')
+          export const LoaderCircle = Icon('LoaderCircle')
+          export const Package = Icon('Package')
+          export const RotateCw = Icon('RotateCw')
+          export const Search = Icon('Search')
+          export const Star = Icon('Star')
+          export const Store = Icon('Store')
+          export const X = Icon('X')
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/rpkg-api$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const marketSearch = (...args) => globalThis.__pmApi.marketSearch(...args)
+          export const marketRelease = (...args) => globalThis.__pmApi.marketRelease(...args)
+          export const marketInstall = (...args) => globalThis.__pmApi.marketInstall(...args)
+          export const marketCancel = (...args) => globalThis.__pmApi.marketCancel(...args)
+          export const marketProgress = (...args) => globalThis.__pmApi.marketProgress(...args)
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/ui$/, namespace: 'stub' }, () => ({
+        contents: `
+          const comp = (name) => (props) => ({ type: name, props })
+          export const Badge = comp('Badge')
+          export const Button = comp('Button')
+          export const Failure = comp('Failure')
+          export const Loader = comp('Loader')
+          export const Modal = comp('Modal')
+          export const Select = comp('Select')
+          export const Selection = comp('Selection')
+          export const bytes = (v) => String(v ?? 0) + ' B'
+          export const useConsole = () => ({ notify: (...args) => globalThis.__pmApi.notify(...args) })
+          export const useModalClose = (fallback) => fallback
+        `,
+        loader: 'js',
+      }))
+    },
+  }
+  const built = await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    jsx: 'automatic',
+    jsxImportSource: 'preact',
+    plugins: [stubPlugin],
+  })
+  const code = built.outputFiles[0].text
+  return import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`)
+}
+
+function createHookRunner(Component) {
+  const states = []
+  const refs = []
+  const effects = []
+  let sIdx = 0
+  let rIdx = 0
+  let eIdx = 0
+  let pendingEffects = []
+  let tree = null
+  let currentProps = null
+
+  const harness = {
+    useState(init) {
+      const idx = sIdx++
+      if (!(idx in states)) states[idx] = typeof init === 'function' ? init() : init
+      const setState = (next) => {
+        states[idx] = typeof next === 'function' ? next(states[idx]) : next
+      }
+      return [states[idx], setState]
+    },
+    useRef(init) {
+      const idx = rIdx++
+      if (!(idx in refs)) refs[idx] = { current: init }
+      return refs[idx]
+    },
+    useEffect(fn, deps) {
+      const idx = eIdx++
+      const prev = effects[idx]
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, i) => !Object.is(d, prev.deps[i]))
+      if (changed) pendingEffects.push({ idx, fn, deps })
+    },
+  }
+
+  function render(props = currentProps) {
+    currentProps = props
+    sIdx = 0
+    rIdx = 0
+    eIdx = 0
+    pendingEffects = []
+    globalThis.__pmHarness = harness
+    tree = Component(props)
+    for (const eff of pendingEffects) {
+      effects[eff.idx]?.cleanup?.()
+      const cleanup = eff.fn()
+      effects[eff.idx] = { deps: eff.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
+    }
+    return tree
+  }
+
+  function unmount() {
+    for (const eff of effects) eff?.cleanup?.()
+  }
+
+  return { render, unmount, getTree: () => tree }
+}
+
+function collectNodes(node, pred, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const item of node) collectNodes(item, pred, out)
+    return out
+  }
+  if (pred(node)) out.push(node)
+  if (node.props?.children !== undefined) collectNodes(node.props.children, pred, out)
+  return out
+}
+
+function flattenText(node) {
+  if (node == null || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(flattenText).join('')
+  if (typeof node === 'object' && node.props?.children !== undefined) return flattenText(node.props.children)
+  return ''
+}
+
+test('ReleaseModal disables primary install during background installation and respects search topics_known', async () => {
+  const { ReleaseModal } = await loadPluginMarketHarness()
+  const origWindow = globalThis.window
+  const origPmApi = globalThis.__pmApi
+  const origPmHarness = globalThis.__pmHarness
+  const origClearTimeout = globalThis.clearTimeout
+  const origClearInterval = globalThis.clearInterval
+  const timers = new Map()
+  let nextTimerId = 1
+
+  globalThis.window = {
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++
+      timers.set(id, { fn, ms })
+      return id
+    },
+    clearTimeout: (id) => { timers.delete(id) },
+    setInterval: (fn, ms) => {
+      const id = nextTimerId++
+      timers.set(id, { fn, ms })
+      return id
+    },
+    clearInterval: (id) => { timers.delete(id) },
+    dispatchEvent: () => true,
+  }
+  globalThis.clearTimeout = (id) => { timers.delete(id) }
+  globalThis.clearInterval = (id) => { timers.delete(id) }
+
+  try {
+    // 1. Background installation after ambiguous transport error locks primary button against duplicate submission.
+    let installCalls = 0
+    let lastOpId = ''
+    let progressPhase = 'installing'
+    let onInstalledCalls = 0
+    let closed = false
+    const notices = []
+    globalThis.__pmApi = {
+      marketSearch: async () => [],
+      marketRelease: async () => ({
+        tag_name: 'v1.0.0',
+        total_downloads: 5,
+        recommended_package_id: 10,
+        assets: [{ id: 10, name: 'demo-arm64.rpkg', size: 4096, arch_match: true, fits_storage: true }],
+      }),
+      marketInstall: async (_repo, _pkgId, _keyId, opts) => {
+        installCalls++
+        lastOpId = opts?.opId ?? ''
+        throw new Error('请求超时')
+      },
+      marketCancel: async () => ({ ok: true, canceled: false, status: 'installing' }),
+      marketProgress: async () => ({
+        active: progressPhase === 'installing',
+        op_id: lastOpId,
+        repo: 'community/demo',
+        package_id: 10,
+        phase: progressPhase,
+        downloaded_bytes: 4096,
+        total_bytes: 4096,
+      }),
+      notify: (msg, tone) => notices.push({ msg, tone }),
+    }
+
+    const runner = createHookRunner(ReleaseModal)
+    const props = {
+      repo: 'community/demo',
+      repoMeta: { full_name: 'community/demo', description: 'demo', stargazers_count: 1, topics: [], topics_known: true },
+      close: () => { closed = true },
+      onInstalled: async () => { onInstalledCalls++ },
+      onOpenImport: () => {},
+    }
+    runner.render(props)
+    await Promise.resolve()
+    await Promise.resolve()
+    runner.render(props)
+
+    const findPrimaryBtn = () => collectNodes(
+      runner.getTree(),
+      (n) => typeof n.type === 'function' && n.props?.kind === 'primary',
+    )[0]
+
+    const btnBefore = findPrimaryBtn()
+    assert.ok(btnBefore)
+    assert.equal(btnBefore.props.disabled, false)
+
+    // Trigger install -> transport error reconciles to active background 'installing'.
+    btnBefore.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+
+    const btnDuringBg = findPrimaryBtn()
+    assert.equal(installCalls, 1)
+    assert.equal(btnDuringBg.props.disabled, true)
+    assert.match(flattenText(btnDuringBg), /后台安装/)
+
+    // Clicking disabled handler must NOT issue a duplicate installation request.
+    btnDuringBg.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    assert.equal(installCalls, 1)
+
+    // When background poll observes phase === 'done', it refreshes inventory and closes cleanly.
+    progressPhase = 'done'
+    const bgTimers = [...timers.values()].filter((t) => t.ms === 1000)
+    assert.equal(bgTimers.length, 1)
+    bgTimers[0].fn()
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+    assert.equal(onInstalledCalls, 1)
+    assert.equal(closed, true)
+    assert.ok(notices.some((n) => n.tone === 'ok'))
+    runner.unmount()
+
+    // 2. Search repoMeta with absent topics (topics_known !== true) requests includeRepo: true and shows uncertainty notice.
+    const releaseCalls = []
+    globalThis.__pmApi = {
+      marketSearch: async () => [],
+      marketRelease: async (repo, opts) => {
+        releaseCalls.push({ repo, includeRepo: opts?.includeRepo })
+        return {
+          tag_name: 'v1.0.0',
+          total_downloads: 0,
+          repo_topics_known: false,
+          assets: [{ id: 1, name: 'demo-arm64.rpkg', size: 1024, arch_match: true, fits_storage: true }],
+        }
+      },
+      marketInstall: async () => ({}),
+      marketCancel: async () => ({ ok: true, canceled: true }),
+      marketProgress: async () => ({ active: false, downloaded_bytes: 0, total_bytes: 0 }),
+      notify: () => {},
+    }
+
+    const unknownRunner = createHookRunner(ReleaseModal)
+    const unknownProps = {
+      repo: 'community/no-topics',
+      repoMeta: { full_name: 'community/no-topics', description: 'missing topics', stargazers_count: 2 },
+      close: () => {},
+      onInstalled: async () => {},
+      onOpenImport: () => {},
+    }
+    unknownRunner.render(unknownProps)
+    await new Promise((r) => setImmediate(r))
+    unknownRunner.render(unknownProps)
+    assert.deepEqual(releaseCalls, [{ repo: 'community/no-topics', includeRepo: true }])
+    assert.match(flattenText(unknownRunner.getTree()), /未能读取仓库硬件标签/)
+    unknownRunner.unmount()
+
+    // 3. Search repoMeta with explicit empty topics (topics_known: true) skips includeRepo and hides uncertainty notice.
+    releaseCalls.length = 0
+    const knownEmptyRunner = createHookRunner(ReleaseModal)
+    const knownEmptyProps = {
+      repo: 'community/empty-topics',
+      repoMeta: { full_name: 'community/empty-topics', description: 'empty', stargazers_count: 2, topics: [], topics_known: true },
+      close: () => {},
+      onInstalled: async () => {},
+      onOpenImport: () => {},
+    }
+    knownEmptyRunner.render(knownEmptyProps)
+    await new Promise((r) => setImmediate(r))
+    knownEmptyRunner.render(knownEmptyProps)
+    assert.deepEqual(releaseCalls, [{ repo: 'community/empty-topics', includeRepo: false }])
+    assert.doesNotMatch(flattenText(knownEmptyRunner.getTree()), /未能读取仓库硬件标签/)
+    knownEmptyRunner.unmount()
+  } finally {
+    globalThis.window = origWindow
+    globalThis.__pmApi = origPmApi
+    globalThis.__pmHarness = origPmHarness
+    globalThis.clearTimeout = origClearTimeout
+    globalThis.clearInterval = origClearInterval
+  }
 })

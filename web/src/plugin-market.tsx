@@ -2,29 +2,50 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import {
   ArrowUpRight, Clock, Download, LoaderCircle, Package, RotateCw, Search, Star, Store, X,
 } from 'lucide-preact'
+import { ApiError, isRequestAborted } from './api'
 import {
   canInstallMarketPackage,
+  classifyMarketRepo,
   describeMarketProgress,
   formatPackageOptionLabel,
+  isOfficialMarketRepo,
+  MARKET_CATEGORIES,
+  marketCategoryLabel,
+  marketHardwareTags,
   marketPackageHint,
+  marketReleasePageUrl,
   marketVariantLabel,
+  mergeMarketProgress,
+  mergeReleaseStats,
+  newMarketOpId,
+  parseMarketRepoInput,
   pickRecommendedPackage,
+  reconcileAmbiguousInstallError,
+  sortMarketRepos,
+  visibleMarketTopics,
+  type MarketCategoryId,
+  type MarketListSort,
   type MarketProgress,
+  type MarketReleaseStat,
+  type MarketSourceFilter,
   type PluginItem,
 } from './rpkg'
 import {
-  marketInstall, marketProgress, marketRelease, marketSearch,
+  marketCancel, marketInstall, marketProgress, marketRelease, marketSearch,
   type MarketRelease, type MarketRepo, type MarketSort,
 } from './rpkg-api'
 import { Badge, Button, bytes, Failure, Loader, Modal, Select, Selection, useConsole, useModalClose } from './ui'
 
-const repoSlugRe = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[a-zA-Z0-9_.-]{1,100}$/
-
-const sortOptions: { value: MarketSort; label: string }[] = [
+const sortOptions: { value: MarketListSort; label: string }[] = [
+  { value: 'hot', label: '近期热度' },
   { value: 'stars', label: '最热 Star' },
   { value: 'updated', label: '最近更新' },
   { value: 'best', label: '综合排序' },
 ]
+
+function backendSortFor(nextSort: MarketListSort): MarketSort {
+  return nextSort === 'hot' ? 'stars' : nextSort
+}
 
 function formatCount(n?: number): string {
   const v = typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : 0
@@ -58,13 +79,13 @@ function splitRepo(fullName: string): { owner: string; name: string } {
   return { owner: fullName.slice(0, idx), name: fullName.slice(idx + 1) }
 }
 
+function isApiDownloadCanceled(e: unknown): boolean {
+  return e instanceof ApiError && (e.code === 'canceled' || e.code === 'request_canceled')
+}
+
 function safeHttpUrl(raw?: string): string | undefined {
   if (!raw) return undefined
   return /^https?:\/\//i.test(raw) ? raw : undefined
-}
-
-function visibleTopics(topics?: string[]): string[] {
-  return (topics ?? []).filter((t) => t && t.toLowerCase() !== 'zteplus-plugin').slice(0, 3)
 }
 
 function BindDismiss({ target, fallback }: { target: { current: () => void }; fallback: () => void }) {
@@ -72,32 +93,54 @@ function BindDismiss({ target, fallback }: { target: { current: () => void }; fa
   return null
 }
 
-function ReleaseModal({
+export function ReleaseModal({
   repo,
   repoMeta,
   installed,
   close,
   onInstalled,
+  onOpenImport,
+  onReleaseLoaded,
 }: {
   repo: string
   repoMeta?: MarketRepo
   installed?: PluginItem
   close: () => void
   onInstalled: () => Promise<void>
+  onOpenImport: () => void
+  onReleaseLoaded?: (repo: string, rel: MarketRelease) => void
 }) {
   const { notify } = useConsole()
   const dismissRef = useRef(close)
   dismissRef.current = close
+  const onReleaseLoadedRef = useRef(onReleaseLoaded)
+  onReleaseLoadedRef.current = onReleaseLoaded
   const reqIdRef = useRef(0)
+  const releaseAbortRef = useRef<AbortController | null>(null)
+  const installAbortRef = useRef<AbortController | null>(null)
+  const activeOpIdRef = useRef('')
+  const bgOpIdRef = useRef('')
+  const installPkgIdRef = useRef(0)
+  const canceledByUserRef = useRef(false)
+  const mountedRef = useRef(true)
   const [release, setRelease] = useState<MarketRelease>()
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [pkgId, setPkgId] = useState(0)
   const [keyId, setKeyId] = useState(0)
   const [installing, setInstalling] = useState(false)
+  const [backgroundInstalling, setBackgroundInstalling] = useState(false)
+  const [canceling, setCanceling] = useState(false)
   const [installError, setInstallError] = useState('')
   const [progress, setProgress] = useState<MarketProgress>()
   const [elapsedSec, setElapsedSec] = useState(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     if (!installing) {
@@ -106,50 +149,134 @@ function ReleaseModal({
       return
     }
     let cancelled = false
+    let pollTimer: number | undefined
+    const opId = activeOpIdRef.current
+    const opPkgId = installPkgIdRef.current
+    const pollAbort = new AbortController()
     const started = Date.now()
+    const scheduleNext = () => {
+      if (cancelled) return
+      pollTimer = window.setTimeout(() => void poll(), 350)
+    }
     const poll = async () => {
+      if (cancelled) return
       try {
-        const snap = await marketProgress()
-        if (cancelled) return
-        if (
-          snap.repo?.toLowerCase() === repo.toLowerCase() &&
-          snap.package_id === pkgId &&
-          (snap.active || snap.phase === 'done' || snap.phase === 'installing')
-        ) {
-          setProgress(snap)
-        }
+        const snap = await marketProgress({ signal: pollAbort.signal })
+        if (cancelled || activeOpIdRef.current !== opId) return
+        setProgress((prev) => mergeMarketProgress(prev, snap, { opId, repo, pkgId: opPkgId }))
       } catch {
-        /* transient poll error while router is busy downloading */
+        /* transient poll error or aborted on cleanup while router is busy downloading */
+      } finally {
+        scheduleNext()
       }
     }
     void poll()
-    const pollTimer = window.setInterval(() => void poll(), 350)
     const tickTimer = window.setInterval(() => {
       if (!cancelled) setElapsedSec(Math.floor((Date.now() - started) / 1000))
     }, 500)
     return () => {
       cancelled = true
-      clearInterval(pollTimer)
+      pollAbort.abort()
+      if (pollTimer !== undefined) clearTimeout(pollTimer)
       clearInterval(tickTimer)
     }
-  }, [installing, repo, pkgId])
+  }, [installing, repo])
 
-  async function fetchRelease() {
+  useEffect(() => {
+    if (!backgroundInstalling) return
+    const opId = bgOpIdRef.current
+    if (!opId) return
+    let cancelled = false
+    let pollTimer: number | undefined
+    const pollAbort = new AbortController()
+    const { name: repoName } = splitRepo(repo)
+    const successMessage = installed
+      ? `${repoName} 已更新，可在「已安装」中查看`
+      : `${repoName} 已安装，可在「已安装」中配置并启动`
+    const scheduleNext = () => {
+      if (cancelled) return
+      pollTimer = window.setTimeout(() => void poll(), 1000)
+    }
+    const poll = async () => {
+      if (cancelled) return
+      try {
+        const snap = await marketProgress({ signal: pollAbort.signal })
+        if (cancelled || bgOpIdRef.current !== opId) return
+        if (snap.op_id !== opId) {
+          scheduleNext()
+          return
+        }
+        if (snap.phase === 'done') {
+          bgOpIdRef.current = ''
+          setBackgroundInstalling(false)
+          setInstallError('')
+          try {
+            await onInstalled()
+          } catch {
+            /* install completed on router; ignore transient list refresh failure */
+          }
+          if (cancelled || !mountedRef.current) return
+          dismissRef.current()
+          notify(successMessage, 'ok')
+          return
+        }
+        if (snap.phase === 'error') {
+          bgOpIdRef.current = ''
+          setBackgroundInstalling(false)
+          setInstallError(snap.error || '后台安装失败，请刷新「已安装」列表确认')
+          return
+        }
+        if (snap.phase === 'canceled') {
+          bgOpIdRef.current = ''
+          setBackgroundInstalling(false)
+          setInstallError('')
+          notify('已取消下载')
+          return
+        }
+      } catch {
+        /* keep polling gently while router finishes installing */
+      }
+      scheduleNext()
+    }
+    pollTimer = window.setTimeout(() => void poll(), 1000)
+    return () => {
+      cancelled = true
+      pollAbort.abort()
+      if (pollTimer !== undefined) clearTimeout(pollTimer)
+    }
+  }, [backgroundInstalling, repo, installed])
+
+  const repoMetaTopicsKnown = Boolean(
+    repoMeta && (repoMeta.topics_known === true || (repoMeta.topics?.length ?? 0) > 0),
+  )
+
+  async function fetchRelease(refresh = false) {
+    releaseAbortRef.current?.abort()
+    const controller = new AbortController()
+    releaseAbortRef.current = controller
     const reqId = ++reqIdRef.current
+    bgOpIdRef.current = ''
+    setBackgroundInstalling(false)
     setLoading(true)
     setLoadError('')
     setInstallError('')
     setRelease(undefined)
     try {
-      const rel = await marketRelease(repo)
+      const rel = await marketRelease(repo, { signal: controller.signal, refresh, includeRepo: !repoMetaTopicsKnown })
       if (reqIdRef.current !== reqId) return
       setRelease(rel)
+      onReleaseLoadedRef.current?.(repo, rel)
       const keys = rel.assets.filter((a) => a.name.toLowerCase().endsWith('.pub'))
       setPkgId(pickRecommendedPackage(rel))
       setKeyId(keys.length === 1 ? keys[0].id : 0)
     } catch (e) {
+      if (isRequestAborted(e)) return
       if (reqIdRef.current === reqId) {
-        setLoadError(e instanceof Error ? e.message : String(e))
+        setLoadError(
+          e instanceof ApiError && e.code === 'request_canceled'
+            ? '当前读取已被同会话的新操作替代，请点击重试'
+            : e instanceof Error ? e.message : String(e),
+        )
       }
     } finally {
       if (reqIdRef.current === reqId) setLoading(false)
@@ -160,40 +287,142 @@ function ReleaseModal({
     void fetchRelease()
     return () => {
       reqIdRef.current += 1
+      releaseAbortRef.current?.abort()
     }
   }, [repo])
 
   const pkgs = release?.assets.filter((a) => a.name.toLowerCase().endsWith('.rpkg')) ?? []
   const selectedPkg = pkgs.find((a) => a.id === pkgId)
-  const canInstall = canInstallMarketPackage(selectedPkg) && !installing
+  const canInstall = canInstallMarketPackage(selectedPkg) && !installing && !backgroundInstalling
   const pkgHint = release ? marketPackageHint(release, selectedPkg) : undefined
+  const cancelLocked = progress?.phase === 'installing' || progress?.phase === 'done'
+  const effectiveProgress = canceling && !cancelLocked
+    ? { ...(progress ?? { active: true, downloaded_bytes: 0, total_bytes: 0 }), phase: 'canceled' as const }
+    : progress
   const progressView = installing
-    ? describeMarketProgress(progress, selectedPkg?.name ?? '', elapsedSec)
+    ? describeMarketProgress(effectiveProgress, selectedPkg?.name ?? '', elapsedSec)
     : undefined
   const needRefreshRelease = installError.includes('发布附件不匹配')
+  const waitBackgroundInstall = backgroundInstalling
   const { name } = splitRepo(repo)
-  const repoUrl = safeHttpUrl(repoMeta?.html_url)
+  const effectiveTopics = repoMetaTopicsKnown ? repoMeta?.topics : (release?.repo_topics ?? repoMeta?.topics)
+  const effectiveStars = repoMeta?.stargazers_count ?? (release?.repo_topics_known ? release.repo_stars : undefined)
+  const effectiveRepoUrl = repoMeta?.html_url ?? release?.repo_html_url
+  const repoUrl = safeHttpUrl(effectiveRepoUrl)
+  const releaseUrl = marketReleasePageUrl(repo, release, effectiveRepoUrl)
+  const requiresUsb = marketHardwareTags(effectiveTopics).includes('usb')
+  const topicsUnknown = Boolean(release && !repoMetaTopicsKnown && !release.repo_topics_known)
   const published = formatUpdated(release?.published_at)
   const notes = release?.body?.trim() ?? ''
 
+  async function handleCancelDownload() {
+    const opId = activeOpIdRef.current
+    if (!installing || canceling || cancelLocked || !opId) return
+    const controller = installAbortRef.current
+    setCanceling(true)
+    try {
+      const res = await marketCancel(opId)
+      if (!mountedRef.current || activeOpIdRef.current !== opId) return
+      if (res.canceled === true) {
+        canceledByUserRef.current = true
+        controller?.abort()
+      } else if (res.status === 'installing') {
+        setCanceling(false)
+        setProgress((prev) => {
+          if (prev?.op_id === opId && prev.phase === 'done') return prev
+          return {
+            ...(prev ?? {
+              active: true,
+              op_id: opId,
+              repo,
+              package_id: installPkgIdRef.current,
+              downloaded_bytes: 0,
+              total_bytes: 0,
+            }),
+            op_id: opId,
+            phase: 'installing',
+          }
+        })
+        notify('下载已完成，正在写入安装，请稍候…')
+      } else if (res.status === 'done') {
+        setCanceling(false)
+      } else {
+        setCanceling(false)
+        notify('未能确认取消当前下载，正在等待路由器返回状态，可稍后再试', 'warn')
+      }
+    } catch {
+      if (!mountedRef.current || activeOpIdRef.current !== opId) return
+      setCanceling(false)
+      notify('取消请求通信异常，正在等待路由器返回实际状态…', 'warn')
+    }
+  }
+
   async function doInstall() {
     if (!canInstall) return
+    const opId = newMarketOpId()
+    const successMessage = installed
+      ? `${name} 已更新，可在「已安装」中查看`
+      : `${name} 已安装，可在「已安装」中配置并启动`
+    activeOpIdRef.current = opId
+    bgOpIdRef.current = ''
+    installPkgIdRef.current = pkgId
+    canceledByUserRef.current = false
+    setBackgroundInstalling(false)
+    setCanceling(false)
+    setProgress(undefined)
     setInstalling(true)
     setInstallError('')
+    const controller = new AbortController()
+    installAbortRef.current = controller
     try {
-      await marketInstall(repo, pkgId, keyId)
+      await marketInstall(repo, pkgId, keyId, { signal: controller.signal, opId })
       await onInstalled()
+      if (!mountedRef.current) return
       dismissRef.current()
-      notify(
-        installed
-          ? `${name} 已更新，可在「已安装」中查看`
-          : `${name} 已安装，可在「已安装」中配置并启动`,
-        'ok',
-      )
+      notify(successMessage, 'ok')
     } catch (e) {
-      setInstallError(e instanceof Error ? e.message : String(e))
+      if (!mountedRef.current) return
+      if (isRequestAborted(e) || isApiDownloadCanceled(e) || canceledByUserRef.current) {
+        setInstallError('')
+        notify('已取消下载')
+      } else if (!(e instanceof ApiError)) {
+        let snap: MarketProgress | undefined
+        try {
+          snap = await marketProgress()
+        } catch {
+          /* router unreachable during reconciliation; fall back to original error */
+        }
+        if (!mountedRef.current) return
+        const outcome = reconcileAmbiguousInstallError(opId, snap, e)
+        if (outcome.kind === 'done') {
+          try {
+            await onInstalled()
+          } catch {
+            /* install completed on router; ignore transient list refresh failure */
+          }
+          if (!mountedRef.current) return
+          dismissRef.current()
+          notify(successMessage, 'ok')
+        } else if (outcome.kind === 'installing') {
+          bgOpIdRef.current = opId
+          setBackgroundInstalling(true)
+          setInstallError(outcome.error)
+        } else if (outcome.kind === 'canceled') {
+          setInstallError('')
+          notify('已取消下载')
+        } else {
+          setInstallError(outcome.error)
+        }
+      } else {
+        setInstallError(e.message)
+      }
     } finally {
-      setInstalling(false)
+      if (installAbortRef.current === controller) installAbortRef.current = null
+      if (activeOpIdRef.current === opId) activeOpIdRef.current = ''
+      if (mountedRef.current) {
+        setCanceling(false)
+        setInstalling(false)
+      }
     }
   }
 
@@ -210,7 +439,7 @@ function ReleaseModal({
 
         {!loading && loadError && (
           <div class="stack">
-            <Failure error={loadError} retry={() => void fetchRelease()} />
+            <Failure error={loadError} retry={() => void fetchRelease(true)} />
             <div class="modal-foot">
               <Button onClick={() => dismissRef.current()}>关闭</Button>
             </div>
@@ -255,14 +484,26 @@ function ReleaseModal({
                     {formatCount(release.total_downloads)} 次下载
                   </span>
                 )}
-                {repoMeta && (
+                {typeof effectiveStars === 'number' && Number.isFinite(effectiveStars) && (
                   <span class="market-stat">
                     <Star size={13} />
-                    {formatCount(repoMeta.stargazers_count)}
+                    {formatCount(effectiveStars)}
                   </span>
                 )}
               </div>
             </div>
+
+            {requiresUsb && (
+              <div class="hint amber">
+                <small>该插件需要外接 USB 存储空间，仅适用于具备 USB 接口的机型（如 BE7200 Pro+）。</small>
+              </div>
+            )}
+
+            {topicsUnknown && (
+              <div class="hint">
+                <small>未能读取仓库硬件标签，如为存储或下载类插件请先确认本机是否具备外接 USB 存储。</small>
+              </div>
+            )}
 
             {notes && (
               <div class="stack tight">
@@ -299,6 +540,7 @@ function ReleaseModal({
                     <Select
                       aria-label="选择插件包"
                       value={String(pkgId)}
+                      disabled={installing || backgroundInstalling}
                       placeholder="暂无可安装的插件包"
                       options={pkgs.map((a) => ({
                         value: String(a.id),
@@ -346,26 +588,57 @@ function ReleaseModal({
             <Failure
               error={installError}
               retry={
-                installError && !installing
-                  ? () => void (needRefreshRelease ? fetchRelease() : doInstall())
+                installError && !installing && !waitBackgroundInstall
+                  ? () => void (needRefreshRelease ? fetchRelease(true) : doInstall())
                   : undefined
               }
-            />
+            >
+              <div class="market-err-actions">
+                {releaseUrl && (
+                  <a
+                    class="market-err-link"
+                    href={releaseUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    前往 Release 页手动下载 <ArrowUpRight size={13} />
+                  </a>
+                )}
+                <button
+                  type="button"
+                  class="market-err-action"
+                  onClick={() => {
+                    dismissRef.current()
+                    onOpenImport()
+                  }}
+                >
+                  转到本地导入 .rpkg
+                </button>
+              </div>
+            </Failure>
             <div class="modal-foot">
-              <Button disabled={installing} onClick={() => dismissRef.current()}>取消</Button>
+              {installing ? (
+                <Button disabled={canceling || cancelLocked} onClick={() => void handleCancelDownload()}>
+                  {canceling ? '正在取消…' : '取消下载'}
+                </Button>
+              ) : (
+                <Button onClick={() => dismissRef.current()}>取消</Button>
+              )}
               {pkgs.length > 0 && (
                 <Button
                   kind="primary"
                   icon={<Download />}
-                  busy={installing}
+                  busy={installing || backgroundInstalling}
                   disabled={!canInstall}
                   onClick={() => void doInstall()}
                 >
                   {installing
                     ? '正在下载安装…'
-                    : installed
-                      ? '下载并更新'
-                      : '下载并安装'}
+                    : backgroundInstalling
+                      ? '路由器正在后台安装…'
+                      : installed
+                        ? '下载并更新'
+                        : '下载并安装'}
                 </Button>
               )}
             </div>
@@ -378,59 +651,89 @@ function ReleaseModal({
 
 export function Marketplace({
   installedItems,
+  releaseStats: externalReleaseStats,
+  onReleaseLoaded,
   onInstalled,
   onOpenImport,
 }: {
   installedItems: PluginItem[]
+  releaseStats?: Record<string, MarketReleaseStat>
+  onReleaseLoaded?: (repo: string, rel: MarketRelease) => void
   onInstalled: () => Promise<void>
   onOpenImport: () => void
 }) {
   const reqIdRef = useRef(0)
+  const searchAbortRef = useRef<AbortController | null>(null)
+  const pendingQueryRef = useRef('')
+  const lastBackendFetchRef = useRef<{ query: string; sort: MarketSort } | null>(null)
+  const inFlightBackendFetchRef = useRef<{ query: string; sort: MarketSort } | null>(null)
   const [query, setQuery] = useState('')
   const [activeQuery, setActiveQuery] = useState('')
-  const [sort, setSort] = useState<MarketSort>('stars')
+  const [sort, setSort] = useState<MarketListSort>('hot')
+  const [sourceFilter, setSourceFilter] = useState<MarketSourceFilter>('all')
+  const [categoryFilter, setCategoryFilter] = useState<MarketCategoryId>('all')
   const [repos, setRepos] = useState<MarketRepo[]>()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [selected, setSelected] = useState<{ repo: string; meta?: MarketRepo }>()
+  const [localReleaseStats, setLocalReleaseStats] = useState<Record<string, MarketReleaseStat>>({})
+  const releaseStats = externalReleaseStats ?? localReleaseStats
 
   const installedByRepo = new Map<string, PluginItem>()
   for (const item of installedItems) {
     if (item.market_repo) installedByRepo.set(item.market_repo.toLowerCase(), item)
   }
 
-  async function loadCatalog(rawQuery: string, nextSort: MarketSort) {
+  async function loadCatalog(rawQuery: string, nextSort: MarketListSort, refresh = false) {
     const q = rawQuery.trim()
+    const apiSort = backendSortFor(nextSort)
+    searchAbortRef.current?.abort()
+    const controller = new AbortController()
+    searchAbortRef.current = controller
     const reqId = ++reqIdRef.current
+    pendingQueryRef.current = q
+    inFlightBackendFetchRef.current = { query: q, sort: apiSort }
     setLoading(true)
     setError('')
-    setActiveQuery(q)
     try {
-      const list = await marketSearch(q, nextSort)
+      const list = await marketSearch(q, apiSort, { signal: controller.signal, refresh })
       if (reqIdRef.current !== reqId) return
+      lastBackendFetchRef.current = { query: q, sort: apiSort }
+      setActiveQuery(q)
       setRepos(list)
     } catch (e) {
+      if (isRequestAborted(e)) return
       if (reqIdRef.current === reqId) {
-        setError(e instanceof Error ? e.message : String(e))
+        setError(
+          e instanceof ApiError && e.code === 'request_canceled'
+            ? '当前检索已被同会话的新操作替代，请点击重试'
+            : e instanceof Error ? e.message : String(e),
+        )
       }
     } finally {
-      if (reqIdRef.current === reqId) setLoading(false)
+      if (reqIdRef.current === reqId) {
+        inFlightBackendFetchRef.current = null
+        setLoading(false)
+      }
     }
   }
 
   useEffect(() => {
-    void loadCatalog('', 'stars')
+    void loadCatalog('', 'hot')
     return () => {
       reqIdRef.current += 1
+      inFlightBackendFetchRef.current = null
+      searchAbortRef.current?.abort()
     }
   }, [])
 
   function handleSubmit(e: Event) {
     e.preventDefault()
     const q = query.trim()
-    if (repoSlugRe.test(q)) {
-      const match = repos?.find((r) => r.full_name.toLowerCase() === q.toLowerCase())
-      setSelected({ repo: match?.full_name ?? q, meta: match })
+    const directRepo = parseMarketRepoInput(q)
+    if (directRepo) {
+      const match = repos?.find((r) => r.full_name.toLowerCase() === directRepo.toLowerCase())
+      setSelected({ repo: match?.full_name ?? directRepo, meta: match })
       return
     }
     void loadCatalog(q, sort)
@@ -441,11 +744,60 @@ export function Marketplace({
     void loadCatalog('', sort)
   }
 
-  function handleSort(nextSort: MarketSort) {
+  function handleSort(nextSort: MarketListSort) {
     if (nextSort === sort && !error) return
     setSort(nextSort)
-    void loadCatalog(activeQuery, nextSort)
+    const apiSort = backendSortFor(nextSort)
+    const targetQuery = pendingQueryRef.current
+    const inFlight = inFlightBackendFetchRef.current
+    if (!error && loading && inFlight && inFlight.query === targetQuery && inFlight.sort === apiSort) {
+      return
+    }
+    const last = lastBackendFetchRef.current
+    if (!error && !loading && repos && last && last.query === targetQuery && last.sort === apiSort) {
+      return
+    }
+    void loadCatalog(targetQuery, nextSort)
   }
+
+  function handleReleaseLoaded(repoName: string, rel: MarketRelease) {
+    if (!externalReleaseStats) {
+      setLocalReleaseStats((prev) => mergeReleaseStats(prev, repoName, rel))
+    }
+    onReleaseLoaded?.(repoName, rel)
+  }
+
+  function resetFilters() {
+    setSourceFilter('all')
+    setCategoryFilter('all')
+  }
+
+  const catalog = repos ?? []
+  const officialCount = catalog.filter((r) => isOfficialMarketRepo(r.full_name)).length
+  const communityCount = catalog.length - officialCount
+  const sourceRepos = catalog.filter((r) => {
+    if (sourceFilter === 'official') return isOfficialMarketRepo(r.full_name)
+    if (sourceFilter === 'community') return !isOfficialMarketRepo(r.full_name)
+    return true
+  })
+  const categoryCounts = new Map<Exclude<MarketCategoryId, 'all'>, number>()
+  for (const r of sourceRepos) {
+    const cat = classifyMarketRepo(r)
+    categoryCounts.set(cat, (categoryCounts.get(cat) ?? 0) + 1)
+  }
+  const availableCategories = MARKET_CATEGORIES.filter((c) => (categoryCounts.get(c.id) ?? 0) > 0)
+  const effectiveCategory: MarketCategoryId =
+    categoryFilter !== 'all' && (categoryCounts.get(categoryFilter) ?? 0) === 0 ? 'all' : categoryFilter
+  const filteredRepos = effectiveCategory === 'all'
+    ? sourceRepos
+    : sourceRepos.filter((r) => classifyMarketRepo(r) === effectiveCategory)
+  const displayedRepos = sortMarketRepos(filteredRepos, sort)
+
+  useEffect(() => {
+    if (categoryFilter !== 'all' && (categoryCounts.get(categoryFilter) ?? 0) === 0) {
+      setCategoryFilter('all')
+    }
+  }, [categoryFilter, repos, sourceFilter])
 
   const showInitialLoading = loading && !repos && !error
   const showOfflineEmpty = !loading && !!error && (!repos || repos.length === 0)
@@ -458,8 +810,8 @@ export function Marketplace({
             <Search size={15} />
             <input
               value={query}
-              aria-label="搜索插件名称、功能关键词，或输入 owner/repo"
-              placeholder="搜索插件名称、功能关键词，或输入 owner/repo"
+              aria-label="搜索插件关键词，或粘贴 GitHub 仓库地址 / owner/repo"
+              placeholder="搜索插件关键词，或粘贴 GitHub 仓库地址 / owner/repo"
               onInput={(e) => setQuery(e.currentTarget.value)}
             />
             {query && (
@@ -491,8 +843,62 @@ export function Marketplace({
         </div>
       </div>
 
+      {!showInitialLoading && repos && repos.length > 0 && (
+        <div class="market-filters">
+          <div class="market-filter-row" role="group" aria-label="插件来源筛选">
+            <button
+              type="button"
+              class="market-chip"
+              aria-pressed={sourceFilter === 'all'}
+              onClick={() => setSourceFilter('all')}
+            >
+              全部 <span class="market-chip-count">{catalog.length}</span>
+            </button>
+            <button
+              type="button"
+              class="market-chip"
+              aria-pressed={sourceFilter === 'official'}
+              onClick={() => setSourceFilter('official')}
+            >
+              官方维护 <span class="market-chip-count">{officialCount}</span>
+            </button>
+            <button
+              type="button"
+              class="market-chip"
+              aria-pressed={sourceFilter === 'community'}
+              onClick={() => setSourceFilter('community')}
+            >
+              社区插件 <span class="market-chip-count">{communityCount}</span>
+            </button>
+          </div>
+          {availableCategories.length > 0 && (
+            <div class="market-filter-row" role="group" aria-label="插件分类筛选">
+              <button
+                type="button"
+                class="market-chip"
+                aria-pressed={effectiveCategory === 'all'}
+                onClick={() => setCategoryFilter('all')}
+              >
+                全部分类
+              </button>
+              {availableCategories.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  class="market-chip"
+                  aria-pressed={effectiveCategory === cat.id}
+                  onClick={() => setCategoryFilter(cat.id)}
+                >
+                  {cat.label} <span class="market-chip-count">{categoryCounts.get(cat.id) ?? 0}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {error && repos && repos.length > 0 && (
-        <Failure error={error} retry={() => void loadCatalog(activeQuery, sort)} />
+        <Failure error={error} retry={() => void loadCatalog(pendingQueryRef.current, sort, true)} />
       )}
 
       {showInitialLoading && (
@@ -508,7 +914,7 @@ export function Marketplace({
           <b>暂时无法连接社区插件市场</b>
           <small>{error}</small>
           <div class="row wrap rpkg-gap-sm rpkg-empty-actions">
-            <Button kind="primary" icon={<RotateCw />} onClick={() => void loadCatalog(activeQuery, sort)}>
+            <Button kind="primary" icon={<RotateCw />} onClick={() => void loadCatalog(pendingQueryRef.current, sort, true)}>
               重试
             </Button>
             <Button onClick={onOpenImport}>导入本地插件</Button>
@@ -522,14 +928,14 @@ export function Marketplace({
           <b>{activeQuery ? `未找到「${activeQuery}」相关插件` : '暂无收录的社区插件'}</b>
           <small>
             {activeQuery
-              ? '可以尝试更短的关键词、直接输入 owner/repo，或导入本地插件包。'
-              : '可直接输入 owner/repo 获取插件，或导入本地 .rpkg 插件包。'}
+              ? '可以尝试更短的关键词、粘贴 GitHub 仓库地址或 owner/repo，或导入本地插件包。'
+              : '可直接粘贴 GitHub 仓库地址或 owner/repo 获取插件，或导入本地 .rpkg 插件包。'}
           </small>
           <div class="row wrap rpkg-gap-sm rpkg-empty-actions">
             {activeQuery ? (
               <Button kind="primary" onClick={handleClear}>清空筛选</Button>
             ) : (
-              <Button kind="primary" icon={<RotateCw />} onClick={() => void loadCatalog('', sort)}>
+              <Button kind="primary" icon={<RotateCw />} onClick={() => void loadCatalog('', sort, true)}>
                 重试
               </Button>
             )}
@@ -538,12 +944,27 @@ export function Marketplace({
         </div>
       )}
 
-      {!showInitialLoading && repos && repos.length > 0 && (
+      {!showInitialLoading && repos && repos.length > 0 && displayedRepos.length === 0 && (
+        <div class="card rpkg-empty">
+          <Store />
+          <b>当前筛选条件下暂无插件</b>
+          <small>可切换其他来源或分类，或重置筛选查看全部插件。</small>
+          <div class="row wrap rpkg-gap-sm rpkg-empty-actions">
+            <Button kind="primary" onClick={resetFilters}>重置筛选</Button>
+          </div>
+        </div>
+      )}
+
+      {!showInitialLoading && repos && displayedRepos.length > 0 && (
         <div class="rpkg-grid">
-          {repos.map((r) => {
+          {displayedRepos.map((r) => {
             const { owner, name } = splitRepo(r.full_name)
             const installed = installedByRepo.get(r.full_name.toLowerCase())
-            const topics = visibleTopics(r.topics)
+            const official = isOfficialMarketRepo(r.full_name)
+            const category = classifyMarketRepo(r)
+            const hwTags = marketHardwareTags(r.topics)
+            const topics = visibleMarketTopics(r.topics, 2)
+            const stats = releaseStats[r.full_name.toLowerCase()]
             const updatedLabel = formatUpdatedLabel(r.pushed_at || r.updated_at)
             const repoUrl = safeHttpUrl(r.html_url)
             return (
@@ -556,22 +977,33 @@ export function Marketplace({
                     <h2 class="rpkg-title">{name}</h2>
                     {owner && <span class="market-author">by {owner}</span>}
                   </div>
-                  {installed && (
-                    <Badge tone="green" title={`当前已安装 v${installed.manifest.version}`}>
-                      已安装
-                    </Badge>
+                  {(official || installed) && (
+                    <div class="market-card-badges">
+                      {official && <Badge tone="blue">官方</Badge>}
+                      {installed && (
+                        <Badge tone="green" title={`当前已安装 v${installed.manifest.version}`}>
+                          已安装
+                        </Badge>
+                      )}
+                    </div>
                   )}
                 </div>
 
                 <div class="rpkg-card-body">
                   <p class="rpkg-desc">{r.description || '作者暂未提供功能简介。'}</p>
-                  {topics.length > 0 && (
-                    <div class="market-topics">
-                      {topics.map((tag) => (
-                        <span class="market-topic" key={tag}>{tag}</span>
-                      ))}
-                    </div>
-                  )}
+                  <div class="market-topics">
+                    <span class="market-topic market-cat-tag">{marketCategoryLabel(category)}</span>
+                    {hwTags.map((hw) =>
+                      hw === 'lite' ? (
+                        <span class="market-topic market-hw-tag green" key={hw}>兼容 Lite</span>
+                      ) : (
+                        <span class="market-topic market-hw-tag amber" key={hw}>需 USB 存储</span>
+                      ),
+                    )}
+                    {topics.map((tag) => (
+                      <span class="market-topic" key={tag}>{tag}</span>
+                    ))}
+                  </div>
                 </div>
 
                 <div class="rpkg-foot market-card-foot">
@@ -580,6 +1012,14 @@ export function Marketplace({
                       <Star size={13} />
                       {formatCount(r.stargazers_count)}
                     </span>
+                    {stats?.tag && (
+                      <span class="market-stat market-ver-tag" title={stats.tag}>{stats.tag}</span>
+                    )}
+                    {stats && stats.downloads >= 0 && (
+                      <span class="market-stat" title={`最新发布下载 ${stats.downloads} 次`}>
+                        ↓ {formatCount(stats.downloads)}
+                      </span>
+                    )}
                     {updatedLabel && (
                       <span class="market-stat">
                         <Clock size={13} />
@@ -619,6 +1059,8 @@ export function Marketplace({
           installed={installedByRepo.get(selected.repo.toLowerCase())}
           close={() => setSelected(undefined)}
           onInstalled={onInstalled}
+          onOpenImport={onOpenImport}
+          onReleaseLoaded={handleReleaseLoaded}
         />
       )}
     </div>

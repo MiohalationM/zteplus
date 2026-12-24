@@ -86,7 +86,31 @@ python3 -I tools/verify_rpkg.py --in "$out/plugin-v2.rpkg" --pub "$out/dev.pub" 
 
 ZTEPlus 面板「插件 → 探索市场」直接通过 GitHub 搜索 `topic:zteplus-plugin archived:false` 发现公开仓库并读取 `/releases/latest`，无需官方审核或入库主仓库（本地私有包也可不打 Topic、不签名直接上传 `.rpkg` 导入）。
 
-1. **独立公开仓库**：每个插件使用**单独一个公开且未归档的 GitHub 仓库**（单仓混放多个插件会触发自动分发歧义保护），填写简短清晰的仓库 `Description`（市场卡片直接展示），并添加 **`zteplus-plugin`** Topic。
+1. **独立公开仓库**：每个插件使用**单独一个公开且未归档的 GitHub 仓库**（单仓混放多个插件会触发自动分发歧义保护），填写简短清晰的仓库 `Description`（市场卡片直接展示），并添加发现 Topic **`zteplus-plugin`** 以及推荐 **7 选 1** 的标准分类 Topic **`zteplus-cat-*`**（必要时叠加可选硬件能力 Topic）。
+
+   **标准分类 Topics（7 选 1 · 长期固定）**
+
+   | Topic | 中文分类 | 适用范围 |
+   |---|---|---|
+   | `zteplus-cat-network` | **网络与互联** | WireGuard、Tailscale、DDNS、智能流控、内网穿透、组网与流量转发等 |
+   | `zteplus-cat-dns` | **DNS 与过滤** | 内网域名解析、加密 DNS、广告/追踪过滤、自定义解析等 |
+   | `zteplus-cat-security` | **安全与管控** | 家长控制/上网时段管控、设备隔离、防火墙审计、ACME 证书管理等 |
+   | `zteplus-cat-monitor` | **监控与诊断** | 全屋抓包、内网测速、流量/延迟监控、诊断与指标采集等 |
+   | `zteplus-cat-smarthome` | **智能家居与通知** | 米家、Home Assistant、MQTT、在离家联动、消息推送、WOL 等 |
+   | `zteplus-cat-storage` | **存储与下载** | USB 挂载、SMB/WebDAV/文件索引、轻下载、文件同步与备份等；面向带 USB 接口机型预留 |
+   | `zteplus-cat-tools` | **实用工具** | 纯前端页面插件、快捷脚本、终端工具、通用小组件等；未命中前 6 类时默认归入 |
+
+   **可选硬件能力 Topics**
+
+   | Topic | 说明 |
+   |---|---|
+   | `zteplus-lite` | 明确提供 `armv5` 或 `any` 构建并兼容 `ZTEPlus-Lite` 单槽机型（如 E2631 Lite），市场卡片自动展示「兼容 Lite」微标 |
+   | `zteplus-usb` | 依赖外接 USB 存储扩展（如 BE7200 Pro+ 等带 USB 接口机型），市场卡片与安装详情自动展示「需 USB 存储」提示，避免无 USB 机型误装 |
+
+   - **分类优先级与回退**：标准 `zteplus-cat-*` Topic 优先级最高（建议每仓仅选 1 个）；未打 `zteplus-cat-*` 的历史仓库会自动按常见关键词回退分类，未命中前 6 类时默认归入 `zteplus-cat-tools`（实用工具）。
+   - **空分类自动隐藏**：控制台仅展示当前已有匹配插件的分类 Tab；社区发布对应新分类插件后，分类 Tab 会自动出现，无需升级路由器固件或 ZTEPlus 面板。
+   - **标签自动降噪**：市场会自动剔除通用噪声标签（如 `zteplus-plugin`、`zteplus-cat-*`、`zteplus`、`router`、`golang` 等），卡片仅呈现中文分类标签、可选硬件微标（如「兼容 Lite」「需 USB 存储」）以及最多 2 个精炼功能标签。
+   - **USB 外部存储预留约束**：`zteplus-cat-storage` 与 `zteplus-usb` 面向带 USB 接口机型预留；严禁将大体积下载文件、媒体或索引数据写入路由器内置 `/Plugin` 闪存（必须严守 `/Plugin ≥ 2.5 MiB` 剩余空间底线）。
 2. **正式 Release 与附件命名**：
    - 必须发布**正式 Release**（切勿勾选 `Draft` 或 `Pre-release`，市场只读取 `/releases/latest`）；
    - 按目标平台命名 `.rpkg` 附件（同仓多变体必须保持同一 `manifest.id`，供 ZTEPlus 按本机架构与 `/Plugin` 剩余空间自动匹配）：
@@ -98,8 +122,12 @@ ZTEPlus 面板「插件 → 探索市场」直接通过 GitHub 搜索 `topic:zte
 3. **一键上架与后续发版更新**：
    - 首次上架：
      ```sh
-     # 1. 设置仓库简介并打上社区市场 Topic（仅需一次）
-     gh repo edit <owner>/<repo> --description "一句话说明插件功能" --add-topic zteplus-plugin
+     # 1. 设置仓库简介并打上市场发现与标准分类 Topic（仅需一次）
+     gh repo edit <owner>/<repo> --description "一句话说明插件功能" \
+       --add-topic zteplus-plugin --add-topic zteplus-cat-<分类>
+     # 可选：按实际兼容性追加硬件能力 Topic
+     # gh repo edit <owner>/<repo> --add-topic zteplus-lite   # 提供 armv5/any 且兼容 ZTEPlus-Lite 单槽机型
+     # gh repo edit <owner>/<repo> --add-topic zteplus-usb    # 依赖外接 USB 存储扩展（如 BE7200 Pro+）
 
      # 2. 打 tag 并发布正式 Latest Release
      git tag -a v1.0.0 -m "v1.0.0" && git push origin v1.0.0
@@ -120,4 +148,4 @@ ZTEPlus 面板「插件 → 探索市场」直接通过 GitHub 搜索 `topic:zte
 - [ ] 如使用网络钩子，已验证停用/卸载后无残留规则且豁免设备保持直连；
 - [ ] 如接入宿主通知（`RPKG_NOTIFY_URL` / `RPKG_NOTIFY_TOKEN`），仅在真实状态跃迁时触发防刷屏，请求直连回环（禁代理、短超时、不持锁），且未设置环境变量时静默降级；
 - [ ] 如提供 Web 界面，已接入 `/api/v1/rpkg-sdk/theme.css` 与 `bridge.js`（或独立兼容 `SAMEORIGIN` + `script-src 'self'` CSP），且仅在端口监听局域网时于 `network.lan_ports` 声明 `web_ui.port`；
-- [ ] 如上架 GitHub 社区市场，已按第 4 节使用独立公开仓库、填好 `Description`、打上 `zteplus-plugin` Topic、发布非 Draft/Pre-release 的正式 Release（仅附 1 个 `.pub` 公钥），升级版本已递增 `revision` 且未提交 `.key` 私钥。
+- [ ] 如上架 GitHub 社区市场，已按第 4 节使用独立公开仓库、填好 `Description`、打上 `zteplus-plugin` 与 7 选 1 的 `zteplus-cat-*` 分类 Topic（如适用已追加 `zteplus-lite` / `zteplus-usb`）、发布非 Draft/Pre-release 的正式 Release（仅附 1 个 `.pub` 公钥），升级版本已递增 `revision` 且未提交 `.key` 私钥；若涉及存储/下载类功能，未向内置 `/Plugin` 写入大文件且保留 `/Plugin ≥ 2.5 MiB` 余量。

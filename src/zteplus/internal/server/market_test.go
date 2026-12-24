@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,10 +17,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"zteplus/internal/auth"
 	"zteplus/internal/config"
 	"zteplus/internal/model"
 	"zteplus/internal/rpkg"
@@ -343,7 +346,7 @@ func TestMarketSortAndEnrichedMetadata(t *testing.T) {
 					"forks_count":7,
 					"updated_at":"2026-12-20T10:00:00Z",
 					"pushed_at":"2026-12-21T10:00:00Z",
-					"topics":["dns","privacy","t3","t4","t5","t6","t7","this-topic-is-way-too-long-to-keep-in-output"],
+					"topics":["dns","privacy","t3","t4","t5","t6","t7","t8","t9","t10","t11","t12","t13","zteplus-cat-network","zteplus-lite","zteplus-usb","this-topic-is-way-too-long-to-keep-in-output"],
 					"html_url":"https://github.com/a/rich"
 				},
 				{
@@ -365,6 +368,7 @@ func TestMarketSortAndEnrichedMetadata(t *testing.T) {
 				"tag_name":     "v2.1.0",
 				"name":         "Release 2.1",
 				"published_at": "2026-12-22T08:00:00Z",
+				"html_url":     "https://github.com/a/rich/releases/tag/v2.1.0",
 				"body":         "  line1\r\n" + longBody + "  ",
 				"assets": []map[string]any{
 					{"state": "uploaded", "id": 1, "name": "rich-arm64.rpkg", "size": 100, "download_count": 120},
@@ -428,8 +432,25 @@ func TestMarketSortAndEnrichedMetadata(t *testing.T) {
 	}
 	rich := repos[0]
 	if rich.Forks != 7 || rich.UpdatedAt != "2026-12-20T10:00:00Z" || rich.PushedAt != "2026-12-21T10:00:00Z" ||
-		rich.HTMLURL != "https://github.com/a/rich" || len(rich.Topics) != 6 || rich.Topics[5] != "t6" {
+		rich.HTMLURL != "https://github.com/a/rich" || len(rich.Topics) != 12 {
 		t.Fatalf("unexpected enriched repo: %+v", rich)
+	}
+	wantPriority := []string{"zteplus-cat-network", "zteplus-lite", "zteplus-usb"}
+	for _, want := range wantPriority {
+		found := false
+		for _, got := range rich.Topics {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("priority topic %q dropped from %v", want, rich.Topics)
+		}
+	}
+	if rich.Topics[0] != "dns" || rich.Topics[8] != "t9" || rich.Topics[9] != "zteplus-cat-network" ||
+		rich.Topics[10] != "zteplus-lite" || rich.Topics[11] != "zteplus-usb" {
+		t.Fatalf("unexpected topic ordering/preservation: %v", rich.Topics)
 	}
 	if repos[1].HTMLURL != "" || repos[1].UpdatedAt != "2026-12-19T00:00:00Z" || len(repos[1].Topics) != 1 || repos[1].Topics[0] != "valid" {
 		t.Fatalf("expected unsafe URL cleared and pushed_at fallback, got %+v", repos[1])
@@ -479,8 +500,9 @@ func TestMarketSortAndEnrichedMetadata(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &rel); err != nil {
 		t.Fatal(err)
 	}
-	if rel.Name != "Release 2.1" || rel.PublishedAt != "2026-12-22T08:00:00Z" || rel.TotalDownloads != 150 {
-		t.Fatalf("unexpected release metadata: name=%q pub=%q total=%d", rel.Name, rel.PublishedAt, rel.TotalDownloads)
+	if rel.Name != "Release 2.1" || rel.PublishedAt != "2026-12-22T08:00:00Z" ||
+		rel.HTMLURL != "https://github.com/a/rich/releases/tag/v2.1.0" || rel.TotalDownloads != 150 {
+		t.Fatalf("unexpected release metadata: name=%q pub=%q url=%q total=%d", rel.Name, rel.PublishedAt, rel.HTMLURL, rel.TotalDownloads)
 	}
 	if rel.RecommendedPackageID != 1 || rel.HostArch != marketHostArch() {
 		t.Fatalf("unexpected recommendation metadata: rec=%d arch=%q", rel.RecommendedPackageID, rel.HostArch)
@@ -994,5 +1016,2289 @@ func TestMarketProgressTrackingNonBlocking(t *testing.T) {
 	}
 	if finalSnap.Active || finalSnap.Phase != "done" || finalSnap.DownloadedBytes != int64(len(pkgBytes)) {
 		t.Fatalf("unexpected final progress snapshot: %+v", finalSnap)
+	}
+}
+
+func saveMarketKnobs(t *testing.T) {
+	t.Helper()
+	origTTL := marketCacheTTL
+	origMeta := marketMetaTimeout
+	origHeader := marketHeaderTimeout
+	origStall := marketIdleStallTimeout
+	origMax := marketDownloadMaxTimeout
+	origInstall := marketInstallTimeout
+	origRetries := marketMaxResumeAttempts
+	origBackoff := marketRetryBackoff
+	t.Cleanup(func() {
+		marketCacheTTL = origTTL
+		marketMetaTimeout = origMeta
+		marketHeaderTimeout = origHeader
+		marketIdleStallTimeout = origStall
+		marketDownloadMaxTimeout = origMax
+		marketInstallTimeout = origInstall
+		marketMaxResumeAttempts = origRetries
+		marketRetryBackoff = origBackoff
+	})
+}
+
+func TestMarketSupersedingAndCache(t *testing.T) {
+	saveMarketKnobs(t)
+	marketCacheTTL = 200 * time.Millisecond
+
+	search1Entered := make(chan struct{})
+	var search1Canceled atomic.Bool
+	var searchCalls atomic.Int32
+	var releaseCalls atomic.Int32
+
+	const MiB = int64(1 << 20)
+	transport := marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/search/repositories":
+			n := searchCalls.Add(1)
+			q := req.URL.Query().Get("q")
+			if strings.HasSuffix(q, " first") {
+				close(search1Entered)
+				<-req.Context().Done()
+				search1Canceled.Store(true)
+				return nil, req.Context().Err()
+			}
+			body := fmt.Sprintf(`{"items":[{"full_name":"a/r%d","description":"d%d","topics":["t1"]}]}`, n, n)
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Body:          io.NopCloser(strings.NewReader(body)),
+				Header:        http.Header{},
+				ContentLength: int64(len(body)),
+				Request:       req,
+			}, nil
+		case "/repos/a/dual/releases/latest":
+			releaseCalls.Add(1)
+			body := fmt.Sprintf(`{"tag_name":"v1","html_url":"https://evil.example/bad","assets":[
+				{"state":"uploaded","id":1,"name":"dual-arm64.rpkg","size":%d},
+				{"state":"uploaded","id":2,"name":"dual-arm64-slim.rpkg","size":%d}
+			]}`, 12*MiB, 4*MiB)
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Body:          io.NopCloser(strings.NewReader(body)),
+				Header:        http.Header{},
+				ContentLength: int64(len(body)),
+				Request:       req,
+			}, nil
+		default:
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+			return nil, nil
+		}
+	})
+
+	var logBuf bytes.Buffer
+	stub := &marketGateStubBackend{
+		client: &http.Client{Transport: transport, CheckRedirect: marketRedirect},
+		status: model.Status{
+			Storage: model.StorageStatus{
+				PluginFreeBytes:  20 * MiB,
+				PluginFloorBytes: config.DefaultFlashFloorBytes,
+			},
+		},
+	}
+	s := &Server{
+		be:  stub,
+		log: log.New(&logBuf, "", 0),
+	}
+
+	// 1. Search 1 blocks; Search 2 arrives and supersedes Search 1 without 409 market_busy.
+	res1 := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"query":"first","sort":"stars"}`))
+		w := httptest.NewRecorder()
+		s.handleMarket(w, req)
+		res1 <- w
+	}()
+	select {
+	case <-search1Entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("search 1 never reached transport")
+	}
+
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"query":"second","sort":"updated"}`))
+	w2 := httptest.NewRecorder()
+	s.handleMarket(w2, req2)
+	if w2.Code != http.StatusOK || !strings.Contains(w2.Body.String(), "a/r2") {
+		t.Fatalf("search 2 failed: %d %s", w2.Code, w2.Body.String())
+	}
+	w1 := <-res1
+	if w1.Code != statusClientClosedRequest || !strings.Contains(w1.Body.String(), `"request_canceled"`) {
+		t.Fatalf("search 1=%d %s want 499 request_canceled", w1.Code, w1.Body.String())
+	}
+	if !search1Canceled.Load() {
+		t.Fatal("expected search 1 upstream context canceled")
+	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected no error log for superseded request, got %q", logBuf.String())
+	}
+
+	// 2. Search 3 with same normalized key (" Second ", updated) hits cache (0 new upstream calls).
+	before := searchCalls.Load()
+	req3 := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"query":"  Second  ","sort":"updated"}`))
+	w3 := httptest.NewRecorder()
+	s.handleMarket(w3, req3)
+	if w3.Code != http.StatusOK || !strings.Contains(w3.Body.String(), "a/r2") || searchCalls.Load() != before {
+		t.Fatalf("expected cache hit: code=%d body=%s calls=%d->%d", w3.Code, w3.Body.String(), before, searchCalls.Load())
+	}
+
+	// 3. refresh:true bypasses cache and updates entry.
+	req4 := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"query":"second","sort":"updated","refresh":true}`))
+	w4 := httptest.NewRecorder()
+	s.handleMarket(w4, req4)
+	if w4.Code != http.StatusOK || !strings.Contains(w4.Body.String(), "a/r3") || searchCalls.Load() != before+1 {
+		t.Fatalf("expected refresh miss: code=%d body=%s calls=%d->%d", w4.Code, w4.Body.String(), before, searchCalls.Load())
+	}
+
+	// 4. TTL expiry triggers upstream re-fetch.
+	time.Sleep(marketCacheTTL + 30*time.Millisecond)
+	req5 := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"query":"second","sort":"updated"}`))
+	w5 := httptest.NewRecorder()
+	s.handleMarket(w5, req5)
+	if w5.Code != http.StatusOK || !strings.Contains(w5.Body.String(), "a/r4") || searchCalls.Load() != before+2 {
+		t.Fatalf("expected TTL expiry miss: code=%d body=%s calls=%d->%d", w5.Code, w5.Body.String(), before, searchCalls.Load())
+	}
+
+	// 5. Release lookup caches raw sanitized release and re-runs selectMarketPackage with live host storage.
+	marketCacheTTL = 5 * time.Second
+	relReq := func(repo string) marketRelease {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(fmt.Sprintf(`{"repo":%q}`, repo)))
+		w := httptest.NewRecorder()
+		s.handleMarket(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("release failed: %d %s", w.Code, w.Body.String())
+		}
+		var rel marketRelease
+		if err := json.Unmarshal(w.Body.Bytes(), &rel); err != nil {
+			t.Fatal(err)
+		}
+		return rel
+	}
+	rBig := relReq("a/dual")
+	if rBig.RecommendedPackageID != 1 || rBig.HTMLURL != "" || releaseCalls.Load() != 1 {
+		t.Fatalf("big flash release=%+v calls=%d", rBig, releaseCalls.Load())
+	}
+	// Shrink free space without refreshing: cache hit MUST still re-annotate and recommend slim (id=2).
+	stub.status.Storage.PluginFreeBytes = 10 * MiB
+	rSmall := relReq("A/Dual")
+	if rSmall.RecommendedPackageID != 2 || rSmall.PluginFreeBytes != 10*MiB || rSmall.Assets[0].FitsStorage || !rSmall.Assets[1].FitsStorage || releaseCalls.Load() != 1 {
+		t.Fatalf("small flash cached release=%+v calls=%d", rSmall, releaseCalls.Load())
+	}
+
+	// 6. LRU cap of 12 entries and clone isolation.
+	var mc marketCache
+	for i := 0; i < 15; i++ {
+		mc.putSearch(fmt.Sprintf("k%d", i), []marketRepo{{Name: fmt.Sprintf("a/r%d", i), Topics: []string{"t1"}}})
+	}
+	if _, ok := mc.getSearch("k0"); ok {
+		t.Fatal("expected oldest entry k0 evicted")
+	}
+	got, ok := mc.getSearch("k14")
+	if !ok {
+		t.Fatal("expected newest entry k14 present")
+	}
+	got[0].Name = "mutated"
+	got[0].Topics[0] = "mutated"
+	got2, ok := mc.getSearch("k14")
+	if !ok || got2[0].Name != "a/r14" || got2[0].Topics[0] != "t1" {
+		t.Fatalf("cache mutated by caller: %+v", got2)
+	}
+}
+
+func TestMarketReadConcurrentWithDownload(t *testing.T) {
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+	gated := &gatedReadCloser{
+		data:    pkgBytes,
+		mid:     len(pkgBytes) / 2,
+		hitMid:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var releaseLookups atomic.Int32
+	transport := marketTransport(func(req *http.Request) (*http.Response, error) {
+		var body []byte
+		switch req.URL.Path {
+		case "/search/repositories":
+			body = []byte(`{"items":[{"full_name":"a/demo","description":"ok"}]}`)
+		case "/repos/a/demo/releases/latest":
+			releaseLookups.Add(1)
+			body = []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo-arm64.rpkg","size":%d}]}`, len(pkgBytes)))
+		case "/repos/a/demo/releases/assets/4":
+			return &http.Response{StatusCode: 200, Body: gated, Header: http.Header{}, ContentLength: int64(len(pkgBytes)), Request: req}, nil
+		default:
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}, ContentLength: int64(len(body)), Request: req}, nil
+	})
+	s := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: transport, CheckRedirect: marketRedirect}}}
+
+	dlDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`))
+		w := httptest.NewRecorder()
+		s.handleMarket(w, req)
+		dlDone <- w
+	}()
+
+	select {
+	case <-gated.hitMid:
+	case <-time.After(3 * time.Second):
+		close(gated.release)
+		t.Fatal("download did not reach midpoint")
+	}
+
+	// Both catalog search and release lookup must succeed concurrently while download holds rpkgGate.
+	sw := httptest.NewRecorder()
+	s.handleMarket(sw, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"query":"demo"}`)))
+	if sw.Code != http.StatusOK || !strings.Contains(sw.Body.String(), "a/demo") {
+		close(gated.release)
+		t.Fatalf("concurrent search failed: %d %s", sw.Code, sw.Body.String())
+	}
+
+	rw := httptest.NewRecorder()
+	s.handleMarket(rw, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo"}`)))
+	if rw.Code != http.StatusOK || !strings.Contains(rw.Body.String(), `"tag_name":"v1"`) {
+		close(gated.release)
+		t.Fatalf("concurrent release lookup failed: %d %s", rw.Code, rw.Body.String())
+	}
+	// Download fetched releases/latest once, and release lookup fetched it fresh (not served from package path).
+	if releaseLookups.Load() != 2 {
+		close(gated.release)
+		t.Fatalf("expected 2 release lookups (download never caches/populates), got %d", releaseLookups.Load())
+	}
+
+	close(gated.release)
+	dw := <-dlDone
+	if dw.Code != http.StatusOK {
+		t.Fatalf("download failed: %d %s", dw.Code, dw.Body.String())
+	}
+}
+
+type slowChunkReader struct {
+	data     []byte
+	pos      int
+	chunk    int
+	interval time.Duration
+}
+
+func (s *slowChunkReader) Read(p []byte) (int, error) {
+	if s.pos >= len(s.data) {
+		return 0, io.EOF
+	}
+	time.Sleep(s.interval)
+	end := min(len(s.data), s.pos+s.chunk)
+	n := copy(p, s.data[s.pos:end])
+	s.pos += n
+	return n, nil
+}
+
+func (s *slowChunkReader) Close() error { return nil }
+
+type stallReadCloser struct {
+	data   []byte
+	pos    int
+	mid    int
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (s *stallReadCloser) Read(p []byte) (int, error) {
+	if s.pos >= s.mid {
+		<-s.closed
+		return 0, errors.New("body closed")
+	}
+	end := min(s.mid, s.pos+len(p))
+	n := copy(p, s.data[s.pos:end])
+	s.pos += n
+	return n, nil
+}
+
+func (s *stallReadCloser) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
+func TestMarketSlowSteadyDownloadAndIdleStall(t *testing.T) {
+	saveMarketKnobs(t)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+
+	// 1. Slow steady download exceeding marketIdleStallTimeout in total duration succeeds.
+	marketIdleStallTimeout = 140 * time.Millisecond
+	marketDownloadMaxTimeout = 5 * time.Second
+	marketHeaderTimeout = 2 * time.Second
+	marketMaxResumeAttempts = 3
+	marketRetryBackoff = 10 * time.Millisecond
+
+	chunk := max(1, len(pkgBytes)/8)
+	slowTransport := marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/a/demo/releases/latest":
+			body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d}]}`, len(pkgBytes)))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}, ContentLength: int64(len(body)), Request: req}, nil
+		case "/repos/a/demo/releases/assets/4":
+			return &http.Response{
+				StatusCode:    200,
+				Body:          &slowChunkReader{data: pkgBytes, chunk: chunk, interval: 40 * time.Millisecond},
+				Header:        http.Header{},
+				ContentLength: int64(len(pkgBytes)),
+				Request:       req,
+			}, nil
+		}
+		t.Fatalf("unexpected route: %s", req.URL.Path)
+		return nil, nil
+	})
+	sSlow := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: slowTransport, CheckRedirect: marketRedirect}}}
+	start := time.Now()
+	wSlow := httptest.NewRecorder()
+	sSlow.handleMarket(wSlow, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`)))
+	elapsed := time.Since(start)
+	if wSlow.Code != http.StatusOK || elapsed < marketIdleStallTimeout {
+		t.Fatalf("slow steady download failed: code=%d elapsed=%v body=%s", wSlow.Code, elapsed, wSlow.Body.String())
+	}
+
+	// 2. Mid-stream stall (no ETag) fails promptly with progress-rich stall timeout message.
+	stallTransport := marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/a/demo/releases/latest":
+			body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d}]}`, len(pkgBytes)))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}, ContentLength: int64(len(body)), Request: req}, nil
+		case "/repos/a/demo/releases/assets/4":
+			return &http.Response{
+				StatusCode:    200,
+				Body:          &stallReadCloser{data: pkgBytes, mid: len(pkgBytes) / 2, closed: make(chan struct{})},
+				Header:        http.Header{},
+				ContentLength: int64(len(pkgBytes)),
+				Request:       req,
+			}, nil
+		}
+		t.Fatalf("unexpected route: %s", req.URL.Path)
+		return nil, nil
+	})
+	sStall := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: stallTransport, CheckRedirect: marketRedirect}}}
+	wStall := httptest.NewRecorder()
+	sStall.handleMarket(wStall, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`)))
+	if wStall.Code != http.StatusBadGateway ||
+		!strings.Contains(wStall.Body.String(), marketTimeout.Error()) ||
+		!strings.Contains(wStall.Body.String(), "无新数据") ||
+		!strings.Contains(wStall.Body.String(), "已下载 ") {
+		t.Fatalf("mid-stream stall=%d %s", wStall.Code, wStall.Body.String())
+	}
+
+	// 3. Zero bytes + stall does NOT retry even with strong ETag.
+	var zeroAttempts atomic.Int32
+	zeroStallTransport := marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/a/demo/releases/latest":
+			body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d}]}`, len(pkgBytes)))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}, ContentLength: int64(len(body)), Request: req}, nil
+		case "/repos/a/demo/releases/assets/4":
+			zeroAttempts.Add(1)
+			hdr := http.Header{"Etag": {`"strong-etag"`}}
+			return &http.Response{
+				StatusCode:    200,
+				Body:          &stallReadCloser{data: pkgBytes, mid: 0, closed: make(chan struct{})},
+				Header:        hdr,
+				ContentLength: int64(len(pkgBytes)),
+				Request:       req,
+			}, nil
+		}
+		t.Fatalf("unexpected route: %s", req.URL.Path)
+		return nil, nil
+	})
+	sZero := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: zeroStallTransport, CheckRedirect: marketRedirect}}}
+	wZero := httptest.NewRecorder()
+	sZero.handleMarket(wZero, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`)))
+	if wZero.Code != http.StatusBadGateway || zeroAttempts.Load() != 1 {
+		t.Fatalf("zero-byte stall retried unexpectedly: code=%d attempts=%d body=%s", wZero.Code, zeroAttempts.Load(), wZero.Body.String())
+	}
+
+	// 4. Total download ceiling timeout message.
+	marketIdleStallTimeout = 2 * time.Second
+	marketDownloadMaxTimeout = 100 * time.Millisecond
+	sCeil := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: stallTransport, CheckRedirect: marketRedirect}}}
+	wCeil := httptest.NewRecorder()
+	sCeil.handleMarket(wCeil, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`)))
+	if wCeil.Code != http.StatusBadGateway ||
+		!strings.Contains(wCeil.Body.String(), marketTimeout.Error()) ||
+		!strings.Contains(wCeil.Body.String(), "总时限") ||
+		!strings.Contains(wCeil.Body.String(), "已下载 ") {
+		t.Fatalf("ceiling timeout=%d %s", wCeil.Code, wCeil.Body.String())
+	}
+}
+
+func TestMarketRangeIfRangeResume(t *testing.T) {
+	saveMarketKnobs(t)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+
+	marketIdleStallTimeout = 120 * time.Millisecond
+	marketDownloadMaxTimeout = 5 * time.Second
+	marketHeaderTimeout = 2 * time.Second
+	marketMaxResumeAttempts = 3
+	marketRetryBackoff = 5 * time.Millisecond
+
+	pkgBytes, key := makeMarketDemoRPKG(t)
+	mid := len(pkgBytes) / 2
+	const etag = `"pkg-v1-sha256"`
+
+	makeServer := func(handler func(attempt int, req *http.Request) (*http.Response, error)) *Server {
+		var attempts atomic.Int32
+		tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/repos/a/demo/releases/latest":
+				body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d},{"state":"uploaded","id":5,"name":"demo.pub","size":%d}]}`, len(pkgBytes), len(key)))
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}, ContentLength: int64(len(body)), Request: req}, nil
+			case "/repos/a/demo/releases/assets/5":
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(key)), Header: http.Header{}, ContentLength: int64(len(key)), Request: req}, nil
+			case "/repos/a/demo/releases/assets/4":
+				return handler(int(attempts.Add(1)), req)
+			}
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+			return nil, nil
+		})
+		return &Server{be: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}}}
+	}
+
+	// A. Resume on mid-stream EOF with 206 Partial Content verifies Range, If-Range, and Ed25519 signature.
+	sEOF := makeServer(func(attempt int, req *http.Request) (*http.Response, error) {
+		if attempt == 1 {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Body:          &failAfterReadCloser{data: pkgBytes[:mid], err: io.ErrUnexpectedEOF},
+				Header:        http.Header{"Etag": {etag}},
+				ContentLength: int64(len(pkgBytes)),
+				Request:       req,
+			}, nil
+		}
+		if req.Header.Get("Range") != fmt.Sprintf("bytes=%d-", mid) || req.Header.Get("If-Range") != etag {
+			t.Fatalf("unexpected resume headers: Range=%q If-Range=%q", req.Header.Get("Range"), req.Header.Get("If-Range"))
+		}
+		rest := pkgBytes[mid:]
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Body:       io.NopCloser(bytes.NewReader(rest)),
+			Header: http.Header{
+				"Etag":          {etag},
+				"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", mid, len(pkgBytes)-1, len(pkgBytes))},
+			},
+			ContentLength: int64(len(rest)),
+			Request:       req,
+		}, nil
+	})
+	wEOF := httptest.NewRecorder()
+	sEOF.handleMarket(wEOF, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"key":5}`)))
+	if wEOF.Code != http.StatusOK || !strings.Contains(wEOF.Body.String(), `"verified"`) {
+		t.Fatalf("EOF resume failed: %d %s", wEOF.Code, wEOF.Body.String())
+	}
+	if sEOF.marketProg.Resumes != 1 || sEOF.marketProg.MaxResumes != 3 {
+		t.Fatalf("unexpected resume progress: %+v", sEOF.marketProg)
+	}
+
+	// B. Resume on mid-stream stall with 206 Partial Content.
+	sStall := makeServer(func(attempt int, req *http.Request) (*http.Response, error) {
+		if attempt == 1 {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Body:          &stallReadCloser{data: pkgBytes, mid: mid, closed: make(chan struct{})},
+				Header:        http.Header{"Etag": {etag}},
+				ContentLength: int64(len(pkgBytes)),
+				Request:       req,
+			}, nil
+		}
+		rest := pkgBytes[mid:]
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Body:       io.NopCloser(bytes.NewReader(rest)),
+			Header: http.Header{
+				"Etag":          {etag},
+				"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", mid, len(pkgBytes)-1, len(pkgBytes))},
+			},
+			ContentLength: int64(len(rest)),
+			Request:       req,
+		}, nil
+	})
+	wStall := httptest.NewRecorder()
+	sStall.handleMarket(wStall, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"key":5}`)))
+	if wStall.Code != http.StatusOK || !strings.Contains(wStall.Body.String(), `"verified"`) {
+		t.Fatalf("stall resume failed: %d %s", wStall.Code, wStall.Body.String())
+	}
+
+	// C. 200 OK fallback resets temp file and succeeds from byte 0.
+	s200 := makeServer(func(attempt int, req *http.Request) (*http.Response, error) {
+		if attempt == 1 {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Body:          &failAfterReadCloser{data: bytes.Repeat([]byte("Z"), mid), err: io.ErrUnexpectedEOF},
+				Header:        http.Header{"Etag": {etag}},
+				ContentLength: int64(len(pkgBytes)),
+				Request:       req,
+			}, nil
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Body:          io.NopCloser(bytes.NewReader(pkgBytes)),
+			Header:        http.Header{"Etag": {`"pkg-v2"`}},
+			ContentLength: int64(len(pkgBytes)),
+			Request:       req,
+		}, nil
+	})
+	w200 := httptest.NewRecorder()
+	s200.handleMarket(w200, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"key":5}`)))
+	if w200.Code != http.StatusOK || !strings.Contains(w200.Body.String(), `"verified"`) {
+		t.Fatalf("200 fallback resume failed: %d %s", w200.Code, w200.Body.String())
+	}
+
+	// D. Bad Content-Range / mismatched Content-Length / mismatched ETag / 416 reject immediately with marketChanged.
+	for _, tc := range []struct {
+		name   string
+		status int
+		cr     string
+		cl     int64
+		reETag string
+	}{
+		{"wrong_start", 206, fmt.Sprintf("bytes %d-%d/%d", mid-1, len(pkgBytes)-1, len(pkgBytes)), int64(len(pkgBytes) - mid + 1), etag},
+		{"wrong_end", 206, fmt.Sprintf("bytes %d-%d/%d", mid, len(pkgBytes)-2, len(pkgBytes)), int64(len(pkgBytes) - mid - 1), etag},
+		{"wrong_total", 206, fmt.Sprintf("bytes %d-%d/%d", mid, len(pkgBytes)-1, len(pkgBytes)+1), int64(len(pkgBytes) - mid), etag},
+		{"wrong_cl", 206, fmt.Sprintf("bytes %d-%d/%d", mid, len(pkgBytes)-1, len(pkgBytes)), int64(len(pkgBytes) - mid - 1), etag},
+		{"wrong_etag", 206, fmt.Sprintf("bytes %d-%d/%d", mid, len(pkgBytes)-1, len(pkgBytes)), int64(len(pkgBytes) - mid), `"other"`},
+		{"status_416", 416, "", 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var count atomic.Int32
+			sBad := makeServer(func(attempt int, req *http.Request) (*http.Response, error) {
+				count.Add(1)
+				if attempt == 1 {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Body:          &failAfterReadCloser{data: pkgBytes[:mid], err: io.ErrUnexpectedEOF},
+						Header:        http.Header{"Etag": {etag}},
+						ContentLength: int64(len(pkgBytes)),
+						Request:       req,
+					}, nil
+				}
+				hdr := http.Header{}
+				if tc.cr != "" {
+					hdr.Set("Content-Range", tc.cr)
+				}
+				if tc.reETag != "" {
+					hdr.Set("ETag", tc.reETag)
+				}
+				return &http.Response{
+					StatusCode:    tc.status,
+					Body:          io.NopCloser(bytes.NewReader(pkgBytes[mid:])),
+					Header:        hdr,
+					ContentLength: tc.cl,
+					Request:       req,
+				}, nil
+			})
+			w := httptest.NewRecorder()
+			sBad.handleMarket(w, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`)))
+			if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), marketChanged.Error()) || count.Load() != 2 {
+				t.Fatalf("%s: code=%d count=%d body=%s", tc.name, w.Code, count.Load(), w.Body.String())
+			}
+		})
+	}
+
+	// E. Zero-progress spin guard stops after 2 zero-byte resume attempts (total 3 HTTP calls, not 4).
+	var zeroSpin atomic.Int32
+	sSpin := makeServer(func(attempt int, req *http.Request) (*http.Response, error) {
+		zeroSpin.Add(1)
+		if attempt == 1 {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Body:          &failAfterReadCloser{data: pkgBytes[:mid], err: io.ErrUnexpectedEOF},
+				Header:        http.Header{"Etag": {etag}},
+				ContentLength: int64(len(pkgBytes)),
+				Request:       req,
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Body:       &failAfterReadCloser{data: nil, err: io.ErrUnexpectedEOF},
+			Header: http.Header{
+				"Etag":          {etag},
+				"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", mid, len(pkgBytes)-1, len(pkgBytes))},
+			},
+			ContentLength: int64(len(pkgBytes) - mid),
+			Request:       req,
+		}, nil
+	})
+	wSpin := httptest.NewRecorder()
+	sSpin.handleMarket(wSpin, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`)))
+	if wSpin.Code != http.StatusBadGateway || zeroSpin.Load() != 3 || !strings.Contains(wSpin.Body.String(), marketInterrupted.Error()) {
+		t.Fatalf("zero-progress spin=%d calls=%d body=%s", wSpin.Code, zeroSpin.Load(), wSpin.Body.String())
+	}
+
+	// F. Retry exhaustion after making progress on each attempt (total 4 HTTP calls: 1 initial + 3 resumes).
+	var exhaustCalls atomic.Int32
+	offset := 0
+	sExhaust := makeServer(func(attempt int, req *http.Request) (*http.Response, error) {
+		exhaustCalls.Add(1)
+		if attempt == 1 {
+			offset = 10
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Body:          &failAfterReadCloser{data: pkgBytes[:10], err: io.ErrUnexpectedEOF},
+				Header:        http.Header{"Etag": {etag}},
+				ContentLength: int64(len(pkgBytes)),
+				Request:       req,
+			}, nil
+		}
+		start := offset
+		offset += 10
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Body:       &failAfterReadCloser{data: pkgBytes[start:offset], err: io.ErrUnexpectedEOF},
+			Header: http.Header{
+				"Etag":          {etag},
+				"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, len(pkgBytes)-1, len(pkgBytes))},
+			},
+			ContentLength: int64(len(pkgBytes) - start),
+			Request:       req,
+		}, nil
+	})
+	wExhaust := httptest.NewRecorder()
+	sExhaust.handleMarket(wExhaust, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`)))
+	if wExhaust.Code != http.StatusBadGateway || exhaustCalls.Load() != 4 || !strings.Contains(wExhaust.Body.String(), "已下载 ") {
+		t.Fatalf("exhaust=%d calls=%d body=%s", wExhaust.Code, exhaustCalls.Load(), wExhaust.Body.String())
+	}
+
+	// G. Weak ETag must NOT trigger Range resume.
+	var weakCalls atomic.Int32
+	sWeak := makeServer(func(attempt int, req *http.Request) (*http.Response, error) {
+		weakCalls.Add(1)
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Body:          &failAfterReadCloser{data: pkgBytes[:mid], err: io.ErrUnexpectedEOF},
+			Header:        http.Header{"Etag": {`W/"weak"`}},
+			ContentLength: int64(len(pkgBytes)),
+			Request:       req,
+		}, nil
+	})
+	wWeak := httptest.NewRecorder()
+	sWeak.handleMarket(wWeak, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`)))
+	if wWeak.Code != http.StatusBadGateway || weakCalls.Load() != 1 {
+		t.Fatalf("weak etag resumed: code=%d calls=%d body=%s", wWeak.Code, weakCalls.Load(), wWeak.Body.String())
+	}
+}
+
+func TestMarketCancelEndpointAndClientDisconnect(t *testing.T) {
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+
+	runCancelCase := func(t *testing.T, opID string, cancelFn func(s *Server, cancelReq context.CancelFunc), afterDone func(s *Server)) {
+		t.Helper()
+		hitMid := make(chan struct{})
+		var once sync.Once
+		tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/repos/a/demo/releases/latest":
+				body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d}]}`, len(pkgBytes)))
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}, ContentLength: int64(len(body)), Request: req}, nil
+			case "/repos/a/demo/releases/assets/4":
+				return &http.Response{
+					StatusCode: 200,
+					Body: &stallReadCloser{
+						data:   pkgBytes,
+						mid:    len(pkgBytes) / 2,
+						closed: make(chan struct{}),
+					},
+					Header:        http.Header{"Etag": {`"cancel-etag"`}},
+					ContentLength: int64(len(pkgBytes)),
+					Request:       req,
+				}, nil
+			}
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+			return nil, nil
+		})
+		// Wrap transport body to signal hitMid cleanly.
+		signalTr := marketTransport(func(req *http.Request) (*http.Response, error) {
+			resp, err := tr.RoundTrip(req)
+			if err == nil && req.URL.Path == "/repos/a/demo/releases/assets/4" {
+				resp.Body = &hitMidReadCloser{
+					rc:     resp.Body,
+					target: len(pkgBytes) / 2,
+					onHit:  func() { once.Do(func() { close(hitMid) }) },
+				}
+			}
+			return resp, err
+		})
+		var logBuf bytes.Buffer
+		s := &Server{
+			be:  &marketGateStubBackend{client: &http.Client{Transport: signalTr, CheckRedirect: marketRedirect}},
+			log: log.New(&logBuf, "", 0),
+		}
+
+		reqCtx, reqCancel := context.WithCancel(t.Context())
+		defer reqCancel()
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			payload := fmt.Sprintf(`{"repo":"a/demo","package":4,"op_id":%q}`, opID)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(payload)).WithContext(reqCtx)
+			w := httptest.NewRecorder()
+			s.handleMarket(w, req)
+			done <- w
+		}()
+
+		select {
+		case <-hitMid:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for midpoint")
+		}
+
+		cancelFn(s, reqCancel)
+
+		select {
+		case w := <-done:
+			if w.Code != statusClientClosedRequest || !strings.Contains(w.Body.String(), `"canceled"`) {
+				t.Fatalf("expected 499 canceled, got %d %s", w.Code, w.Body.String())
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("download did not abort promptly after cancel")
+		}
+		if afterDone != nil {
+			afterDone(s)
+		}
+		if logBuf.Len() != 0 {
+			t.Fatalf("expected no upstream error log on cancel, got %q", logBuf.String())
+		}
+		if entries, err := os.ReadDir(tmpDir); err != nil || len(entries) != 0 {
+			t.Fatalf("expected temp file removed, entries=%v err=%v", entries, err)
+		}
+		if !s.rpkgGate.TryLock() {
+			t.Fatal("rpkgGate leaked after cancel")
+		}
+		s.rpkgGate.Unlock()
+
+		pw := httptest.NewRecorder()
+		s.handleMarketProgress(pw, httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil))
+		var snap marketProgress
+		if err := json.Unmarshal(pw.Body.Bytes(), &snap); err != nil {
+			t.Fatal(err)
+		}
+		if snap.Active || snap.Phase != "canceled" || snap.Error != "已取消下载" {
+			t.Fatalf("unexpected canceled progress snapshot: %+v", snap)
+		}
+	}
+
+	t.Run("cancel_endpoint", func(t *testing.T) {
+		runCancelCase(t, "op-cancel-1", func(s *Server, _ context.CancelFunc) {
+			cw := httptest.NewRecorder()
+			s.handleMarketCancel(cw, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"op-cancel-1"}`)))
+			if cw.Code != http.StatusOK || !strings.Contains(cw.Body.String(), `"canceled":true`) || !strings.Contains(cw.Body.String(), `"status":"canceled"`) || !strings.Contains(cw.Body.String(), `"op_id":"op-cancel-1"`) {
+				t.Fatalf("cancel endpoint=%d %s", cw.Code, cw.Body.String())
+			}
+		}, func(s *Server) {
+			cw2 := httptest.NewRecorder()
+			s.handleMarketCancel(cw2, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"op-cancel-1"}`)))
+			if cw2.Code != http.StatusOK || !strings.Contains(cw2.Body.String(), `"canceled":true`) || !strings.Contains(cw2.Body.String(), `"status":"canceled"`) || !strings.Contains(cw2.Body.String(), `"op_id":"op-cancel-1"`) {
+				t.Fatalf("second cancel=%d %s", cw2.Code, cw2.Body.String())
+			}
+		})
+	})
+
+	t.Run("client_disconnect", func(t *testing.T) {
+		runCancelCase(t, "op-cancel-2", func(_ *Server, cancelReq context.CancelFunc) {
+			cancelReq()
+		}, nil)
+	})
+}
+
+type hitMidReadCloser struct {
+	rc     io.ReadCloser
+	read   int
+	target int
+	onHit  func()
+}
+
+func (h *hitMidReadCloser) Read(p []byte) (int, error) {
+	if h.read >= h.target {
+		h.onHit()
+	}
+	n, err := h.rc.Read(p)
+	h.read += n
+	if h.read >= h.target {
+		h.onHit()
+	}
+	return n, err
+}
+
+func (h *hitMidReadCloser) Close() error { return h.rc.Close() }
+
+func TestMarketProgressStalledSec(t *testing.T) {
+	s := &Server{
+		marketProg: marketProgress{
+			Active:   true,
+			Phase:    "downloading",
+			SpeedBps: 34000,
+		},
+		marketLastByteAt: time.Now().Add(-5 * time.Second),
+	}
+	pw := httptest.NewRecorder()
+	s.handleMarketProgress(pw, httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil))
+	var snap marketProgress
+	if err := json.Unmarshal(pw.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.StalledSec < 5 || snap.SpeedBps != 0 {
+		t.Fatalf("expected stalled snapshot (stalled>=5, speed=0), got %+v", snap)
+	}
+
+	s.setMarketLastByteAt(time.Now().Add(-1 * time.Second))
+	pw2 := httptest.NewRecorder()
+	s.handleMarketProgress(pw2, httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil))
+	var fresh marketProgress
+	if err := json.Unmarshal(pw2.Body.Bytes(), &fresh); err != nil {
+		t.Fatal(err)
+	}
+	if fresh.StalledSec != 0 || fresh.SpeedBps != 34000 {
+		t.Fatalf("expected fresh snapshot (stalled=0, speed=34000), got %+v", fresh)
+	}
+}
+
+type marketInstallStubBackend struct {
+	*marketGateStubBackend
+	rpkgBackend
+	onInstall func(context.Context, io.ReaderAt, int64, string, int64) (rpkghost.Item, error)
+}
+
+func (b *marketInstallStubBackend) RPKGInstall(ctx context.Context, r io.ReaderAt, size int64, _ ed25519.PublicKey, repo string, pkgID int64) (rpkghost.Item, error) {
+	if b.onInstall != nil {
+		return b.onInstall(ctx, r, size, repo, pkgID)
+	}
+	return rpkghost.Item{ID: "demo"}, nil
+}
+
+func withSession(req *http.Request, id string) *http.Request {
+	return req.WithContext(context.WithValue(req.Context(), sessionKey, auth.Session{ID: id}))
+}
+
+func TestMarketOpIDValidationAndCancelBoundary(t *testing.T) {
+	saveMarketKnobs(t)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+	marketInstallTimeout = 5 * time.Second
+
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+
+	// 1. Validation & idle cancel.
+	sVal := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected upstream call: %s", req.URL.Path)
+		return nil, nil
+	})}}}
+	for _, bad := range []string{
+		`{"repo":"a/demo","package":4,"op_id":"bad/id"}`,
+		`{"repo":"a/demo","package":4,"op_id":"bad id"}`,
+		fmt.Sprintf(`{"repo":"a/demo","package":4,"op_id":"%s"}`, strings.Repeat("a", 65)),
+	} {
+		w := httptest.NewRecorder()
+		sVal.handleMarket(w, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(bad)))
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"invalid_market"`) {
+			t.Fatalf("bad market op_id=%s got %d %s", bad, w.Code, w.Body.String())
+		}
+	}
+	for _, badCancel := range []string{
+		``,
+		`{}`,
+		`{"op_id":""}`,
+		`{bad-json`,
+		`{"op_id":"bad/id"}`,
+		`{"op_id":123}`,
+		`{"op_id":"` + strings.Repeat("x", 600) + `"}`,
+	} {
+		w := httptest.NewRecorder()
+		sVal.handleMarketCancel(w, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(badCancel)))
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"invalid_market"`) || !strings.Contains(w.Body.String(), "缺少有效的操作标识") {
+			t.Fatalf("bad cancel body=%s got %d %s", badCancel, w.Code, w.Body.String())
+		}
+	}
+	nilBodyReq := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", nil)
+	nilBodyReq.Body = nil
+	nilBodyW := httptest.NewRecorder()
+	sVal.handleMarketCancel(nilBodyW, nilBodyReq)
+	if nilBodyW.Code != http.StatusBadRequest || !strings.Contains(nilBodyW.Body.String(), `"invalid_market"`) {
+		t.Fatalf("nil body cancel=%d %s", nilBodyW.Code, nilBodyW.Body.String())
+	}
+
+	makeInstallServer := func(bodyFn func(*http.Request) io.ReadCloser, onInstall func(context.Context, io.ReaderAt, int64, string, int64) (rpkghost.Item, error)) *Server {
+		tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/repos/a/demo/releases/latest":
+				body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d}]}`, len(pkgBytes)))
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}, ContentLength: int64(len(body)), Request: req}, nil
+			case "/repos/a/demo/releases/assets/4":
+				return &http.Response{StatusCode: 200, Body: bodyFn(req), Header: http.Header{"Etag": {`"v1"`}}, ContentLength: int64(len(pkgBytes)), Request: req}, nil
+			}
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+			return nil, nil
+		})
+		return &Server{
+			be: &marketInstallStubBackend{
+				marketGateStubBackend: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}},
+				onInstall:             onInstall,
+			},
+			log: log.New(io.Discard, "", 0),
+		}
+	}
+
+	// 2. Cancel during downloading before beforeInstall -> RPKGInstall NEVER called;
+	// mismatch op_id returns mismatch; cross-session returns 403.
+	t.Run("cancel_before_install_and_isolation", func(t *testing.T) {
+		hitMid := make(chan struct{})
+		var once sync.Once
+		var installCalled atomic.Bool
+		s := makeInstallServer(func(*http.Request) io.ReadCloser {
+			return &hitMidReadCloser{
+				rc:     &stallReadCloser{data: pkgBytes, mid: len(pkgBytes) / 2, closed: make(chan struct{})},
+				target: len(pkgBytes) / 2,
+				onHit:  func() { once.Do(func() { close(hitMid) }) },
+			}
+		}, func(context.Context, io.ReaderAt, int64, string, int64) (rpkghost.Item, error) {
+			installCalled.Store(true)
+			return rpkghost.Item{ID: "demo"}, nil
+		})
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"install":true,"op_id":"op-dl-1"}`)), "A")
+			w := httptest.NewRecorder()
+			s.handleMarket(w, req)
+			done <- w
+		}()
+		select {
+		case <-hitMid:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for download midpoint")
+		}
+
+		// Progress exposes op_id to owning session and hides it from other sessions.
+		pw := httptest.NewRecorder()
+		s.handleMarketProgress(pw, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil), "A"))
+		var prog marketProgress
+		if err := json.Unmarshal(pw.Body.Bytes(), &prog); err != nil || prog.OpID != "op-dl-1" {
+			t.Fatalf("unexpected progress op_id: err=%v prog=%+v", err, prog)
+		}
+		pwOther := httptest.NewRecorder()
+		s.handleMarketProgress(pwOther, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil), "B"))
+		var otherProg marketProgress
+		if err := json.Unmarshal(pwOther.Body.Bytes(), &otherProg); err != nil || otherProg != (marketProgress{}) {
+			t.Fatalf("cross-session progress leaked: err=%v body=%s", err, pwOther.Body.String())
+		}
+
+		// Mismatched op_id does not cancel.
+		mw := httptest.NewRecorder()
+		s.handleMarketCancel(mw, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"other-op"}`)), "A"))
+		if mw.Code != http.StatusOK || !strings.Contains(mw.Body.String(), `"status":"mismatch"`) || !strings.Contains(mw.Body.String(), `"canceled":false`) {
+			t.Fatalf("mismatch cancel=%d %s", mw.Code, mw.Body.String())
+		}
+
+		// Cross-session cancel with matching op_id returns 403 forbidden; empty op_id returns 400.
+		fw := httptest.NewRecorder()
+		s.handleMarketCancel(fw, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"op-dl-1"}`)), "B"))
+		if fw.Code != http.StatusForbidden || !strings.Contains(fw.Body.String(), `"forbidden"`) {
+			t.Fatalf("cross-session cancel got %d %s", fw.Code, fw.Body.String())
+		}
+		ew := httptest.NewRecorder()
+		s.handleMarketCancel(ew, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{}`)), "B"))
+		if ew.Code != http.StatusBadRequest || !strings.Contains(ew.Body.String(), `"invalid_market"`) {
+			t.Fatalf("empty cancel op_id got %d %s", ew.Code, ew.Body.String())
+		}
+
+		// Same session with matching op_id cancels.
+		cw := httptest.NewRecorder()
+		s.handleMarketCancel(cw, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"op-dl-1"}`)), "A"))
+		if cw.Code != http.StatusOK || !strings.Contains(cw.Body.String(), `"canceled":true`) || !strings.Contains(cw.Body.String(), `"status":"canceled"`) || !strings.Contains(cw.Body.String(), `"op_id":"op-dl-1"`) {
+			t.Fatalf("valid cancel=%d %s", cw.Code, cw.Body.String())
+		}
+
+		w := <-done
+		if w.Code != statusClientClosedRequest || !strings.Contains(w.Body.String(), `"canceled"`) {
+			t.Fatalf("expected 499 canceled, got %d %s", w.Code, w.Body.String())
+		}
+		if installCalled.Load() {
+			t.Fatal("RPKGInstall MUST NOT be called when canceled during download")
+		}
+	})
+
+	// 3. Cancel AFTER entering RPKGInstall returns status:"installing", and RPKGInstall completes
+	// even after original HTTP request context is canceled.
+	t.Run("cancel_after_entering_install_completes", func(t *testing.T) {
+		inInstall := make(chan struct{})
+		releaseInstall := make(chan struct{})
+		var installCtxErr atomic.Value
+		s := makeInstallServer(func(*http.Request) io.ReadCloser {
+			return io.NopCloser(bytes.NewReader(pkgBytes))
+		}, func(ctx context.Context, _ io.ReaderAt, _ int64, _ string, _ int64) (rpkghost.Item, error) {
+			close(inInstall)
+			<-releaseInstall
+			if err := ctx.Err(); err != nil {
+				installCtxErr.Store(err.Error())
+			} else {
+				installCtxErr.Store("")
+			}
+			return rpkghost.Item{ID: "demo"}, nil
+		})
+
+		reqCtx, reqCancel := context.WithCancel(t.Context())
+		defer reqCancel()
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"install":true,"op_id":"op-inst-1"}`)).WithContext(reqCtx), "A")
+			w := httptest.NewRecorder()
+			s.handleMarket(w, req)
+			done <- w
+		}()
+		select {
+		case <-inInstall:
+		case <-time.After(3 * time.Second):
+			close(releaseInstall)
+			t.Fatal("timed out waiting for RPKGInstall")
+		}
+
+		cw := httptest.NewRecorder()
+		s.handleMarketCancel(cw, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"op-inst-1"}`)), "A"))
+		if cw.Code != http.StatusOK || !strings.Contains(cw.Body.String(), `"canceled":false`) || !strings.Contains(cw.Body.String(), `"status":"installing"`) || !strings.Contains(cw.Body.String(), `"op_id":"op-inst-1"`) {
+			close(releaseInstall)
+			t.Fatalf("installing cancel=%d %s", cw.Code, cw.Body.String())
+		}
+		// Simulate late client disconnect after entering installing.
+		reqCancel()
+		close(releaseInstall)
+
+		w := <-done
+		if w.Code != http.StatusOK {
+			t.Fatalf("install should complete despite client disconnect, got %d %s", w.Code, w.Body.String())
+		}
+		if got, _ := installCtxErr.Load().(string); got != "" {
+			t.Fatalf("installCtx was canceled: %s", got)
+		}
+		pw := httptest.NewRecorder()
+		s.handleMarketProgress(pw, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil), "A"))
+		var snap marketProgress
+		if err := json.Unmarshal(pw.Body.Bytes(), &snap); err != nil || snap.Phase != "done" || snap.Active {
+			t.Fatalf("unexpected final progress: err=%v snap=%+v", err, snap)
+		}
+	})
+
+	// 4. Install error after client disconnect must NOT be misclassified as canceled.
+	t.Run("install_error_after_disconnect_not_canceled", func(t *testing.T) {
+		inInstall := make(chan struct{})
+		releaseInstall := make(chan struct{})
+		s := makeInstallServer(func(*http.Request) io.ReadCloser {
+			return io.NopCloser(bytes.NewReader(pkgBytes))
+		}, func(context.Context, io.ReaderAt, int64, string, int64) (rpkghost.Item, error) {
+			close(inInstall)
+			<-releaseInstall
+			return rpkghost.Item{}, errors.New("disk write failed")
+		})
+		reqCtx, reqCancel := context.WithCancel(t.Context())
+		defer reqCancel()
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"install":true}`)).WithContext(reqCtx), "A")
+			w := httptest.NewRecorder()
+			s.handleMarket(w, req)
+			done <- w
+		}()
+		<-inInstall
+		reqCancel()
+		close(releaseInstall)
+		w := <-done
+		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "disk write failed") {
+			t.Fatalf("expected 502 with install error, got %d %s", w.Code, w.Body.String())
+		}
+		pw := httptest.NewRecorder()
+		s.handleMarketProgress(pw, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil), "A"))
+		var snap marketProgress
+		if err := json.Unmarshal(pw.Body.Bytes(), &snap); err != nil || snap.Phase != "error" || !strings.HasPrefix(snap.OpID, "op-") {
+			t.Fatalf("expected error phase with auto op_id, err=%v snap=%+v", err, snap)
+		}
+	})
+}
+
+func TestMarketStrictETagAndAcceptEncoding(t *testing.T) {
+	saveMarketKnobs(t)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+	marketRetryBackoff = 5 * time.Millisecond
+
+	// Unit checks for strongETagHeader.
+	valid := []http.Header{
+		{"Etag": {`"abc123"`}},
+		{"Etag": {`  "abc-123!"  `}},
+		{"Etag": {`""`}},
+		{"Etag": {"\"\x80\xff\""}},
+	}
+	for _, h := range valid {
+		if got := strongETagHeader(h); got == "" {
+			t.Fatalf("expected valid strong ETag for %v", h)
+		}
+	}
+	invalid := []http.Header{
+		{},
+		{"Etag": {`"a"`, `"a"`}},
+		{"Etag": {`"a"`, `"b"`}},
+		{"Etag": {`W/"abc"`}},
+		{"Etag": {`w/"abc"`}},
+		{"Etag": {`abc`}},
+		{"Etag": {`"abc`}},
+		{"Etag": {`abc"`}},
+		{"Etag": {`"a"b"`}},
+		{"Etag": {`"a b"`}},
+		{"Etag": {"\"a\tb\""}},
+		{"Etag": {"\"a\x7fb\""}},
+	}
+	for _, h := range invalid {
+		if got := strongETagHeader(h); got != "" {
+			t.Fatalf("expected empty for invalid ETag %q, got %q", h.Values("ETag"), got)
+		}
+	}
+
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+	mid := len(pkgBytes) / 2
+	const strong = `"strict-v1"`
+
+	// 206 missing/weak/duplicate ETag must fail immediately with marketChanged, and Accept-Encoding: identity must always be sent.
+	for _, tc := range []struct {
+		name  string
+		hdr2  http.Header
+		want  string
+		calls int32
+	}{
+		{"206_missing_etag", http.Header{}, marketChanged.Error(), 2},
+		{"206_weak_etag", http.Header{"Etag": {`W/` + strong}}, marketChanged.Error(), 2},
+		{"206_dup_etag", http.Header{"Etag": {strong, strong}}, marketChanged.Error(), 2},
+		{"206_malformed_etag", http.Header{"Etag": {`"a"b"`}}, marketChanged.Error(), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/repos/a/demo/releases/latest" {
+					body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d}]}`, len(pkgBytes)))
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+				}
+				if req.Header.Get("Accept-Encoding") != "identity" {
+					t.Fatalf("missing Accept-Encoding: identity on attempt %d (got %q)", calls.Load()+1, req.Header.Get("Accept-Encoding"))
+				}
+				if calls.Add(1) == 1 {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Body:          &failAfterReadCloser{data: pkgBytes[:mid], err: io.ErrUnexpectedEOF},
+						Header:        http.Header{"Etag": {strong}},
+						ContentLength: int64(len(pkgBytes)),
+						Request:       req,
+					}, nil
+				}
+				hdr := tc.hdr2.Clone()
+				hdr.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", mid, len(pkgBytes)-1, len(pkgBytes)))
+				return &http.Response{
+					StatusCode:    http.StatusPartialContent,
+					Body:          io.NopCloser(bytes.NewReader(pkgBytes[mid:])),
+					Header:        hdr,
+					ContentLength: int64(len(pkgBytes) - mid),
+					Request:       req,
+				}, nil
+			})
+			s := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}}}
+			w := httptest.NewRecorder()
+			s.handleMarket(w, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`)))
+			if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), tc.want) || calls.Load() != tc.calls {
+				t.Fatalf("%s: code=%d calls=%d body=%s", tc.name, w.Code, calls.Load(), w.Body.String())
+			}
+		})
+	}
+
+	// Unquoted/duplicate ETag on initial 200 must NOT resume.
+	for _, tc := range []struct {
+		name string
+		hdr  http.Header
+	}{
+		{"200_unquoted_etag", http.Header{"Etag": {`unquoted`}}},
+		{"200_dup_etag", http.Header{"Etag": {strong, strong}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/repos/a/demo/releases/latest" {
+					body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d}]}`, len(pkgBytes)))
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+				}
+				if req.Header.Get("Accept-Encoding") != "identity" {
+					t.Fatalf("missing Accept-Encoding: identity (got %q)", req.Header.Get("Accept-Encoding"))
+				}
+				calls.Add(1)
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Body:          &failAfterReadCloser{data: pkgBytes[:mid], err: io.ErrUnexpectedEOF},
+					Header:        tc.hdr.Clone(),
+					ContentLength: int64(len(pkgBytes)),
+					Request:       req,
+				}, nil
+			})
+			s := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}}}
+			w := httptest.NewRecorder()
+			s.handleMarket(w, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`)))
+			if w.Code != http.StatusBadGateway || calls.Load() != 1 {
+				t.Fatalf("%s: expected no resume (1 call), got code=%d calls=%d body=%s", tc.name, w.Code, calls.Load(), w.Body.String())
+			}
+		})
+	}
+}
+
+func TestMarketReadSlotPerSessionAndCap(t *testing.T) {
+	// 1. Session B does NOT cancel Session A, while Session A's second request supersedes A's first.
+	a1Entered := make(chan struct{})
+	bEntered := make(chan struct{})
+	releaseB := make(chan struct{})
+	var a1Canceled, bCanceled atomic.Bool
+
+	tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+		q := req.URL.Query().Get("q")
+		switch {
+		case strings.HasSuffix(q, " a1"):
+			close(a1Entered)
+			<-req.Context().Done()
+			a1Canceled.Store(true)
+			return nil, req.Context().Err()
+		case strings.HasSuffix(q, " b1"):
+			close(bEntered)
+			select {
+			case <-releaseB:
+				body := `{"items":[{"full_name":"a/b1","description":"ok"}]}`
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+			case <-req.Context().Done():
+				bCanceled.Store(true)
+				return nil, req.Context().Err()
+			}
+		default:
+			body := `{"items":[{"full_name":"a/a2","description":"ok"}]}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+		}
+	})
+	s := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}}}
+
+	resA1 := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.handleMarket(w, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"query":"a1"}`)), "A"))
+		resA1 <- w
+	}()
+	<-a1Entered
+
+	resB := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.handleMarket(w, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"query":"b1"}`)), "B"))
+		resB <- w
+	}()
+	<-bEntered
+
+	// Session A's first request must NOT have been canceled by Session B.
+	if a1Canceled.Load() {
+		close(releaseB)
+		t.Fatal("session B canceled session A")
+	}
+
+	// Session A's second request supersedes A1 without canceling B.
+	wA2 := httptest.NewRecorder()
+	s.handleMarket(wA2, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"query":"a2"}`)), "A"))
+	if wA2.Code != http.StatusOK || !strings.Contains(wA2.Body.String(), "a/a2") {
+		close(releaseB)
+		t.Fatalf("a2 failed: %d %s", wA2.Code, wA2.Body.String())
+	}
+	wA1 := <-resA1
+	if wA1.Code != statusClientClosedRequest || !a1Canceled.Load() {
+		close(releaseB)
+		t.Fatalf("expected a1 superseded (499), got %d canceled=%v", wA1.Code, a1Canceled.Load())
+	}
+	close(releaseB)
+	wB := <-resB
+	if wB.Code != http.StatusOK || bCanceled.Load() {
+		t.Fatalf("session B should succeed unaffected, got %d canceled=%v body=%s", wB.Code, bCanceled.Load(), wB.Body.String())
+	}
+
+	// 2. Global concurrency cap = marketMaxConcurrentReads (3) and map cleanup.
+	var lim marketReadLimiter
+	var slot marketReadSlot
+	var active, peak atomic.Int32
+	entered3 := make(chan struct{}, 3)
+	gate := make(chan struct{})
+	fourthDone := make(chan struct{})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		sid := fmt.Sprintf("sess:%d", i)
+		go func() {
+			defer wg.Done()
+			_, rel, err := slot.acquire(t.Context(), sid, &lim)
+			if err != nil {
+				t.Errorf("acquire %s: %v", sid, err)
+				return
+			}
+			cur := active.Add(1)
+			for {
+				p := peak.Load()
+				if cur <= p || peak.CompareAndSwap(p, cur) {
+					break
+				}
+			}
+			entered3 <- struct{}{}
+			<-gate
+			active.Add(-1)
+			rel()
+		}()
+	}
+	for i := 0; i < 3; i++ {
+		<-entered3
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(fourthDone)
+		_, rel, err := slot.acquire(t.Context(), "sess:3", &lim)
+		if err != nil {
+			t.Errorf("acquire sess:3: %v", err)
+			return
+		}
+		cur := active.Add(1)
+		for {
+			p := peak.Load()
+			if cur <= p || peak.CompareAndSwap(p, cur) {
+				break
+			}
+		}
+		active.Add(-1)
+		rel()
+	}()
+	// Wait briefly to confirm the 4th session cannot bypass the cap while 3 slots are held.
+	select {
+	case <-fourthDone:
+		close(gate)
+		t.Fatal("4th session bypassed global read cap of 3")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(gate)
+	wg.Wait()
+
+	if peak.Load() > marketMaxConcurrentReads {
+		t.Fatalf("peak concurrency %d exceeded cap %d", peak.Load(), marketMaxConcurrentReads)
+	}
+	slot.mu.Lock()
+	leftover := len(slot.sessions)
+	slot.mu.Unlock()
+	if leftover != 0 {
+		t.Fatalf("expected 0 leftover session entries, got %d", leftover)
+	}
+}
+
+type fixedChunkReader struct {
+	step int
+}
+
+func (f *fixedChunkReader) Read(p []byte) (int, error) {
+	n := min(len(p), f.step)
+	for i := 0; i < n; i++ {
+		p[i] = 'a'
+	}
+	return n, nil
+}
+
+func TestProgressReaderSlidingWindowSpeed(t *testing.T) {
+	fakeNow := time.Unix(1_700_000_000, 0)
+	pr := &progressReader{
+		r:   &fixedChunkReader{step: 4 * 1024},
+		now: func() time.Time { return fakeNow },
+	}
+	pr.reset(0)
+
+	buf := make([]byte, 8*1024)
+	// Phase 1: 200 KiB/s (4 KiB every 20 ms) for 3.2 s.
+	for i := 0; i < 160; i++ {
+		fakeNow = fakeNow.Add(20 * time.Millisecond)
+		if _, err := pr.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fastSpeed := pr.calcSpeed(fakeNow)
+	if fastSpeed < 180*1024 || fastSpeed > 220*1024 {
+		t.Fatalf("fast phase speed=%d B/s want ~200 KiB/s", fastSpeed)
+	}
+
+	// Phase 2: drop to 20 KiB/s (400 B every 20 ms) for 3.2 s.
+	pr.r = &fixedChunkReader{step: 400}
+	for i := 0; i < 160; i++ {
+		fakeNow = fakeNow.Add(20 * time.Millisecond)
+		if _, err := pr.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slowSpeed := pr.calcSpeed(fakeNow)
+	if slowSpeed < 15*1024 || slowSpeed >= 35*1024 {
+		t.Fatalf("slow phase speed=%d B/s want ~20 KiB/s (sliding window collapsed?)", slowSpeed)
+	}
+}
+
+func TestPrepareMarketClientsHeaderTimeout(t *testing.T) {
+	origTr := &http.Transport{ResponseHeaderTimeout: 12 * time.Second}
+	base := &http.Client{Transport: origTr}
+
+	meta := prepareMarketMetaClient(base)
+	dl := prepareMarketDownloadClient(base)
+
+	metaTr, ok := meta.Transport.(*http.Transport)
+	if !ok || metaTr == origTr || metaTr.ResponseHeaderTimeout < 30*time.Second || meta.Timeout != marketMetaTimeout || meta.CheckRedirect == nil {
+		t.Fatalf("bad meta client: timeout=%v tr=%+v", meta.Timeout, meta.Transport)
+	}
+	dlTr, ok := dl.Transport.(*http.Transport)
+	if !ok || dlTr == origTr || dlTr.ResponseHeaderTimeout < 30*time.Second || dl.Timeout != 0 || dl.CheckRedirect == nil {
+		t.Fatalf("bad download client: timeout=%v tr=%+v", dl.Timeout, dl.Transport)
+	}
+	if origTr.ResponseHeaderTimeout != 12*time.Second {
+		t.Fatalf("original transport mutated: %v", origTr.ResponseHeaderTimeout)
+	}
+
+	// Calling prepareMarketDownloadClient again must NOT double-clone *http.Transport.
+	dl2 := prepareMarketDownloadClient(dl)
+	if dl2.Transport != dl.Transport {
+		t.Fatal("prepareMarketDownloadClient unnecessarily double-cloned transport")
+	}
+
+	// Custom non-*http.Transport RoundTripper is preserved untouched.
+	customRT := marketTransport(func(*http.Request) (*http.Response, error) { return nil, nil })
+	customClient := prepareMarketMetaClient(&http.Client{Transport: customRT})
+	if customClient.Transport == nil {
+		t.Fatal("custom RoundTripper lost")
+	}
+	if _, isHTTP := customClient.Transport.(*http.Transport); isHTTP {
+		t.Fatal("custom RoundTripper unexpectedly replaced")
+	}
+
+	// Nil transport clones http.DefaultTransport and ensures ResponseHeaderTimeout >= 30s.
+	nilClient := prepareMarketMetaClient(&http.Client{})
+	if nilTr, ok := nilClient.Transport.(*http.Transport); !ok || nilTr.ResponseHeaderTimeout < 30*time.Second {
+		t.Fatalf("nil transport not upgraded: %+v", nilClient.Transport)
+	}
+}
+
+func TestMarketIncludeRepoTopics(t *testing.T) {
+	saveMarketKnobs(t)
+	marketCacheTTL = 5 * time.Second
+
+	var repoCalls atomic.Int32
+	var failRepo atomic.Bool
+	tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+		var body string
+		status := http.StatusOK
+		switch req.URL.Path {
+		case "/repos/a/direct/releases/latest":
+			body = `{"tag_name":"v1.0","assets":[{"state":"uploaded","id":1,"name":"direct-arm64.rpkg","size":1024,"download_count":0}]}`
+		case "/repos/a/direct":
+			repoCalls.Add(1)
+			body = `{"full_name":"a/direct","stargazers_count":55,"topics":["zteplus-plugin","zteplus-usb","net"],"html_url":"https://github.com/a/direct"}`
+		case "/repos/a/fail/releases/latest":
+			body = `{"tag_name":"v1.0","assets":[{"state":"uploaded","id":2,"name":"fail-arm64.rpkg","size":1024}]}`
+		case "/repos/a/fail":
+			repoCalls.Add(1)
+			if failRepo.Load() {
+				status = http.StatusForbidden
+				body = `{"message":"rate limit"}`
+			} else {
+				body = `{"full_name":"a/fail","stargazers_count":9,"topics":["zteplus-usb"],"html_url":"https://evil.example/x"}`
+			}
+		case "/search/repositories":
+			body = `{"items":[{"full_name":"a/cached","description":"ok","stargazers_count":12,"topics":["zteplus-plugin","zteplus-lite"],"html_url":"https://github.com/a/cached"}]}`
+		case "/repos/a/cached/releases/latest":
+			body = `{"tag_name":"v2.0","assets":[{"state":"uploaded","id":3,"name":"cached-arm64.rpkg","size":1024}]}`
+		default:
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+		}
+		return &http.Response{
+			StatusCode:    status,
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
+			Request:       req,
+		}, nil
+	})
+	s := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}}}
+
+	call := func(payload string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.handleMarket(w, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(payload)))
+		return w
+	}
+
+	// 1. include_repo: false makes ZERO /repos/<repo> calls.
+	w := call(`{"repo":"a/direct"}`)
+	if w.Code != http.StatusOK || repoCalls.Load() != 0 {
+		t.Fatalf("include_repo:false code=%d repoCalls=%d body=%s", w.Code, repoCalls.Load(), w.Body.String())
+	}
+
+	// 2. include_repo: true fetches /repos/a/direct and populates fields.
+	w = call(`{"repo":"a/direct","include_repo":true}`)
+	if w.Code != http.StatusOK || repoCalls.Load() != 1 {
+		t.Fatalf("include_repo:true code=%d repoCalls=%d body=%s", w.Code, repoCalls.Load(), w.Body.String())
+	}
+	var rel marketRelease
+	if err := json.Unmarshal(w.Body.Bytes(), &rel); err != nil {
+		t.Fatal(err)
+	}
+	if !rel.RepoTopicsKnown || rel.RepoStars != 55 || rel.RepoHTMLURL != "https://github.com/a/direct" || len(rel.RepoTopics) != 3 || rel.RepoTopics[1] != "zteplus-usb" {
+		t.Fatalf("unexpected enriched release: %+v", rel)
+	}
+
+	// 3. Repeat lookup hits repoMeta cache (no extra /repos/a/direct call).
+	w = call(`{"repo":"a/direct","include_repo":true}`)
+	if w.Code != http.StatusOK || repoCalls.Load() != 1 {
+		t.Fatalf("cached include_repo code=%d repoCalls=%d", w.Code, repoCalls.Load())
+	}
+
+	// 4. Failure of /repos/a/fail degrades gracefully (HTTP 200, repo_topics_known: false) and is NOT cached.
+	failRepo.Store(true)
+	w = call(`{"repo":"a/fail","include_repo":true}`)
+	if w.Code != http.StatusOK || repoCalls.Load() != 2 {
+		t.Fatalf("failed repo meta should still return 200: code=%d calls=%d body=%s", w.Code, repoCalls.Load(), w.Body.String())
+	}
+	var failRel marketRelease
+	if err := json.Unmarshal(w.Body.Bytes(), &failRel); err != nil || failRel.RepoTopicsKnown {
+		t.Fatalf("expected repo_topics_known=false, err=%v rel=%+v", err, failRel)
+	}
+	failRepo.Store(false)
+	w = call(`{"repo":"a/fail","include_repo":true}`)
+	if w.Code != http.StatusOK || repoCalls.Load() != 3 {
+		t.Fatalf("expected recovery fetch after uncached failure: code=%d calls=%d", w.Code, repoCalls.Load())
+	}
+	var recRel marketRelease
+	if err := json.Unmarshal(w.Body.Bytes(), &recRel); err != nil || !recRel.RepoTopicsKnown || recRel.RepoHTMLURL != "" {
+		t.Fatalf("expected recovered sanitized repo meta, err=%v rel=%+v", err, recRel)
+	}
+
+	// 5. Cached search populates repoMetas so direct lookup avoids /repos/<repo>.
+	before := repoCalls.Load()
+	if w := call(`{"query":"cached"}`); w.Code != http.StatusOK {
+		t.Fatalf("search failed: %d %s", w.Code, w.Body.String())
+	}
+	w = call(`{"repo":"a/cached","include_repo":true}`)
+	if w.Code != http.StatusOK || repoCalls.Load() != before {
+		t.Fatalf("expected search-populated repo meta hit, code=%d calls=%d->%d", w.Code, before, repoCalls.Load())
+	}
+	var cachedRel marketRelease
+	if err := json.Unmarshal(w.Body.Bytes(), &cachedRel); err != nil || !cachedRel.RepoTopicsKnown || cachedRel.RepoStars != 12 {
+		t.Fatalf("unexpected search-populated repo meta: err=%v rel=%+v", err, cachedRel)
+	}
+
+	// 6. repoMeta cache LRU cap (24).
+	var mc marketCache
+	for i := 0; i < marketRepoMetaMaxEntries+5; i++ {
+		mc.putRepoMeta(fmt.Sprintf("a/r%d", i), marketRepoMeta{Topics: []string{"t1"}, Stars: i})
+	}
+	if _, ok := mc.getRepoMeta("a/r0"); ok {
+		t.Fatal("expected oldest repoMeta evicted")
+	}
+	if got, ok := mc.getRepoMeta(fmt.Sprintf("a/r%d", marketRepoMetaMaxEntries+4)); !ok || len(got.Topics) != 1 {
+		t.Fatalf("expected newest repoMeta retained, got ok=%v meta=%+v", ok, got)
+	}
+}
+
+type closeCountReadCloser struct {
+	closes atomic.Int32
+}
+
+func (c *closeCountReadCloser) Read([]byte) (int, error) { return 0, io.EOF }
+func (c *closeCountReadCloser) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+func TestMarketReleaseZeroTotalDownloadsAndIdleWatchSingleClose(t *testing.T) {
+	// 1. Explicit "total_downloads":0 in release JSON.
+	raw, err := json.Marshal(marketRelease{Tag: "v1.0", TotalDownloads: 0, Assets: []marketAsset{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"total_downloads":0`) {
+		t.Fatalf("expected explicit total_downloads:0 in JSON, got %s", raw)
+	}
+
+	// 2. idleWatchReader invokes underlying Close() exactly once even when timeout + cancel + Stop() all fire.
+	rc := &closeCountReadCloser{}
+	ctx, cancel := context.WithCancel(t.Context())
+	iw := newIdleWatchReader(ctx, rc, 20*time.Millisecond, cancel)
+	time.Sleep(50 * time.Millisecond) // allow timer onTimeout to fire
+	cancel()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			iw.Stop()
+		}()
+	}
+	wg.Wait()
+	if got := rc.closes.Load(); got != 1 {
+		t.Fatalf("expected rc.Close() called exactly once, got %d", got)
+	}
+}
+
+func TestMarketEarlyCancelTombstoneAndTerminalDone(t *testing.T) {
+	saveMarketKnobs(t)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+
+	// 1. Early cancel tombstone prevents GitHub calls and RPKGInstall.
+	var githubCalls, installCalls atomic.Int32
+	trEarly := marketTransport(func(req *http.Request) (*http.Response, error) {
+		githubCalls.Add(1)
+		t.Errorf("unexpected GitHub request for early-canceled op: %s", req.URL.Path)
+		return nil, errors.New("unexpected upstream call")
+	})
+	sEarly := &Server{
+		be: &marketInstallStubBackend{
+			marketGateStubBackend: &marketGateStubBackend{client: &http.Client{Transport: trEarly, CheckRedirect: marketRedirect}},
+			onInstall: func(context.Context, io.ReaderAt, int64, string, int64) (rpkghost.Item, error) {
+				installCalls.Add(1)
+				return rpkghost.Item{ID: "demo"}, nil
+			},
+		},
+		log: log.New(io.Discard, "", 0),
+	}
+
+	cw := httptest.NewRecorder()
+	sEarly.handleMarketCancel(cw, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"early-1"}`)), "A"))
+	if cw.Code != http.StatusOK || !strings.Contains(cw.Body.String(), `"canceled":true`) || !strings.Contains(cw.Body.String(), `"status":"canceled"`) || !strings.Contains(cw.Body.String(), `"op_id":"early-1"`) {
+		t.Fatalf("early cancel=%d %s", cw.Code, cw.Body.String())
+	}
+
+	// Different session cannot hijack or cancel session A's tombstone.
+	cwOther := httptest.NewRecorder()
+	sEarly.handleMarketCancel(cwOther, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"early-1"}`)), "B"))
+	if cwOther.Code != http.StatusForbidden {
+		t.Fatalf("cross-session early cancel=%d %s want 403", cwOther.Code, cwOther.Body.String())
+	}
+
+	mw := httptest.NewRecorder()
+	sEarly.handleMarket(mw, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"install":true,"op_id":"early-1"}`)), "A"))
+	if mw.Code != statusClientClosedRequest || !strings.Contains(mw.Body.String(), `"canceled"`) {
+		t.Fatalf("early-canceled market=%d %s want 499 canceled", mw.Code, mw.Body.String())
+	}
+	if githubCalls.Load() != 0 || installCalls.Load() != 0 {
+		t.Fatalf("expected 0 GitHub and 0 install calls, got github=%d install=%d", githubCalls.Load(), installCalls.Load())
+	}
+	pwA := httptest.NewRecorder()
+	sEarly.handleMarketProgress(pwA, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil), "A"))
+	var snapA marketProgress
+	if err := json.Unmarshal(pwA.Body.Bytes(), &snapA); err != nil || snapA.Phase != "canceled" || snapA.OpID != "early-1" {
+		t.Fatalf("session A early-canceled progress: err=%v snap=%+v", err, snapA)
+	}
+	pwB := httptest.NewRecorder()
+	sEarly.handleMarketProgress(pwB, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil), "B"))
+	if strings.Contains(pwB.Body.String(), "early-1") || strings.Contains(pwB.Body.String(), "a/demo") {
+		t.Fatalf("session B leaked early-canceled progress: %s", pwB.Body.String())
+	}
+
+	// Pre-cancel map stays bounded at marketPreCancelMaxEntries (32).
+	for i := 0; i < marketPreCancelMaxEntries+5; i++ {
+		w := httptest.NewRecorder()
+		sEarly.handleMarketCancel(w, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(fmt.Sprintf(`{"op_id":"pc-%d"}`, i))), "A"))
+		if w.Code != http.StatusOK {
+			t.Fatalf("pc-%d cancel failed: %d", i, w.Code)
+		}
+	}
+	sEarly.marketDlMu.Lock()
+	pcLen := len(sEarly.marketPreCanceled)
+	sEarly.marketDlMu.Unlock()
+	if pcLen > marketPreCancelMaxEntries {
+		t.Fatalf("marketPreCanceled grew beyond cap: %d > %d", pcLen, marketPreCancelMaxEntries)
+	}
+
+	// 2. Terminal done state reachable after both success and 502 error.
+	var failAsset atomic.Bool
+	trDone := marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/a/demo/releases/latest":
+			body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d}]}`, len(pkgBytes)))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+		case "/repos/a/demo/releases/assets/4":
+			if failAsset.Load() {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("missing")), Request: req}, nil
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkgBytes)), ContentLength: int64(len(pkgBytes)), Request: req}, nil
+		}
+		t.Fatalf("unexpected route: %s", req.URL.Path)
+		return nil, nil
+	})
+	sDone := &Server{
+		be: &marketInstallStubBackend{
+			marketGateStubBackend: &marketGateStubBackend{client: &http.Client{Transport: trDone, CheckRedirect: marketRedirect}},
+		},
+		log: log.New(io.Discard, "", 0),
+	}
+
+	// Success -> late cancel reports status:"done", canceled:false.
+	wOK := httptest.NewRecorder()
+	sDone.handleMarket(wOK, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"install":true,"op_id":"done-ok"}`)), "A"))
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d %s", wOK.Code, wOK.Body.String())
+	}
+	cOK := httptest.NewRecorder()
+	sDone.handleMarketCancel(cOK, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"done-ok"}`)), "A"))
+	if cOK.Code != http.StatusOK || !strings.Contains(cOK.Body.String(), `"canceled":false`) || !strings.Contains(cOK.Body.String(), `"status":"done"`) {
+		t.Fatalf("late cancel after success=%d %s", cOK.Code, cOK.Body.String())
+	}
+	cOKOther := httptest.NewRecorder()
+	sDone.handleMarketCancel(cOKOther, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"done-ok"}`)), "B"))
+	if cOKOther.Code != http.StatusForbidden {
+		t.Fatalf("cross-session late cancel=%d want 403", cOKOther.Code)
+	}
+
+	// Failure (502) -> late cancel reports status:"done", canceled:false (NEVER canceled:true).
+	failAsset.Store(true)
+	wErr := httptest.NewRecorder()
+	sDone.handleMarket(wErr, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"install":true,"op_id":"done-err"}`)), "A"))
+	if wErr.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d %s", wErr.Code, wErr.Body.String())
+	}
+	cErr := httptest.NewRecorder()
+	sDone.handleMarketCancel(cErr, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"done-err"}`)), "A"))
+	if cErr.Code != http.StatusOK || !strings.Contains(cErr.Body.String(), `"canceled":false`) || !strings.Contains(cErr.Body.String(), `"status":"done"`) {
+		t.Fatalf("late cancel after 502=%d %s", cErr.Code, cErr.Body.String())
+	}
+
+	// Recent ops map stays bounded at marketRecentOpMaxEntries (16).
+	sDone.marketDlMu.Lock()
+	now := time.Now()
+	for i := 0; i < marketRecentOpMaxEntries+5; i++ {
+		sDone.recordMarketRecentOpLocked(fmt.Sprintf("rec-%d", i), "sess:A", marketDlDone, now.Add(time.Duration(i)*time.Millisecond))
+	}
+	recLen := len(sDone.marketDlRecent)
+	sDone.marketDlMu.Unlock()
+	if recLen > marketRecentOpMaxEntries {
+		t.Fatalf("marketDlRecent grew beyond cap: %d > %d", recLen, marketRecentOpMaxEntries)
+	}
+}
+
+func TestMarketSharedReadCapMixedSearchAndRelease(t *testing.T) {
+	saveMarketKnobs(t)
+	marketCacheTTL = 0
+
+	entered := make(chan string, 4)
+	releaseS1 := make(chan struct{})
+	releaseS2 := make(chan struct{})
+	releaseR1 := make(chan struct{})
+	fourthEntered := make(chan struct{}, 1)
+
+	tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/search/repositories":
+			q := req.URL.Query().Get("q")
+			switch {
+			case strings.HasSuffix(q, " s1"):
+				entered <- "s1"
+				<-releaseS1
+			case strings.HasSuffix(q, " s2"):
+				entered <- "s2"
+				<-releaseS2
+			default:
+				fourthEntered <- struct{}{}
+			}
+			body := `{"items":[{"full_name":"a/demo","description":"ok"}]}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+		case "/repos/a/r1/releases/latest":
+			entered <- "r1"
+			<-releaseR1
+			body := `{"tag_name":"v1","assets":[]}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+		case "/repos/a/r2/releases/latest":
+			fourthEntered <- struct{}{}
+			body := `{"tag_name":"v2","assets":[]}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+		default:
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+			return nil, nil
+		}
+	})
+	s := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}}}
+
+	var wg sync.WaitGroup
+	startReq := func(sess, body string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w := httptest.NewRecorder()
+			s.handleMarket(w, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(body)), sess))
+			if w.Code != http.StatusOK {
+				t.Errorf("sess=%s body=%s got %d %s", sess, body, w.Code, w.Body.String())
+			}
+		}()
+	}
+
+	// 2 searches + 1 release occupy all 3 shared read permits.
+	startReq("A", `{"query":"s1"}`)
+	startReq("B", `{"query":"s2"}`)
+	startReq("C", `{"repo":"a/r1"}`)
+	for i := 0; i < 3; i++ {
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			close(releaseS1)
+			close(releaseS2)
+			close(releaseR1)
+			t.Fatal("timed out waiting for first 3 mixed reads")
+		}
+	}
+
+	// 4th release lookup must wait for a shared permit.
+	startReq("D", `{"repo":"a/r2"}`)
+	select {
+	case <-fourthEntered:
+		close(releaseS1)
+		close(releaseS2)
+		close(releaseR1)
+		t.Fatal("4th mixed read (release) bypassed shared server cap of 3")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Releasing s1 lets the 4th request proceed.
+	close(releaseS1)
+	select {
+	case <-fourthEntered:
+	case <-time.After(3 * time.Second):
+		close(releaseS2)
+		close(releaseR1)
+		t.Fatal("4th mixed read did not proceed after s1 released permit")
+	}
+	close(releaseS2)
+	close(releaseR1)
+	wg.Wait()
+}
+
+func TestMarketSessionScopedProgress(t *testing.T) {
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+	gated := &gatedReadCloser{
+		data:    pkgBytes,
+		mid:     len(pkgBytes) / 2,
+		hitMid:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/a/demo/releases/latest":
+			body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo-arm64.rpkg","size":%d}]}`, len(pkgBytes)))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+		case "/repos/a/demo/releases/assets/4":
+			return &http.Response{StatusCode: 200, Body: gated, ContentLength: int64(len(pkgBytes)), Request: req}, nil
+		}
+		t.Fatalf("unexpected route: %s", req.URL.Path)
+		return nil, nil
+	})
+	s := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}}}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.handleMarket(w, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"op_id":"prog-a"}`)), "A"))
+		done <- w
+	}()
+
+	select {
+	case <-gated.hitMid:
+	case <-time.After(3 * time.Second):
+		close(gated.release)
+		t.Fatal("timed out waiting for midpoint")
+	}
+
+	// Session B receives idle empty marketProgress with zero leakage.
+	pwB := httptest.NewRecorder()
+	s.handleMarketProgress(pwB, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil), "B"))
+	if pwB.Code != http.StatusOK {
+		close(gated.release)
+		t.Fatalf("session B progress status=%d", pwB.Code)
+	}
+	var snapB marketProgress
+	if err := json.Unmarshal(pwB.Body.Bytes(), &snapB); err != nil {
+		close(gated.release)
+		t.Fatal(err)
+	}
+	if snapB.Active || snapB.OpID != "" || snapB.Repo != "" || snapB.FileName != "" || snapB.Error != "" || snapB.Phase != "" {
+		close(gated.release)
+		t.Fatalf("session B leaked progress: %+v", snapB)
+	}
+
+	// Session A receives full progress.
+	pwA := httptest.NewRecorder()
+	s.handleMarketProgress(pwA, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil), "A"))
+	var snapA marketProgress
+	if err := json.Unmarshal(pwA.Body.Bytes(), &snapA); err != nil {
+		close(gated.release)
+		t.Fatal(err)
+	}
+	if !snapA.Active || snapA.OpID != "prog-a" || snapA.Repo != "a/demo" || snapA.FileName != "demo-arm64.rpkg" {
+		close(gated.release)
+		t.Fatalf("session A missing progress: %+v", snapA)
+	}
+
+	close(gated.release)
+	w := <-done
+	if w.Code != http.StatusOK {
+		t.Fatalf("download failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+type expireAtEndReadCloser struct {
+	data []byte
+	pos  int
+	ctx  context.Context
+}
+
+func (e *expireAtEndReadCloser) Read(p []byte) (int, error) {
+	if e.pos >= len(e.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, e.data[e.pos:])
+	e.pos += n
+	if e.pos >= len(e.data) {
+		// Return the final bytes with nil error only after deadline has expired.
+		<-e.ctx.Done()
+		return n, nil
+	}
+	return n, nil
+}
+
+func (e *expireAtEndReadCloser) Close() error { return nil }
+
+func TestMarketCeilingExpiryAtFinalReadAndBeforeInstall(t *testing.T) {
+	saveMarketKnobs(t)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+
+	// Case 1: deadline expires right as final read returns (offset == expectedSize, readErr == nil).
+	marketDownloadMaxTimeout = 60 * time.Millisecond
+	marketIdleStallTimeout = 2 * time.Second
+	var installCalls atomic.Int32
+	tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/a/demo/releases/latest":
+			body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d}]}`, len(pkgBytes)))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+		case "/repos/a/demo/releases/assets/4":
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Body:          &expireAtEndReadCloser{data: pkgBytes, ctx: req.Context()},
+				ContentLength: int64(len(pkgBytes)),
+				Request:       req,
+			}, nil
+		}
+		t.Fatalf("unexpected route: %s", req.URL.Path)
+		return nil, nil
+	})
+	s := &Server{
+		be: &marketInstallStubBackend{
+			marketGateStubBackend: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}},
+			onInstall: func(context.Context, io.ReaderAt, int64, string, int64) (rpkghost.Item, error) {
+				installCalls.Add(1)
+				return rpkghost.Item{ID: "demo"}, nil
+			},
+		},
+		log: log.New(io.Discard, "", 0),
+	}
+	w := httptest.NewRecorder()
+	s.handleMarket(w, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"install":true,"op_id":"ceil-end"}`)), "A"))
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), marketTimeout.Error()) {
+		t.Fatalf("expected 502 marketTimeout (not 499 canceled), got %d %s", w.Code, w.Body.String())
+	}
+	if installCalls.Load() != 0 {
+		t.Fatalf("RPKGInstall MUST NOT be called when deadline expired at final read")
+	}
+	cw := httptest.NewRecorder()
+	s.handleMarketCancel(cw, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"ceil-end"}`)), "A"))
+	if cw.Code != http.StatusOK || !strings.Contains(cw.Body.String(), `"canceled":false`) || !strings.Contains(cw.Body.String(), `"status":"done"`) {
+		t.Fatalf("cancel after ceiling expiry=%d %s", cw.Code, cw.Body.String())
+	}
+
+	// Case 2: deadline expires before transitionMarketBeforeInstall runs.
+	expiredDlCtx, expiredCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer expiredCancel()
+	op := &marketDownloadOp{opID: "ceil-bi", sessionID: "sess:A", state: marketDlActive}
+	obs := &marketObserver{phase: "downloading"}
+	s.marketDlOp = op
+	err := s.transitionMarketBeforeInstall(op, expiredDlCtx, t.Context(), obs, int64(len(pkgBytes)))
+	if !errors.Is(err, marketTimeout) || op.state != marketDlDone || !errors.Is(obs.cause, context.DeadlineExceeded) {
+		t.Fatalf("beforeInstall deadline expiry: err=%v state=%v cause=%v", err, op.state, obs.cause)
+	}
+	s.marketDlOp = nil
+}
+
+func TestMarketStrictOWSAndContentRange(t *testing.T) {
+	saveMarketKnobs(t)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+	marketRetryBackoff = 5 * time.Millisecond
+
+	// Strict OWS on ETag: ASCII space/tab accepted; Unicode NBSP rejected.
+	if got := strongETagHeader(http.Header{"Etag": {" \t\"abc\"\t "}}); got != `"abc"` {
+		t.Fatalf("expected valid OWS-trimmed ETag, got %q", got)
+	}
+	for _, bad := range []string{"\u00a0\"abc\"", "\"abc\"\u00a0", "\u00a0\"abc\"\u00a0"} {
+		if got := strongETagHeader(http.Header{"Etag": {bad}}); got != "" {
+			t.Fatalf("expected NBSP ETag %q rejected, got %q", bad, got)
+		}
+	}
+
+	// Strict Content-Range header validation.
+	if !parseContentRangeHeader(http.Header{"Content-Range": {" \tbytes 10-19/20\t "}}, 10, 20) {
+		t.Fatal("expected valid Content-Range with HTTP OWS accepted")
+	}
+	for _, tc := range []struct {
+		name string
+		hdr  http.Header
+	}{
+		{"plus_start", http.Header{"Content-Range": {"bytes +10-19/20"}}},
+		{"plus_end", http.Header{"Content-Range": {"bytes 10-+19/20"}}},
+		{"plus_total", http.Header{"Content-Range": {"bytes 10-19/+20"}}},
+		{"space_in_range", http.Header{"Content-Range": {"bytes 10 -19/20"}}},
+		{"nbsp_prefix", http.Header{"Content-Range": {"\u00a0bytes 10-19/20"}}},
+		{"nbsp_suffix", http.Header{"Content-Range": {"bytes 10-19/20\u00a0"}}},
+		{"duplicate_headers", http.Header{"Content-Range": {"bytes 10-19/20", "bytes 10-19/20"}}},
+		{"missing_header", http.Header{}},
+	} {
+		if parseContentRangeHeader(tc.hdr, 10, 20) {
+			t.Fatalf("%s: expected invalid Content-Range rejected: %v", tc.name, tc.hdr)
+		}
+	}
+
+	// End-to-end 206 resume rejects duplicate Content-Range headers immediately.
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+	mid := len(pkgBytes) / 2
+	const etag = `"strict-cr"`
+	var calls atomic.Int32
+	tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/repos/a/demo/releases/latest" {
+			body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d}]}`, len(pkgBytes)))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+		}
+		if calls.Add(1) == 1 {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Body:          &failAfterReadCloser{data: pkgBytes[:mid], err: io.ErrUnexpectedEOF},
+				Header:        http.Header{"Etag": {etag}},
+				ContentLength: int64(len(pkgBytes)),
+				Request:       req,
+			}, nil
+		}
+		cr := fmt.Sprintf("bytes %d-%d/%d", mid, len(pkgBytes)-1, len(pkgBytes))
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Body:       io.NopCloser(bytes.NewReader(pkgBytes[mid:])),
+			Header: http.Header{
+				"Etag":          {etag},
+				"Content-Range": {cr, cr},
+			},
+			ContentLength: int64(len(pkgBytes) - mid),
+			Request:       req,
+		}, nil
+	})
+	s := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}}}
+	w := httptest.NewRecorder()
+	s.handleMarket(w, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`)))
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), marketChanged.Error()) || calls.Load() != 2 {
+		t.Fatalf("dup Content-Range resume: code=%d calls=%d body=%s", w.Code, calls.Load(), w.Body.String())
+	}
+}
+
+func TestMarketRepoTopicsKnownDistinction(t *testing.T) {
+	saveMarketKnobs(t)
+	marketCacheTTL = 5 * time.Second
+
+	var repoCalls atomic.Int32
+	tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch req.URL.Path {
+		case "/repos/a/absent/releases/latest",
+			"/repos/a/null/releases/latest",
+			"/repos/a/empty/releases/latest",
+			"/repos/a/s-absent/releases/latest",
+			"/repos/a/s-null/releases/latest",
+			"/repos/a/s-empty/releases/latest":
+			body = `{"tag_name":"v1","assets":[{"state":"uploaded","id":1,"name":"p-arm64.rpkg","size":1024}]}`
+		case "/repos/a/absent":
+			repoCalls.Add(1)
+			body = `{"full_name":"a/absent","stargazers_count":3}`
+		case "/repos/a/null":
+			repoCalls.Add(1)
+			body = `{"full_name":"a/null","stargazers_count":4,"topics":null}`
+		case "/repos/a/empty":
+			repoCalls.Add(1)
+			body = `{"full_name":"a/empty","stargazers_count":5,"topics":[]}`
+		case "/search/repositories":
+			body = `{"items":[
+				{"full_name":"a/s-absent","description":"absent"},
+				{"full_name":"a/s-null","description":"null","topics":null},
+				{"full_name":"a/s-empty","description":"empty","topics":[]}
+			]}`
+		default:
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+	})
+	s := &Server{be: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}}}
+
+	fetchRel := func(repo string) marketRelease {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.handleMarket(w, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(fmt.Sprintf(`{"repo":%q,"include_repo":true}`, repo))))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s failed: %d %s", repo, w.Code, w.Body.String())
+		}
+		var rel marketRelease
+		if err := json.Unmarshal(w.Body.Bytes(), &rel); err != nil {
+			t.Fatal(err)
+		}
+		return rel
+	}
+
+	if rel := fetchRel("a/absent"); rel.RepoTopicsKnown {
+		t.Fatalf("absent topics: expected repo_topics_known=false, got %+v", rel)
+	}
+	if rel := fetchRel("a/null"); rel.RepoTopicsKnown {
+		t.Fatalf("null topics: expected repo_topics_known=false, got %+v", rel)
+	}
+	if rel := fetchRel("a/empty"); !rel.RepoTopicsKnown {
+		t.Fatalf("empty [] topics: expected repo_topics_known=true, got %+v", rel)
+	}
+
+	// Search-populated repoMeta AND search JSON response must distinguish absent/null from explicit [].
+	before := repoCalls.Load()
+	sw := httptest.NewRecorder()
+	s.handleMarket(sw, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"query":"topics"}`)))
+	if sw.Code != http.StatusOK {
+		t.Fatalf("search failed: %d %s", sw.Code, sw.Body.String())
+	}
+	var searchRows []marketRepo
+	if err := json.Unmarshal(sw.Body.Bytes(), &searchRows); err != nil || len(searchRows) != 3 {
+		t.Fatalf("search JSON decode failed: err=%v rows=%+v", err, searchRows)
+	}
+	if searchRows[0].TopicsKnown || searchRows[1].TopicsKnown || !searchRows[2].TopicsKnown {
+		t.Fatalf("search JSON topics_known mismatch: absent=%v null=%v empty=%v",
+			searchRows[0].TopicsKnown, searchRows[1].TopicsKnown, searchRows[2].TopicsKnown)
+	}
+	if rel := fetchRel("a/s-absent"); rel.RepoTopicsKnown {
+		t.Fatalf("search absent topics: expected repo_topics_known=false, got %+v", rel)
+	}
+	if rel := fetchRel("a/s-null"); rel.RepoTopicsKnown {
+		t.Fatalf("search null topics: expected repo_topics_known=false, got %+v", rel)
+	}
+	if rel := fetchRel("a/s-empty"); !rel.RepoTopicsKnown {
+		t.Fatalf("search empty [] topics: expected repo_topics_known=true, got %+v", rel)
+	}
+	if repoCalls.Load() != before {
+		t.Fatalf("expected search-populated cache hits without /repos calls, calls=%d->%d", before, repoCalls.Load())
+	}
+}
+
+type writeHookResponseWriter struct {
+	*httptest.ResponseRecorder
+	onFirstWrite func()
+	once         sync.Once
+}
+
+func (w *writeHookResponseWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		if w.onFirstWrite != nil {
+			w.onFirstWrite()
+		}
+	})
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestMarketTerminalFinalizedBeforeHTTPWrite(t *testing.T) {
+	saveMarketKnobs(t)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+	tr := marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/a/demo/releases/latest":
+			body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d}]}`, len(pkgBytes)))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+		case "/repos/a/demo/releases/assets/4":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkgBytes)), ContentLength: int64(len(pkgBytes)), Request: req}, nil
+		}
+		t.Fatalf("unexpected route: %s", req.URL.Path)
+		return nil, nil
+	})
+	s := &Server{
+		be: &marketInstallStubBackend{
+			marketGateStubBackend: &marketGateStubBackend{client: &http.Client{Transport: tr, CheckRedirect: marketRedirect}},
+		},
+		log: log.New(io.Discard, "", 0),
+	}
+
+	var cancelDuringWrite, progressDuringWrite string
+	var cancelCode int
+	rw := &writeHookResponseWriter{
+		ResponseRecorder: httptest.NewRecorder(),
+		onFirstWrite: func() {
+			cw := httptest.NewRecorder()
+			s.handleMarketCancel(cw, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market/cancel", strings.NewReader(`{"op_id":"write-race"}`)), "A"))
+			cancelCode = cw.Code
+			cancelDuringWrite = cw.Body.String()
+
+			pw := httptest.NewRecorder()
+			s.handleMarketProgress(pw, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil), "A"))
+			progressDuringWrite = pw.Body.String()
+		},
+	}
+
+	s.handleMarket(rw, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"install":true,"op_id":"write-race"}`)), "A"))
+	if rw.Code != http.StatusOK {
+		t.Fatalf("install status=%d body=%s want 200", rw.Code, rw.Body.String())
+	}
+	if cancelCode != http.StatusOK || !strings.Contains(cancelDuringWrite, `"canceled":false`) || !strings.Contains(cancelDuringWrite, `"status":"done"`) {
+		t.Fatalf("expected cancel during HTTP Write to observe status:done, got %d %s", cancelCode, cancelDuringWrite)
+	}
+	if !strings.Contains(progressDuringWrite, `"phase":"done"`) || !strings.Contains(progressDuringWrite, `"active":false`) {
+		t.Fatalf("expected progress during HTTP Write to already be done/inactive, got %s", progressDuringWrite)
 	}
 }

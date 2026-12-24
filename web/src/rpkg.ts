@@ -271,6 +271,7 @@ export type MarketRelease = {
   tag_name: string
   name?: string
   published_at?: string
+  html_url?: string
   body?: string
   total_downloads?: number
   recommended_package_id?: number
@@ -278,7 +279,311 @@ export type MarketRelease = {
   host_arch?: string
   plugin_free_bytes?: number
   plugin_budget_bytes?: number
+  repo_topics?: string[]
+  repo_topics_known?: boolean
+  repo_stars?: number
+  repo_html_url?: string
   assets: MarketAsset[]
+}
+
+export type MarketCategoryId =
+  | 'all'
+  | 'network'
+  | 'dns'
+  | 'security'
+  | 'monitor'
+  | 'smarthome'
+  | 'storage'
+  | 'tools'
+export type MarketSourceFilter = 'all' | 'official' | 'community'
+export type MarketListSort = 'hot' | 'stars' | 'updated' | 'best'
+export type MarketHardwareTag = 'lite' | 'usb'
+
+export type MarketCategoryDef = {
+  id: Exclude<MarketCategoryId, 'all'>
+  label: string
+  topic: string
+  keywords: readonly string[]
+}
+
+export const MARKET_CATEGORIES: readonly MarketCategoryDef[] = [
+  {
+    id: 'network',
+    label: '网络与互联',
+    topic: 'zteplus-cat-network',
+    keywords: [
+      'vpn', 'wireguard', 'tailscale', 'mesh', 'ddns', 'ipv6', 'qos', 'sqm',
+      'proxy', 'tunnel', 'frp', 'zerotier', 'easytier', 'routing', 'gateway',
+      'nat', 'upnp', 'networking',
+    ],
+  },
+  {
+    id: 'dns',
+    label: 'DNS 与过滤',
+    topic: 'zteplus-cat-dns',
+    keywords: [
+      'dns', 'adblock', 'doh', 'dot', 'hosts', 'smartdns', 'mosdns',
+      'adguard', 'pihole', 'unbound', 'coredns', 'dnscrypt', 'filter',
+    ],
+  },
+  {
+    id: 'security',
+    label: '安全与管控',
+    topic: 'zteplus-cat-security',
+    keywords: [
+      'security', 'firewall', 'parental', 'acme', 'ssl', 'tls', 'cert',
+      'certificate', 'audit', 'acl', 'auth', 'ids', 'ips', 'guard',
+    ],
+  },
+  {
+    id: 'monitor',
+    label: '监控与诊断',
+    topic: 'zteplus-cat-monitor',
+    keywords: [
+      'capture', 'pcap', 'speedtest', 'lan-speed', 'monitor', 'traffic',
+      'sniffer', 'metrics', 'netflow', 'ping', 'diagnostic', 'diagnostics',
+      'iperf', 'iperf3', 'bandwidth', 'telemetry', 'prometheus',
+    ],
+  },
+  {
+    id: 'smarthome',
+    label: '智能家居与通知',
+    topic: 'zteplus-cat-smarthome',
+    keywords: [
+      'mihome', 'homeassistant', 'hass', 'mqtt', 'wol', 'wake-on-lan', 'iot',
+      'notify', 'notification', 'webhook', 'bark', 'telegram', 'smarthome',
+      'smart-home', 'homekit', 'matter', 'zigbee',
+    ],
+  },
+  {
+    id: 'storage',
+    label: '存储与下载',
+    topic: 'zteplus-cat-storage',
+    keywords: [
+      'storage', 'usb', 'smb', 'samba', 'webdav', 'alist', 'openlist', 'aria2',
+      'ftp', 'sftp', 'nas', 'dlna', 'backup', 'sync', 'rclone', 'mount', 'disk',
+    ],
+  },
+  {
+    id: 'tools',
+    label: '实用工具',
+    topic: 'zteplus-cat-tools',
+    keywords: [],
+  },
+]
+
+const categoryById = new Map(MARKET_CATEGORIES.map((c) => [c.id, c]))
+const categoryByTopic = new Map(MARKET_CATEGORIES.map((c) => [c.topic, c.id]))
+const fallbackCategoryOrder: readonly Exclude<MarketCategoryId, 'all'>[] = [
+  'dns',
+  'security',
+  'monitor',
+  'smarthome',
+  'storage',
+  'network',
+]
+const reservedMarketTopics = new Set([
+  'zteplus-plugin',
+  'zteplus',
+  'zteplus-lite',
+  'zteplus-usb',
+])
+const noiseTopics = new Set([
+  ...reservedMarketTopics,
+  'router',
+  'zte',
+  'rpkg',
+  'plugin',
+  'plugins',
+  'golang',
+  'go',
+  'linux',
+  'arm64',
+  'armv5',
+])
+const repoSlugRe = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[a-zA-Z0-9_.-]{1,100}$/
+
+function matchesKeyword(value: string, keyword: string): boolean {
+  if (value === keyword) return true
+  return value.split(/[-_]+/).includes(keyword)
+}
+
+function matchCategoryByValues(values: string[]): Exclude<MarketCategoryId, 'all'> | undefined {
+  for (const id of fallbackCategoryOrder) {
+    const def = categoryById.get(id)
+    if (!def) continue
+    if (values.some((val) => def.keywords.some((kw) => matchesKeyword(val, kw)))) {
+      return id
+    }
+  }
+  return undefined
+}
+
+export function marketCategoryLabel(id: MarketCategoryId): string {
+  if (id === 'all') return '全部分类'
+  return categoryById.get(id)?.label ?? '实用工具'
+}
+
+export function classifyMarketRepo(repo: { full_name: string; topics?: string[] }): Exclude<MarketCategoryId, 'all'> {
+  const topics = (repo.topics ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)
+  for (const topic of topics) {
+    const explicit = categoryByTopic.get(topic)
+    if (explicit) return explicit
+  }
+  const featureTopics = topics.filter((t) => !t.startsWith('zteplus-cat-') && !reservedMarketTopics.has(t))
+  const byTopic = matchCategoryByValues(featureTopics)
+  if (byTopic) return byTopic
+  const idx = repo.full_name.indexOf('/')
+  const rawName = (idx >= 0 ? repo.full_name.slice(idx + 1) : repo.full_name).trim().toLowerCase()
+  const shortName = rawName.startsWith('zteplus-plugin-') ? rawName.slice('zteplus-plugin-'.length) : rawName
+  if (shortName) {
+    const byName = matchCategoryByValues([shortName])
+    if (byName) return byName
+  }
+  return 'tools'
+}
+
+export function isOfficialMarketRepo(fullName: string): boolean {
+  const idx = fullName.indexOf('/')
+  return idx > 0 && fullName.slice(0, idx).toLowerCase() === 'miohalationm'
+}
+
+export function marketHardwareTags(topics?: string[]): MarketHardwareTag[] {
+  const set = new Set((topics ?? []).map((t) => t.trim().toLowerCase()))
+  const tags: MarketHardwareTag[] = []
+  if (set.has('zteplus-lite')) tags.push('lite')
+  if (set.has('zteplus-usb')) tags.push('usb')
+  return tags
+}
+
+export function visibleMarketTopics(topics?: string[], limit = 2): string[] {
+  const cap = Math.max(0, limit)
+  if (cap === 0) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of topics ?? []) {
+    const tag = raw.trim()
+    const key = tag.toLowerCase()
+    if (!tag || noiseTopics.has(key) || key.startsWith('zteplus-cat-') || seen.has(key)) continue
+    seen.add(key)
+    out.push(tag)
+    if (out.length >= cap) break
+  }
+  return out
+}
+
+function normalizeRepoSlug(owner: string, rawRepo: string): string | undefined {
+  const repo = rawRepo.toLowerCase().endsWith('.git') && rawRepo.length > 4 ? rawRepo.slice(0, -4) : rawRepo
+  if (!owner || !repo || repo === '.' || repo === '..') return undefined
+  const slug = `${owner}/${repo}`
+  return repoSlugRe.test(slug) ? slug : undefined
+}
+
+export function parseMarketRepoInput(input: string): string | undefined {
+  const trimmed = input.trim()
+  if (!trimmed) return undefined
+  if (repoSlugRe.test(trimmed)) {
+    const idx = trimmed.indexOf('/')
+    return normalizeRepoSlug(trimmed.slice(0, idx), trimmed.slice(idx + 1))
+  }
+  let candidate = trimmed
+  if (/^(www\.)?github\.com\//i.test(candidate)) {
+    candidate = `https://${candidate}`
+  }
+  if (!/^https?:\/\//i.test(candidate)) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    return undefined
+  }
+  const host = parsed.hostname.toLowerCase()
+  if (host !== 'github.com' && host !== 'www.github.com') return undefined
+  const segments = parsed.pathname.split('/').filter(Boolean)
+  if (segments.length < 2) return undefined
+  return normalizeRepoSlug(segments[0], segments[1])
+}
+
+type MarketSortable = {
+  full_name: string
+  stargazers_count: number
+  forks_count?: number
+  pushed_at?: string
+  updated_at?: string
+}
+
+function marketRepoTimestampMs(repo: Pick<MarketSortable, 'pushed_at' | 'updated_at'>): number {
+  const raw = repo.pushed_at || repo.updated_at || ''
+  if (!raw) return 0
+  const ts = Date.parse(raw)
+  return Number.isFinite(ts) && ts > 0 ? ts : 0
+}
+
+export function marketHotScore(repo: MarketSortable, nowMs = Date.now()): number {
+  const stars = Math.max(0, Number.isFinite(repo.stargazers_count) ? repo.stargazers_count : 0)
+  const forks = Math.max(
+    0,
+    typeof repo.forks_count === 'number' && Number.isFinite(repo.forks_count) ? repo.forks_count : 0,
+  )
+  const ts = marketRepoTimestampMs(repo)
+  const recency = ts ? 30 / (1 + Math.max(0, (nowMs - ts) / 86_400_000) / 14) : 0
+  return Math.log2(stars + 2) * 18 + Math.min(stars, 100) * 0.35 + recency + Math.log2(forks + 1) * 4
+}
+
+export function sortMarketRepos<T extends MarketSortable>(
+  repos: T[],
+  sort: MarketListSort,
+  nowMs = Date.now(),
+): T[] {
+  const copy = repos.slice()
+  if (sort === 'hot') {
+    copy.sort((a, b) => {
+      const diff = marketHotScore(b, nowMs) - marketHotScore(a, nowMs)
+      if (diff !== 0) return diff
+      if (b.stargazers_count !== a.stargazers_count) return b.stargazers_count - a.stargazers_count
+      const tDiff = marketRepoTimestampMs(b) - marketRepoTimestampMs(a)
+      if (tDiff !== 0) return tDiff
+      return a.full_name.localeCompare(b.full_name)
+    })
+  } else if (sort === 'stars') {
+    copy.sort((a, b) => {
+      if (b.stargazers_count !== a.stargazers_count) return b.stargazers_count - a.stargazers_count
+      const tDiff = marketRepoTimestampMs(b) - marketRepoTimestampMs(a)
+      if (tDiff !== 0) return tDiff
+      return a.full_name.localeCompare(b.full_name)
+    })
+  }
+  return copy
+}
+
+function safeGithubHttpsUrl(raw?: string): string | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  const host = parsed.hostname.toLowerCase()
+  if (parsed.protocol !== 'https:' || (host !== 'github.com' && host !== 'www.github.com')) return undefined
+  return trimmed
+}
+
+export function marketReleasePageUrl(
+  repo: string,
+  release?: { html_url?: string; tag_name?: string },
+  repoUrl?: string,
+): string | undefined {
+  const direct = safeGithubHttpsUrl(release?.html_url)
+  if (direct) return direct
+  const slug = parseMarketRepoInput(repo)
+  const tag = release?.tag_name?.trim()
+  if (slug && tag) return `https://github.com/${slug}/releases/tag/${encodeURIComponent(tag)}`
+  const fallbackRepoUrl = safeGithubHttpsUrl(repoUrl)
+  if (fallbackRepoUrl) return fallbackRepoUrl
+  if (slug) return `https://github.com/${slug}`
+  return undefined
 }
 
 export function canInstallMarketPackage(asset?: MarketAsset): boolean {
@@ -349,15 +654,113 @@ export function marketPackageHint(
 
 export type MarketProgress = {
   active: boolean
+  op_id?: string
   repo?: string
   package_id?: number
   file_name?: string
-  phase?: 'metadata' | 'pubkey' | 'downloading' | 'installing' | 'done' | 'error' | ''
+  phase?: 'metadata' | 'pubkey' | 'downloading' | 'resuming' | 'installing' | 'done' | 'canceled' | 'error' | ''
   downloaded_bytes: number
   total_bytes: number
   speed_bps?: number
+  resumes?: number
+  max_resumes?: number
+  stalled_sec?: number
   started_at?: number
   error?: string
+}
+
+export type AmbiguousInstallOutcome =
+  | { kind: 'done' }
+  | { kind: 'installing'; error: string }
+  | { kind: 'canceled' }
+  | { kind: 'error'; error: string }
+
+export function reconcileAmbiguousInstallError(
+  opId: string,
+  snap: MarketProgress | undefined,
+  fallbackErr: unknown,
+): AmbiguousInstallOutcome {
+  const id = opId.trim()
+  if (id && snap && snap.op_id?.trim() === id) {
+    if (snap.phase === 'done') return { kind: 'done' }
+    if (snap.active && snap.phase === 'installing') {
+      return {
+        kind: 'installing',
+        error: '下载已完成，路由器仍在后台写入安装，请稍后刷新「已安装」列表确认，暂勿重复安装',
+      }
+    }
+    if (snap.phase === 'canceled') return { kind: 'canceled' }
+    if (snap.phase === 'error' && snap.error) {
+      return { kind: 'error', error: snap.error }
+    }
+  }
+  return {
+    kind: 'error',
+    error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+  }
+}
+
+export type MarketReleaseStat = {
+  tag: string
+  downloads: number
+}
+
+export function newMarketOpId(): string {
+  try {
+    const raw = globalThis.crypto?.randomUUID?.()
+    if (raw && /^[a-zA-Z0-9._-]{1,64}$/.test(raw)) return raw
+  } catch {
+    /* crypto.randomUUID may be restricted on insecure HTTP LAN origins */
+  }
+  return `mkt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`.slice(0, 64)
+}
+
+function isLockedMarketPhase(phase?: MarketProgress['phase']): boolean {
+  return phase === 'installing' || phase === 'done'
+}
+
+export function mergeMarketProgress(
+  prev: MarketProgress | undefined,
+  snap: MarketProgress,
+  ctx: { opId: string; repo: string; pkgId: number },
+): MarketProgress | undefined {
+  const snapOpId = snap.op_id?.trim() ?? ''
+  const matched = snapOpId
+    ? Boolean(ctx.opId && snapOpId === ctx.opId)
+    : Boolean(
+        snap.active &&
+        snap.repo?.toLowerCase() === ctx.repo.toLowerCase() &&
+        snap.package_id === ctx.pkgId,
+      )
+  if (!matched) return prev
+  if (prev && isLockedMarketPhase(prev.phase)) {
+    if (prev.phase === 'done') return snap.phase === 'done' ? snap : prev
+    if (!isLockedMarketPhase(snap.phase)) return prev
+  }
+  return snap
+}
+
+export function mergeReleaseStats(
+  prev: Record<string, MarketReleaseStat>,
+  repoName: string,
+  rel: Pick<MarketRelease, 'tag_name' | 'total_downloads'>,
+): Record<string, MarketReleaseStat> {
+  const key = repoName.toLowerCase()
+  const tag = rel.tag_name?.trim() ?? ''
+  const downloads = typeof rel.total_downloads === 'number' && Number.isFinite(rel.total_downloads) && rel.total_downloads >= 0
+    ? rel.total_downloads
+    : -1
+  if (!tag && downloads < 0) return prev
+  const existing = prev[key]
+  const prevTag = existing?.tag ?? ''
+  const tagChanged = Boolean(tag && prevTag && tag !== prevTag)
+  const nextTag = tag || prevTag
+  const nextDownloads = downloads >= 0 ? downloads : (tagChanged ? -1 : (existing?.downloads ?? -1))
+  if (existing && existing.tag === nextTag && existing.downloads === nextDownloads) return prev
+  return {
+    ...prev,
+    [key]: { tag: nextTag, downloads: nextDownloads },
+  }
 }
 
 export type TransferView = {
@@ -389,13 +792,48 @@ export function describeMarketProgress(
       indeterminate: true,
     }
   }
+  if (phase === 'canceled') {
+    return {
+      label: '正在取消下载并清理临时文件…',
+      detail: [name, secSuffix].filter(Boolean).join(' · '),
+      ratio: 0,
+      indeterminate: true,
+    }
+  }
+  if (phase === 'resuming') {
+    const total = progress?.total_bytes ?? 0
+    const downloaded = Math.max(0, Math.min(progress?.downloaded_bytes ?? 0, total || Number.MAX_SAFE_INTEGER))
+    const hasTotal = total > 0
+    const ratio = hasTotal ? Math.max(0, Math.min(1, downloaded / total)) : 0
+    const pct = hasTotal ? `${Math.round(ratio * 100)}%` : ''
+    const sizeText = hasTotal
+      ? `${formatTransferBytes(downloaded)} / ${formatTransferBytes(total)}`
+      : downloaded > 0
+        ? formatTransferBytes(downloaded)
+        : ''
+    const resumes = Math.max(1, progress?.resumes ?? 1)
+    const maxResumes = progress?.max_resumes ?? 0
+    const attempt = maxResumes > 0 ? `第 ${resumes}/${maxResumes} 次` : `第 ${resumes} 次`
+    return {
+      label: `正在自动断点续传（${attempt}）…`,
+      detail: [sizeText, pct, secSuffix].filter(Boolean).join(' · ') || name,
+      ratio,
+      indeterminate: !hasTotal || downloaded === 0,
+    }
+  }
   if (phase === 'downloading') {
     const total = progress?.total_bytes ?? 0
     const downloaded = Math.max(0, Math.min(progress?.downloaded_bytes ?? 0, total || Number.MAX_SAFE_INTEGER))
     const hasTotal = total > 0
     const ratio = hasTotal ? Math.max(0, Math.min(1, downloaded / total)) : 0
     const pct = hasTotal ? `${Math.round(ratio * 100)}%` : ''
-    const speed = (progress?.speed_bps ?? 0) > 0 ? `${formatTransferBytes(progress!.speed_bps!)}/s` : ''
+    const stalledSec = progress?.stalled_sec ?? 0
+    const speedOrStall = stalledSec >= 3
+      ? `等待数据 ${stalledSec}s`
+      : (progress?.speed_bps ?? 0) > 0
+        ? `${formatTransferBytes(progress!.speed_bps!)}/s`
+        : ''
+    const resumeText = (progress?.resumes ?? 0) > 0 ? `已续传 ${progress!.resumes} 次` : ''
     const sizeText = hasTotal
       ? `${formatTransferBytes(downloaded)} / ${formatTransferBytes(total)}`
       : downloaded > 0
@@ -403,7 +841,7 @@ export function describeMarketProgress(
         : ''
     return {
       label: name ? `正在下载 ${name}` : '正在下载插件包…',
-      detail: [sizeText, pct, speed, secSuffix].filter(Boolean).join(' · ') || '正在连接 GitHub 下载节点…',
+      detail: [sizeText, pct, speedOrStall, resumeText, secSuffix].filter(Boolean).join(' · ') || '正在连接 GitHub 下载节点…',
       ratio,
       indeterminate: !hasTotal || downloaded === 0,
     }

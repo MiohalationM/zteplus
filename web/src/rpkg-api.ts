@@ -79,21 +79,72 @@ export type MarketRepo = {
   updated_at?: string
   pushed_at?: string
   topics?: string[]
+  topics_known?: boolean
   html_url?: string
 }
 
-export function marketSearch(query: string, sort?: MarketSort): Promise<MarketRepo[]> {
-  return api<MarketRepo[]>('/rpkg/market', 'POST', sort ? { query, sort } : { query })
+export function marketSearch(
+  query: string,
+  sort?: MarketSort,
+  opts?: { signal?: AbortSignal; refresh?: boolean },
+): Promise<MarketRepo[]> {
+  const body: { query: string; sort?: MarketSort; refresh?: boolean } = { query }
+  if (sort) body.sort = sort
+  if (opts?.refresh) body.refresh = true
+  return api<MarketRepo[]>('/rpkg/market', 'POST', body, opts?.signal ? { signal: opts.signal } : undefined)
 }
 
-export function marketRelease(repo: string): Promise<MarketRelease> {
-  return api<MarketRelease>('/rpkg/market', 'POST', { repo })
+export function marketRelease(
+  repo: string,
+  opts?: { signal?: AbortSignal; refresh?: boolean; includeRepo?: boolean },
+): Promise<MarketRelease> {
+  const body: { repo: string; refresh?: boolean; include_repo?: boolean } = { repo }
+  if (opts?.refresh) body.refresh = true
+  if (opts?.includeRepo) body.include_repo = true
+  return api<MarketRelease>('/rpkg/market', 'POST', body, opts?.signal ? { signal: opts.signal } : undefined)
 }
 
-export function marketInstall(repo: string, pkgId: number, keyId = 0): Promise<PluginItem> {
-  return api<PluginItem>('/rpkg/market', 'POST', { repo, package: pkgId, key: keyId, install: true })
+export function marketInstall(
+  repo: string,
+  pkgId: number,
+  keyId = 0,
+  opts?: { signal?: AbortSignal; opId?: string },
+): Promise<PluginItem> {
+  const body: { repo: string; package: number; key: number; install: true; op_id?: string } = {
+    repo,
+    package: pkgId,
+    key: keyId,
+    install: true,
+  }
+  if (opts?.opId) body.op_id = opts.opId
+  return api<PluginItem>(
+    '/rpkg/market',
+    'POST',
+    body,
+    { timeoutMs: 810_000, signal: opts?.signal },
+  )
 }
 
-export function marketProgress(): Promise<MarketProgress> {
-  return api<MarketProgress>('/rpkg/market/progress')
+export type MarketCancelResult = {
+  ok: boolean
+  canceled: boolean
+  status?: 'idle' | 'mismatch' | 'canceled' | 'installing' | 'done'
+  op_id?: string
+}
+
+export function marketCancel(opId: string): Promise<MarketCancelResult> {
+  const id = opId.trim()
+  if (!id) {
+    return Promise.reject(new Error('缺少当前下载操作标识'))
+  }
+  return api<MarketCancelResult>('/rpkg/market/cancel', 'POST', { op_id: id }, { timeoutMs: 5000 })
+}
+
+export function marketProgress(opts?: { signal?: AbortSignal }): Promise<MarketProgress> {
+  return api<MarketProgress>(
+    '/rpkg/market/progress',
+    'GET',
+    undefined,
+    opts?.signal ? { timeoutMs: 4000, signal: opts.signal } : { timeoutMs: 4000 },
+  )
 }

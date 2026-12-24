@@ -12,7 +12,7 @@
    - 官方 7 款插件可直接从面板 **「插件 → 探索市场」** 一键拉取，或按[插件目录](../plugins/README.md)前往各独立仓库下载/构建。
    - 使用 `cd src/zteplus && go run ./cmd/rpkg pack ...` 打包；本地自制包无需签名即可直接安装（面板展示签名状态与提示），公开发布建议附带 `.pub` 公钥。
 2. **安装或从社区市场拉取插件**：
-   - 打开 Web 控制台「插件」页，点击右上角 **「导入 .rpkg」** 拖入本地 `.rpkg` 包（同 ID 再次导入即为平滑升级），或进入 **「社区插件市场」** 按热度 / 星标 / 下载量检索 GitHub `topic:zteplus-plugin` 仓库一键安装；
+   - 打开 Web 控制台「插件」页，点击右上角 **「导入 .rpkg」** 拖入本地 `.rpkg` 包（同 ID 再次导入即为平滑升级），或进入 **「社区插件市场」** 按近期热度 / 星标 / 最近更新 / 综合排序与分类检索 GitHub `topic:zteplus-plugin` 仓库（亦支持直接粘贴 GitHub 仓库链接打开其 Latest Release），内置弱网空闲停滞检测与自动断点续传一键安装；
    - 若某仓库 Release 同时提供完整版与精简版（如 `<id>-arm64.rpkg` 与 `<id>-arm64-slim.rpkg`）或多架构包，市场弹窗与自动更新会结合路由器本机架构和 `/Plugin` 剩余空间自动匹配最优版本。
 3. **配置、自启与查看日志**：
    - 采用类 Docker `unless-stopped` 语义：启动插件自动开启开机自启，手动停止自动取消自启；首次安装网络插件且无冲突时自动接入全屋局域网，声明 `mcp.expose_status: true` 的插件首次安装默认开启只读 MCP（仍受全局 AI 开关控制，升级保留用户设定）；可在 **「配置」** 弹窗调整自定义图标、`ui-schema.json` 表单、原始 `config_files`、DNS / 原生 `REDIRECT` 范围与只读 MCP 开关（点击 **「保存并启动」** 保留显式关闭的自启开关）；
@@ -55,5 +55,5 @@
 
 ## 5. 管理接口概览
 
-- 完整版（`/api/v1`）：`GET /rpkg`、`GET /rpkg/placements`、`POST /rpkg/inspect`、`POST /rpkg/install`、`POST /rpkg/script`、`GET /rpkg/{id}/config`、`PUT /rpkg/{id}/config`、`GET/PUT/DELETE /rpkg/{id}/icon`、`POST /rpkg/{id}/{start|stop|restart|rollback|remove}`、`GET /rpkg/{id}/logs`、`POST /rpkg/{id}/action/{action}`、`ANY /rpkg-ui/{id}/{rest...}`，以及社区市场 `POST /rpkg/market` 与 `GET /rpkg/market/progress`。
+- 完整版（`/api/v1`）：`GET /rpkg`、`GET /rpkg/placements`、`POST /rpkg/inspect`、`POST /rpkg/install`、`POST /rpkg/script`、`GET /rpkg/{id}/config`、`PUT /rpkg/{id}/config`、`GET/PUT/DELETE /rpkg/{id}/icon`、`POST /rpkg/{id}/{start|stop|restart|rollback|remove}`、`GET /rpkg/{id}/logs`、`POST /rpkg/{id}/action/{action}`、`ANY /rpkg-ui/{id}/{rest...}`，以及社区市场 `POST /rpkg/market`、`GET /rpkg/market/progress` 与 `POST /rpkg/market/cancel`。
 - Lite 单槽（`/api/slot`）：`GET /api/slot`、`POST /api/slot/install`、`POST /api/slot/{config|start|stop|rollback|remove}`、`GET /api/slot/logs`。

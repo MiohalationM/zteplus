@@ -39,12 +39,10 @@ func (s *Server) checkUpdates(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			c := *b.MarketClient()
-			c.CheckRedirect = marketRedirect
-			c.Timeout = 45 * time.Second
+			c := prepareMarketDownloadClient(b.MarketClient())
 			c.Jar = nil
-			check, done := context.WithTimeout(ctx, time.Minute)
-			status := checkRelease(check, &c, b, t)
+			check, done := context.WithTimeout(ctx, marketMetaTimeout+marketDownloadMaxTimeout+marketInstallTimeout)
+			status := checkRelease(check, c, b, t)
 			done()
 			b.PluginUpdateStatus(t, status)
 		}
@@ -58,7 +56,10 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 	}
 	base := "/repos/" + t.Repo + "/releases/"
 	var rel marketRelease
-	if marketJSON(ctx, c, base+"latest", &rel) != nil || rel.Tag == "" {
+	metaCtx, metaCancel := context.WithTimeout(ctx, marketMetaTimeout)
+	metaErr := marketJSON(metaCtx, c, base+"latest", &rel)
+	metaCancel()
+	if metaErr != nil || rel.Tag == "" {
 		return "failed"
 	}
 	var rpkgs []marketAsset
@@ -92,11 +93,6 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 	if free, e := tmpFreeSpace(os.TempDir()); e != nil || free < a.Size+config.DefaultFlashFloorBytes {
 		return "manual"
 	}
-	body, e := marketGet(ctx, c, base+"assets/"+strconv.FormatInt(a.ID, 10), true)
-	if e != nil {
-		return "failed"
-	}
-	defer body.Body.Close()
 	f, e := os.CreateTemp("", "zteplus-market-*.rpkg")
 	if e != nil {
 		return "failed"
@@ -106,11 +102,17 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 		_ = f.Close()
 		_ = os.Remove(tmpName)
 	}()
-	n, e := io.Copy(f, io.LimitReader(body.Body, a.Size+1))
-	if e != nil || n != a.Size || ctx.Err() != nil {
+	dlClient := prepareMarketDownloadClient(c)
+	dlCtx, dlCancel := context.WithTimeout(ctx, marketDownloadMaxTimeout)
+	n, e := downloadMarketAsset(dlCtx, dlClient, base+"assets/"+strconv.FormatInt(a.ID, 10), f, a.Size, false, nil)
+	dlErr := dlCtx.Err()
+	dlCancel()
+	if e != nil || n != a.Size || dlErr != nil || ctx.Err() != nil {
 		return "failed"
 	}
-	if b.PluginAutoInstall(ctx, t, a.ID, f, n) != nil {
+	installCtx, installCancel := context.WithTimeout(ctx, marketInstallTimeout)
+	defer installCancel()
+	if b.PluginAutoInstall(installCtx, t, a.ID, f, n) != nil {
 		return "manual"
 	}
 	return "updated"
