@@ -364,6 +364,29 @@ export function formatCpuAffinity(val?: string): string | undefined {
   return `核心 ${v}`
 }
 
+export function formatDynamicPorts(
+  item: Pick<
+    PluginItem,
+    'running' | 'manifest' | 'active_admin_port' | 'active_dns_port' | 'active_redirect_tcp' | 'active_redirect_udp'
+  >,
+): string[] {
+  if (!item.running) return []
+  const out: string[] = []
+  if (item.manifest.web_ui?.auto_port && (item.active_admin_port ?? 0) > 0) {
+    out.push(`Web :${item.active_admin_port}`)
+  }
+  if (item.manifest.network?.auto_dns_port && (item.active_dns_port ?? 0) > 0) {
+    out.push(`DNS :${item.active_dns_port}`)
+  }
+  if (item.manifest.network?.auto_redirect_tcp && (item.active_redirect_tcp ?? 0) > 0) {
+    out.push(`TCP :${item.active_redirect_tcp}`)
+  }
+  if (item.manifest.network?.auto_redirect_udp && (item.active_redirect_udp ?? 0) > 0) {
+    out.push(`UDP :${item.active_redirect_udp}`)
+  }
+  return out
+}
+
 export type MarketAsset = {
   id: number
   name: string
@@ -701,7 +724,7 @@ export function marketReleasePageUrl(
 
 export function canInstallMarketPackage(asset?: MarketAsset, storage: StorageTarget = 'internal'): boolean {
   if (!asset || !asset.name.toLowerCase().endsWith('.rpkg')) return false
-  if (storage === 'usb') return asset.arch_match !== false && asset.fits_usb !== false
+  if (storage === 'usb') return asset.arch_match !== false && asset.fits_usb === true
   return asset.arch_match === true && asset.fits_storage !== false
 }
 
@@ -736,11 +759,11 @@ export function formatPackageOptionLabel(
   const variant = marketVariantLabel(asset.variant)
   const parts = [variant, asset.name, sizeText, downloadsText].filter(Boolean)
   const archMismatch = storage === 'usb' ? asset.arch_match === false : asset.arch_match !== true
-  const outOfSpace = storage === 'usb' ? asset.fits_usb === false : asset.fits_storage === false
+  const outOfSpace = storage === 'usb' ? asset.fits_usb !== true : asset.fits_storage === false
   if (archMismatch) {
     parts.push('架构不匹配')
   } else if (outOfSpace) {
-    parts.push('空间不足')
+    parts.push(storage === 'usb' ? 'USB 空间不足' : '空间不足')
   } else if (recommendedId && asset.id === recommendedId) {
     parts.push('推荐')
   }
@@ -787,7 +810,7 @@ export function marketPackageHint(
     return undefined
   }
   if (storage === 'usb') {
-    if (selected.fits_usb === false) {
+    if (selected.fits_usb !== true) {
       return { tone: 'amber', text: formatUSBFitHint(rel) }
     }
     if (selected.arch_match === false) {
@@ -795,7 +818,7 @@ export function marketPackageHint(
     }
   } else {
     if (selected.fits_storage === false) {
-      if (rel.usb_bound && selected.fits_usb && selected.arch_match !== false) {
+      if (rel.usb_bound && selected.fits_usb === true && selected.arch_match !== false) {
         return { tone: 'amber', text: '内置闪存空间不足，可切换安装目标为 USB 扩展存储' }
       }
       if (selected.id === rel.recommended_package_id && rel.recommended_reason) {

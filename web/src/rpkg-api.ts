@@ -24,7 +24,9 @@ function makeUploadForm(pkg: File, storage: StorageTarget = 'internal'): FormDat
 }
 
 function storageQuery(storage?: StorageTarget): string {
-  return storage === 'usb' ? '?storage=usb' : ''
+  if (storage === 'internal') return '?storage=internal'
+  if (storage === 'usb') return '?storage=usb'
+  return ''
 }
 
 export async function inspectPackage(
@@ -154,7 +156,7 @@ export function marketInstall(
     install: true,
   }
   if (opts?.opId) body.op_id = opts.opId
-  if (opts?.storage === 'usb') body.storage = 'usb'
+  if (opts?.storage === 'internal' || opts?.storage === 'usb') body.storage = opts.storage
   return api<PluginItem>(
     '/rpkg/market',
     'POST',

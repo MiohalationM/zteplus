@@ -328,7 +328,12 @@ export function ReleaseModal({
           nextStorage = 'usb'
           nextPkgId = recAsset.id
         } else if (nextPkgId === 0) {
-          const usbPkgId = pickRecommendedPackage(rel, 'usb')
+          const usbOnlyCandidates = rel.assets.filter(
+            (a) => a.fits_storage === false && canInstallMarketPackage(a, 'usb'),
+          )
+          const usbPkgId = usbOnlyCandidates.length > 0
+            ? pickRecommendedPackage({ ...rel, assets: usbOnlyCandidates }, 'usb')
+            : 0
           if (usbPkgId !== 0) {
             nextStorage = 'usb'
             nextPkgId = usbPkgId
@@ -361,6 +366,7 @@ export function ReleaseModal({
   }, [repo])
 
   const effectiveStorage: StorageTarget = release?.usb_bound ? storageTarget : 'internal'
+  const requestStorage: StorageTarget | undefined = release?.usb_bound ? effectiveStorage : undefined
   const pkgs = release?.assets.filter((a) => a.name.toLowerCase().endsWith('.rpkg')) ?? []
   const selectedPkg = pkgs.find((a) => a.id === pkgId)
   const canInstall = canInstallMarketPackage(selectedPkg, effectiveStorage) && !installing && !backgroundInstalling
@@ -445,7 +451,7 @@ export function ReleaseModal({
     const controller = new AbortController()
     installAbortRef.current = controller
     try {
-      await marketInstall(repo, pkgId, keyId, { signal: controller.signal, opId, storage: effectiveStorage })
+      await marketInstall(repo, pkgId, keyId, { signal: controller.signal, opId, storage: requestStorage })
       await onInstalled()
       if (!mountedRef.current) return
       dismissRef.current()
@@ -631,8 +637,8 @@ export function ReleaseModal({
                           pkgs[0].download_count ? `${formatCount(pkgs[0].download_count)} 次下载` : '',
                         ].filter(Boolean).join(' · ')}
                       </small>
-                      {(effectiveStorage === 'usb' ? pkgs[0].fits_usb === false : pkgs[0].fits_storage === false) && (
-                        <Badge tone="amber">空间不足</Badge>
+                      {(effectiveStorage === 'usb' ? pkgs[0].fits_usb !== true : pkgs[0].fits_storage === false) && (
+                        <Badge tone="amber">{effectiveStorage === 'usb' ? 'USB 空间不足' : '空间不足'}</Badge>
                       )}
                     </div>
                   </div>

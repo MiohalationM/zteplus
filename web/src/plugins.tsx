@@ -7,7 +7,7 @@ import { api, useRemote } from './api'
 import type { Device, HardwareProfile } from './model'
 import { Marketplace, ReleaseModal } from './plugin-market'
 import {
-  allSchemaFields, describeUploadProgress, formatCpuAffinity, hasNetworkHook, mergeReleaseStats, recommendedStorageTarget, sigLabel,
+  allSchemaFields, describeUploadProgress, formatCpuAffinity, formatDynamicPorts, hasNetworkHook, mergeReleaseStats, recommendedStorageTarget, sigLabel,
   type ActionResult, type BackupPluginRecipe, type MarketRelease, type MarketReleaseStat, type NetworkScope,
   type PluginInventory, type PluginItem, type RpkgReport, type StorageTarget, type UIField, type USBStorageStatus,
 } from './rpkg'
@@ -73,7 +73,7 @@ const sameStrArr = (a: string[], b: string[]) => {
   return sa.every((v, i) => v === sb[i])
 }
 
-function ImportModal({
+export function ImportModal({
   close,
   items,
   reload,
@@ -89,6 +89,7 @@ function ImportModal({
   const usbActive = Boolean(usbStatus?.active_volume && !usbStatus.active_volume.read_only)
   const [storage, setStorage] = useState<StorageTarget>('internal')
   const effectiveStorage: StorageTarget = usbActive ? storage : 'internal'
+  const requestStorage: StorageTarget | undefined = usbActive ? effectiveStorage : undefined
   const [pkgFile, setPkgFile] = useState<File | null>(null)
   const [dragging, setDragging] = useState(false)
   const [report, setReport] = useState<RpkgReport>()
@@ -124,10 +125,10 @@ function ImportModal({
     if (!initialFile) return
     setPkgFile(initialFile)
     action.clear()
-    void runInspect(initialFile, effectiveStorage)
+    void runInspect(initialFile, requestStorage)
   }, [initialFile])
 
-  async function runInspect(file: File | null, target: StorageTarget) {
+  async function runInspect(file: File | null, target?: StorageTarget) {
     const reqId = ++reqIdRef.current
     setReport(undefined)
     setInspectError('')
@@ -168,7 +169,7 @@ function ImportModal({
   function selectPkg(file: File | null) {
     setPkgFile(file)
     action.clear()
-    void runInspect(file, effectiveStorage)
+    void runInspect(file, requestStorage)
   }
 
   function handleStorageChange(next: StorageTarget) {
@@ -179,14 +180,18 @@ function ImportModal({
     if (pkgFile) void runInspect(pkgFile, next)
   }
 
+  const isNonRunnable = report?.manifest.kind === 'page' || report?.manifest.kind === 'runtime'
+  const usbRequiredBlocked = report?.manifest.requires?.storage === 'usb_required' && effectiveStorage !== 'usb'
+  const canInstall = !!pkgFile && !inspecting && !inspectError && !action.busy && !usbRequiredBlocked
+
   async function doInstall(startNow: boolean) {
-    if (!pkgFile) return
+    if (!pkgFile || usbRequiredBlocked) return
     setBusyOp(startNow ? 'install_start' : 'install')
     setTransferStage('install')
     setUploadState({ loaded: 0, total: pkgFile.size, speedBps: 0 })
     try {
-      const installed = await installPackage(pkgFile, (p) => setUploadState(p), effectiveStorage)
-      const shouldStart = startNow && installed.manifest.kind !== 'page'
+      const installed = await installPackage(pkgFile, (p) => setUploadState(p), requestStorage)
+      const shouldStart = startNow && installed.manifest.kind !== 'page' && installed.manifest.kind !== 'runtime'
       let startErr = ''
       if (shouldStart && !installed.running) {
         setTransferStage('start')
@@ -215,9 +220,6 @@ function ImportModal({
     }
   }
 
-  const isPage = report?.manifest.kind === 'page'
-  const missingUsb = report?.manifest.requires?.storage === 'usb_required' && !usbActive
-  const canInstall = !!pkgFile && !inspecting && !inspectError && !action.busy && !missingUsb
   const progressView =
     transferStage && pkgFile
       ? describeUploadProgress(
@@ -348,9 +350,13 @@ function ImportModal({
               体积 {bytes(report.package_bytes)}
               {report.signature_status !== 'verified' && ' · 未通过签名校验，仍允许安装，请确认来源可信'}
             </small>
-            {missingUsb && (
+            {usbRequiredBlocked && (
               <div class="hint amber">
-                <small>该插件需要绑定 USB 扩展存储后安装</small>
+                <small>
+                  {usbActive
+                    ? '该插件要求安装到 USB 扩展存储，请切换目标位置为 USB'
+                    : '该插件需要绑定 USB 扩展存储后安装'}
+                </small>
               </div>
             )}
             {!!report.warnings?.length && (
@@ -385,7 +391,7 @@ function ImportModal({
         <Failure error={inspectError || action.error} />
         <div class="modal-foot">
           <Button disabled={action.busy} onClick={() => dismissRef.current()}>取消</Button>
-          {isPage ? (
+          {isNonRunnable ? (
             <Button
               kind="primary"
               disabled={!canInstall}
@@ -420,7 +426,7 @@ function ImportModal({
   )
 }
 
-function ConfigModal({ item, close, reload }: Close & { item: PluginItem; reload: () => Promise<void> }) {
+export function ConfigModal({ item, close, reload }: Close & { item: PluginItem; reload: () => Promise<void> }) {
   const { notify } = useConsole()
   const action = useAction()
   const dismissRef = useRef(close)
@@ -492,6 +498,19 @@ function ConfigModal({ item, close, reload }: Close & { item: PluginItem; reload
     !!netSpec?.auto_redirect_tcp ||
     (netSpec?.redirect_udp_port ?? 0) > 0 ||
     !!netSpec?.auto_redirect_udp
+  const dynamicDnsPort = isRunning && netSpec?.auto_dns_port && (item.active_dns_port ?? 0) > 0 ? item.active_dns_port : undefined
+  const dynamicTcpPort = isRunning && netSpec?.auto_redirect_tcp && (item.active_redirect_tcp ?? 0) > 0 ? item.active_redirect_tcp : undefined
+  const dynamicUdpPort = isRunning && netSpec?.auto_redirect_udp && (item.active_redirect_udp ?? 0) > 0 ? item.active_redirect_udp : undefined
+  const displayDnsPort = dynamicDnsPort ?? ((netSpec?.dns_port ?? 0) > 0 ? netSpec?.dns_port : undefined)
+  const displayTcpPort = dynamicTcpPort ?? ((netSpec?.redirect_tcp_port ?? 0) > 0 ? netSpec?.redirect_tcp_port : undefined)
+  const displayUdpPort = dynamicUdpPort ?? ((netSpec?.redirect_udp_port ?? 0) > 0 ? netSpec?.redirect_udp_port : undefined)
+  const dnsPortHint = displayDnsPort
+    ? `端口 127.0.0.1:${displayDnsPort}${dynamicDnsPort ? '（动态分配）' : ''} · 异常时自动回落默认 DNS`
+    : '动态分配本机端口 · 异常时自动回落默认 DNS'
+  const redirectPortHint = [
+    displayTcpPort ? `TCP :${displayTcpPort}${dynamicTcpPort ? '（动态）' : ''}` : netSpec?.auto_redirect_tcp ? 'TCP 动态分配' : '',
+    displayUdpPort ? `UDP :${displayUdpPort}${dynamicUdpPort ? '（动态）' : ''}` : netSpec?.auto_redirect_udp ? 'UDP 动态分配' : '',
+  ].filter(Boolean).join(' / ')
   const needDevicePicker = dnsScope === 'devices' || redirectScope === 'devices'
 
   function toggleMac(mac: string) {
@@ -784,7 +803,7 @@ function ConfigModal({ item, close, reload }: Close & { item: PluginItem; reload
                   options={dnsScopeOptions}
                   onChange={(next) => setDnsScope(next as NetworkScope)}
                 />
-                <small class="muted">端口 127.0.0.1:{netSpec?.dns_port} · 异常时自动回落默认 DNS</small>
+                <small class="muted">{dnsPortHint}</small>
               </div>
             )}
             {hasRedirect && (
@@ -796,12 +815,7 @@ function ConfigModal({ item, close, reload }: Close & { item: PluginItem; reload
                   options={redirectScopeOptions}
                   onChange={(next) => setRedirectScope(next as NetworkScope)}
                 />
-                <small class="muted">
-                  {[
-                    netSpec?.redirect_tcp_port ? `TCP :${netSpec.redirect_tcp_port}` : '',
-                    netSpec?.redirect_udp_port ? `UDP :${netSpec.redirect_udp_port}` : '',
-                  ].filter(Boolean).join(' / ')}
-                </small>
+                {redirectPortHint && <small class="muted">{redirectPortHint}</small>}
               </div>
             )}
             {needDevicePicker && (
@@ -1015,7 +1029,7 @@ function LogsModal({ item, close }: Close & { item: PluginItem }) {
   )
 }
 
-function PluginCard({
+export function PluginCard({
   item,
   available,
   onOpenDialog,
@@ -1053,6 +1067,20 @@ function PluginCard({
   }, [menuOpen])
   const m = item.manifest
   const cpuLabel = formatCpuAffinity(m.cpu_affinity)
+  const dynamicPorts = formatDynamicPorts(item)
+  const dnsBadgePort = item.running && m.network?.auto_dns_port && (item.active_dns_port ?? 0) > 0 ? item.active_dns_port : undefined
+  const redirBadgeTcp = item.running && m.network?.auto_redirect_tcp && (item.active_redirect_tcp ?? 0) > 0 ? item.active_redirect_tcp : undefined
+  const redirBadgeUdp = item.running && m.network?.auto_redirect_udp && (item.active_redirect_udp ?? 0) > 0 ? item.active_redirect_udp : undefined
+  const dnsBadgeTitle = [
+    dnsBadgePort ? `DNS :${dnsBadgePort}` : '',
+    `已应答 ${item.network_status.dns_answered}`,
+    `回落 ${item.network_status.dns_fallback}`,
+  ].filter(Boolean).join(' · ')
+  const redirectBadgeTitle = [
+    redirBadgeTcp ? `TCP :${redirBadgeTcp}` : '',
+    redirBadgeUdp ? `UDP :${redirBadgeUdp}` : '',
+    item.network_status.ipv6_nat ? 'IPv4 / IPv6 透明转发' : 'IPv4 透明转发',
+  ].filter(Boolean).join(' · ')
   const declaresTrafficHook =
     (m.network?.dns_port ?? 0) > 0 ||
     !!m.network?.auto_dns_port ||
@@ -1207,10 +1235,15 @@ function PluginCard({
             <span class="rpkg-meta-item">{item.autostart ? (isScheduledTask ? '定时已启用' : '开机自启') : '手动启动'}</span>
           )}
           {cpuLabel && <span class="rpkg-meta-item">{cpuLabel}</span>}
+          {dynamicPorts.length > 0 && (
+            <span class="rpkg-meta-item" title="当前运行时动态分配的本机端口">
+              {dynamicPorts.join(' · ')}
+            </span>
+          )}
           {item.network_status.dns_active && (
             <Badge
               tone="teal"
-              title={`已应答 ${item.network_status.dns_answered} · 回落 ${item.network_status.dns_fallback}`}
+              title={dnsBadgeTitle}
             >
               DNS 接管
             </Badge>
@@ -1218,7 +1251,7 @@ function PluginCard({
           {item.network_status.redirect_active && (
             <Badge
               tone="teal"
-              title={item.network_status.ipv6_nat ? 'IPv4 / IPv6 透明转发' : 'IPv4 透明转发'}
+              title={redirectBadgeTitle}
             >
               透明转发
             </Badge>

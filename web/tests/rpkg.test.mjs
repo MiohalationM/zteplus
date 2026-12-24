@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import * as esbuild from 'esbuild'
 import {
   allSchemaFields, canInstallMarketPackage, classifyMarketRepo, describeMarketProgress,
-  describeUploadProgress, devicePluginBadges, formatCpuAffinity, formatHookLabel,
+  describeUploadProgress, devicePluginBadges, formatCpuAffinity, formatDynamicPorts, formatHookLabel,
   formatPackageOptionLabel, formatTransferBytes, hasNetworkHook, isOfficialMarketRepo,
   MARKET_CATEGORIES, marketCategoryLabel, marketHardwareTags, marketHotScore,
   marketPackageHint, marketReleasePageUrl, marketVariantLabel, MAX_INTERNAL_PACKAGE_BYTES,
@@ -884,6 +884,7 @@ test('marketCancel requires non-empty opId and marketInstall uses 810s timeout',
       body: { repo: 'owner/demo', package: 7, key: 2, install: true, op_id: 'op-123' },
       opts: { timeoutMs: 810_000, signal: undefined },
     })
+    assert.equal('storage' in calls[1].body, false)
 
     await rpkgApi.marketInstall('owner/demo', 7, 2, { opId: 'op-usb', storage: 'usb' })
     assert.deepEqual(calls[2], {
@@ -893,6 +894,15 @@ test('marketCancel requires non-empty opId and marketInstall uses 810s timeout',
       opts: { timeoutMs: 810_000, signal: undefined },
     })
 
+    await rpkgApi.marketInstall('owner/demo', 7, 2, { opId: 'op-internal', storage: 'internal' })
+    assert.deepEqual(calls[3], {
+      path: '/rpkg/market',
+      method: 'POST',
+      body: { repo: 'owner/demo', package: 7, key: 2, install: true, op_id: 'op-internal', storage: 'internal' },
+      opts: { timeoutMs: 810_000, signal: undefined },
+    })
+
+    const smallFile = { name: 'small.rpkg', size: 1024 }
     const largeFile = { name: 'big.rpkg', size: 60 * 1024 * 1024 }
     const origFormData = globalThis.FormData
     globalThis.FormData = class {
@@ -903,10 +913,18 @@ test('marketCancel requires non-empty opId and marketInstall uses 810s timeout',
       await assert.rejects(() => rpkgApi.inspectPackage(largeFile, undefined, 'internal'), /32 MiB/)
       await rpkgApi.inspectPackage(largeFile, undefined, 'usb')
       await rpkgApi.installPackage(largeFile, undefined, 'usb')
-      assert.equal(calls[3].upload, true)
-      assert.equal(calls[3].path, '/rpkg/inspect?storage=usb')
-      assert.equal(calls[4].upload, true)
-      assert.equal(calls[4].path, '/rpkg/install?storage=usb')
+      await rpkgApi.inspectPackage(smallFile, undefined, 'internal')
+      await rpkgApi.installPackage(smallFile, undefined, 'internal')
+      await rpkgApi.inspectPackage(smallFile)
+      await rpkgApi.installPackage(smallFile)
+      assert.deepEqual(calls.slice(4, 10).map((c) => [c.upload, c.path]), [
+        [true, '/rpkg/inspect?storage=usb'],
+        [true, '/rpkg/install?storage=usb'],
+        [true, '/rpkg/inspect?storage=internal'],
+        [true, '/rpkg/install?storage=internal'],
+        [true, '/rpkg/inspect'],
+        [true, '/rpkg/install'],
+      ])
     } finally {
       globalThis.FormData = origFormData
     }
@@ -918,7 +936,7 @@ test('marketCancel requires non-empty opId and marketInstall uses 810s timeout',
     await rpkgApi.fetchBackupPluginRecipes()
     await rpkgApi.applyBackupPluginRecipe('my/plugin')
     await rpkgApi.clearBackupPluginRecipes()
-    assert.deepEqual(calls.slice(5).map((c) => [c.method ?? 'GET', c.path, c.body]), [
+    assert.deepEqual(calls.slice(10).map((c) => [c.method ?? 'GET', c.path, c.body]), [
       ['GET', '/rpkg/usb', undefined],
       ['POST', '/rpkg/usb/bind', { mount_point: '/mnt/usb1_1' }],
       ['POST', '/rpkg/usb/eject', {}],
@@ -1792,5 +1810,614 @@ test('ReleaseModal renders USB storage selector when usb_bound and auto-selects 
     globalThis.__pmHarness = origPmHarness
     globalThis.clearTimeout = origClearTimeout
     globalThis.clearInterval = origClearInterval
+  }
+})
+
+async function loadPluginsHarness() {
+  const entry = fileURLToPath(new URL('../src/plugins.tsx', import.meta.url))
+  const stubPlugin = {
+    name: 'stub-plugins',
+    setup(build) {
+      build.onResolve(
+        { filter: /^(preact\/hooks|preact\/jsx-runtime|lucide-preact|\.\/api|\.\/plugin-market|\.\/rpkg-api|\.\/ui)$/ },
+        (args) => ({ path: args.path, namespace: 'stub' }),
+      )
+      build.onLoad({ filter: /^preact\/hooks$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const useCallback = (fn) => fn
+          export const useState = (init) => globalThis.__pmHarness.useState(init)
+          export const useRef = (init) => globalThis.__pmHarness.useRef(init)
+          export const useEffect = (fn, deps) => globalThis.__pmHarness.useEffect(fn, deps)
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^preact\/jsx-runtime$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const Fragment = 'Fragment'
+          export const jsx = (type, props) => ({ type, props })
+          export const jsxs = (type, props) => ({ type, props })
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^lucide-preact$/, namespace: 'stub' }, () => ({
+        contents: `
+          const Icon = (name) => (props) => ({ type: name, props })
+          export const ArrowLeft = Icon('ArrowLeft')
+          export const ArrowUpRight = Icon('ArrowUpRight')
+          export const FileUp = Icon('FileUp')
+          export const HardDrive = Icon('HardDrive')
+          export const LoaderCircle = Icon('LoaderCircle')
+          export const MoreHorizontal = Icon('MoreHorizontal')
+          export const Package = Icon('Package')
+          export const Play = Icon('Play')
+          export const RefreshCw = Icon('RefreshCw')
+          export const RotateCcw = Icon('RotateCcw')
+          export const Settings = Icon('Settings')
+          export const Square = Icon('Square')
+          export const Store = Icon('Store')
+          export const Terminal = Icon('Terminal')
+          export const Trash2 = Icon('Trash2')
+          export const Unplug = Icon('Unplug')
+          export const Zap = Icon('Zap')
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/api$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const api = (...args) => globalThis.__pluginsApi.api(...args)
+          export const useRemote = () => ({ data: undefined, error: '', reload: async () => {} })
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/plugin-market$/, namespace: 'stub' }, () => ({
+        contents: `
+          const comp = (name) => (props) => ({ type: name, props })
+          export const Marketplace = comp('Marketplace')
+          export const ReleaseModal = comp('ReleaseModal')
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/rpkg-api$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const applyBackupPluginRecipe = (...args) => globalThis.__pluginsApi.applyBackupPluginRecipe?.(...args)
+          export const bindUSBVolume = (...args) => globalThis.__pluginsApi.bindUSBVolume?.(...args)
+          export const clearBackupPluginRecipes = (...args) => globalThis.__pluginsApi.clearBackupPluginRecipes?.(...args)
+          export const configurePlugin = (...args) => globalThis.__pluginsApi.configurePlugin?.(...args)
+          export const deletePluginIcon = (...args) => globalThis.__pluginsApi.deletePluginIcon?.(...args)
+          export const ejectUSBVolume = (...args) => globalThis.__pluginsApi.ejectUSBVolume?.(...args)
+          export const fetchPluginConfig = (...args) => globalThis.__pluginsApi.fetchPluginConfig?.(...args)
+          export const fetchPluginLogs = (...args) => globalThis.__pluginsApi.fetchPluginLogs?.(...args)
+          export const inspectPackage = (...args) => globalThis.__pluginsApi.inspectPackage(...args)
+          export const installPackage = (...args) => globalThis.__pluginsApi.installPackage(...args)
+          export const pluginControl = (...args) => globalThis.__pluginsApi.pluginControl(...args)
+          export const runCustomAction = (...args) => globalThis.__pluginsApi.runCustomAction?.(...args)
+          export const unbindUSBVolume = (...args) => globalThis.__pluginsApi.unbindUSBVolume?.(...args)
+          export const uploadPluginIcon = (...args) => globalThis.__pluginsApi.uploadPluginIcon?.(...args)
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/ui$/, namespace: 'stub' }, () => ({
+        contents: `
+          const comp = (name) => (props) => ({ type: name, props })
+          export const Badge = comp('Badge')
+          export const Button = comp('Button')
+          export const Card = comp('Card')
+          export const Confirm = comp('Confirm')
+          export const Failure = comp('Failure')
+          export const Loader = comp('Loader')
+          export const Modal = comp('Modal')
+          export const Password = comp('Password')
+          export const Select = comp('Select')
+          export const Selection = comp('Selection')
+          export const Toggle = comp('Toggle')
+          export const bytes = (v) => String(v ?? 0) + ' B'
+          export const useAction = () => ({ busy: false, error: '', clear: () => {}, run: async (fn, msg) => { await fn(); if (msg) globalThis.__pluginsApi.notify(msg, 'ok') } })
+          export const useConsole = () => ({ status: {}, tab: '', reload: async () => {}, notify: (...args) => globalThis.__pluginsApi.notify(...args) })
+          export const useModalClose = (fallback) => fallback
+        `,
+        loader: 'js',
+      }))
+    },
+  }
+  const built = await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    jsx: 'automatic',
+    jsxImportSource: 'preact',
+    plugins: [stubPlugin],
+  })
+  const code = built.outputFiles[0].text
+  return import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`)
+}
+
+test('M23: USB market helpers require fits_usb === true strictly and ReleaseModal enforces it', async () => {
+  const missingFitsUsb = {
+    id: 40,
+    name: 'mystery-arm64.rpkg',
+    size: 48 * 1024 * 1024,
+    arch_match: true,
+    fits_storage: false,
+  }
+  const falseFitsUsb = { ...missingFitsUsb, id: 41, fits_usb: false }
+  const trueFitsUsb = { ...missingFitsUsb, id: 42, fits_usb: true }
+  const unknownArchFitsUsb = { id: 43, name: 'unmatched.rpkg', size: 1024, fits_usb: true }
+
+  assert.equal(canInstallMarketPackage(missingFitsUsb, 'usb'), false)
+  assert.equal(canInstallMarketPackage(falseFitsUsb, 'usb'), false)
+  assert.equal(canInstallMarketPackage(trueFitsUsb, 'usb'), true)
+  assert.equal(pickRecommendedPackage({ assets: [missingFitsUsb, falseFitsUsb] }, 'usb'), 0)
+  assert.equal(pickRecommendedPackage({ assets: [missingFitsUsb, trueFitsUsb] }, 'usb'), 42)
+
+  assert.equal(
+    formatPackageOptionLabel(missingFitsUsb, 40, '48 MiB', '', 'usb'),
+    'mystery-arm64.rpkg · 48 MiB · USB 空间不足',
+  )
+  assert.equal(
+    formatPackageOptionLabel(falseFitsUsb, 41, '48 MiB', '', 'usb'),
+    'mystery-arm64.rpkg · 48 MiB · USB 空间不足',
+  )
+
+  const relWithUSB = {
+    usb_bound: true,
+    usb_free_bytes: 512 * 1024 * 1024,
+    usb_budget_bytes: 80 * 1024 * 1024,
+    assets: [missingFitsUsb],
+  }
+  assert.deepEqual(
+    marketPackageHint(relWithUSB, missingFitsUsb, 'usb'),
+    { tone: 'amber', text: '当前 USB 扩展盘剩余空间不足（约 80 MiB）' },
+  )
+  assert.deepEqual(
+    marketPackageHint(relWithUSB, missingFitsUsb, 'internal'),
+    { tone: 'amber', text: '该版本超出当前可用空间，请先清理闲置插件' },
+  )
+  assert.deepEqual(
+    marketPackageHint(relWithUSB, undefined, 'internal'),
+    { tone: 'amber', text: '当前可用空间不足，请先清理闲置插件' },
+  )
+
+  const { ReleaseModal } = await loadPluginMarketHarness()
+  const origWindow = globalThis.window
+  const origPmApi = globalThis.__pmApi
+  const origPmHarness = globalThis.__pmHarness
+  const origClearTimeout = globalThis.clearTimeout
+  const origClearInterval = globalThis.clearInterval
+
+  globalThis.window = {
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    dispatchEvent: () => true,
+  }
+  globalThis.clearTimeout = () => {}
+  globalThis.clearInterval = () => {}
+
+  try {
+    // 1. Missing fits_usb: must NOT auto-select USB, badge shows USB 空间不足 on USB tab, install stays disabled
+    const installCalls = []
+    globalThis.__pmApi = {
+      marketSearch: async () => [],
+      marketRelease: async () => ({
+        tag_name: 'v1.0.0',
+        usb_bound: true,
+        usb_free_bytes: 2 * 1024 * 1024 * 1024,
+        assets: [missingFitsUsb],
+      }),
+      marketInstall: async (repo, pkgId, keyId, opts) => {
+        installCalls.push({ repo, pkgId, keyId, storage: opts?.storage })
+        return {}
+      },
+      marketCancel: async () => ({ ok: true, canceled: true }),
+      marketProgress: async () => ({ active: false, downloaded_bytes: 0, total_bytes: 0 }),
+      notify: () => {},
+    }
+    const runner = createHookRunner(ReleaseModal)
+    const props = {
+      repo: 'community/mystery',
+      repoMeta: { full_name: 'community/mystery', description: 'm', stargazers_count: 1, topics: [], topics_known: true },
+      close: () => {},
+      onInstalled: async () => {},
+      onOpenImport: () => {},
+    }
+    runner.render(props)
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+    const targetGroup = collectNodes(runner.getTree(), (n) => n.type === 'div' && n.props?.['aria-label'] === '安装位置')[0]
+    const targetBtns = collectNodes(targetGroup, (n) => n.type === 'button')
+    assert.equal(targetBtns[0].props['aria-pressed'], true)
+    assert.equal(targetBtns[1].props['aria-pressed'], false)
+    const primaryInternal = collectNodes(runner.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0]
+    assert.equal(primaryInternal.props.disabled, true)
+
+    targetBtns[1].props.onClick()
+    runner.render(props)
+    const badges = collectNodes(runner.getTree(), (n) => typeof n.type === 'function' && n.props?.tone === 'amber')
+    assert.ok(badges.some((b) => flattenText(b) === 'USB 空间不足'))
+    assert.match(flattenText(runner.getTree()), /USB 扩展盘剩余空间不足/)
+    const primaryUsb = collectNodes(runner.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0]
+    assert.equal(primaryUsb.props.disabled, true)
+    runner.unmount()
+
+    // 2. fits_storage omitted (not false) + fits_usb: true must NOT auto-default to USB
+    globalThis.__pmApi = {
+      ...globalThis.__pmApi,
+      marketRelease: async () => ({
+        tag_name: 'v1.0.0',
+        usb_bound: true,
+        assets: [unknownArchFitsUsb],
+      }),
+    }
+    const runnerNoAuto = createHookRunner(ReleaseModal)
+    runnerNoAuto.render(props)
+    await new Promise((r) => setImmediate(r))
+    runnerNoAuto.render(props)
+    const noAutoGroup = collectNodes(runnerNoAuto.getTree(), (n) => n.type === 'div' && n.props?.['aria-label'] === '安装位置')[0]
+    const noAutoBtns = collectNodes(noAutoGroup, (n) => n.type === 'button')
+    assert.equal(noAutoBtns[0].props['aria-pressed'], true)
+    assert.equal(noAutoBtns[1].props['aria-pressed'], false)
+    runnerNoAuto.unmount()
+
+    // 3. M22: ReleaseModal explicitly passes 'internal' when usb_bound, and omits storage when not usb_bound
+    globalThis.__pmApi = {
+      ...globalThis.__pmApi,
+      marketRelease: async () => ({
+        tag_name: 'v1.0.0',
+        usb_bound: true,
+        assets: [{ id: 60, name: 'small.rpkg', size: 1024, arch_match: true, fits_storage: true, fits_usb: true }],
+      }),
+    }
+    const runnerBound = createHookRunner(ReleaseModal)
+    runnerBound.render(props)
+    await new Promise((r) => setImmediate(r))
+    runnerBound.render(props)
+    collectNodes(runnerBound.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0].props.onClick()
+    await new Promise((r) => setImmediate(r))
+    runnerBound.unmount()
+
+    globalThis.__pmApi = {
+      ...globalThis.__pmApi,
+      marketRelease: async () => ({
+        tag_name: 'v1.0.0',
+        assets: [{ id: 61, name: 'small.rpkg', size: 1024, arch_match: true, fits_storage: true }],
+      }),
+    }
+    const runnerUnbound = createHookRunner(ReleaseModal)
+    runnerUnbound.render(props)
+    await new Promise((r) => setImmediate(r))
+    runnerUnbound.render(props)
+    collectNodes(runnerUnbound.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0].props.onClick()
+    await new Promise((r) => setImmediate(r))
+    runnerUnbound.unmount()
+
+    assert.deepEqual(installCalls, [
+      { repo: 'community/mystery', pkgId: 60, keyId: 0, storage: 'internal' },
+      { repo: 'community/mystery', pkgId: 61, keyId: 0, storage: undefined },
+    ])
+
+    // 4. Non-recommended asset with fits_storage === false && fits_usb === true auto-defaults to USB
+    globalThis.__pmApi = {
+      ...globalThis.__pmApi,
+      marketRelease: async () => ({
+        tag_name: 'v1.0.0',
+        usb_bound: true,
+        assets: [missingFitsUsb, trueFitsUsb],
+      }),
+    }
+    const runnerAutoUsb = createHookRunner(ReleaseModal)
+    runnerAutoUsb.render(props)
+    await new Promise((r) => setImmediate(r))
+    runnerAutoUsb.render(props)
+    const autoGroup = collectNodes(runnerAutoUsb.getTree(), (n) => n.type === 'div' && n.props?.['aria-label'] === '安装位置')[0]
+    const autoBtns = collectNodes(autoGroup, (n) => n.type === 'button')
+    assert.equal(autoBtns[1].props['aria-pressed'], true)
+    assert.equal(
+      collectNodes(runnerAutoUsb.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0].props.disabled,
+      false,
+    )
+    runnerAutoUsb.unmount()
+  } finally {
+    globalThis.window = origWindow
+    globalThis.__pmApi = origPmApi
+    globalThis.__pmHarness = origPmHarness
+    globalThis.clearTimeout = origClearTimeout
+    globalThis.clearInterval = origClearInterval
+  }
+})
+
+test('M22 + L1: ImportModal storage target preservation, usb_required gate, and runtime install-only flow', async () => {
+  const { ImportModal } = await loadPluginsHarness()
+  const origWindow = globalThis.window
+  const origApi = globalThis.__pluginsApi
+  const origHarness = globalThis.__pmHarness
+  const origClearInterval = globalThis.clearInterval
+
+  globalThis.window = {
+    setInterval: () => 1,
+    clearInterval: () => {},
+  }
+  globalThis.clearInterval = () => {}
+
+  const activeUsb = {
+    bound_volume_id: 'vol-1',
+    beta: true,
+    volumes: [],
+    active_volume: {
+      mount_point: '/mnt/usb1_1',
+      device: '/dev/sda1',
+      fs_type: 'ext4',
+      total_bytes: 1024 * 1024 * 1024,
+      free_bytes: 512 * 1024 * 1024,
+      read_only: false,
+      no_exec: false,
+      exec_capable: true,
+      volume_id: 'vol-1',
+      bound: true,
+    },
+  }
+
+  try {
+    // 1. usb_required with active USB: auto-selects USB; switching back to 'internal' blocks install with amber warning
+    const inspectCalls = []
+    const installCalls = []
+    const controlCalls = []
+    const notices = []
+    globalThis.__pluginsApi = {
+      api: async () => ({}),
+      inspectPackage: async (_file, _onProgress, storage) => {
+        inspectCalls.push(storage)
+        return {
+          manifest: {
+            format: 1,
+            id: 'usb-tool',
+            name: 'USB Tool',
+            version: '1.0.0',
+            arch: 'arm64',
+            kind: 'service',
+            requires: { storage: 'usb_required' },
+          },
+          files: [],
+          package_bytes: 1024,
+          expanded_bytes: 2048,
+          package_sha256: 'abc',
+          signature_status: 'verified',
+        }
+      },
+      installPackage: async (_file, _onProgress, storage) => {
+        installCalls.push(storage)
+        return {
+          id: 'usb-tool',
+          manifest: { format: 1, id: 'usb-tool', name: 'USB Tool', version: '1.0.0', arch: 'arm64', kind: 'service' },
+          running: false,
+        }
+      },
+      pluginControl: async (...args) => {
+        controlCalls.push(args)
+        return {}
+      },
+      notify: (msg, tone) => notices.push({ msg, tone }),
+    }
+
+    const runner = createHookRunner(ImportModal)
+    const file = { name: 'usb-tool.rpkg', size: 1024 }
+    const props = { close: () => {}, items: [], reload: async () => {}, initialFile: file, usbStatus: activeUsb }
+    runner.render(props)
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+
+    const targetGroup = collectNodes(runner.getTree(), (n) => n.type === 'div' && n.props?.['aria-label'] === '安装位置')[0]
+    const targetBtns = collectNodes(targetGroup, (n) => n.type === 'button')
+    assert.equal(targetBtns[1].props['aria-pressed'], true)
+    assert.deepEqual(inspectCalls, ['internal'])
+
+    // User manually switches back to internal -> blocked with exact amber warning
+    targetBtns[0].props.onClick()
+    runner.render(props)
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+    assert.deepEqual(inspectCalls, ['internal', 'internal'])
+    const blockedText = flattenText(runner.getTree())
+    assert.match(blockedText, /该插件要求安装到 USB 扩展存储，请切换目标位置为 USB/)
+    const primaryBlocked = collectNodes(runner.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0]
+    assert.equal(primaryBlocked.props.disabled, true)
+    // Calling handler directly is also guarded
+    await primaryBlocked.props.onClick()
+    assert.equal(installCalls.length, 0)
+    runner.unmount()
+
+    // 2. Active USB with regular plugin explicitly passes 'internal' on install
+    inspectCalls.length = 0
+    installCalls.length = 0
+    controlCalls.length = 0
+    globalThis.__pluginsApi = {
+      ...globalThis.__pluginsApi,
+      inspectPackage: async (_file, _onProgress, storage) => {
+        inspectCalls.push(storage)
+        return {
+          manifest: { format: 1, id: 'svc', name: 'Svc', version: '1.0.0', arch: 'arm64', kind: 'service' },
+          files: [],
+          package_bytes: 1024,
+          expanded_bytes: 2048,
+          package_sha256: 'abc',
+          signature_status: 'verified',
+        }
+      },
+      installPackage: async (_file, _onProgress, storage) => {
+        installCalls.push(storage)
+        return {
+          id: 'svc',
+          manifest: { format: 1, id: 'svc', name: 'Svc', version: '1.0.0', arch: 'arm64', kind: 'service' },
+          running: false,
+        }
+      },
+    }
+    const runnerInternal = createHookRunner(ImportModal)
+    runnerInternal.render(props)
+    await new Promise((r) => setImmediate(r))
+    runnerInternal.render(props)
+    collectNodes(runnerInternal.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0].props.onClick()
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(inspectCalls, ['internal'])
+    assert.deepEqual(installCalls, ['internal'])
+    assert.deepEqual(controlCalls, [['svc', 'start']])
+    runnerInternal.unmount()
+
+    // 3. No USB bound omits storage (undefined) and kind === 'runtime' renders install-only without calling start
+    inspectCalls.length = 0
+    installCalls.length = 0
+    controlCalls.length = 0
+    globalThis.__pluginsApi = {
+      ...globalThis.__pluginsApi,
+      inspectPackage: async (_file, _onProgress, storage) => {
+        inspectCalls.push(storage)
+        return {
+          manifest: { format: 1, id: 'zteplus-box', name: 'Box Runtime', version: '1.0.0', arch: 'arm64', kind: 'runtime' },
+          files: [],
+          package_bytes: 1024,
+          expanded_bytes: 2048,
+          package_sha256: 'abc',
+          signature_status: 'verified',
+        }
+      },
+      installPackage: async (_file, _onProgress, storage) => {
+        installCalls.push(storage)
+        return {
+          id: 'zteplus-box',
+          manifest: { format: 1, id: 'zteplus-box', name: 'Box Runtime', version: '1.0.0', arch: 'arm64', kind: 'runtime' },
+          running: false,
+        }
+      },
+    }
+    const runnerRuntime = createHookRunner(ImportModal)
+    const runtimeProps = { close: () => {}, items: [], reload: async () => {}, initialFile: file }
+    runnerRuntime.render(runtimeProps)
+    await new Promise((r) => setImmediate(r))
+    runnerRuntime.render(runtimeProps)
+    const foot = collectNodes(runnerRuntime.getTree(), (n) => n.type === 'div' && n.props?.class === 'modal-foot')[0]
+    const footBtns = collectNodes(foot, (n) => typeof n.type === 'function')
+    assert.deepEqual(footBtns.map(flattenText), ['取消', '立即安装'])
+    footBtns[1].props.onClick()
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(inspectCalls, [undefined])
+    assert.deepEqual(installCalls, [undefined])
+    assert.deepEqual(controlCalls, [])
+    runnerRuntime.unmount()
+  } finally {
+    globalThis.window = origWindow
+    globalThis.__pluginsApi = origApi
+    globalThis.__pmHarness = origHarness
+    globalThis.clearInterval = origClearInterval
+  }
+})
+
+test('M13: formatDynamicPorts, PluginCard, and ConfigModal surface dynamic ports cleanly', async () => {
+  const baseItem = {
+    id: 'dyn-dns',
+    manifest: {
+      format: 1,
+      id: 'dyn-dns',
+      name: 'Dyn DNS',
+      version: '1.0.0',
+      arch: 'arm64',
+      kind: 'service',
+      web_ui: { auto_port: true },
+      network: { auto_dns_port: true, auto_redirect_tcp: true, auto_redirect_udp: true },
+    },
+    signature_status: 'verified',
+    package_sha256: 'abc',
+    state: 'running',
+    running: true,
+    autostart: true,
+    network_config: { dns_scope: 'lan', redirect_scope: 'lan' },
+    network_status: { dns_active: true, dns_answered: 12, dns_fallback: 1, redirect_active: true, ipv6_nat: false },
+    active_admin_port: 18080,
+    active_dns_port: 10531,
+    active_redirect_tcp: 17892,
+    active_redirect_udp: 17893,
+    mcp_enabled: false,
+    rollback_available: false,
+    etag: 'e1',
+  }
+
+  assert.deepEqual(formatDynamicPorts(baseItem), ['Web :18080', 'DNS :10531', 'TCP :17892', 'UDP :17893'])
+  assert.deepEqual(formatDynamicPorts({ ...baseItem, running: false }), [])
+  assert.deepEqual(
+    formatDynamicPorts({
+      ...baseItem,
+      manifest: {
+        ...baseItem.manifest,
+        web_ui: { port: 8080 },
+        network: { dns_port: 1053, redirect_tcp_port: 7892, redirect_udp_port: 7893 },
+      },
+    }),
+    [],
+  )
+  assert.deepEqual(
+    formatDynamicPorts({ ...baseItem, active_admin_port: 0, active_redirect_udp: undefined }),
+    ['DNS :10531', 'TCP :17892'],
+  )
+
+  const { PluginCard, ConfigModal } = await loadPluginsHarness()
+  const origApi = globalThis.__pluginsApi
+  const origHarness = globalThis.__pmHarness
+  globalThis.__pluginsApi = { api: async () => ({}), notify: () => {} }
+
+  try {
+    const cardRunner = createHookRunner(PluginCard)
+    cardRunner.render({ item: baseItem, available: true, onOpenDialog: () => {}, reload: async () => {} })
+    const cardTree = cardRunner.getTree()
+    const portChip = collectNodes(cardTree, (n) => n.type === 'span' && n.props?.title === '当前运行时动态分配的本机端口')[0]
+    assert.ok(portChip)
+    assert.equal(flattenText(portChip), 'Web :18080 · DNS :10531 · TCP :17892 · UDP :17893')
+    const badges = collectNodes(cardTree, (n) => typeof n.type === 'function' && n.props?.tone === 'teal')
+    const dnsBadge = badges.find((b) => flattenText(b) === 'DNS 接管')
+    const redirBadge = badges.find((b) => flattenText(b) === '透明转发')
+    assert.equal(dnsBadge.props.title, 'DNS :10531 · 已应答 12 · 回落 1')
+    assert.equal(redirBadge.props.title, 'TCP :17892 · UDP :17893 · IPv4 透明转发')
+    cardRunner.unmount()
+
+    const staticCardRunner = createHookRunner(PluginCard)
+    staticCardRunner.render({
+      item: {
+        ...baseItem,
+        manifest: {
+          ...baseItem.manifest,
+          web_ui: { port: 8080 },
+          network: { dns_port: 1053, redirect_tcp_port: 7892 },
+        },
+      },
+      available: true,
+      onOpenDialog: () => {},
+      reload: async () => {},
+    })
+    assert.equal(
+      collectNodes(staticCardRunner.getTree(), (n) => n.type === 'span' && n.props?.title === '当前运行时动态分配的本机端口').length,
+      0,
+    )
+    const staticBadges = collectNodes(staticCardRunner.getTree(), (n) => typeof n.type === 'function' && n.props?.tone === 'teal')
+    assert.equal(staticBadges.find((b) => flattenText(b) === 'DNS 接管').props.title, '已应答 12 · 回落 1')
+    assert.equal(staticBadges.find((b) => flattenText(b) === '透明转发').props.title, 'IPv4 透明转发')
+    staticCardRunner.unmount()
+
+    const cfgRunningRunner = createHookRunner(ConfigModal)
+    cfgRunningRunner.render({ item: baseItem, close: () => {}, reload: async () => {} })
+    const cfgRunningText = flattenText(cfgRunningRunner.getTree())
+    assert.match(cfgRunningText, /端口 127\.0\.0\.1:10531（动态分配）/)
+    assert.match(cfgRunningText, /TCP :17892（动态） \/ UDP :17893（动态）/)
+    assert.doesNotMatch(cfgRunningText, /undefined/)
+    cfgRunningRunner.unmount()
+
+    const cfgStoppedRunner = createHookRunner(ConfigModal)
+    cfgStoppedRunner.render({ item: { ...baseItem, running: false }, close: () => {}, reload: async () => {} })
+    const cfgStoppedText = flattenText(cfgStoppedRunner.getTree())
+    assert.match(cfgStoppedText, /动态分配本机端口/)
+    assert.match(cfgStoppedText, /TCP 动态分配 \/ UDP 动态分配/)
+    assert.doesNotMatch(cfgStoppedText, /undefined/)
+    cfgStoppedRunner.unmount()
+  } finally {
+    globalThis.__pluginsApi = origApi
+    globalThis.__pmHarness = origHarness
   }
 })
