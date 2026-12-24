@@ -39,6 +39,7 @@ type PluginRedirectStatus struct {
 type pluginRedirectState struct {
 	spec     PluginRedirectSpec
 	chain    string
+	ipv4NAT  bool
 	ipv6NAT  bool
 	failed   bool
 	removing bool
@@ -181,7 +182,9 @@ func redirectCIDRsForFamily(cidrs []string, ipv6 bool) []string {
 func (m *Manager) installRedirectLocked(ctx context.Context, st *pluginRedirectState) error {
 	v4CIDRs := redirectCIDRsForFamily(st.spec.RedirectCIDRs, false)
 	v6CIDRs := redirectCIDRsForFamily(st.spec.RedirectCIDRs, true)
+	st.ipv4NAT = false
 	if len(st.spec.RedirectCIDRs) == 0 || len(v4CIDRs) > 0 {
+		st.ipv4NAT = true
 		if err := m.installPluginChainLocked(ctx, "iptables", st.chain, st.spec, v4CIDRs); err != nil {
 			return err
 		}
@@ -199,13 +202,20 @@ func (m *Manager) installRedirectLocked(ctx context.Context, st *pluginRedirectS
 			}
 		}
 	}
+	if len(st.spec.RedirectCIDRs) > 0 && !st.ipv4NAT && !st.ipv6NAT {
+		return errors.New("当前固件不支持 IPv6 NAT，无法启用仅 IPv6 分流规则")
+	}
 	return nil
 }
 
 func (m *Manager) removeRedirectLocked(ctx context.Context, id string) error {
 	chain := PluginChainName(id)
-	err := m.removePluginChainLocked(ctx, "iptables", chain)
-	if st := m.pluginRedirects[id]; st != nil && st.ipv6NAT {
+	st := m.pluginRedirects[id]
+	var err error
+	if st == nil || st.ipv4NAT {
+		err = m.removePluginChainLocked(ctx, "iptables", chain)
+	}
+	if st != nil && st.ipv6NAT {
 		err = errors.Join(err, m.removePluginChainLocked(ctx, "ip6tables", chain))
 	}
 	return err
@@ -508,6 +518,9 @@ func (m *Manager) checkRedirectsLocked(ctx context.Context) error {
 		for _, st := range m.pluginRedirects {
 			if st.removing || st.failed {
 				return m.refreshRedirectsLocked(ctx, false)
+			}
+			if tool == "iptables" && !st.ipv4NAT {
+				continue
 			}
 			if tool == "ip6tables" && !st.ipv6NAT {
 				continue

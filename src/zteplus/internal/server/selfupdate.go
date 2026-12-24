@@ -443,6 +443,36 @@ func (s *Server) finalizeUpdateDownloadResult(op *updateDownloadOp, err error, d
 	}
 	s.recordUpdateRecentOpLocked(op.opID, op.sessionID, op.state, now)
 	if s.updateDlOp == op {
+		s.setUpdateLastByteAt(time.Time{})
+		switch {
+		case err == nil:
+			s.setUpdateProgress(func(p *UpdateProgress) {
+				p.Active = false
+				p.Phase = "done"
+				p.SpeedBps = 0
+				p.StalledSec = 0
+				if p.TotalBytes > 0 {
+					p.DownloadedBytes = p.TotalBytes
+				}
+				p.Error = ""
+			})
+		case canceled:
+			s.setUpdateProgress(func(p *UpdateProgress) {
+				p.Active = false
+				p.Phase = "canceled"
+				p.SpeedBps = 0
+				p.StalledSec = 0
+				p.Error = errUpdateCanceled.Error()
+			})
+		default:
+			s.setUpdateProgress(func(p *UpdateProgress) {
+				p.Active = false
+				p.Phase = "error"
+				p.SpeedBps = 0
+				p.StalledSec = 0
+				p.Error = err.Error()
+			})
+		}
 		s.updateDlOp = nil
 	}
 	s.updateDlMu.Unlock()
@@ -644,16 +674,18 @@ func (s *Server) handleUpdatePreview(w http.ResponseWriter, r *http.Request) {
 		if pc, ok := s.updatePreCanceled[req.OpID]; ok && (pc.sessionID == "" || pc.sessionID == sessionID) {
 			delete(s.updatePreCanceled, req.OpID)
 			s.recordUpdateRecentOpLocked(req.OpID, sessionID, marketDlCanceled, nowTime)
+			if s.updateDlOp == nil {
+				s.setUpdateLastByteAt(time.Time{})
+				s.setUpdateProgressForSession(sessionID, func(p *UpdateProgress) {
+					*p = UpdateProgress{
+						Active: false,
+						OpID:   req.OpID,
+						Phase:  "canceled",
+						Error:  errUpdateCanceled.Error(),
+					}
+				})
+			}
 			s.updateDlMu.Unlock()
-			s.setUpdateLastByteAt(time.Time{})
-			s.setUpdateProgressForSession(sessionID, func(p *UpdateProgress) {
-				*p = UpdateProgress{
-					Active: false,
-					OpID:   req.OpID,
-					Phase:  "canceled",
-					Error:  errUpdateCanceled.Error(),
-				}
-			})
 			writeError(w, statusClientClosedRequest, "canceled", errUpdateCanceled.Error())
 			return
 		}
@@ -676,15 +708,12 @@ func (s *Server) handleUpdatePreview(w http.ResponseWriter, r *http.Request) {
 		state:     marketDlActive,
 		cancel:    dlCancel,
 	}
-	s.updateDlOp = op
-	s.updateDlMu.Unlock()
-	defer s.finalizeUpdateDownloadOp(op, marketDlDone)
-
 	initialPhase := "manifest"
 	if strings.TrimSpace(req.URL) != "" {
 		initialPhase = "downloading"
 	}
 	startedUnix := nowTime.Unix()
+	s.updateDlOp = op
 	s.setUpdateLastByteAt(time.Time{})
 	s.setUpdateProgressForSession(sessionID, func(p *UpdateProgress) {
 		*p = UpdateProgress{
@@ -694,8 +723,16 @@ func (s *Server) handleUpdatePreview(w http.ResponseWriter, r *http.Request) {
 			StartedAt: startedUnix,
 		}
 	})
+	s.updateDlMu.Unlock()
+	defer s.finalizeUpdateDownloadOp(op, marketDlDone)
+
 	hooks := UpdateProgressHooks{
 		Update: func(fn func(*UpdateProgress)) {
+			s.updateDlMu.Lock()
+			if s.updateDlOp != op {
+				s.updateDlMu.Unlock()
+				return
+			}
 			s.setUpdateProgress(func(p *UpdateProgress) {
 				fn(p)
 				if p.OpID == "" {
@@ -705,48 +742,30 @@ func (s *Server) handleUpdatePreview(w http.ResponseWriter, r *http.Request) {
 					p.StartedAt = startedUnix
 				}
 			})
+			s.updateDlMu.Unlock()
 		},
-		MarkByteAt: s.setUpdateLastByteAt,
+		MarkByteAt: func(t time.Time) {
+			s.updateDlMu.Lock()
+			if s.updateDlOp == op {
+				s.setUpdateLastByteAt(t)
+			}
+			s.updateDlMu.Unlock()
+		},
 		BeforeVerify: func() error {
 			return s.transitionUpdateBeforeVerify(op, dlCtx, r.Context())
 		},
 	}
 
 	preview, err := s.be.PreviewUpdate(WithUpdateProgress(dlCtx, hooks), req)
-	s.setUpdateLastByteAt(time.Time{})
 	canceled := s.finalizeUpdateDownloadResult(op, err, dlCtx, r.Context())
 	if err != nil {
 		if canceled {
-			s.setUpdateProgress(func(p *UpdateProgress) {
-				p.Active = false
-				p.Phase = "canceled"
-				p.SpeedBps = 0
-				p.StalledSec = 0
-				p.Error = errUpdateCanceled.Error()
-			})
 			writeError(w, statusClientClosedRequest, "canceled", errUpdateCanceled.Error())
 			return
 		}
-		s.setUpdateProgress(func(p *UpdateProgress) {
-			p.Active = false
-			p.Phase = "error"
-			p.SpeedBps = 0
-			p.StalledSec = 0
-			p.Error = err.Error()
-		})
 		writeError(w, http.StatusConflict, "update_rejected", err.Error())
 		return
 	}
-	s.setUpdateProgress(func(p *UpdateProgress) {
-		p.Active = false
-		p.Phase = "done"
-		p.SpeedBps = 0
-		p.StalledSec = 0
-		if p.TotalBytes > 0 {
-			p.DownloadedBytes = p.TotalBytes
-		}
-		p.Error = ""
-	})
 	writeJSON(w, http.StatusOK, preview)
 }
 

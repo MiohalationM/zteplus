@@ -1847,6 +1847,18 @@ func (s *server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
 }
 
+func beginChangeError(req workflow.Request, action string) error {
+	if p, ok := ztecfg.ProfileByID(req.ProfileID); ok && req.ProfileID != "" {
+		c := p.Capabilities()
+		if (action == "ssh" && !c.CanSSH) || (action == "install" && !c.CanInstall) ||
+			(action == "restore-standard" && !c.CanRestoreStandard) || (action == "upgrade-lock" && !c.CanLockUpgrade) ||
+			((action == "authorize" || action == "rollback") && !c.CanStockTuning) {
+			return workflow.ErrPluginPlatformUnsupported
+		}
+	}
+	return errors.New("无法保存本机任务记录，未开始操作")
+}
+
 func (s *server) handleTelnet(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Enable bool `json:"enable"`
@@ -1870,6 +1882,7 @@ func (s *server) handleTelnet(w http.ResponseWriter, r *http.Request) {
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, action)
 	if !ok {
+		opErr = beginChangeError(req, action)
 		return
 	}
 	EnsureDataDirNotice(req.WorkDir)
@@ -1917,6 +1930,7 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, "ssh")
 	if !ok {
+		opErr = beginChangeError(req, "ssh")
 		return
 	}
 	if body.ResetHostKey || body.TrustNewHostKey {
@@ -1961,6 +1975,7 @@ func (s *server) handleLockUpgrade(w http.ResponseWriter, r *http.Request) {
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, "upgrade-lock")
 	if !ok {
+		opErr = beginChangeError(req, "upgrade-lock")
 		return
 	}
 	res, err := workflow.LockUpgradeSwitches(r.Context(), req, s.deps, emit)
@@ -2005,6 +2020,7 @@ func (s *server) handleStockTuningAuthorize(w http.ResponseWriter, r *http.Reque
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, "authorize")
 	if !ok {
+		opErr = beginChangeError(req, "authorize")
 		return
 	}
 	res, err := workflow.AuthorizeStockTuning(r.Context(), req, s.deps, workflow.AuthorizeStockTuningOptions{
@@ -2052,6 +2068,7 @@ func (s *server) handleStockTuningRollback(w http.ResponseWriter, r *http.Reques
 	if !dryRun {
 		receipt, ok = s.beginChange(w, req, "rollback")
 		if !ok {
+			opErr = beginChangeError(req, "rollback")
 			return
 		}
 	}
@@ -2130,6 +2147,7 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, "install")
 	if !ok {
+		opErr = beginChangeError(req, "install")
 		return
 	}
 	if body.ResetHostKey || body.TrustNewHostKey {
@@ -2214,6 +2232,7 @@ func (s *server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	receipt, ok := s.beginChange(w, req, "restore-"+string(opts.Tier))
 	if !ok {
+		opErr = beginChangeError(req, "restore-"+string(opts.Tier))
 		return
 	}
 	res, err := workflow.RestoreStock(r.Context(), req, s.deps, opts, emit)

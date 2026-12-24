@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,6 +63,27 @@ type marketAsset struct {
 	Variant     string `json:"variant,omitempty"` // "full" | "slim" | ""
 	ArchMatch   bool   `json:"arch_match"`        // matches current host arch or "any"/unspecified
 	FitsStorage bool   `json:"fits_storage"`      // fits within effective install/upgrade budget
+	sha256Hex   string `json:"-"`
+	downloadURL string `json:"-"`
+}
+
+type rawMarketAsset struct {
+	ID                 int64  `json:"id"`
+	Name               string `json:"name"`
+	Size               int64  `json:"size"`
+	State              string `json:"state"`
+	Downloads          int    `json:"download_count,omitempty"`
+	Digest             string `json:"digest,omitempty"`
+	BrowserDownloadURL string `json:"browser_download_url,omitempty"`
+}
+
+type rawMarketRelease struct {
+	Tag         string           `json:"tag_name"`
+	Name        string           `json:"name,omitempty"`
+	PublishedAt string           `json:"published_at,omitempty"`
+	HTMLURL     string           `json:"html_url,omitempty"`
+	Body        string           `json:"body,omitempty"`
+	Assets      []rawMarketAsset `json:"assets"`
 }
 
 type marketRelease struct {
@@ -334,6 +357,7 @@ const (
 	statusClientClosedRequest = 499
 	marketCacheMaxEntries     = 12
 	marketRepoMetaMaxEntries  = 24
+	marketPubKeyMaxEntries    = 24
 	marketPreCancelMaxEntries = 32
 	marketPreCancelTTL        = 30 * time.Second
 	marketRecentOpMaxEntries  = 16
@@ -345,14 +369,18 @@ const (
 )
 
 var (
-	marketCacheTTL           = 60 * time.Second
-	marketMetaTimeout        = 30 * time.Second
-	marketHeaderTimeout      = 30 * time.Second
-	marketIdleStallTimeout   = 45 * time.Second
-	marketDownloadMaxTimeout = 600 * time.Second
-	marketInstallTimeout     = 120 * time.Second
-	marketMaxResumeAttempts  = 3
-	marketRetryBackoff       = 1 * time.Second
+	marketCacheTTL            = 60 * time.Second
+	marketPubKeyCacheTTL      = 10 * time.Minute
+	marketMetaTimeout         = 30 * time.Second
+	marketHeaderTimeout       = 30 * time.Second
+	marketIdleStallTimeout    = 45 * time.Second
+	marketDownloadMaxTimeout  = 600 * time.Second
+	marketInstallTimeout      = 120 * time.Second
+	marketMaxResumeAttempts   = 3
+	marketRetryBackoff        = 1 * time.Second
+	marketMirrorPrefixes      = []string{"https://edgeone.gh-proxy.org/", "https://gh-proxy.org/", "https://gh-proxy.com/"}
+	marketMirrorHeaderTimeout = 10 * time.Second
+	marketMirrorIdleTimeout   = 20 * time.Second
 )
 
 var (
@@ -566,6 +594,11 @@ type marketRepoMetaCacheEntry struct {
 	expires time.Time
 }
 
+type marketPubKeyEntry struct {
+	key     ed25519.PublicKey
+	expires time.Time
+}
+
 type marketCache struct {
 	mu        sync.Mutex
 	searches  map[string]marketSearchCacheEntry
@@ -574,6 +607,8 @@ type marketCache struct {
 	rOrder    []string
 	repoMetas map[string]marketRepoMetaCacheEntry
 	mOrder    []string
+	pubkeys   map[string]marketPubKeyEntry
+	pOrder    []string
 }
 
 func cloneMarketTopics(in []string) []string {
@@ -795,6 +830,66 @@ func (mc *marketCache) putRelease(repo string, rel marketRelease) {
 	mc.rOrder = lruTouch(mc.rOrder, key)
 }
 
+func marketPubKeyCacheKey(repo string, key marketAsset) string {
+	return strings.ToLower(repo) + "#" + strconv.FormatInt(key.ID, 10) + "#" + key.sha256Hex
+}
+
+func cloneEd25519PublicKey(in ed25519.PublicKey) ed25519.PublicKey {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(ed25519.PublicKey, len(in))
+	copy(out, in)
+	return out
+}
+
+func (mc *marketCache) getPubKey(cacheKey string) (ed25519.PublicKey, bool) {
+	if mc == nil || marketPubKeyCacheTTL <= 0 || cacheKey == "" {
+		return nil, false
+	}
+	now := time.Now()
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if mc.pubkeys == nil {
+		return nil, false
+	}
+	entry, ok := mc.pubkeys[cacheKey]
+	if !ok {
+		return nil, false
+	}
+	if !now.Before(entry.expires) {
+		delete(mc.pubkeys, cacheKey)
+		mc.pOrder = lruRemove(mc.pOrder, cacheKey)
+		return nil, false
+	}
+	mc.pOrder = lruTouch(mc.pOrder, cacheKey)
+	return cloneEd25519PublicKey(entry.key), true
+}
+
+func (mc *marketCache) putPubKey(cacheKey string, key ed25519.PublicKey) {
+	if mc == nil || marketPubKeyCacheTTL <= 0 || cacheKey == "" || len(key) == 0 {
+		return
+	}
+	now := time.Now()
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if mc.pubkeys == nil {
+		mc.pubkeys = make(map[string]marketPubKeyEntry, marketPubKeyMaxEntries)
+	}
+	if _, exists := mc.pubkeys[cacheKey]; !exists {
+		for len(mc.pubkeys) >= marketPubKeyMaxEntries && len(mc.pOrder) > 0 {
+			oldest := mc.pOrder[0]
+			mc.pOrder = mc.pOrder[1:]
+			delete(mc.pubkeys, oldest)
+		}
+	}
+	mc.pubkeys[cacheKey] = marketPubKeyEntry{
+		key:     cloneEd25519PublicKey(key),
+		expires: now.Add(marketPubKeyCacheTTL),
+	}
+	mc.pOrder = lruTouch(mc.pOrder, cacheKey)
+}
+
 type marketProgress struct {
 	Active          bool   `json:"active"`
 	OpID            string `json:"op_id,omitempty"`
@@ -802,6 +897,7 @@ type marketProgress struct {
 	PackageID       int64  `json:"package_id,omitempty"`
 	FileName        string `json:"file_name,omitempty"`
 	Phase           string `json:"phase,omitempty"`
+	Source          string `json:"source,omitempty"`
 	DownloadedBytes int64  `json:"downloaded_bytes"`
 	TotalBytes      int64  `json:"total_bytes"`
 	SpeedBps        int64  `json:"speed_bps,omitempty"`
@@ -868,8 +964,12 @@ func formatTransferBytes(b int64) string {
 }
 
 func formatMarketStallErr(got, total int64) error {
-	stallSec := int(math.Round(marketIdleStallTimeout.Seconds()))
-	if stallSec < 1 && marketIdleStallTimeout > 0 {
+	return formatMarketStallErrFor(got, total, marketIdleStallTimeout)
+}
+
+func formatMarketStallErrFor(got, total int64, idleTimeout time.Duration) error {
+	stallSec := int(math.Round(idleTimeout.Seconds()))
+	if stallSec < 1 && idleTimeout > 0 {
 		stallSec = 1
 	}
 	if total > 0 {
@@ -1142,6 +1242,116 @@ func sanitizeReleaseBody(raw string) string {
 	return s
 }
 
+func parseGitHubAssetSHA256(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) != len("sha256:")+64 || !strings.EqualFold(s[:7], "sha256:") {
+		return ""
+	}
+	hexPart := strings.ToLower(s[7:])
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ""
+		}
+	}
+	return hexPart
+}
+
+func validMarketReleaseDownloadURL(repo, raw string) string {
+	if !validRepo(repo) {
+		return ""
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 512 || strings.HasSuffix(s, "#") {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Opaque != "" || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return ""
+	}
+	if u.RawPath != "" {
+		lp := strings.ToLower(u.RawPath)
+		if strings.Contains(lp, "%2f") || strings.Contains(lp, "%5c") {
+			return ""
+		}
+	}
+	trimmed, ok := strings.CutPrefix(u.Path, "/")
+	if !ok {
+		return ""
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 6 {
+		return ""
+	}
+	if !strings.EqualFold(parts[0]+"/"+parts[1], repo) || parts[2] != "releases" || parts[3] != "download" {
+		return ""
+	}
+	for _, seg := range parts[4:] {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "\\") {
+			return ""
+		}
+	}
+	u.Host = "github.com"
+	return u.String()
+}
+
+func normalizeMarketMirrorPrefix(prefix string) (norm, host string) {
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		return "", ""
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	u, err := url.Parse(p)
+	if err != nil || u.Opaque != "" || u.Scheme != "https" || u.Host == "" ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", ""
+	}
+	return p, u.Host
+}
+
+func marketMirrorSourceLabel(prefix string) string {
+	m := strings.TrimSpace(prefix)
+	if m == "" {
+		return "GitHub 直连"
+	}
+	host := m
+	if u, err := url.Parse(m); err == nil && u.Host != "" {
+		host = u.Host
+	} else if !strings.Contains(m, "://") {
+		if u, err := url.Parse("https://" + m); err == nil && u.Host != "" {
+			host = u.Host
+		}
+	}
+	return "镜像 " + host
+}
+
+func marketMirrorRedirect(mirrorHost string) func(*http.Request, []*http.Request) error {
+	return func(next *http.Request, via []*http.Request) error {
+		if len(via) > 5 || next.URL.Scheme != "https" || next.URL.User != nil {
+			return marketErr
+		}
+		allowed := strings.EqualFold(next.URL.Host, mirrorHost)
+		if !allowed {
+			switch strings.ToLower(next.URL.Host) {
+			case "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com":
+				allowed = true
+			}
+		}
+		if !allowed {
+			return marketErr
+		}
+		if len(via) > 0 && !strings.EqualFold(via[len(via)-1].URL.Host, next.URL.Host) {
+			next.Header.Del("Referer")
+			next.Header.Del("Authorization")
+			next.Header.Del("Cookie")
+		}
+		return nil
+	}
+}
+
 func marketRedirect(next *http.Request, via []*http.Request) error {
 	if len(via) > 3 || next.URL.Scheme != "https" || next.URL.User != nil || len(via) == 0 || via[0].Header.Get("Accept") != "application/octet-stream" {
 		return marketErr
@@ -1248,7 +1458,43 @@ func prepareMarketMetaClient(base *http.Client) *http.Client {
 }
 
 func prepareMarketDownloadClient(base *http.Client) *http.Client {
-	return prepareMarketClient(base, 0)
+	c := *base
+	c.CheckRedirect = marketRedirect
+	c.Timeout = 0
+	needsClone := func(tr *http.Transport) bool {
+		return tr.ResponseHeaderTimeout < marketHeaderTimeout ||
+			tr.DisableKeepAlives ||
+			tr.MaxIdleConnsPerHost < 4 ||
+			tr.IdleConnTimeout < 30*time.Second
+	}
+	configure := func(tr *http.Transport) *http.Transport {
+		cloned := tr.Clone()
+		if cloned.ResponseHeaderTimeout < marketHeaderTimeout {
+			cloned.ResponseHeaderTimeout = marketHeaderTimeout
+		}
+		cloned.DisableKeepAlives = false
+		if cloned.MaxIdleConnsPerHost < 4 {
+			cloned.MaxIdleConnsPerHost = 4
+		}
+		if cloned.IdleConnTimeout < 30*time.Second {
+			cloned.IdleConnTimeout = 30 * time.Second
+		}
+		return cloned
+	}
+	if c.Transport == nil {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			if needsClone(dt) {
+				c.Transport = configure(dt)
+			} else {
+				c.Transport = dt
+			}
+		}
+	} else if tr, ok := c.Transport.(*http.Transport); ok && tr != nil {
+		if needsClone(tr) {
+			c.Transport = configure(tr)
+		}
+	}
+	return &c
 }
 
 func trimHTTPOWS(s string) string {
@@ -1404,7 +1650,278 @@ func marketHTTPStatusErr(status int) error {
 	}
 }
 
+func resetTempFile(f *os.File) error {
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	_, err := f.Seek(0, io.SeekStart)
+	return err
+}
+
+func fileSHA256Hex(f *os.File) (string, error) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type marketDownloadCandidate struct {
+	url           string
+	label         string
+	mirrorHost    string
+	headerTimeout time.Duration
+	idleTimeout   time.Duration
+}
+
+func downloadMarketAssetWithMirrors(ctx context.Context, c *http.Client, repo string, pkg marketAsset, hasPubKey bool, tmp *os.File, strictContentLength bool, obs *marketObserver) (int64, error) {
+	var candidates []marketDownloadCandidate
+	if pkg.downloadURL != "" && (pkg.sha256Hex != "" || hasPubKey) {
+		seen := make(map[string]bool, len(marketMirrorPrefixes))
+		for _, rawPrefix := range marketMirrorPrefixes {
+			prefix, host := normalizeMarketMirrorPrefix(rawPrefix)
+			if prefix == "" || seen[prefix] {
+				continue
+			}
+			seen[prefix] = true
+			candidates = append(candidates, marketDownloadCandidate{
+				url:           prefix + pkg.downloadURL,
+				label:         marketMirrorSourceLabel(prefix),
+				mirrorHost:    host,
+				headerTimeout: marketMirrorHeaderTimeout,
+				idleTimeout:   marketMirrorIdleTimeout,
+			})
+		}
+	}
+	candidates = append(candidates, marketDownloadCandidate{
+		url:           "https://api.github.com/repos/" + repo + "/releases/assets/" + strconv.FormatInt(pkg.ID, 10),
+		label:         marketMirrorSourceLabel(""),
+		headerTimeout: marketHeaderTimeout,
+		idleTimeout:   marketIdleStallTimeout,
+	})
+
+	var lastErr error
+	for i, cand := range candidates {
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return 0, formatMarketCeilingErr(0, pkg.Size)
+			}
+			return 0, errMarketCanceled
+		}
+		if i > 0 {
+			if err := resetTempFile(tmp); err != nil {
+				obs.recordCause(err)
+				return 0, errors.New("无法重置临时下载文件")
+			}
+		}
+		obs.markByteAt(time.Time{})
+		obs.update(func(p *marketProgress) {
+			p.Source = cand.label
+			p.DownloadedBytes = 0
+			p.SpeedBps = 0
+			p.StalledSec = 0
+			p.Resumes = 0
+		})
+		candClient := *c
+		candClient.Timeout = 0
+		if cand.mirrorHost != "" {
+			candClient.CheckRedirect = marketMirrorRedirect(cand.mirrorHost)
+		} else {
+			candClient.CheckRedirect = marketRedirect
+		}
+		n, err := downloadMarketAssetWithTimeouts(ctx, &candClient, cand.url, tmp, pkg.Size, strictContentLength, cand.headerTimeout, cand.idleTimeout, obs)
+		if err != nil {
+			if ctx.Err() != nil || cand.mirrorHost == "" {
+				return n, err
+			}
+			lastErr = err
+			continue
+		}
+		if pkg.sha256Hex != "" {
+			gotSHA, err := fileSHA256Hex(tmp)
+			if err != nil {
+				obs.recordCause(err)
+				return 0, errors.New("无法校验临时下载文件")
+			}
+			if gotSHA != pkg.sha256Hex {
+				obs.recordCause(fmt.Errorf("pkg_sha256_mismatch source=%s got=%s want=%s", cand.label, gotSHA, pkg.sha256Hex))
+				if cand.mirrorHost != "" {
+					_ = resetTempFile(tmp)
+					lastErr = marketChanged
+					continue
+				}
+				return 0, marketChanged
+			}
+		}
+		return n, nil
+	}
+	if lastErr != nil {
+		return 0, lastErr
+	}
+	return 0, marketErr
+}
+
+func fetchMarketPubKey(ctx context.Context, c *http.Client, repo string, key marketAsset, cache *marketCache, obs *marketObserver) (ed25519.PublicKey, error) {
+	cacheKey := marketPubKeyCacheKey(repo, key)
+	if pk, ok := cache.getPubKey(cacheKey); ok {
+		return pk, nil
+	}
+	var candidates []marketDownloadCandidate
+	if key.sha256Hex != "" && key.downloadURL != "" {
+		seen := make(map[string]bool, len(marketMirrorPrefixes))
+		for _, rawPrefix := range marketMirrorPrefixes {
+			prefix, host := normalizeMarketMirrorPrefix(rawPrefix)
+			if prefix == "" || seen[prefix] {
+				continue
+			}
+			seen[prefix] = true
+			candidates = append(candidates, marketDownloadCandidate{
+				url:           prefix + key.downloadURL,
+				label:         marketMirrorSourceLabel(prefix),
+				mirrorHost:    host,
+				headerTimeout: marketMirrorHeaderTimeout,
+			})
+		}
+	}
+	candidates = append(candidates, marketDownloadCandidate{
+		url:           "https://api.github.com/repos/" + repo + "/releases/assets/" + strconv.FormatInt(key.ID, 10),
+		label:         marketMirrorSourceLabel(""),
+		headerTimeout: marketMetaTimeout,
+	})
+
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, marketTimeout
+			}
+			return nil, errMarketCanceled
+		}
+		candClient := *c
+		candClient.Timeout = 0
+		if cand.mirrorHost != "" {
+			candClient.CheckRedirect = marketMirrorRedirect(cand.mirrorHost)
+		} else {
+			candClient.CheckRedirect = marketRedirect
+		}
+		attemptTimeout := cand.headerTimeout
+		if attemptTimeout <= 0 {
+			attemptTimeout = marketMetaTimeout
+		}
+		pubCtx, pubCancel := context.WithTimeout(ctx, attemptTimeout)
+		req, err := http.NewRequestWithContext(pubCtx, http.MethodGet, cand.url, nil)
+		if err != nil {
+			pubCancel()
+			obs.recordCause(err)
+			if cand.mirrorHost != "" {
+				continue
+			}
+			return nil, marketErr
+		}
+		if cand.mirrorHost == "" {
+			req.Header.Set("Accept", "application/octet-stream")
+		}
+		req.Header.Set("Accept-Encoding", "identity")
+		req.Header.Set("User-Agent", "ZTEPlus-Plugins")
+		resp, err := candClient.Do(req)
+		if err != nil {
+			pubCancel()
+			obs.recordCause(err)
+			if ctx.Err() != nil {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return nil, marketTimeout
+				}
+				return nil, errMarketCanceled
+			}
+			if cand.mirrorHost != "" {
+				continue
+			}
+			return nil, classifyMarketTransferErr(pubCtx, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			status := resp.StatusCode
+			_ = resp.Body.Close()
+			pubCancel()
+			obs.recordCause(fmt.Errorf("http %d", status))
+			if cand.mirrorHost != "" {
+				continue
+			}
+			return nil, marketHTTPStatusErr(status)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 257))
+		_ = resp.Body.Close()
+		pubCancel()
+		if err != nil {
+			obs.recordCause(err)
+			if ctx.Err() != nil {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return nil, marketTimeout
+				}
+				return nil, errMarketCanceled
+			}
+			if cand.mirrorHost != "" {
+				continue
+			}
+			return nil, classifyMarketTransferErr(pubCtx, err)
+		}
+		if int64(len(data)) < key.Size {
+			obs.recordCause(fmt.Errorf("pubkey_short_read got=%d want=%d", len(data), key.Size))
+			if cand.mirrorHost != "" {
+				continue
+			}
+			return nil, marketInterrupted
+		}
+		if int64(len(data)) != key.Size {
+			obs.recordCause(fmt.Errorf("pubkey_size_mismatch got=%d want=%d", len(data), key.Size))
+			if cand.mirrorHost != "" {
+				continue
+			}
+			return nil, marketChanged
+		}
+		if key.sha256Hex != "" {
+			sum := sha256.Sum256(data)
+			gotSHA := hex.EncodeToString(sum[:])
+			if gotSHA != key.sha256Hex {
+				obs.recordCause(fmt.Errorf("pubkey_sha256_mismatch source=%s got=%s want=%s", cand.label, gotSHA, key.sha256Hex))
+				if cand.mirrorHost != "" {
+					continue
+				}
+				return nil, marketChanged
+			}
+		}
+		k, err := rpkg.ParsePublicKey(string(data))
+		if err != nil {
+			obs.recordCause(err)
+			if cand.mirrorHost != "" {
+				continue
+			}
+			return nil, marketChanged
+		}
+		cache.putPubKey(cacheKey, k)
+		return k, nil
+	}
+	return nil, marketErr
+}
+
 func downloadMarketAsset(ctx context.Context, c *http.Client, path string, tmp *os.File, expectedSize int64, strictContentLength bool, obs *marketObserver) (int64, error) {
+	return downloadMarketAssetWithTimeouts(ctx, c, path, tmp, expectedSize, strictContentLength, marketHeaderTimeout, marketIdleStallTimeout, obs)
+}
+
+func downloadMarketAssetWithTimeouts(ctx context.Context, c *http.Client, target string, tmp *os.File, expectedSize int64, strictContentLength bool, headerTimeout, idleTimeout time.Duration, obs *marketObserver) (int64, error) {
+	reqURL := target
+	isAPI := true
+	if strings.HasPrefix(target, "https://") {
+		u, err := url.Parse(target)
+		if err != nil || u.Host == "" {
+			obs.recordCause(err)
+			return 0, marketErr
+		}
+		isAPI = strings.EqualFold(u.Host, "api.github.com")
+	} else {
+		reqURL = "https://api.github.com" + target
+	}
 	var (
 		offset             int64
 		etag               string
@@ -1485,13 +2002,15 @@ func downloadMarketAsset(ctx context.Context, c *http.Client, path string, tmp *
 		}
 
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
-		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, "https://api.github.com"+path, nil)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, reqURL, nil)
 		if err != nil {
 			attemptCancel()
 			obs.recordCause(err)
 			return offset, marketErr
 		}
-		req.Header.Set("Accept", "application/octet-stream")
+		if isAPI {
+			req.Header.Set("Accept", "application/octet-stream")
+		}
 		req.Header.Set("Accept-Encoding", "identity")
 		req.Header.Set("User-Agent", "ZTEPlus-Plugins")
 		if resuming {
@@ -1501,8 +2020,8 @@ func downloadMarketAsset(ctx context.Context, c *http.Client, path string, tmp *
 
 		var headerTimedOut atomic.Bool
 		var headerTimer *time.Timer
-		if marketHeaderTimeout > 0 {
-			headerTimer = time.AfterFunc(marketHeaderTimeout, func() {
+		if headerTimeout > 0 {
+			headerTimer = time.AfterFunc(headerTimeout, func() {
 				headerTimedOut.Store(true)
 				attemptCancel()
 			})
@@ -1607,7 +2126,7 @@ func downloadMarketAsset(ctx context.Context, c *http.Client, path string, tmp *
 		obs.setPhase("downloading")
 		obs.markByteAt(time.Now())
 
-		watched := newIdleWatchReader(attemptCtx, resp.Body, marketIdleStallTimeout, attemptCancel)
+		watched := newIdleWatchReader(attemptCtx, resp.Body, idleTimeout, attemptCancel)
 		remaining := expectedSize - offset
 		pr.r = io.LimitReader(watched, remaining+1)
 		if resuming && offset > 0 {
@@ -1676,7 +2195,7 @@ func downloadMarketAsset(ctx context.Context, c *http.Client, path string, tmp *
 			continue
 		}
 		if stalled {
-			return offset, formatMarketStallErr(offset, expectedSize)
+			return offset, formatMarketStallErrFor(offset, expectedSize, idleTimeout)
 		}
 		if readErr != nil && isMarketTimeoutErr(attemptCtx, readErr) {
 			return offset, formatMarketTimeoutErr(offset, expectedSize)
@@ -2190,7 +2709,16 @@ func (s *Server) handleMarket(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
-	err = serveMarketWithObserver(ctx, w, c, q, rb, unknownMarketHost(), obs)
+	var cachedRel *marketRelease
+	if !q.Refresh {
+		if cached, ok := s.marketCache.getRelease(q.Repo); ok {
+			if _, _, matched := matchMarketAssets(cached, q.Package, q.Key); matched {
+				cp := cached
+				cachedRel = &cp
+			}
+		}
+	}
+	err = serveMarketInternal(ctx, w, c, q, rb, unknownMarketHost(), obs, &s.marketCache, cachedRel)
 	s.setMarketLastByteAt(time.Time{})
 	canceled := s.finalizeMarketDownloadResult(op, err, r.Context().Err() != nil, obs.phase)
 	if err != nil {
@@ -2318,31 +2846,40 @@ func fetchMarketRepoMeta(ctx context.Context, c *http.Client, repo string) (mark
 func fetchMarketRelease(ctx context.Context, c *http.Client, repo string, obs *marketObserver) (marketRelease, error) {
 	obs.setPhase("metadata")
 	base := "/repos/" + repo + "/releases/"
-	var release marketRelease
-	if err := marketJSONObserved(ctx, c, base+"latest", &release, obs); err != nil {
+	var raw rawMarketRelease
+	if err := marketJSONObserved(ctx, c, base+"latest", &raw, obs); err != nil {
 		return marketRelease{}, err
 	}
-	if release.Tag == "" || len(release.Tag) > 128 {
+	if raw.Tag == "" || len(raw.Tag) > 128 {
 		return marketRelease{}, marketChanged
 	}
-	if r := []rune(strings.TrimSpace(release.Name)); len(r) > 128 {
+	release := marketRelease{
+		Tag:         raw.Tag,
+		Name:        strings.TrimSpace(raw.Name),
+		PublishedAt: raw.PublishedAt,
+		HTMLURL:     sanitizeGitHubURL(raw.HTMLURL),
+		Body:        sanitizeReleaseBody(raw.Body),
+	}
+	if r := []rune(release.Name); len(r) > 128 {
 		release.Name = string(r[:128])
-	} else {
-		release.Name = string(r)
 	}
 	if len(release.PublishedAt) > 64 {
 		release.PublishedAt = ""
 	}
-	release.HTMLURL = sanitizeGitHubURL(release.HTMLURL)
-	release.Body = sanitizeReleaseBody(release.Body)
 	assets := []marketAsset{}
 	totalDownloads := 0
-	for _, a := range release.Assets {
-		if a.State != "uploaded" || a.ID < 1 || a.Size <= 0 || len(a.Name) > 200 {
+	for _, ra := range raw.Assets {
+		if ra.State != "uploaded" || ra.ID < 1 || ra.Size <= 0 || len(ra.Name) > 200 {
 			continue
 		}
-		if a.Downloads < 0 {
-			a.Downloads = 0
+		a := marketAsset{
+			ID:          ra.ID,
+			Name:        ra.Name,
+			Size:        ra.Size,
+			State:       ra.State,
+			Downloads:   max(0, ra.Downloads),
+			sha256Hex:   parseGitHubAssetSHA256(ra.Digest),
+			downloadURL: validMarketReleaseDownloadURL(repo, ra.BrowserDownloadURL),
 		}
 		name := strings.ToLower(a.Name)
 		switch {
@@ -2378,7 +2915,26 @@ func annotateMarketRelease(raw marketRelease, host marketHostInfo) marketRelease
 	return rel
 }
 
+func matchMarketAssets(release marketRelease, pkgID, keyID int64) (pkg, key marketAsset, ok bool) {
+	for _, a := range release.Assets {
+		name := strings.ToLower(a.Name)
+		if strings.HasSuffix(name, ".rpkg") && pkgID == a.ID {
+			pkg = a
+		} else if strings.HasSuffix(name, ".pub") && keyID == a.ID {
+			key = a
+		}
+	}
+	if pkg.ID == 0 || (keyID > 0 && (key.ID == 0 || key.ID == pkg.ID)) {
+		return marketAsset{}, marketAsset{}, false
+	}
+	return pkg, key, true
+}
+
 func serveMarketWithObserver(ctx context.Context, w http.ResponseWriter, c *http.Client, q marketQuery, rb rpkgBackend, host marketHostInfo, obs *marketObserver) error {
+	return serveMarketInternal(ctx, w, c, q, rb, host, obs, nil, nil)
+}
+
+func serveMarketInternal(ctx context.Context, w http.ResponseWriter, c *http.Client, q marketQuery, rb rpkgBackend, host marketHostInfo, obs *marketObserver, cache *marketCache, cachedRel *marketRelease) error {
 	if q.Repo == "" {
 		rows, err := fetchMarketRepos(ctx, c, q, obs)
 		if err != nil {
@@ -2388,27 +2944,28 @@ func serveMarketWithObserver(ctx context.Context, w http.ResponseWriter, c *http
 		return nil
 	}
 
-	metaCtx, metaCancel := context.WithTimeout(ctx, marketMetaTimeout)
-	release, err := fetchMarketRelease(metaCtx, c, q.Repo, obs)
-	metaCancel()
-	if err != nil {
-		return err
+	var release marketRelease
+	if cachedRel != nil {
+		release = *cachedRel
+	} else {
+		metaCtx, metaCancel := context.WithTimeout(ctx, marketMetaTimeout)
+		fetched, err := fetchMarketRelease(metaCtx, c, q.Repo, obs)
+		metaCancel()
+		if err != nil {
+			return err
+		}
+		release = fetched
+		if cache != nil {
+			cache.putRelease(q.Repo, release)
+		}
 	}
 	if q.Package == 0 {
 		writeJSON(w, http.StatusOK, annotateMarketRelease(release, host))
 		return nil
 	}
 
-	var key, pkg marketAsset
-	for _, a := range release.Assets {
-		name := strings.ToLower(a.Name)
-		if strings.HasSuffix(name, ".rpkg") && q.Package == a.ID {
-			pkg = a
-		} else if strings.HasSuffix(name, ".pub") && q.Key == a.ID {
-			key = a
-		}
-	}
-	if pkg.ID == 0 || (q.Key > 0 && (key.ID == 0 || key.ID == pkg.ID)) {
+	pkg, key, matched := matchMarketAssets(release, q.Package, q.Key)
+	if !matched {
 		obs.recordCause(fmt.Errorf("asset_mismatch pkg=%d matched_pkg=%d key=%d matched_key=%d", q.Package, pkg.ID, q.Key, key.ID))
 		return marketChanged
 	}
@@ -2416,39 +2973,6 @@ func serveMarketWithObserver(ctx context.Context, w http.ResponseWriter, c *http
 		p.FileName = pkg.Name
 		p.TotalBytes = pkg.Size
 	})
-
-	base := "/repos/" + q.Repo + "/releases/"
-	var pubKey ed25519.PublicKey
-	if key.ID > 0 {
-		obs.setPhase("pubkey")
-		pubCtx, pubCancel := context.WithTimeout(ctx, marketMetaTimeout)
-		pubResp, err := marketGetObserved(pubCtx, c, base+"assets/"+strconv.FormatInt(key.ID, 10), true, obs)
-		if err != nil {
-			pubCancel()
-			return err
-		}
-		data, err := io.ReadAll(io.LimitReader(pubResp.Body, 257))
-		_ = pubResp.Body.Close()
-		pubCancel()
-		if err != nil {
-			obs.recordCause(err)
-			return classifyMarketTransferErr(pubCtx, err)
-		}
-		if int64(len(data)) < key.Size {
-			obs.recordCause(fmt.Errorf("pubkey_short_read got=%d want=%d", len(data), key.Size))
-			return marketInterrupted
-		}
-		if int64(len(data)) != key.Size {
-			obs.recordCause(fmt.Errorf("pubkey_size_mismatch got=%d want=%d", len(data), key.Size))
-			return marketChanged
-		}
-		k, err := rpkg.ParsePublicKey(string(data))
-		if err != nil {
-			obs.recordCause(err)
-			return marketChanged
-		}
-		pubKey = k
-	}
 
 	free, err := tmpFreeSpace(os.TempDir())
 	if err != nil || free < pkg.Size+config.DefaultFlashFloorBytes {
@@ -2468,9 +2992,60 @@ func serveMarketWithObserver(ctx context.Context, w http.ResponseWriter, c *http
 	}()
 
 	dlClient := prepareMarketDownloadClient(c)
-	n, err := downloadMarketAsset(ctx, dlClient, base+"assets/"+strconv.FormatInt(pkg.ID, 10), tmp, pkg.Size, true, obs)
-	if err != nil {
-		return err
+	defer dlClient.CloseIdleConnections()
+
+	var (
+		pubKey ed25519.PublicKey
+		pubErr error
+		pubObs marketObserver
+		pubCh  chan struct{}
+		pubWG  sync.WaitGroup
+	)
+	dlGroupCtx, dlGroupCancel := context.WithCancel(ctx)
+	if key.ID > 0 {
+		pubCh = make(chan struct{})
+		pubWG.Add(1)
+		go func() {
+			defer pubWG.Done()
+			defer close(pubCh)
+			pk, err := fetchMarketPubKey(dlGroupCtx, dlClient, q.Repo, key, cache, &pubObs)
+			if err != nil {
+				pubErr = err
+				dlGroupCancel()
+				return
+			}
+			pubKey = pk
+		}()
+	}
+
+	n, dlErr := downloadMarketAssetWithMirrors(dlGroupCtx, dlClient, q.Repo, pkg, key.ID > 0, tmp, true, obs)
+	if dlErr != nil {
+		dlGroupCancel()
+	}
+	if pubCh != nil {
+		select {
+		case <-pubCh:
+		default:
+			if dlErr == nil {
+				obs.setPhase("pubkey")
+			}
+			<-pubCh
+		}
+	}
+	pubWG.Wait()
+	dlGroupCancel()
+	if dlErr != nil {
+		if pubErr != nil && dlGroupCtx.Err() != nil && ctx.Err() == nil && errors.Is(dlErr, errMarketCanceled) {
+			obs.setPhase("pubkey")
+			obs.recordCause(pubObs.cause)
+			return pubErr
+		}
+		return dlErr
+	}
+	if pubErr != nil {
+		obs.setPhase("pubkey")
+		obs.recordCause(pubObs.cause)
+		return pubErr
 	}
 
 	if obs != nil && obs.beforeInstall != nil {

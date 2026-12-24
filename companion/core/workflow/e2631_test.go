@@ -2298,7 +2298,9 @@ func TestLiteScriptsValidPOSIXSyntax(t *testing.T) {
 		"flushLiteFirewallCmd":    flushLiteFirewallCmd(),
 		"stopLiteDropbearBody":    stopLiteDropbearBody(),
 		"stopLiteDropbearCmdDet":  stopLiteDropbearCmd(true),
+		"stopLiteDaemonBody":      stopLiteDaemonBody(),
 		"stopLiteDaemonCmd":       stopLiteDaemonCmd(),
+		"liteStopRunCmd":          liteStopRunCmd(),
 		"liteResidueCheckCommand": liteResidueCheckCommand(),
 	}
 	for name, body := range scripts {
@@ -2312,7 +2314,9 @@ func TestLiteScriptsValidPOSIXSyntax(t *testing.T) {
 	for name, body := range map[string]string{
 		"flushLiteFirewallCmd":    flushLiteFirewallCmd(),
 		"stopLiteDropbearBody":    stopLiteDropbearBody(),
+		"stopLiteDaemonBody":      stopLiteDaemonBody(),
 		"stopLiteDaemonCmd":       stopLiteDaemonCmd(),
+		"liteStopRunCmd":          liteStopRunCmd(),
 		"liteResidueCheckCommand": liteResidueCheckCommand(),
 	} {
 		if strings.Contains(body, "\n") {
@@ -2322,6 +2326,105 @@ func TestLiteScriptsValidPOSIXSyntax(t *testing.T) {
 			t.Fatalf("%s contains invalid POSIX token do;/then;: %q", name, body)
 		}
 	}
+	if n := len(stopLiteDaemonCmd()); n >= 2200 {
+		t.Fatalf("stopLiteDaemonCmd length = %d, want < 2200", n)
+	}
+	if n := len(liteStopRunCmd()); n >= 900 {
+		t.Fatalf("liteStopRunCmd length = %d, want < 900", n)
+	}
+}
+
+type unreadableMTDShell struct {
+	*liteFakeShell
+}
+
+func (s *unreadableMTDShell) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	if strings.Contains(cmd, "/sys/class/mtd/mtd*/bad_blocks") {
+		return "0 0\n", "", 0, nil
+	}
+	return s.liteFakeShell.Run(ctx, cmd)
+}
+
+func TestLiteRunStopDaemonStagingAndFallback(t *testing.T) {
+	sh := newLiteFakeShell(6 * 1024)
+	if _, _, code, err := runLiteStopDaemon(context.Background(), sh); err != nil || code != 0 {
+		t.Fatalf("runLiteStopDaemon staged = (code=%d, err=%v)", code, err)
+	}
+	if got := string(sh.files[liteStopScriptPath]); !strings.HasPrefix(got, "#!/bin/sh\n") || !strings.Contains(got, "killall -TERM zteplus-lite") {
+		t.Fatalf("staged stop script unexpected: %q", got)
+	}
+	var sawRun bool
+	for _, cmd := range sh.seen {
+		if cmd == liteStopRunCmd() {
+			sawRun = true
+		}
+	}
+	if !sawRun {
+		t.Fatalf("expected staged exec command %q, seen=%v", liteStopRunCmd(), sh.seen)
+	}
+
+	// Fallback to stopLiteDaemonCmd() when tmpfs upload fails.
+	failUpload := &rollbackSimShell{liteFakeShell: newLiteFakeShell(6 * 1024), failCmdSub: "mkdir -p '/tmp'"}
+	if _, _, code, err := runLiteStopDaemon(context.Background(), failUpload); err != nil || code != 0 {
+		t.Fatalf("runLiteStopDaemon fallback = (code=%d, err=%v)", code, err)
+	}
+	if !containsSubstring(failUpload.seen, stopLiteDaemonCmd()) {
+		t.Fatalf("expected fallback to stopLiteDaemonCmd(), seen=%v", failUpload.seen)
+	}
+}
+
+func TestLiteInstallNANDBadBlockTolerance(t *testing.T) {
+	profile, ok := ztecfg.ProfileByID("e2631")
+	if !ok {
+		t.Fatal("e2631 profile missing")
+	}
+	caGZ, err := gzipBytes(CACertBundle())
+	if err != nil {
+		t.Fatal(err)
+	}
+	adsGZ, err := gzipBytes([]byte(starterAdsTxt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := &stagedLiteArtifacts{
+		daemonXZ: bytes.Repeat([]byte("L"), 512),
+		caGZ:     caGZ,
+		adsGZ:    adsGZ,
+	}
+
+	t.Run("tolerates_single_factory_bad_block_with_warning", func(t *testing.T) {
+		sh := newLiteFakeShell(6 * 1024)
+		sh.badBlocks = 1
+		var warned bool
+		pf, err := runLiteInstallPreflight(context.Background(), sh, profile, "auto", 0, staged, func(e Event) {
+			if e.Level == LevelWarn && strings.Contains(e.Title, "NAND 坏块") {
+				warned = true
+			}
+		})
+		if err != nil {
+			t.Fatalf("expected badBlocks=1 to be tolerated, got %v", err)
+		}
+		if pf.badBlocks != 1 || !warned {
+			t.Fatalf("expected pf.badBlocks=1 and warning event, got pf=%+v warned=%v", pf, warned)
+		}
+	})
+
+	t.Run("rejects_above_max_allowed", func(t *testing.T) {
+		sh := newLiteFakeShell(6 * 1024)
+		sh.badBlocks = MaxAllowedNANDBadBlocks + 1
+		_, err := runLiteInstallPreflight(context.Background(), sh, profile, "auto", 0, staged, nil)
+		if err == nil || !strings.Contains(err.Error(), "安全阈值") {
+			t.Fatalf("expected rejection above MaxAllowedNANDBadBlocks, got %v", err)
+		}
+	})
+
+	t.Run("rejects_unverified_bad_block_count", func(t *testing.T) {
+		sh := &unreadableMTDShell{liteFakeShell: newLiteFakeShell(6 * 1024)}
+		_, err := runLiteInstallPreflight(context.Background(), sh, profile, "auto", 0, staged, nil)
+		if err == nil || !strings.Contains(err.Error(), "未能读取任何 MTD NAND 坏块计数") {
+			t.Fatalf("expected rejection when bad block count is unverified, got %v", err)
+		}
+	})
 }
 
 func TestLiteRuntimeCleanupPrevRollbackAndConfigReset(t *testing.T) {

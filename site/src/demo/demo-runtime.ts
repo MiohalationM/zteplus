@@ -6,6 +6,13 @@ import { framesSetup } from './frames.ts'
 declare const DEMO_SKILL: string
 
 const nativeFetch = window.fetch.bind(window)
+// Force uploadForm() onto the mocked window.fetch path so locally selected
+// .rpkg or OTA files are inspected purely in-browser and never hit /api/v1/.
+Object.defineProperty(window, 'XMLHttpRequest', {
+  value: undefined,
+  configurable: true,
+  writable: true,
+})
 window.fetch = async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : input.toString(), location.href)
   if (url.origin !== location.origin) return Response.error()

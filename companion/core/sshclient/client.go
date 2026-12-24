@@ -272,6 +272,15 @@ func dialSSHAttempt(
 		// multiplying the connect delay by len(users).
 		return sshDialResult{}, fmt.Errorf("sshclient: cannot connect to %s: %w", addr, err)
 	}
+	if cfg.Timeout > 0 {
+		deadline := time.Now().Add(cfg.Timeout)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		_ = conn.SetDeadline(deadline)
+	} else if ctxDeadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(ctxDeadline)
+	}
 	ch := make(chan sshDialResult, 1)
 	go func() {
 		c, chans, reqs, err := ssh.NewClientConn(conn, addr, sshCfg)
@@ -284,6 +293,7 @@ func dialSSHAttempt(
 			ch <- sshDialResult{fp: fp, keyType: kt, err: err}
 			return
 		}
+		_ = conn.SetDeadline(time.Time{})
 		ch <- sshDialResult{conn: c, chans: chans, reqs: reqs, fp: fp, keyType: kt}
 	}()
 	select {

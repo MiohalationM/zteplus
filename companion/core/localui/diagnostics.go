@@ -78,15 +78,18 @@ var (
 	diagnosticFirmware = regexp.MustCompile(`^V[0-9]{1,3}(\.[0-9]{1,6}){2,5}(B[0-9]{1,5})?(\.[0-9]{1,6})?$`)
 	diagnosticVersion  = regexp.MustCompile(`^v?[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(-(rc|beta|alpha)(\.[0-9]{1,4})?)?$`)
 
-	diagURLCredRe   = regexp.MustCompile(`(?i)(https?://)[^/\s@]+@`)
-	diagIPv4Re      = regexp.MustCompile(`(^|[^0-9A-Za-z.])((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})(?:/\d{1,2})?(:\d{1,5})?($|[^0-9A-Za-z.])`)
-	diagIPv6Re      = regexp.MustCompile(`(?i)\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\]?(?:/\d{1,3})?`)
-	diagMACRe       = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b`)
-	diagSHA256FPRe  = regexp.MustCompile(`SHA256:[A-Za-z0-9+/=_-]{12,}`)
-	diagLongHexRe   = regexp.MustCompile(`(?i)\b[0-9a-f]{32,}\b`)
-	diagWinPathRe   = regexp.MustCompile(`[A-Za-z]:\\[^\s"'` + "`" + `,;)\]]+`)
-	diagLocalPathRe = regexp.MustCompile(`/(?:Users|home|var/folders|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^\s"'` + "`" + `,;)\]]*`)
-	diagSpacesRe    = regexp.MustCompile(`\s+`)
+	diagURLCredRe         = regexp.MustCompile(`(?i)(https?://)[^/\s@]+@`)
+	diagURLQueryFragRe    = regexp.MustCompile(`(?i)(https?://[^\s"'` + "`" + `?#]+)([?#][^\s"'` + "`" + `]*?)([,;)\]]*(?:[\s"'` + "`" + `]|$))`)
+	diagIPv4Re            = regexp.MustCompile(`(^|[^0-9A-Za-z.])((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})(?:/\d{1,2})?(:\d{1,5})?($|[^0-9A-Za-z.])`)
+	diagIPv6Re            = regexp.MustCompile(`(?i)\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\]?(?:/\d{1,3})?`)
+	diagMACRe             = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b`)
+	diagSHA256FPRe        = regexp.MustCompile(`SHA256:[A-Za-z0-9+/=_-]{12,}`)
+	diagLongHexRe         = regexp.MustCompile(`(?i)\b[0-9a-f]{32,}\b`)
+	diagQuotedWinPathRe   = regexp.MustCompile(`"[A-Za-z]:\\[^"]*"|'[A-Za-z]:\\[^']*'|` + "`" + `[A-Za-z]:\\[^` + "`" + `]*` + "`")
+	diagQuotedLocalPathRe = regexp.MustCompile(`"/(?:Users|home|var/folders|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^"]*"|'/(?:Users|home|var/folders|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^']*'|` + "`" + `/(?:Users|home|var/folders|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^` + "`" + `]*` + "`")
+	diagWinPathRe         = regexp.MustCompile(`[A-Za-z]:\\[^\s"'` + "`" + `,;)\]]+`)
+	diagLocalPathRe       = regexp.MustCompile(`/(?:Users|home|var/folders|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^\s"'` + "`" + `,;)\]]*`)
+	diagSpacesRe          = regexp.MustCompile(`\s+`)
 )
 
 const (
@@ -144,8 +147,28 @@ func sanitizeDiagnosticText(raw string) string {
 		return ""
 	}
 	s = diagURLCredRe.ReplaceAllString(s, "${1}<cred>@")
+	s = diagURLQueryFragRe.ReplaceAllStringFunc(s, func(match string) string {
+		sub := diagURLQueryFragRe.FindStringSubmatch(match)
+		if len(sub) < 4 {
+			return match
+		}
+		sep := "?"
+		if strings.HasPrefix(sub[2], "#") {
+			sep = "#"
+		}
+		return sub[1] + sep + "<redacted>" + sub[3]
+	})
 	s = diagSHA256FPRe.ReplaceAllString(s, "<fingerprint>")
 	s = diagMACRe.ReplaceAllString(s, "<mac>")
+	replaceQuotedPath := func(match string) string {
+		if len(match) < 2 {
+			return "<path>"
+		}
+		q := match[:1]
+		return q + "<path>" + q
+	}
+	s = diagQuotedWinPathRe.ReplaceAllStringFunc(s, replaceQuotedPath)
+	s = diagQuotedLocalPathRe.ReplaceAllStringFunc(s, replaceQuotedPath)
 	s = diagWinPathRe.ReplaceAllString(s, "<path>")
 	s = diagLocalPathRe.ReplaceAllString(s, "<path>")
 	s = diagIPv4Re.ReplaceAllStringFunc(s, func(match string) string {

@@ -330,3 +330,83 @@ func TestAttachPluginRedirectScopedCIDRs(t *testing.T) {
 		t.Fatal("expected /0 redirect_cidrs to be rejected")
 	}
 }
+
+func TestAttachPluginRedirectIPv6Only(t *testing.T) {
+	t.Run("with_ipv6_nat_does_not_rebuild_on_reconcile", func(t *testing.T) {
+		ctx := t.Context()
+		k := newFakeKernel()
+		k.ip6Enabled = true
+		k.ip6Tables["nat"] = map[string][][]string{"PREROUTING": nil}
+		m := New(k, &fakeSysctl{}, DefaultOptions())
+		if err := m.Apply(ctx, model.ModeBypass, Policy{StandaloneDNS: true}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := m.AttachPluginRedirect(ctx, PluginRedirectSpec{
+			PluginID:        "v6-only",
+			Scope:           "lan",
+			RedirectTCPPort: 7892,
+			RedirectCIDRs:   []string{"2001:db8:1::1/48"},
+		})
+		if err != nil {
+			t.Fatalf("AttachPluginRedirect IPv6-only failed: %v", err)
+		}
+		if !st.Active || !st.IPv6NAT {
+			t.Fatalf("unexpected status: %+v", st)
+		}
+		if _, hasV4 := k.tables["nat"][st.Chain]; hasV4 {
+			t.Fatalf("unexpected iptables chain created for IPv6-only redirect_cidrs")
+		}
+		if _, hasV6 := k.ip6Tables["nat"][st.Chain]; !hasV6 {
+			t.Fatalf("missing ip6tables chain for IPv6-only redirect_cidrs")
+		}
+
+		// Record call count before Reconcile; checkRedirectsLocked must skip iptables and NOT rebuild ip6tables.
+		k.mu.Lock()
+		before := len(k.calls)
+		k.mu.Unlock()
+		if err := m.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile failed: %v", err)
+		}
+		k.mu.Lock()
+		afterCalls := append([]string(nil), k.calls[before:]...)
+		k.mu.Unlock()
+		for _, call := range afterCalls {
+			if strings.Contains(call, st.Chain) && (strings.Contains(call, " -N ") || strings.Contains(call, " -X ") || strings.Contains(call, " -D ")) {
+				t.Fatalf("Reconcile unexpectedly rebuilt IPv6-only chain: %v", afterCalls)
+			}
+		}
+
+		if err := m.DetachPluginRedirect(ctx, "v6-only"); err != nil {
+			t.Fatalf("DetachPluginRedirect IPv6-only failed: %v", err)
+		}
+		if _, exists := k.ip6Tables["nat"][st.Chain]; exists {
+			t.Fatal("ip6tables chain left behind after detach")
+		}
+	})
+
+	t.Run("without_ipv6_nat_returns_error", func(t *testing.T) {
+		ctx := t.Context()
+		k := newFakeKernel()
+		k.failHook = func(name string, args []string) error {
+			if name == "ip6tables" {
+				return errors.New("ip6table_nat missing")
+			}
+			return nil
+		}
+		m := New(k, &fakeSysctl{}, DefaultOptions())
+		if err := m.Apply(ctx, model.ModeBypass, Policy{StandaloneDNS: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.AttachPluginRedirect(ctx, PluginRedirectSpec{
+			PluginID:        "v6-only-fail",
+			Scope:           "lan",
+			RedirectTCPPort: 7892,
+			RedirectCIDRs:   []string{"2001:db8:1::/48"},
+		}); err == nil || !strings.Contains(err.Error(), "IPv6 NAT") {
+			t.Fatalf("expected IPv6 NAT unsupported error, got %v", err)
+		}
+		if got := m.PluginRedirectState("v6-only-fail"); got.Active {
+			t.Fatalf("expected inactive redirect state on error, got %+v", got)
+		}
+	})
+}

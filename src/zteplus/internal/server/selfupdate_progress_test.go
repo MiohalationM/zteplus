@@ -381,3 +381,96 @@ func TestUpdateTerminalFinalizedBeforeHTTPWrite(t *testing.T) {
 		t.Fatalf("expected progress during HTTP Write to already be done/inactive, got %s", progressDuringWrite)
 	}
 }
+
+func TestUpdateEarlyCancelAndStaleHooksDoNotClobberActiveOp(t *testing.T) {
+	opBStarted := make(chan struct{})
+	releaseOpB := make(chan struct{})
+	var opAHooks UpdateProgressHooks
+	var opAHooksMu sync.Mutex
+
+	s := newUpdateProgressTestServer(func(ctx context.Context, req UpdatePreviewRequest) (UpdatePreview, error) {
+		hooks := UpdateProgressFromContext(ctx)
+		if req.OpID == "op-a-hooks" {
+			opAHooksMu.Lock()
+			opAHooks = hooks
+			opAHooksMu.Unlock()
+			return UpdatePreview{Source: "fetch", Confirm: "tok-a"}, nil
+		}
+		if hooks.Update != nil {
+			hooks.Update(func(p *UpdateProgress) {
+				p.Active = true
+				p.Phase = "downloading"
+				p.Source = "官方加速 dl.zteplus.org"
+				p.FileName = "zteplus.xz"
+				p.DownloadedBytes = 1234
+				p.TotalBytes = 4096
+				p.SpeedBps = 50000
+			})
+		}
+		if hooks.MarkByteAt != nil {
+			hooks.MarkByteAt(time.Now())
+		}
+		close(opBStarted)
+		<-releaseOpB
+		return UpdatePreview{Source: "fetch", Confirm: "tok-b"}, nil
+	})
+
+	// Finish op-a-hooks and keep its hook closures to verify stale callbacks are ignored during op-b.
+	wA0 := httptest.NewRecorder()
+	s.handleUpdatePreview(wA0, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/system/update/preview", strings.NewReader(`{"action":"fetch","op_id":"op-a-hooks"}`)), "A"))
+	if wA0.Code != http.StatusOK {
+		t.Fatalf("op-a-hooks failed: %d %s", wA0.Code, wA0.Body.String())
+	}
+
+	// Pre-cancel op-a before op-b starts.
+	cw := httptest.NewRecorder()
+	s.handleUpdateCancel(cw, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/system/update/cancel", strings.NewReader(`{"op_id":"op-a-early"}`)), "A"))
+	if cw.Code != http.StatusOK {
+		t.Fatalf("early cancel op-a-early failed: %d %s", cw.Code, cw.Body.String())
+	}
+
+	// Start active op-b.
+	opBDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.handleUpdatePreview(w, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/system/update/preview", strings.NewReader(`{"action":"fetch","op_id":"op-b"}`)), "A"))
+		opBDone <- w
+	}()
+	<-opBStarted
+
+	// Delayed early-canceled op-a arrives while op-b is active.
+	wA := httptest.NewRecorder()
+	s.handleUpdatePreview(wA, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/system/update/preview", strings.NewReader(`{"action":"fetch","op_id":"op-a-early"}`)), "A"))
+	if wA.Code != statusClientClosedRequest || !strings.Contains(wA.Body.String(), `"canceled"`) {
+		t.Fatalf("early-canceled op-a got %d %s want 499 canceled", wA.Code, wA.Body.String())
+	}
+
+	// Stale hooks from op-a-hooks fire while op-b is active.
+	opAHooksMu.Lock()
+	staleHooks := opAHooks
+	opAHooksMu.Unlock()
+	staleHooks.Update(func(p *UpdateProgress) {
+		p.OpID = "op-a-hooks"
+		p.Phase = "error"
+		p.DownloadedBytes = 0
+		p.Active = false
+	})
+	staleHooks.MarkByteAt(time.Now().Add(-30 * time.Second))
+
+	// op-b's live progress and stalled_sec must remain completely untouched.
+	progW := httptest.NewRecorder()
+	s.handleUpdateProgress(progW, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/system/update/progress", nil), "A"))
+	var snap UpdateProgress
+	if err := json.Unmarshal(progW.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode progress: %v", err)
+	}
+	if !snap.Active || snap.OpID != "op-b" || snap.Phase != "downloading" || snap.DownloadedBytes != 1234 || snap.SpeedBps != 50000 || snap.StalledSec != 0 {
+		t.Fatalf("active op-b progress clobbered: %+v", snap)
+	}
+
+	close(releaseOpB)
+	wB := <-opBDone
+	if wB.Code != http.StatusOK || !strings.Contains(wB.Body.String(), `"tok-b"`) {
+		t.Fatalf("op-b failed: %d %s", wB.Code, wB.Body.String())
+	}
+}

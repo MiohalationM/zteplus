@@ -547,6 +547,63 @@ test('describeMarketProgress covers resuming, stalled download, resume count, an
   assert.match(canceled.label, /正在取消下载并清理临时文件…/)
   assert.match(canceled.detail, /demo\.rpkg/)
   assert.match(canceled.detail, /已耗时 7s/)
+
+  const dlWithSource = describeMarketProgress(
+    {
+      active: true,
+      phase: 'downloading',
+      file_name: 'net-capture-arm64.rpkg',
+      source: 'ghfast.top',
+      downloaded_bytes: 512 * 1024,
+      total_bytes: 1024 * 1024,
+    },
+    '',
+    3,
+  )
+  assert.equal(dlWithSource.label, '正在下载 net-capture-arm64.rpkg（ghfast.top）')
+
+  const dlBlankSource = describeMarketProgress(
+    {
+      active: true,
+      phase: 'downloading',
+      file_name: 'net-capture-arm64.rpkg',
+      source: '   ',
+      downloaded_bytes: 512 * 1024,
+      total_bytes: 1024 * 1024,
+    },
+    '',
+    3,
+  )
+  assert.equal(dlBlankSource.label, '正在下载 net-capture-arm64.rpkg')
+
+  const dlNoNameWithSource = describeMarketProgress(
+    {
+      active: true,
+      phase: 'downloading',
+      source: 'GitHub',
+      downloaded_bytes: 0,
+      total_bytes: 0,
+    },
+    '',
+    1,
+  )
+  assert.equal(dlNoNameWithSource.label, '正在下载插件包（GitHub）…')
+
+  const resumingWithSource = describeMarketProgress(
+    {
+      active: true,
+      phase: 'resuming',
+      file_name: 'tailscale-arm64.rpkg',
+      source: 'ghproxy.net',
+      downloaded_bytes: 256 * 1024,
+      total_bytes: 1024 * 1024,
+      resumes: 2,
+      max_resumes: 5,
+    },
+    '',
+    8,
+  )
+  assert.equal(resumingWithSource.label, '正在自动断点续传（第 2/5 次 · ghproxy.net）…')
 })
 
 test('newMarketOpId generates unique valid identifiers', () => {
@@ -1149,6 +1206,141 @@ test('ReleaseModal disables primary install during background installation and r
     assert.deepEqual(releaseCalls, [{ repo: 'community/empty-topics', includeRepo: false }])
     assert.doesNotMatch(flattenText(knownEmptyRunner.getTree()), /未能读取仓库硬件标签/)
     knownEmptyRunner.unmount()
+  } finally {
+    globalThis.window = origWindow
+    globalThis.__pmApi = origPmApi
+    globalThis.__pmHarness = origPmHarness
+    globalThis.clearTimeout = origClearTimeout
+    globalThis.clearInterval = origClearInterval
+  }
+})
+
+test('ReleaseModal renders structured release notes and Marketplace cards expose clean GitHub links', async () => {
+  const { Marketplace, ReleaseModal } = await loadPluginMarketHarness()
+  const origWindow = globalThis.window
+  const origPmApi = globalThis.__pmApi
+  const origPmHarness = globalThis.__pmHarness
+  const origClearTimeout = globalThis.clearTimeout
+  const origClearInterval = globalThis.clearInterval
+
+  globalThis.window = {
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    dispatchEvent: () => true,
+  }
+  globalThis.clearTimeout = () => {}
+  globalThis.clearInterval = () => {}
+
+  try {
+    globalThis.__pmApi = {
+      marketSearch: async () => [
+        {
+          full_name: 'MiohalationM/zteplus-plugin-net-capture',
+          description: '轻量抓包诊断工具',
+          stargazers_count: 12,
+          html_url: 'https://github.com/MiohalationM/zteplus-plugin-net-capture',
+          topics: ['zteplus-plugin', 'zteplus-cat-monitor'],
+          topics_known: true,
+        },
+        {
+          full_name: 'community/no-url-plugin',
+          description: '无外部链接测试',
+          stargazers_count: 3,
+          html_url: 'javascript:alert(1)',
+          topics: ['zteplus-plugin'],
+          topics_known: true,
+        },
+      ],
+      marketRelease: async () => ({
+        tag_name: 'v1.2.0',
+        body: '## 功能亮点\n\n- **抓包引擎**：支持 `AF_PACKET` 零拷贝模式\n- 兼容精简版插件包\n\n升级后自动保留配置。',
+        total_downloads: 8,
+        recommended_package_id: 1,
+        assets: [{ id: 1, name: 'net-capture-arm64.rpkg', size: 2048, arch_match: true, fits_storage: true }],
+      }),
+      marketInstall: async () => ({}),
+      marketCancel: async () => ({ ok: true, canceled: true }),
+      marketProgress: async () => ({ active: false, downloaded_bytes: 0, total_bytes: 0 }),
+      notify: () => {},
+    }
+
+    const releaseRunner = createHookRunner(ReleaseModal)
+    const releaseProps = {
+      repo: 'MiohalationM/zteplus-plugin-net-capture',
+      repoMeta: {
+        full_name: 'MiohalationM/zteplus-plugin-net-capture',
+        description: '轻量抓包诊断工具',
+        stargazers_count: 12,
+        html_url: 'https://github.com/MiohalationM/zteplus-plugin-net-capture',
+        topics: ['zteplus-plugin'],
+        topics_known: true,
+      },
+      close: () => {},
+      onInstalled: async () => {},
+      onOpenImport: () => {},
+    }
+    releaseRunner.render(releaseProps)
+    await new Promise((r) => setImmediate(r))
+    releaseRunner.render(releaseProps)
+
+    const notesNode = collectNodes(
+      releaseRunner.getTree(),
+      (n) => typeof n.type === 'function' && n.type.name === 'MarketReleaseNotes',
+    )[0]
+    assert.ok(notesNode)
+    const notesTree = notesNode.type(notesNode.props)
+    const notesContainer = collectNodes(
+      notesTree,
+      (n) => n.type === 'div' && n.props?.class === 'rpkg-release-body update-notes',
+    )[0]
+    assert.ok(notesContainer)
+    assert.equal(collectNodes(notesContainer, (n) => n.props?.dangerouslySetInnerHTML !== undefined).length, 0)
+    const headings = collectNodes(notesContainer, (n) => n.type === 'h4')
+    const listItems = collectNodes(notesContainer, (n) => n.type === 'li')
+    const boldLeads = collectNodes(notesContainer, (n) => n.type === 'strong')
+    const paragraphs = collectNodes(notesContainer, (n) => n.type === 'p')
+    assert.deepEqual(headings.map(flattenText), ['功能亮点'])
+    assert.deepEqual(boldLeads.map(flattenText), ['抓包引擎'])
+    assert.equal(listItems.length, 2)
+    assert.match(flattenText(listItems[0]), /抓包引擎：支持 AF_PACKET 零拷贝模式/)
+    assert.doesNotMatch(flattenText(notesContainer), /##|\*\*|`/)
+    assert.deepEqual(paragraphs.map(flattenText), ['升级后自动保留配置。'])
+    releaseRunner.unmount()
+
+    const marketRunner = createHookRunner(Marketplace)
+    const marketProps = {
+      installedItems: [],
+      onInstalled: async () => {},
+      onOpenImport: () => {},
+    }
+    marketRunner.render(marketProps)
+    await new Promise((r) => setImmediate(r))
+    marketRunner.render(marketProps)
+
+    const tree = marketRunner.getTree()
+    const titleLinks = collectNodes(tree, (n) => n.type === 'a' && n.props?.class === 'market-title-link')
+    assert.equal(titleLinks.length, 1)
+    assert.equal(titleLinks[0].props.href, 'https://github.com/MiohalationM/zteplus-plugin-net-capture')
+    assert.equal(titleLinks[0].props.target, '_blank')
+    assert.equal(titleLinks[0].props.rel, 'noopener noreferrer')
+    assert.equal(flattenText(titleLinks[0]), 'zteplus-plugin-net-capture')
+
+    assert.equal(collectNodes(tree, (n) => n.props?.class === 'market-ext').length, 0)
+    const statsBlocks = collectNodes(tree, (n) => n.props?.class === 'market-stats')
+    assert.equal(statsBlocks.length, 2)
+    assert.equal(collectNodes(statsBlocks[0], (n) => n.type === 'a').length, 0)
+
+    const repoBtns = collectNodes(tree, (n) => n.type === 'a' && n.props?.class === 'btn ghost market-repo-btn')
+    assert.equal(repoBtns.length, 1)
+    assert.equal(repoBtns[0].props.href, 'https://github.com/MiohalationM/zteplus-plugin-net-capture')
+    assert.equal(repoBtns[0].props['aria-label'], '在 GitHub 查看 MiohalationM/zteplus-plugin-net-capture')
+    assert.match(flattenText(repoBtns[0]), /仓库/)
+
+    const actionWrappers = collectNodes(tree, (n) => n.props?.class === 'market-card-actions')
+    assert.equal(actionWrappers.length, 2)
+    marketRunner.unmount()
   } finally {
     globalThis.window = origWindow
     globalThis.__pmApi = origPmApi

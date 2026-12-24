@@ -1,8 +1,10 @@
+import type { ComponentChildren } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import {
   ArrowUpRight, Clock, Download, LoaderCircle, Package, RotateCw, Search, Star, Store, X,
 } from 'lucide-preact'
 import { ApiError, isRequestAborted } from './api'
+import { parseReleaseNotesBlocks, type ReleaseNoteBlock } from './model'
 import {
   canInstallMarketPackage,
   classifyMarketRepo,
@@ -91,6 +93,53 @@ function safeHttpUrl(raw?: string): string | undefined {
 function BindDismiss({ target, fallback }: { target: { current: () => void }; fallback: () => void }) {
   target.current = useModalClose(fallback)
   return null
+}
+
+function MarketReleaseNotes({ notes }: { notes?: string }) {
+  const blocks = parseReleaseNotesBlocks(notes)
+  if (!blocks.length) return null
+  const children: ComponentChildren[] = []
+  let items: ReleaseNoteBlock[] = []
+  const flushItems = (keyBase: number) => {
+    if (!items.length) return
+    const batch = items
+    items = []
+    children.push(
+      <ul key={`ul-${keyBase}`}>
+        {batch.map((item, idx) => (
+          <li key={idx}>
+            {item.title ? (
+              <>
+                <strong>{item.title}</strong>
+                {item.text ? `：${item.text}` : ''}
+              </>
+            ) : (
+              item.text
+            )}
+          </li>
+        ))}
+      </ul>,
+    )
+  }
+  blocks.forEach((block, i) => {
+    if (block.kind === 'item') {
+      items.push(block)
+      return
+    }
+    flushItems(i)
+    if (block.kind === 'heading') {
+      children.push(<h4 key={`h-${i}`}>{block.text}</h4>)
+    } else {
+      children.push(<p key={`p-${i}`}>{block.text}</p>)
+    }
+  })
+  flushItems(blocks.length)
+  return (
+    <div class="stack tight">
+      <span class="field-label">更新说明</span>
+      <div class="rpkg-release-body update-notes">{children}</div>
+    </div>
+  )
 }
 
 export function ReleaseModal({
@@ -505,12 +554,7 @@ export function ReleaseModal({
               </div>
             )}
 
-            {notes && (
-              <div class="stack tight">
-                <span class="field-label">更新说明</span>
-                <div class="market-notes">{notes}</div>
-              </div>
-            )}
+            {notes && <MarketReleaseNotes notes={notes} />}
 
             {pkgs.length === 0 ? (
               <div class="hint amber"><small>该版本暂未提供可用的 .rpkg 插件包。</small></div>
@@ -567,7 +611,7 @@ export function ReleaseModal({
             {progressView && (
               <div class="inset rpkg-progress" role="status" aria-live="polite">
                 <div class="row between rpkg-gap-xs">
-                  <span class="rpkg-progress-label">
+                  <span class="rpkg-progress-label" title={progressView.label}>
                     <LoaderCircle size={14} class="spin" />
                     {progressView.label}
                   </span>
@@ -974,7 +1018,20 @@ export function Marketplace({
                     <Package size={19} />
                   </span>
                   <div class="rpkg-title-stack">
-                    <h2 class="rpkg-title">{name}</h2>
+                    <h2 class="rpkg-title">
+                      {repoUrl ? (
+                        <a
+                          class="market-title-link"
+                          href={repoUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {name}
+                        </a>
+                      ) : (
+                        name
+                      )}
+                    </h2>
                     {owner && <span class="market-author">by {owner}</span>}
                   </div>
                   {(official || installed) && (
@@ -1026,25 +1083,26 @@ export function Marketplace({
                         {updatedLabel}
                       </span>
                     )}
+                  </div>
+                  <div class="market-card-actions">
                     {repoUrl && (
                       <a
-                        class="market-ext"
+                        class="btn ghost market-repo-btn"
                         href={repoUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         aria-label={`在 GitHub 查看 ${r.full_name}`}
-                        title="在 GitHub 查看"
                       >
-                        <ArrowUpRight size={14} />
+                        仓库 <ArrowUpRight size={13} />
                       </a>
                     )}
+                    <Button
+                      kind={installed ? undefined : 'primary'}
+                      onClick={() => setSelected({ repo: r.full_name, meta: r })}
+                    >
+                      {installed ? '查看更新' : '获取'}
+                    </Button>
                   </div>
-                  <Button
-                    kind={installed ? undefined : 'primary'}
-                    onClick={() => setSelected({ repo: r.full_name, meta: r })}
-                  >
-                    {installed ? '查看更新' : '获取'}
-                  </Button>
                 </div>
               </section>
             )

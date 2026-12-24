@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -54,10 +53,8 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 	if !validRepo(t.Repo) {
 		return "manual"
 	}
-	base := "/repos/" + t.Repo + "/releases/"
-	var rel marketRelease
 	metaCtx, metaCancel := context.WithTimeout(ctx, marketMetaTimeout)
-	metaErr := marketJSON(metaCtx, c, base+"latest", &rel)
+	rel, metaErr := fetchMarketRelease(metaCtx, c, t.Repo, nil)
 	metaCancel()
 	if metaErr != nil || rel.Tag == "" {
 		return "failed"
@@ -103,8 +100,9 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 		_ = os.Remove(tmpName)
 	}()
 	dlClient := prepareMarketDownloadClient(c)
+	defer dlClient.CloseIdleConnections()
 	dlCtx, dlCancel := context.WithTimeout(ctx, marketDownloadMaxTimeout)
-	n, e := downloadMarketAsset(dlCtx, dlClient, base+"assets/"+strconv.FormatInt(a.ID, 10), f, a.Size, false, nil)
+	n, e := downloadMarketAssetWithMirrors(dlCtx, dlClient, t.Repo, a, false, f, false, nil)
 	dlErr := dlCtx.Err()
 	dlCancel()
 	if e != nil || n != a.Size || dlErr != nil || ctx.Err() != nil {

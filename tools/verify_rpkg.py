@@ -174,8 +174,12 @@ def _validate_manifest(manifest: dict) -> dict:
                 for raw in cidrs:
                     if not isinstance(raw, str):
                         raise ValueError("invalid redirect_cidrs entry")
+                    text = raw.strip()
+                    addr_part, sep, mask_part = text.partition("/")
+                    if not sep or not mask_part.isdigit():
+                        raise ValueError(f"invalid redirect_cidrs entry {raw!r}")
                     try:
-                        prefix = ipaddress.ip_network(raw.strip(), strict=False)
+                        prefix = ipaddress.ip_network(text, strict=False)
                     except ValueError as exc:
                         raise ValueError(f"invalid redirect_cidrs entry {raw!r}") from exc
                     if prefix.prefixlen == 0:

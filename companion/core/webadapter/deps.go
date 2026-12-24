@@ -216,7 +216,9 @@ func newArtifactHTTPClient() *http.Client {
 // subsequently authenticated via Ed25519 manifest_signature); binary artifacts
 // always require a valid 64-hex SHA-256 pin.
 func DownloadHTTPSArtifact(ctx context.Context, rawURL, wantSHA256 string) ([]byte, error) {
-	return downloadHTTPSArtifactWithClient(ctx, newArtifactHTTPClient(), rawURL, wantSHA256)
+	client := newArtifactHTTPClient()
+	defer client.CloseIdleConnections()
+	return downloadHTTPSArtifactWithClient(ctx, client, rawURL, wantSHA256)
 }
 
 func isHexSHA256(s string) bool {

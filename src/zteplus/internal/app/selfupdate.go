@@ -1961,16 +1961,70 @@ func (a *App) fetchVerifiedManifestFromMirrors(ctx context.Context, rawURL, pubK
 	return server.UpdateManifest{}, "", directErr
 }
 
-// fetchVerifiedUpdateManifest fetches and verifies an update manifest. It tries
-// the canonical rawURL directly first. Only
-// when the canonical fetch fails with a non-policy network/HTTP error for an
-// official GitHub Releases URL does it fall back to updateMirrorPrefixes via
-// hedged concurrent probes, where every mirror response MUST carry a valid
-// Ed25519 manifest_signature.
+func hasOfficialUpdateCDN(prefixes []string) string {
+	for _, rawPrefix := range prefixes {
+		if strings.EqualFold(normalizeUpdateMirrorPrefix(rawPrefix), defaultOfficialUpdateCDNBase) {
+			return defaultOfficialUpdateCDNBase
+		}
+	}
+	return ""
+}
+
+// fetchVerifiedUpdateManifest fetches and verifies an update manifest. For
+// official GitHub Releases URLs, when defaultOfficialUpdateCDNBase is present
+// in updateMirrorPrefixes, it tries the official CDN first (requiring a valid
+// Ed25519 manifest_signature). If that fails or is unsigned, it falls back to
+// the canonical rawURL directly, and finally hedges across any remaining
+// mirrors in updateMirrorPrefixes.
 func (a *App) fetchVerifiedUpdateManifest(ctx context.Context, rawURL, pubKeyPath string) (server.UpdateManifest, string, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if err := a.validateRemoteURL(rawURL); err != nil {
 		return server.UpdateManifest{}, "", err
+	}
+
+	var triedCDN string
+	var cdnSigErr error
+	if isOfficialGitHubReleaseURL(rawURL) {
+		if cdn := hasOfficialUpdateCDN(updateMirrorPrefixes); cdn != "" {
+			if cdnURL, ok := buildUpdateMirrorURL(cdn, rawURL); ok {
+				triedCDN = cdn
+				var cdnBuf bytes.Buffer
+				if _, err := a.fetchManifestMirror(ctx, cdnURL, &cdnBuf); err != nil {
+					if ctx.Err() != nil {
+						return server.UpdateManifest{}, "", ctx.Err()
+					}
+					if a.log != nil {
+						a.log.Printf("update: official CDN manifest %s fetch failed: %v", cdn, err)
+					}
+				} else {
+					man, err := parseUpdateManifest(cdnBuf.Bytes())
+					if err != nil {
+						if a.log != nil {
+							a.log.Printf("update: official CDN manifest %s parse failed: %v", cdn, err)
+						}
+					} else if strings.TrimSpace(man.ManifestSignature) == "" {
+						cdnSigErr = errors.New("官方加速返回的发布清单缺少 Ed25519 签名（manifest_signature）")
+						if a.log != nil {
+							a.log.Printf("update: official CDN manifest %s rejected: missing manifest_signature", cdn)
+						}
+					} else if err := verifyManifestSignature(man, pubKeyPath); err != nil {
+						cdnSigErr = err
+						if a.log != nil {
+							a.log.Printf("update: official CDN manifest %s rejected: %v", cdn, err)
+						}
+					} else if err := a.validateRemoteURL(man.URL); err != nil {
+						if a.log != nil {
+							a.log.Printf("update: official CDN manifest %s rejected invalid package url: %v", cdn, err)
+						}
+					} else {
+						if a.log != nil {
+							a.log.Printf("update: manifest verified via mirror %s", cdn)
+						}
+						return man, cdn, nil
+					}
+				}
+			}
+		}
 	}
 
 	var buf bytes.Buffer
@@ -1997,13 +2051,16 @@ func (a *App) fetchVerifiedUpdateManifest(ctx context.Context, rawURL, pubKeyPat
 	prefixes := make([]string, 0, len(updateMirrorPrefixes))
 	for _, rawPrefix := range updateMirrorPrefixes {
 		prefix := normalizeUpdateMirrorPrefix(rawPrefix)
-		if prefix == "" || seen[prefix] {
+		if prefix == "" || seen[prefix] || (triedCDN != "" && strings.EqualFold(prefix, triedCDN)) {
 			continue
 		}
 		seen[prefix] = true
 		prefixes = append(prefixes, prefix)
 	}
 	if len(prefixes) == 0 {
+		if cdnSigErr != nil {
+			return server.UpdateManifest{}, "", cdnSigErr
+		}
 		return server.UpdateManifest{}, "", directErr
 	}
 	return a.fetchVerifiedManifestFromMirrors(ctx, rawURL, pubKeyPath, prefixes, directErr)
@@ -2046,6 +2103,9 @@ func (a *App) fetchUpdatePackageWithMirrorsAndMeta(ctx context.Context, targetUR
 	if isOfficialGitHubReleaseURL(targetURL) && isSHA256Hex(expectedSHA) {
 		if preferredMirror != "" {
 			addCandidate(preferredMirror)
+		}
+		if cdn := hasOfficialUpdateCDN(updateMirrorPrefixes); cdn != "" {
+			addCandidate(cdn)
 		}
 		addCandidate("")
 		for _, rawPrefix := range updateMirrorPrefixes {

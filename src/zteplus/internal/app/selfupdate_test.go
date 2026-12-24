@@ -3782,3 +3782,152 @@ func TestSelfUpdateMidStreamStallFallbackAndNotesCap(t *testing.T) {
 		t.Fatalf("applied package corrupted: err=%v len=%d want=%d", err, len(got), len(pkg))
 	}
 }
+
+func TestSelfUpdateOfficialCDNPreferredFirst(t *testing.T) {
+	const (
+		officialManifestURL = config.DefaultUpdateManifestURL
+		cdnManifestURL      = "https://dl.zteplus.org/latest/manifest.json"
+		officialPkgURL      = "https://github.com/MiohalationM/zteplus/releases/download/v9.14.0/zteplus.xz"
+		cdnPkgURL           = "https://dl.zteplus.org/v9.14.0/zteplus.xz"
+		communityMirror     = "https://community.example.test/"
+	)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "release.pub")
+	if err := os.WriteFile(keyFile, []byte(base64.StdEncoding.EncodeToString(pub)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pkg, _ := testBinaryPackage("-cdn-first-v914")
+	pkgSUM := util.SHA256Hex(pkg)
+	signedMan := makeSignedTestManifest(priv, "9.14.0", officialPkgURL, pkg)
+	unsignedMan := signedMan
+	unsignedMan.ManifestSignature = ""
+	tamperedMan := signedMan
+	tamperedMan.Version = "9.99.0-evil"
+
+	origMirrors := updateMirrorPrefixes
+	updateMirrorPrefixes = []string{defaultOfficialUpdateCDNBase, communityMirror}
+	t.Cleanup(func() { updateMirrorPrefixes = origMirrors })
+
+	newApp := func(t *testing.T, rt updateRoundTripFunc) *App {
+		t.Helper()
+		a := newFeatureApp(t, nil, func(o *Options) {
+			o.UpdateHTTPClient = &http.Client{Transport: rt}
+			o.UpdateURLValidator = func(raw string) error {
+				if strings.HasPrefix(raw, "https://github.com/") ||
+					strings.HasPrefix(raw, defaultOfficialUpdateCDNBase) ||
+					strings.HasPrefix(raw, communityMirror) {
+					return nil
+				}
+				return errors.New("unexpected URL: " + raw)
+			}
+		})
+		if err := a.Store().Update(func(c *config.Config) error {
+			c.Update.PublicKeyPath = keyFile
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	// 1. Valid signed CDN manifest + CDN package wins FIRST with zero GitHub/community hits.
+	t.Run("cdn_manifest_and_package_first", func(t *testing.T) {
+		var order []string
+		a := newApp(t, func(req *http.Request) (*http.Response, error) {
+			order = append(order, req.URL.String())
+			switch req.URL.String() {
+			case cdnManifestURL:
+				raw := mustJSONBytes(t, signedMan)
+				return &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: int64(len(raw)), Body: io.NopCloser(bytes.NewReader(raw)), Request: req}, nil
+			case cdnPkgURL:
+				return &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: int64(len(pkg)), Body: io.NopCloser(bytes.NewReader(pkg)), Request: req}, nil
+			default:
+				t.Fatalf("expected only official CDN hits, got %s", req.URL.String())
+				return nil, nil
+			}
+		})
+
+		chk, err := a.CheckUpdate(t.Context(), officialManifestURL)
+		if err != nil || chk.LatestVersion != "9.14.0" {
+			t.Fatalf("CheckUpdate via CDN failed: chk=%+v err=%v", chk, err)
+		}
+		prev, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Action: "fetch", ManifestURL: officialManifestURL})
+		if err != nil || prev.PackageSHA256 != pkgSUM || !prev.Signed {
+			t.Fatalf("PreviewUpdate via CDN failed: prev=%+v err=%v", prev, err)
+		}
+		want := []string{cdnManifestURL, cdnManifestURL, cdnPkgURL}
+		if strings.Join(order, ",") != strings.Join(want, ",") {
+			t.Fatalf("order=%v want %v", order, want)
+		}
+	})
+
+	// 2. Unsigned or tampered CDN manifest is rejected and falls back to direct GitHub.
+	t.Run("unsigned_or_tampered_cdn_manifest_falls_back_to_direct", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			man  server.UpdateManifest
+		}{
+			{"unsigned", unsignedMan},
+			{"tampered", tamperedMan},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var order []string
+				a := newApp(t, func(req *http.Request) (*http.Response, error) {
+					order = append(order, req.URL.String())
+					switch req.URL.String() {
+					case cdnManifestURL:
+						raw := mustJSONBytes(t, tc.man)
+						return &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: int64(len(raw)), Body: io.NopCloser(bytes.NewReader(raw)), Request: req}, nil
+					case officialManifestURL:
+						raw := mustJSONBytes(t, signedMan)
+						return &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: int64(len(raw)), Body: io.NopCloser(bytes.NewReader(raw)), Request: req}, nil
+					default:
+						t.Fatalf("unexpected URL: %s", req.URL.String())
+						return nil, nil
+					}
+				})
+				chk, err := a.CheckUpdate(t.Context(), officialManifestURL)
+				if err != nil || chk.LatestVersion != "9.14.0" {
+					t.Fatalf("%s fallback failed: chk=%+v err=%v", tc.name, chk, err)
+				}
+				if strings.Join(order, ",") != cdnManifestURL+","+officialManifestURL {
+					t.Fatalf("order=%v want cdn,direct", order)
+				}
+			})
+		}
+	})
+
+	// 3. Corrupted CDN package (SHA-256 mismatch) resets temp file and falls back to direct GitHub.
+	t.Run("corrupted_cdn_package_falls_back_to_direct", func(t *testing.T) {
+		var order []string
+		corrupt := append([]byte("BAD-CDN-"), pkg...)
+		a := newApp(t, func(req *http.Request) (*http.Response, error) {
+			order = append(order, req.URL.String())
+			switch req.URL.String() {
+			case cdnManifestURL:
+				raw := mustJSONBytes(t, signedMan)
+				return &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: int64(len(raw)), Body: io.NopCloser(bytes.NewReader(raw)), Request: req}, nil
+			case cdnPkgURL:
+				return &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: int64(len(corrupt)), Body: io.NopCloser(bytes.NewReader(corrupt)), Request: req}, nil
+			case officialPkgURL:
+				return &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: int64(len(pkg)), Body: io.NopCloser(bytes.NewReader(pkg)), Request: req}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})
+		prev, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Action: "fetch", ManifestURL: officialManifestURL})
+		if err != nil || prev.PackageSHA256 != pkgSUM {
+			t.Fatalf("corrupted CDN package fallback failed: prev=%+v err=%v", prev, err)
+		}
+		want := []string{cdnManifestURL, cdnPkgURL, officialPkgURL}
+		if strings.Join(order, ",") != strings.Join(want, ",") {
+			t.Fatalf("order=%v want %v", order, want)
+		}
+	})
+}

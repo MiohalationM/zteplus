@@ -345,3 +345,48 @@ func TestCheckReleaseSeparateInstallBudget(t *testing.T) {
 		t.Fatalf("parent cancel propagation got=%s sawCancel=%v locked=%v", got, installSawCancel.Load(), b2.locked)
 	}
 }
+
+func TestCheckReleaseUsesMirrorsWithDigest(t *testing.T) {
+	saveMarketKnobs(t)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+
+	const (
+		mirror = "https://m1.example.test/"
+		pkgURL = "https://github.com/example/sample/releases/download/v3/demo-arm64.rpkg"
+	)
+	marketMirrorPrefixes = []string{mirror}
+	payload := bytes.Repeat([]byte("z"), 4096)
+	poisoned := bytes.Repeat([]byte("x"), 4096)
+	pkgSHA := sha256HexBytes(payload)
+	release := fmt.Sprintf(
+		`{"tag_name":"v3","assets":[{"state":"uploaded","name":"demo-arm64.rpkg","id":15,"size":4096,"digest":"sha256:%s","browser_download_url":%q}]}`,
+		pkgSHA, pkgURL,
+	)
+
+	var hits []string
+	b := new(updateStub)
+	b.client = &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://api.github.com/repos/example/sample/releases/latest":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(release)), ContentLength: int64(len(release)), Request: req}, nil
+		case mirror + pkgURL:
+			hits = append(hits, "mirror")
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(poisoned)), ContentLength: int64(len(poisoned)), Request: req}, nil
+		case "https://api.github.com/repos/example/sample/releases/assets/15":
+			hits = append(hits, "direct")
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(payload)), ContentLength: int64(len(payload)), Request: req}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL.String())
+			return nil, nil
+		}
+	})}
+	target := rpkghost.UpdateTarget{ID: "demo", Repo: "example/sample", AssetID: 12, Auto: true, Verified: true}
+	if got := checkRelease(t.Context(), b.client, b, target); got != "updated" || !b.installed || b.locked {
+		t.Fatalf("checkRelease mirror fallback=(%s,installed=%v,locked=%v)", got, b.installed, b.locked)
+	}
+	if strings.Join(hits, ",") != "mirror,direct" {
+		t.Fatalf("hits=%v want mirror,direct", hits)
+	}
+}

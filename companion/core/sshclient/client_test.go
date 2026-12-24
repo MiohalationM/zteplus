@@ -1186,3 +1186,65 @@ func TestDialLegacyPinnedHostKeyFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestDialStalledBannerTimesOutPromptly(t *testing.T) {
+	kp, err := GenerateEd25519Keypair("stall")
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// Hold connection open silently without sending an SSH banner.
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(io.Discard, c)
+			}(conn)
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	start := time.Now()
+	_, err = Dial(context.Background(), Config{
+		Host:    addr.IP.String(),
+		Port:    addr.Port,
+		Signer:  kp.Signer,
+		Timeout: 150 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("Dial succeeded against a stalled TCP listener")
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("Dial took %s against stalled banner, want < 1s", elapsed)
+	}
+
+	// Confirm the handshake deadline is cleared once established so live sessions outlive Timeout.
+	s := newTestServer(t, []ssh.PublicKey{kp.PublicKey})
+	s.mu.Lock()
+	s.commands["id -u"] = testResult{stdout: "0\n"}
+	s.mu.Unlock()
+	host, port := s.addr()
+	c, err := Dial(context.Background(), Config{
+		Host:    host,
+		Port:    port,
+		Signer:  kp.Signer,
+		Timeout: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Dial healthy server with short Timeout: %v", err)
+	}
+	defer c.Close()
+	time.Sleep(200 * time.Millisecond)
+	if out, _, code, err := c.Run(context.Background(), "id -u"); err != nil || code != 0 || out != "0\n" {
+		t.Fatalf("session failed after Timeout elapsed: out=%q code=%d err=%v", out, code, err)
+	}
+}
