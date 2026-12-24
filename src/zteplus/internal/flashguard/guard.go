@@ -24,9 +24,9 @@ func fits(free, size, block int64) bool {
 
 func mount(path string) string {
 	path = filepath.Clean(path)
-	for _, m := range []string{"/Plugin", "/status"} {
-		if strings.HasPrefix(path, m+"/") {
-			return m
+	for _, root := range []string{"/Plugin", "/status", "/data"} {
+		if strings.HasPrefix(path, root+"/") {
+			return root
 		}
 	}
 	return ""

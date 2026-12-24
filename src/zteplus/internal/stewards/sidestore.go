@@ -236,7 +236,7 @@ func sideStoreRuleKind(spec []string, brIface string) int {
 
 func isSideStoreForwardBarrier(target string) bool {
 	switch target {
-	case "IsolateLocalForward", "drop_no_nat", "fwforward", "ZTEPLUS_FWD_GUARD":
+	case "IsolateLocalForward", "drop_no_nat", "fwforward", "ZTEPLUS_FWD_GUARD", "zone_lan_forward", "zone_wan_forward", "reject":
 		return true
 	default:
 		return false

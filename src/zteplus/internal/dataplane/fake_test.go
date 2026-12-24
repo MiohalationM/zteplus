@@ -3,6 +3,7 @@ package dataplane
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ type fakeKernel struct {
 	failAdd        bool
 	failHook       func(name string, args []string) error
 	iptablesVer    string
+	ip6tablesVer   string
 	iptablesVerErr error
 	alertMu        sync.Mutex
 	alerts         []string
@@ -82,9 +84,12 @@ func (f *fakeKernel) Run(_ context.Context, name string, args ...string) ([]byte
 		return f.iptablesTable(f.tables, "iptables", args)
 	case "ip6tables":
 		if !f.ip6Enabled {
-			return nil, []byte("ip6tables unavailable"), fmt.Errorf("ip6tables unavailable")
+			return nil, []byte("ip6tables unavailable"), exec.ErrNotFound
 		}
 		if len(args) > 0 && args[0] == "--version" {
+			if f.ip6tablesVer != "" {
+				return []byte(f.ip6tablesVer), nil, nil
+			}
 			return []byte("ip6tables v1.4.13"), nil, nil
 		}
 		if f.ip6FailApply {

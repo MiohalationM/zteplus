@@ -17,3 +17,16 @@ func TestBudget(t *testing.T) {
 		t.Fatal("mount")
 	}
 }
+
+func TestDataMountBeforeAppStartup(t *testing.T) {
+	for _, path := range []string{"/data/zteplus/config/config.json", "/data/zteplus/bin/zteplus.xz", "/data/zteplus/rules/list"} {
+		if got := mount(path); got != "/data" {
+			t.Errorf("mount(%q) = %q before startup, want /data", path, got)
+		}
+	}
+	for _, path := range []string{"/data2/x", "/data/../tmp/x", "/tmp/data/x", "data/x", "/var/run/zteplus/x"} {
+		if got := mount(path); got != "" {
+			t.Errorf("mount(%q) = %q, want no flash guard", path, got)
+		}
+	}
+}

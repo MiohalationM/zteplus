@@ -232,6 +232,36 @@ func TestSnapshotsEvictionRollingAutoAndFlashFloor(t *testing.T) {
 	}
 }
 
+func TestSnapshotSkipsIPv6WhenEngineBlocked(t *testing.T) {
+	app := newTestApp(t)
+	runner := &fakeCmdRunner{}
+	app.ip6 = stewards.NewIPv6Guard(runner)
+	if err := app.store.Update(func(cfg *config.Config) error {
+		cfg.IPv6 = []config.IPv6Rule{{ID: "test", Suffix: "::2", Proto: "tcp", Ports: []int{443}, Enabled: true}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := app.CreateSnapshot(t.Context(), server.SnapshotCreateRequest{Name: "v6", Source: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.store.Update(func(cfg *config.Config) error {
+		cfg.IPv6 = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app.setDPEngineFailed(errors.New("unsupported ip6tables"))
+	result, err := app.RestoreSnapshot(t.Context(), snapshot.ID, "")
+	if err != nil || !result.Restored || len(app.IPv6Rules()) != 1 {
+		t.Fatalf("restore failed: %+v, %v", result, err)
+	}
+	if len(runner.calls) != 0 || !strings.Contains(strings.Join(result.Warnings, "\n"), "IPv6 规则热加载已跳过") {
+		t.Fatalf("commands=%v, warnings=%v", runner.calls, result.Warnings)
+	}
+}
+
 func TestSnapshotPreviewAndHotRestoreInProcess(t *testing.T) {
 	a := newTestApp(t)
 	ctx := t.Context()
