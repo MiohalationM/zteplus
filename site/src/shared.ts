@@ -28,6 +28,13 @@ const nav = [
 export const description =
   '面向自有中兴原厂路由器的开源增强套件。手机连上 Wi-Fi 即可安装，加密 DNS、设备管理、热加载插件与 AI 运维，一键还原原厂。'
 
+export const assetVersions = { style: '', app: '' }
+
+export function setAssetVersions(styleHash: string, appHash: string) {
+  assetVersions.style = styleHash
+  assetVersions.app = appHash
+}
+
 export function layout(path: string, title: string, main: string, desc = description) {
   const docs = path.startsWith('/docs/')
   const links = nav
@@ -47,7 +54,7 @@ ${path === '/404.html' ? '<meta name="robots" content="noindex">' : `<link rel="
 <meta property="og:image" content="${origin}/assets/overview-light.png">
 <script>try{document.documentElement.dataset.theme=localStorage.getItem('site-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light')}catch{}</script>
 <link rel="preload" as="font" type="font/woff2" href="/assets/inter.woff2" crossorigin>
-<link rel="stylesheet" href="/assets/style.css"><script defer src="/assets/app.js"></script>
+<link rel="stylesheet" href="/assets/style.css${assetVersions.style ? '?v=' + assetVersions.style : ''}"><script defer src="/assets/app.js${assetVersions.app ? '?v=' + assetVersions.app : ''}"></script>
 </head><body class="${docs ? 'docs' : ''}">
 <a class="skip" href="#main">跳至正文</a>
 <header class="topbar"><div class="wrap top-inner">${logo}<nav aria-label="主导航">${links}</nav>

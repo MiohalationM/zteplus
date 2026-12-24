@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto'
 import { buildDemo } from './demo/shell.ts'
-import { copyFileSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { build } from 'esbuild'
 import { buildDocs } from './docs.ts'
-import { layout, origin, read, type SearchItem } from './shared.ts'
+import { layout, origin, read, setAssetVersions, type SearchItem } from './shared.ts'
 import { home, downloadPage, devicePage, pluginPage, notFound } from './pages.ts'
 
 rmSync('dist', { recursive: true, force: true })
@@ -29,6 +30,9 @@ await build({
   target: 'es2020',
   external: ['/assets/*'],
 })
+const shortHash = (file: string) =>
+  createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 8)
+setAssetVersions(shortHash('dist/assets/style.css'), shortHash('dist/assets/app.js'))
 const urls: string[] = []
 function write(path: string, html: string) {
   const out = 'dist' + path + (path.endsWith('/') ? 'index.html' : '')
