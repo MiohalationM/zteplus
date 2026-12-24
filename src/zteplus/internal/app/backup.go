@@ -40,6 +40,7 @@ type portableSettings struct {
 	AdblockRefreshHours *int               `json:",omitempty"`
 	IPv6                *[]config.IPv6Rule `json:",omitempty"`
 	SideStoreEnabled    *bool              `json:",omitempty"`
+	PluginRecipes       []PluginRecipe     `json:"plugin_recipes,omitempty"`
 }
 
 func cloneBoolPtr(p *bool) *bool {
@@ -138,6 +139,7 @@ func (a *App) captureSettings(cfg config.Config) (portableSettings, error) {
 		AdblockRefreshHours: &adblockRefreshHours,
 		IPv6:                &ipv6Rules,
 		SideStoreEnabled:    &sideStoreEnabled,
+		PluginRecipes:       a.capturePluginRecipes(),
 	}, nil
 }
 
@@ -216,6 +218,9 @@ func (p *portableSettings) validateSettings(cfg config.Config) error {
 			}
 			seen[r.ID] = true
 		}
+	}
+	if err := validatePluginRecipes(p.PluginRecipes); err != nil {
+		return err
 	}
 	testCfg := cfg.Clone()
 	p.apply(&testCfg)
@@ -478,7 +483,13 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 		return nil
 	}
 	if hot {
-		return a.store.UpdateHotRestore(updateFn)
+		err = a.store.UpdateHotRestore(updateFn)
+	} else {
+		err = a.store.Update(updateFn)
 	}
-	return a.store.Update(updateFn)
+	if err != nil {
+		return err
+	}
+	a.recordRestoredPluginRecipes(p.PluginRecipes)
+	return nil
 }
