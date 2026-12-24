@@ -25,7 +25,7 @@ type NetworkHook interface {
 	AttachPluginDNS(pluginID string, port int, scope string, devices []string) error
 	DetachPluginDNS(pluginID string)
 	PluginDNSStats(pluginID string) (active bool, answered, fallback uint64)
-	AttachPluginRedirect(ctx context.Context, pluginID string, tcpPort, udpPort int, scope string, macs []string) (chain string, ipv6NAT bool, err error)
+	AttachPluginRedirect(ctx context.Context, pluginID string, tcpPort, udpPort int, scope string, macs, cidrs []string) (chain string, ipv6NAT bool, err error)
 	DetachPluginRedirect(ctx context.Context, pluginID string) error
 	PluginRedirectState(pluginID string) (active bool, chain string, ipv6NAT bool)
 }
@@ -39,6 +39,7 @@ type Options struct {
 	LANIP         netip.Addr
 	LANBridge     string
 	DNSPort       int
+	UpstreamDNS   func() string
 	Free          func(string) (int64, error)
 	Guard         func() error
 	Now           func() time.Time

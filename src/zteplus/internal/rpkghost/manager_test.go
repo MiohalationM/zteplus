@@ -45,7 +45,7 @@ func (f *fakeNetHook) PluginDNSStats(id string) (bool, uint64, uint64) {
 	defer f.mu.Unlock()
 	return f.dns[id] > 0, 12, 1
 }
-func (f *fakeNetHook) AttachPluginRedirect(_ context.Context, id string, tcpPort, udpPort int, scope string, macs []string) (string, bool, error) {
+func (f *fakeNetHook) AttachPluginRedirect(_ context.Context, id string, tcpPort, udpPort int, scope string, macs, cidrs []string) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.redirect == nil {
@@ -273,9 +273,9 @@ type failingNetwork struct {
 	order               []string
 }
 
-func (n *failingNetwork) AttachPluginRedirect(ctx context.Context, id string, tcp, udp int, s string, macs []string) (string, bool, error) {
+func (n *failingNetwork) AttachPluginRedirect(ctx context.Context, id string, tcp, udp int, s string, macs, cidrs []string) (string, bool, error) {
 	n.order = append(n.order, "redirect")
-	return n.fakeNetHook.AttachPluginRedirect(ctx, id, tcp, udp, s, macs)
+	return n.fakeNetHook.AttachPluginRedirect(ctx, id, tcp, udp, s, macs, cidrs)
 }
 func (n *failingNetwork) AttachPluginDNS(id string, port int, scope string, devices []string) error {
 	n.order = append(n.order, "dns")
@@ -826,9 +826,9 @@ func (c *countingNetHook) DetachPluginDNS(id string) {
 	c.fakeNetHook.DetachPluginDNS(id)
 }
 
-func (c *countingNetHook) AttachPluginRedirect(ctx context.Context, id string, tcpPort, udpPort int, scope string, macs []string) (string, bool, error) {
+func (c *countingNetHook) AttachPluginRedirect(ctx context.Context, id string, tcpPort, udpPort int, scope string, macs, cidrs []string) (string, bool, error) {
 	c.record("attach_redirect")
-	return c.fakeNetHook.AttachPluginRedirect(ctx, id, tcpPort, udpPort, scope, macs)
+	return c.fakeNetHook.AttachPluginRedirect(ctx, id, tcpPort, udpPort, scope, macs, cidrs)
 }
 
 func (c *countingNetHook) DetachPluginRedirect(ctx context.Context, id string) error {

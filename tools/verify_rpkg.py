@@ -6,6 +6,7 @@ import argparse
 import gzip
 import hashlib
 import io
+import ipaddress
 import json
 import lzma
 import os
@@ -161,6 +162,24 @@ def _validate_manifest(manifest: dict) -> dict:
             port = net.get(key, 0)
             if port and (not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535):
                 raise ValueError(f"invalid {key}")
+        cidrs = net.get("redirect_cidrs")
+        if cidrs is not None:
+            if not isinstance(cidrs, list):
+                raise ValueError("invalid redirect_cidrs")
+            if len(cidrs) > 0:
+                if not net.get("redirect_tcp_port") and not net.get("redirect_udp_port"):
+                    raise ValueError("redirect_cidrs requires redirect_tcp_port or redirect_udp_port")
+                if len(cidrs) > 16:
+                    raise ValueError("redirect_cidrs exceeds 16 entries")
+                for raw in cidrs:
+                    if not isinstance(raw, str):
+                        raise ValueError("invalid redirect_cidrs entry")
+                    try:
+                        prefix = ipaddress.ip_network(raw.strip(), strict=False)
+                    except ValueError as exc:
+                        raise ValueError(f"invalid redirect_cidrs entry {raw!r}") from exc
+                    if prefix.prefixlen == 0:
+                        raise ValueError(f"invalid redirect_cidrs entry {raw!r}")
         for spec in net.get("lan_ports") or []:
             m = LAN_PORT_RE.fullmatch(str(spec).strip().lower())
             if not m or not 1 <= int(m.group(1)) <= 65535:

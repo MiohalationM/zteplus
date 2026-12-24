@@ -422,7 +422,7 @@ export const t = {
   doctorStatus: { ok: '正常', warn: '提醒', fail: '异常' } as Record<string, string>,
   diagExport: '导出脱敏诊断包',
   diagExported: '诊断包已下载',
-  diagHint: '全程在内存中生成，不占存储空间；已自动剔除密码、令牌、订阅链接、MAC/IP、内网域名与查询日志。',
+  diagHint: '全程在内存中生成，不占存储空间；已自动剔除密码、令牌、MAC/IP、内网域名与查询日志。',
   diagSize: '文件大小',
   diagRedacted: '已脱敏字段',
   diagFile: '文件',

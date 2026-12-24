@@ -237,8 +237,9 @@ function steps() {
 }
 
 export function home() {
+  const verifiedCount = devices.filter((d) => d.verified).length
   return `<div class="hero-bg"><section class="wrap hero">
-    <div class="hero-copy"><a class="release" href="/docs/versions/v2.0.0/"><i></i>ZTEPlus v2.0.0<span></span>版本说明 ${icon('chevron-right')}</a>
+    <div class="hero-copy"><a class="release" href="/docs/versions/v2.0.1/"><i></i>ZTEPlus v2.0.1<span></span>版本说明 ${icon('chevron-right')}</a>
       <h1>不刷机，<br><em>只加能力。</em></h1>
       <p>为中兴原厂路由器打造的开源增强套件。<br>一部手机，搞定安装、管理与还原。</p>
       <div class="actions">${cta}<a class="btn" href="/demo/">${icon('circle-play')}在线体验</a></div>
@@ -264,8 +265,8 @@ export function home() {
       <div class="row"><h2>需要什么，就装什么</h2>${textLink('/plugins/', '探索插件生态')}</div>
       <p>插件安装、换图标、启停和卸载都无需重启，市场按架构和剩余空间自动匹配版本。无需固件 SDK，也欢迎用 AI 辅助封装你自己的插件。</p>${pluginCards()}</div></section>
     <section class="wrap space"><div class="eyebrow">${icon('router')}支持机型</div>
-      <div class="row"><h2>${devices.length} 款路由器已通过真机验证</h2>${textLink('/devices/', '查询固件与硬件')}</div>
-      <div class="model-list">${devices.map((d) => `<a href="${d.path}"><strong>${d.name}</strong><span>${d.code}</span><small>${d.tier}</small>${icon('chevron-right')}</a>`).join('')}</div>
+      <div class="row"><h2>已支持 ${devices.length} 款路由器（${verifiedCount} 款全链路验证）</h2>${textLink('/devices/', '查询固件与硬件')}</div>
+      <div class="model-list">${devices.map((d) => `<a href="${d.path}"><strong>${d.name}</strong><span>${d.code}</span><small>${d.statusLabel}</small>${icon('chevron-right')}</a>`).join('')}</div>
       ${benchmarkSection()}
     </section>
     <section class="band start"><div class="wrap space"><div class="eyebrow">${icon('timer')}预计 3–5 分钟</div><h2>三步上手 ZTEPlus</h2>${steps()}
@@ -273,18 +274,19 @@ export function home() {
 }
 
 export function devicePage() {
+  const verifiedCount = devices.filter((d) => d.verified).length
   const tiers = ['全部', ...new Set(devices.map((d) => d.tier))]
   return `<div class="wrap subpage"><div class="intro"><div class="eyebrow">${icon('router')}硬件档案</div><h1>支持机型</h1>
   <p>在原厂管理页查看设备型号和固件版本，然后与下方的实测档案核对。</p></div>
   <div class="filter"><label>${icon('search')}<input type="search" placeholder="搜索机型或板号，如 BE5100、E3710P" aria-label="搜索机型或板号"></label>
     <div class="switcher" role="group" aria-label="支持档位">${tiers.map((t, i) => `<button aria-pressed="${!i}" data-tier="${i ? t : ''}">${t}</button>`).join('')}</div></div>
-  <div class="row results"><span role="status">共 ${devices.length} 款真机验证</span>${textLink('/docs/compatibility/', '完整兼容性矩阵')}</div>
+  <div class="row results"><span role="status">共 ${devices.length} 款支持机型（${verifiedCount} 款全链路验证）</span>${textLink('/docs/compatibility/', '完整兼容性矩阵')}</div>
   <div class="models">${devices
     .map(
       (
         d,
       ) => `<a href="${d.path}" class="model" data-model="${[d.name, d.code, d.board, ...d.aliases].join(' ')}" data-grade="${d.tier}">
-    <div class="row"><h2>${d.name}</h2><small>${d.tier}</small></div><span>${d.codes}</span>
+    <div class="row"><h2>${d.name}</h2><small>${d.statusLabel}</small></div><span>${d.codes}</span>
     <dl><dt>最低固件</dt><dd>${d.min_firmware}</dd><dt>芯片 / 内存</dt><dd>${d.chip} · ${d.ram}</dd><dt>无线方案</dt><dd>${d.wifi}</dd></dl>
     <span class="text-link">查看硬件档案${icon('arrow-right')}</span></a>`,
     )
@@ -356,16 +358,16 @@ export function downloadPage() {
   const releases = github + '/releases'
   return `<div class="wrap subpage download"><div class="intro"><div class="eyebrow">${icon('download')}下载中心</div>
     <h1>获取 ZTEPlus 工具箱</h1><p>用手机或电脑冷备原厂配置、开启永久 SSH，或直接安装整套控制台。</p></div>
-    <div class="row release-status"><span id="version" role="status">v2.0.0 · GitHub Releases</span>${textLink(releases, '所有版本')}</div>
+    <div class="row release-status"><span id="version" role="status">v2.0.1 · GitHub Releases</span>${textLink(releases, '所有版本')}</div>
     <div class="platforms">${platforms
       .map(
         ([glyph, os, info, hint, assets]) => `<section><div class="glyph">${icon(glyph)}</div>
       <h2>${os}</h2><small>${info}</small>
-      <div class="asset-list">${assets.map(([label, file]) => `<a class="btn primary" data-asset="ZTEPlus-Tool-${file}" title="ZTEPlus-Tool-${file}" href="${releases}/download/v2.0.0/ZTEPlus-Tool-${file}">${icon('download')}${label}</a>`).join('')}</div>
+      <div class="asset-list">${assets.map(([label, file]) => `<a class="btn primary" data-asset="ZTEPlus-Tool-${file}" title="ZTEPlus-Tool-${file}" href="${releases}/download/v2.0.1/ZTEPlus-Tool-${file}">${icon('download')}${label}</a>`).join('')}</div>
       <details><summary>文件名与首次运行</summary>${assets.map(([, file]) => `<code>ZTEPlus-Tool-${file}</code>`).join('')}<p>${hint}</p></details></section>`,
       )
       .join('')}</div>
-    <details class="verify"><summary>${icon('shield-check')}如何校验下载文件？</summary><p>打开同一版本的 <a href="${releases}/download/v2.0.0/SHA256SUMS.txt" data-asset="SHA256SUMS.txt">SHA256SUMS.txt</a>，按文件名找到对应的 SHA256 值。用下方命令计算本地文件摘要，将「文件名」替换为下载文件的实际名称。Android 可使用本地文件校验工具。逐位核对，一致后再打开。</p>
+    <details class="verify"><summary>${icon('shield-check')}如何校验下载文件？</summary><p>打开同一版本的 <a href="${releases}/download/v2.0.1/SHA256SUMS.txt" data-asset="SHA256SUMS.txt">SHA256SUMS.txt</a>，按文件名找到对应的 SHA256 值。用下方命令计算本地文件摘要，将「文件名」替换为下载文件的实际名称。Android 可使用本地文件校验工具。逐位核对，一致后再打开。</p>
     <dl><dt>Windows PowerShell</dt><dd><code>Get-FileHash -Algorithm SHA256 "文件名"</code></dd><dt>macOS</dt><dd><code>shasum -a 256 "文件名"</code></dd><dt>Linux</dt><dd><code>sha256sum "文件名"</code></dd></dl></details>
     <section class="quick"><h2>首次安装 · 约 3–5 分钟</h2>${steps()}
     <aside class="notice">${icon('hard-drive')}<div><strong>请单独保存备份。</strong> Android 冷备后点「导出」另存，桌面端备份与 SSH 私钥位于用户目录的 <code>Documents/ZTEPlus</code>。请勿公开这些文件。</div></aside>

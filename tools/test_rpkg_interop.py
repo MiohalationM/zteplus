@@ -159,6 +159,32 @@ class RpkgInteropTests(unittest.TestCase):
         # Downgrade must be rejected.
         self.py_verify(p1, pub=self.work / "sample.pub", current=p2, reject=True)
 
+    def test_redirect_cidrs_validation_interop(self):
+        good = dict(SYNTHETIC_MANIFEST, network={
+            "dns_port": 1056,
+            "redirect_tcp_port": 7892,
+            "redirect_cidrs": ["198.18.0.0/15"],
+        })
+        (self.work / "cidr_good.json").write_text(json.dumps(good), encoding="utf-8")
+        pkg = self.work / "cidr-good.rpkg"
+        self.go("pack", "-manifest", "cidr_good.json", "-main", "arm64.bin", "-key", "sample.key", "-out", str(pkg))
+        go_rep = json.loads(self.go("verify", "-in", str(pkg), "-pub", "sample.pub").stdout)
+        py_rep = self.py_verify(pkg, pub=self.work / "sample.pub")
+        self.assertEqual(go_rep["package_sha256"], py_rep["package_sha256"])
+
+        for idx, bad_net in enumerate([
+            {"redirect_cidrs": ["198.18.0.0/15"]},
+            {"redirect_tcp_port": 7892, "redirect_cidrs": ["0.0.0.0/0"]},
+            {"redirect_tcp_port": 7892, "redirect_cidrs": ["not-a-cidr"]},
+        ]):
+            bad_manifest = dict(SYNTHETIC_MANIFEST, network=bad_net)
+            mp = self.work / f"cidr_bad_{idx}.json"
+            mp.write_text(json.dumps(bad_manifest), encoding="utf-8")
+            self.assertNotEqual(
+                self.go("pack", "-manifest", str(mp), "-main", "arm64.bin", "-out", str(self.work / f"bad_{idx}.rpkg"), check=False).returncode,
+                0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

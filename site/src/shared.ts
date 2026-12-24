@@ -88,6 +88,9 @@ export interface Profile {
 }
 
 const profiles: Profile[] = JSON.parse(source('docs/devices/profiles-contract.json')).profiles
+const compatRows = source('docs/COMPATIBILITY.md')
+  .split('\n')
+  .filter((line) => line.startsWith('|'))
 const hardware = source('docs/devices/README.md')
   .split('\n')
   .filter((line) => line.startsWith('| **中兴'))
@@ -99,10 +102,15 @@ export const devices = hardware.map((row) => {
   const name = model.match(/\*\*中兴(.+?)\*\*/)![1]
   const tier =
     profile.support_tier === 'lite_beta' ? 'Lite (Beta)' : grade.includes('紧凑') ? '紧凑完整版' : '完整版'
+  const compatRow = compatRows.find((line) => line.includes(board)) ?? ''
+  const verified = !compatRow.includes('🟡')
+  const statusLabel = verified ? tier : `${tier} · 卸载待验`
   return {
     ...profile,
     name,
     tier,
+    verified,
+    statusLabel,
     code: board,
     path: `/docs/devices/${board.toLowerCase()}/`,
     codes: [board, ...(profile.board === board ? [] : [profile.board])].join(' / '),

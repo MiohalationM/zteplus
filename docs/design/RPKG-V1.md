@@ -89,7 +89,9 @@ RPKG v1（`.rpkg`，Router Package）是 ZTEPlus 2.0 的统一扩展包格式，
 | `RPKG_DATA_DIR` | 插件持久化可写数据目录（可存缓存、数据库、规则集；停用保留，卸载清除） |
 | `RPKG_RUNTIME_DIR` | `tmpfs` 临时运行目录（PID、Unix Socket、临时文件，零闪存磨损） |
 | `RPKG_LAN_IP` | 路由器局域网 IP（如 `192.168.5.1`） |
+| `RPKG_LAN_BRIDGE` | 路由器局域网桥接口名（如 `br0`） |
 | `RPKG_DNS_PORT` | ZTEPlus 本地 DNS 端口 |
+| `RPKG_UPSTREAM_DNS` | 宿主无环路本机回环上游 DNS（`127.0.0.1:<port>`，复用面板优选加密上游与 LRU 缓存，跳过插件回环；未启独立解析时回落至原厂 DNS） |
 | `RPKG_ADMIN_PORT` | 声明 `web_ui.port` 时自动注入 |
 
 - **实时日志**：完整版自动捕获插件 `stdout`/`stderr` 最近 **64 KiB** 至内存环缓冲（Lite 为 **16 KiB**），直接在面板「日志」弹窗查看（支持「自动跟随 (2s)」实时轮询，页面隐藏自动暂停），零闪存写入。
@@ -114,9 +116,10 @@ RPKG v1（`.rpkg`，Router Package）是 ZTEPlus 2.0 的统一扩展包格式，
 1. **标准 DNS 上游（`network.dns_port`）**：
    - 插件在 `127.0.0.1:<dns_port>` 提供标准 UDP/TCP DNS 服务；
    - 机主在插件配置页选择作用范围：`off`（关闭）、`lan`（全屋局域网，自动跳过 `direct_clean` / UU 共存 / 已暂停设备）或 `devices`（仅指定 MAC 设备）；
-   - `dnsguard` 将请求交给插件处理，插件异常或超时时自动回落到 ZTEPlus 内置 DNS。
-2. **原生内核 `REDIRECT` 转发（`network.redirect_tcp_port` / `redirect_udp_port`）**：
+   - `dnsguard` 将请求交给插件处理，插件异常或超时时自动回落到 ZTEPlus 内置 DNS；插件内部可通过 `RPKG_UPSTREAM_DNS` 直接复用宿主测速优选后的加密上游与缓存而不会形成转发环路。
+2. **原生内核 `REDIRECT` 转发（`network.redirect_tcp_port` / `redirect_udp_port` / 可选 `redirect_cidrs`）**：
    - 宿主在 `iptables -t nat` 中为插件创建独立的 `ZTEPLUS_PLUG_<ID>` 链，按管理员选择的设备范围应用端口规则。内核支持 `ip6table_nat` 时可按需启用 IPv6 规则。
+   - 声明可选 `network.redirect_cidrs`（最多 16 个非 `/0` CIDR）时，仅将匹配目标网段的连接转入插件端口，其余局域网直连流量继续走原厂硬件加速路径；省略时保持既有全网段接管行为。
    - 默认跳过路由器本机、局域网与组播保留网段、DNS/DHCP、原厂 UU 端口、`direct_clean` 与已暂停设备。
    - 防火墙重建后，宿主重新同步规则。插件停止、崩溃熔断或卸载时，宿主清理对应链。工具箱应急清理脚本 `zteplus-watchdog-cleanup.sh` 会清理全部 `ZTEPLUS_PLUG_*` 链。4B8 上须根据 `-S` 输出按规则内容删除，禁止按行号删除。
 3. **高级自定义钩子（`privileged: true` + `network.net_up` / `net_down`）**：

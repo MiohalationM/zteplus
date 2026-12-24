@@ -29,10 +29,10 @@ import (
 
 // Version is the default tool version reported by --version when buildVersion
 // is not overridden at link time.
-const Version = "2.0.0"
+const Version = "2.0.1"
 
 // buildVersion may be overridden via -ldflags "-s -w -X main.buildVersion=...".
-var buildVersion = "2.0.0"
+var buildVersion = "2.0.1"
 
 func effectiveVersion() string {
 	if v := strings.TrimSpace(buildVersion); v != "" {

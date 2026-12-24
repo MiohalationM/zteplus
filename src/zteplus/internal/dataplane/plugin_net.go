@@ -26,6 +26,7 @@ type PluginRedirectSpec struct {
 	MACs            []string // used when Scope == "devices"
 	RedirectTCPPort int      `json:"redirect_tcp_port,omitempty"`
 	RedirectUDPPort int      `json:"redirect_udp_port,omitempty"`
+	RedirectCIDRs   []string `json:"redirect_cidrs,omitempty"`
 }
 
 // PluginRedirectStatus summarizes an active plugin redirect chain.
@@ -124,6 +125,26 @@ func (m *Manager) AttachPluginRedirect(ctx context.Context, spec PluginRedirectS
 	}
 	spec.Scope = scope
 	spec.MACs = normMACs
+	if len(spec.RedirectCIDRs) > 0 {
+		if len(spec.RedirectCIDRs) > 16 {
+			return PluginRedirectStatus{}, errors.New("dataplane: plugin redirect_cidrs exceeds 16 entries")
+		}
+		seenCIDR := make(map[string]bool, len(spec.RedirectCIDRs))
+		normCIDRs := make([]string, 0, len(spec.RedirectCIDRs))
+		for _, raw := range spec.RedirectCIDRs {
+			p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+			if err != nil || !p.IsValid() || p.Bits() == 0 {
+				return PluginRedirectStatus{}, fmt.Errorf("dataplane: invalid plugin redirect CIDR %q", raw)
+			}
+			canon := p.Masked().String()
+			if !seenCIDR[canon] {
+				seenCIDR[canon] = true
+				normCIDRs = append(normCIDRs, canon)
+			}
+		}
+		sort.Strings(normCIDRs)
+		spec.RedirectCIDRs = normCIDRs
+	}
 	st := &pluginRedirectState{spec: spec, chain: PluginChainName(spec.PluginID)}
 	for id, other := range m.pluginRedirects {
 		if id != spec.PluginID && other.chain == st.chain {
@@ -143,19 +164,39 @@ func (m *Manager) AttachPluginRedirect(ctx context.Context, spec PluginRedirectS
 	return PluginRedirectStatus{Active: true, Chain: st.chain, IPv6NAT: st.ipv6NAT}, nil
 }
 
+func redirectCIDRsForFamily(cidrs []string, ipv6 bool) []string {
+	var out []string
+	for _, raw := range cidrs {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			continue
+		}
+		if p.Addr().Is6() == ipv6 {
+			out = append(out, p.Masked().String())
+		}
+	}
+	return out
+}
+
 func (m *Manager) installRedirectLocked(ctx context.Context, st *pluginRedirectState) error {
-	if err := m.installPluginChainLocked(ctx, "iptables", st.chain, st.spec); err != nil {
-		return err
+	v4CIDRs := redirectCIDRsForFamily(st.spec.RedirectCIDRs, false)
+	v6CIDRs := redirectCIDRsForFamily(st.spec.RedirectCIDRs, true)
+	if len(st.spec.RedirectCIDRs) == 0 || len(v4CIDRs) > 0 {
+		if err := m.installPluginChainLocked(ctx, "iptables", st.chain, st.spec, v4CIDRs); err != nil {
+			return err
+		}
 	}
 	// Missing IPv6 NAT is normal on stock firmware.
 	st.ipv6NAT = false
-	if _, err := m.backend.ExecFamily(ctx, "ip6tables", "-t", "nat", "-S", "PREROUTING"); err == nil {
-		st.ipv6NAT = true
-		if err := m.installPluginChainLocked(ctx, "ip6tables", st.chain, st.spec); err != nil {
-			if cleanup := m.removePluginChainLocked(ctx, "ip6tables", st.chain); cleanup != nil {
-				return errors.Join(err, cleanup)
+	if len(st.spec.RedirectCIDRs) == 0 || len(v6CIDRs) > 0 {
+		if _, err := m.backend.ExecFamily(ctx, "ip6tables", "-t", "nat", "-S", "PREROUTING"); err == nil {
+			st.ipv6NAT = true
+			if err := m.installPluginChainLocked(ctx, "ip6tables", st.chain, st.spec, v6CIDRs); err != nil {
+				if cleanup := m.removePluginChainLocked(ctx, "ip6tables", st.chain); cleanup != nil {
+					return errors.Join(err, cleanup)
+				}
+				st.ipv6NAT = false
 			}
-			st.ipv6NAT = false
 		}
 	}
 	return nil
@@ -209,7 +250,7 @@ func (m *Manager) PluginRedirectState(pluginID string) PluginRedirectStatus {
 	return PluginRedirectStatus{Active: !st.failed, Chain: st.chain, IPv6NAT: st.ipv6NAT}
 }
 
-func (m *Manager) installPluginChainLocked(ctx context.Context, tool, chain string, spec PluginRedirectSpec) error {
+func (m *Manager) installPluginChainLocked(ctx context.Context, tool, chain string, spec PluginRedirectSpec, cidrs []string) error {
 	exec := func(args ...string) error {
 		_, err := m.backend.ExecFamily(ctx, tool, append([]string{"-t", "nat"}, args...)...)
 		return err
@@ -273,15 +314,27 @@ func (m *Manager) installPluginChainLocked(ctx context.Context, tool, chain stri
 		}
 	}
 	// Redirect TCP and/or UDP directly to plugin's standard listener port.
-	if spec.RedirectTCPPort > 0 {
-		if err := exec("-A", chain, "-p", "tcp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(spec.RedirectTCPPort)); err != nil {
-			return err
+	// When RedirectCIDRs is set, only matching destinations are redirected so
+	// other flows stay on the stock hardware offload path.
+	emitRedirect := func(proto string, port int) error {
+		if port <= 0 {
+			return nil
 		}
+		if len(cidrs) == 0 {
+			return exec("-A", chain, "-p", proto, "-j", "REDIRECT", "--to-ports", strconv.Itoa(port))
+		}
+		for _, cidr := range cidrs {
+			if err := exec("-A", chain, "-p", proto, "-d", cidr, "-j", "REDIRECT", "--to-ports", strconv.Itoa(port)); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	if spec.RedirectUDPPort > 0 {
-		if err := exec("-A", chain, "-p", "udp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(spec.RedirectUDPPort)); err != nil {
-			return err
-		}
+	if err := emitRedirect("tcp", spec.RedirectTCPPort); err != nil {
+		return err
+	}
+	if err := emitRedirect("udp", spec.RedirectUDPPort); err != nil {
+		return err
 	}
 	// Hook into PREROUTING on BrIface.
 	st := m.pluginRedirects[spec.PluginID]

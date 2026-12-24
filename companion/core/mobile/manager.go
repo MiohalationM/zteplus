@@ -540,4 +540,4 @@ func (m *Manager) VersionJSON() (string, error) {
 }
 
 // Version is the companion core version (overridable via -ldflags "-X zteplus-companion/core/mobile.Version=...").
-var Version = "2.0.0"
+var Version = "2.0.1"

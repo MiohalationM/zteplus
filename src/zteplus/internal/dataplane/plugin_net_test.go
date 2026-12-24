@@ -283,3 +283,50 @@ func TestReapplyPreservesPrivilegedPluginNAT(t *testing.T) {
 	}
 	check(false)
 }
+
+func TestAttachPluginRedirectScopedCIDRs(t *testing.T) {
+	ctx := t.Context()
+	k := newFakeKernel()
+	k.ip6Enabled = true
+	k.ip6Tables["nat"] = map[string][][]string{"PREROUTING": nil}
+	m := New(k, &fakeSysctl{}, DefaultOptions())
+	if err := m.Apply(ctx, model.ModeBypass, Policy{StandaloneDNS: true}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := m.AttachPluginRedirect(ctx, PluginRedirectSpec{
+		PluginID:        "scoped-net",
+		Scope:           "lan",
+		RedirectTCPPort: 7892,
+		RedirectCIDRs:   []string{"198.18.0.5/15"},
+	})
+	if err != nil {
+		t.Fatalf("AttachPluginRedirect: %v", err)
+	}
+	if !st.Active || st.IPv6NAT {
+		t.Fatalf("IPv4-only redirect_cidrs should not attach ip6tables NAT: %+v", st)
+	}
+	rules := k.tables["nat"][st.Chain]
+	foundScoped := false
+	for _, r := range rules {
+		joined := strings.Join(r, " ")
+		if strings.Contains(joined, "-j REDIRECT") {
+			if !strings.Contains(joined, "-d 198.18.0.0/15") {
+				t.Fatalf("expected destination-scoped REDIRECT rule, got %q", joined)
+			}
+			foundScoped = true
+		}
+	}
+	if !foundScoped {
+		t.Fatalf("missing scoped REDIRECT rule in %v", rules)
+	}
+	if _, hasV6 := k.ip6Tables["nat"][st.Chain]; hasV6 {
+		t.Fatalf("unexpected ip6tables chain created for IPv4-only redirect_cidrs")
+	}
+	if _, err := m.AttachPluginRedirect(ctx, PluginRedirectSpec{
+		PluginID:        "bad-cidr",
+		RedirectTCPPort: 7892,
+		RedirectCIDRs:   []string{"0.0.0.0/0"},
+	}); err == nil {
+		t.Fatal("expected /0 redirect_cidrs to be rejected")
+	}
+}

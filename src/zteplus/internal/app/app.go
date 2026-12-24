@@ -403,16 +403,17 @@ func New(opts Options) (*App, error) {
 			}
 			return netip.Addr{}
 		},
-		Listen:    "0.0.0.0:" + strconv.Itoa(realDNSPort),
-		Upstream:  stockDNS(firstNonEmpty(cfg.Adblock.Upstream, "127.0.0.1:53"), bindAddr),
-		BlockMode: cfg.Adblock.BlockMode,
-		Filtering: &filtering,
-		Lists:     cfg.Adblock.Lists,
-		Whitelist: cfg.Adblock.Whitelist,
-		Blacklist: cfg.Adblock.Blacklist,
-		RingSize:  cfg.Adblock.RingSize,
-		CAFile:    filepath.Join(filepath.Dir(store.Path()), "ca-certificates.crt"),
-		Resolver:  bootResolver,
+		Listen:         "0.0.0.0:" + strconv.Itoa(realDNSPort),
+		UpstreamListen: "127.0.0.1:0",
+		Upstream:       stockDNS(firstNonEmpty(cfg.Adblock.Upstream, "127.0.0.1:53"), bindAddr),
+		BlockMode:      cfg.Adblock.BlockMode,
+		Filtering:      &filtering,
+		Lists:          cfg.Adblock.Lists,
+		Whitelist:      cfg.Adblock.Whitelist,
+		Blacklist:      cfg.Adblock.Blacklist,
+		RingSize:       cfg.Adblock.RingSize,
+		CAFile:         filepath.Join(filepath.Dir(store.Path()), "ca-certificates.crt"),
+		Resolver:       bootResolver,
 	})
 	a.applyDNSHosts(cfg)
 	a.devs = stewards.NewDeviceRegistry("/proc/net/arp", "/tmp/dhcp.leases", cfg.Devices, time.Now)
@@ -571,6 +572,7 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 			a.pluginHost.bootFailed.Store(true)
 		}
 		a.modeMu.Unlock()
+		_ = a.sec.CheckCached(ctx, 60*time.Second)
 	}
 
 	// 7. Background loops.
@@ -1166,6 +1168,7 @@ func (a *App) reconcileLoop(ctx context.Context) {
 						a.log.Printf("sidestore reconcile: %v", err)
 					}
 				}
+				_ = a.sec.CheckCached(ctx, 60*time.Second)
 			}
 			a.vendor.Scan()
 			a.inspectHealth()

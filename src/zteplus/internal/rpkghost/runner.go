@@ -148,17 +148,22 @@ func (host *Manager) pluginVars(m rpkg.Manifest) map[string]string {
 	if host.o.LANIP.IsValid() {
 		lanIP = host.o.LANIP.String()
 	}
+	upstreamDNS := ""
+	if host.o.UpstreamDNS != nil {
+		upstreamDNS = strings.TrimSpace(host.o.UpstreamDNS())
+	}
 	return map[string]string{
-		"RPKG_ID":          m.ID,
-		"RPKG_INSTANCE":    m.ID + "-" + strconv.FormatInt(time.Now().UnixNano(), 36),
-		"RPKG_VERSION":     m.Version,
-		"RPKG_PKG_DIR":     host.pkgDir(m.ID),
-		"RPKG_CONFIG_DIR":  host.configDir(m.ID),
-		"RPKG_DATA_DIR":    host.dataDir(m.ID),
-		"RPKG_RUNTIME_DIR": host.runtimeDir(m.ID),
-		"RPKG_LAN_IP":      lanIP,
-		"RPKG_LAN_BRIDGE":  host.o.LANBridge,
-		"RPKG_DNS_PORT":    strconv.Itoa(host.o.DNSPort),
+		"RPKG_ID":           m.ID,
+		"RPKG_INSTANCE":     m.ID + "-" + strconv.FormatInt(time.Now().UnixNano(), 36),
+		"RPKG_VERSION":      m.Version,
+		"RPKG_PKG_DIR":      host.pkgDir(m.ID),
+		"RPKG_CONFIG_DIR":   host.configDir(m.ID),
+		"RPKG_DATA_DIR":     host.dataDir(m.ID),
+		"RPKG_RUNTIME_DIR":  host.runtimeDir(m.ID),
+		"RPKG_LAN_IP":       lanIP,
+		"RPKG_LAN_BRIDGE":   host.o.LANBridge,
+		"RPKG_DNS_PORT":     strconv.Itoa(host.o.DNSPort),
+		"RPKG_UPSTREAM_DNS": upstreamDNS,
 	}
 }
 

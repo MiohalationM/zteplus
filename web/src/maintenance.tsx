@@ -816,7 +816,7 @@ export function DiagnosticsCard() {
             <Badge tone={clockBadge.tone}>{clockBadge.label}</Badge>
           </div>
           <small class="muted">{t.clockHint}</small>
-          <small class="muted">导出将附带最新一键网络体检（需数秒），已自动剔除密码、订阅链接与设备 MAC/IP，全程在内存中生成。</small>
+          <small class="muted">导出将附带最新一键网络体检（需数秒），已自动剔除密码、令牌与设备 MAC/IP，全程在内存中生成。</small>
         </div>
         <div class="actions">
           <Button icon={<Clock />} busy={busyOp === 'clock'} disabled={action.busy} onClick={() => runOp('clock', syncClock, t.clockSynced)}>

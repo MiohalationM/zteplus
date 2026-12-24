@@ -81,7 +81,7 @@ func (n appPluginNetwork) PluginDNSStats(pluginID string) (bool, uint64, uint64)
 	return n.a.dns.PluginDNSStats(pluginID)
 }
 
-func (n appPluginNetwork) AttachPluginRedirect(ctx context.Context, pluginID string, tcpPort, udpPort int, scope string, macs []string) (string, bool, error) {
+func (n appPluginNetwork) AttachPluginRedirect(ctx context.Context, pluginID string, tcpPort, udpPort int, scope string, macs, cidrs []string) (string, bool, error) {
 	p, ok := n.a.dp.(pluginRedirectPlane)
 	if !ok {
 		return "", false, rpkghost.ErrUnavailable
@@ -92,6 +92,7 @@ func (n appPluginNetwork) AttachPluginRedirect(ctx context.Context, pluginID str
 		MACs:            macs,
 		RedirectTCPPort: tcpPort,
 		RedirectUDPPort: udpPort,
+		RedirectCIDRs:   cidrs,
 	})
 	return st.Chain, st.IPv6NAT, err
 }
@@ -113,6 +114,16 @@ func (n appPluginNetwork) PluginRedirectState(pluginID string) (bool, string, bo
 	return st.Active, st.Chain, st.IPv6NAT
 }
 
+func (a *App) pluginUpstreamDNS() string {
+	if a.dns == nil {
+		return ""
+	}
+	if addr := a.dns.UpstreamAddr(); addr != "" {
+		return addr
+	}
+	return a.dns.StockUpstream()
+}
+
 func (a *App) openSignedHost() (*rpkghost.Manager, error) {
 	return rpkghost.New(a.signedHostOptions())
 }
@@ -127,6 +138,7 @@ func (a *App) signedHostOptions() rpkghost.Options {
 		LANIP:       a.pluginIP,
 		LANBridge:   cfg.Dataplane.BrIface,
 		DNSPort:     cfg.DNS.EffectiveRealDNSPort(),
+		UpstreamDNS: a.pluginUpstreamDNS,
 		Free:        a.freeFunc,
 		Guard:       a.pluginMutationError,
 		Now:         a.now,

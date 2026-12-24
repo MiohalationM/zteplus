@@ -10,7 +10,7 @@ import (
 )
 
 // Version is the zteplus product version.
-var Version = "2.0.0"
+var Version = "2.0.1"
 
 // APIVersion is the stable HTTP API version prefix.
 const APIVersion = "v1"

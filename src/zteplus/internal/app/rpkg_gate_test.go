@@ -102,7 +102,7 @@ type fakeRedirectHook struct{}
 func (fakeRedirectHook) AttachPluginDNS(string, int, string, []string) error { return nil }
 func (fakeRedirectHook) DetachPluginDNS(string)                              {}
 func (fakeRedirectHook) PluginDNSStats(string) (bool, uint64, uint64)        { return false, 0, 0 }
-func (fakeRedirectHook) AttachPluginRedirect(context.Context, string, int, int, string, []string) (string, bool, error) {
+func (fakeRedirectHook) AttachPluginRedirect(context.Context, string, int, int, string, []string, []string) (string, bool, error) {
 	return "ZTEPLUS_PLUG_TEST", false, nil
 }
 func (fakeRedirectHook) DetachPluginRedirect(context.Context, string) error { return nil }

@@ -78,6 +78,7 @@ const groups: [string, string, [string, string][]][] = [
     'history',
     [
       ['docs/versions/README.md', '发行记录'],
+      ['docs/versions/v2.0.1.md', 'v2.0.1 发行说明'],
       ['docs/versions/v2.0.0.md', 'v2.0.0 发行说明'],
       ['docs/versions/v2.0.0-validation.md', 'v2.0.0 验证记录'],
       ['docs/design/V2-FEATURE-REVIEW.md', '基础功能评估'],
@@ -110,7 +111,7 @@ const fixtures = new Set([
 function prepare(file: string) {
   let text = source(file).replace(/^---\r?\n[\s\S]*?\n---\r?\n/, '')
   if (file === 'README.md') text = text.replace(/<p>[\s\S]*?<\/p>/, '')
-  if (file === 'docs/versions/v2.0.0.md') text = text.replace(/^##/gm, '#')
+  if (file === 'docs/versions/v2.0.0.md' || file === 'docs/versions/v2.0.1.md') text = text.replace(/^##/gm, '#')
   for (const id of fixtures) {
     if (!text.includes(id)) continue
     text = text

@@ -257,6 +257,7 @@ func (m *Manager) publishLocked() {
 		FlashFloorBytes: m.o.Floor,
 	}
 	var hosts []string
+	var rssBytes int64
 	for _, id := range m.order {
 		p := m.plugins[id]
 		if p == nil {
@@ -264,7 +265,9 @@ func (m *Manager) publishLocked() {
 		}
 		if p.proc != nil && p.proc.alive() {
 			sum.Running++
-			sum.MemoryUsedMB += p.rec.Manifest.MemoryMB
+			if pid := p.proc.pid; pid > 0 {
+				rssBytes += int64(core.ProcessRSS(pid))
+			}
 			if p.rec.Manifest.WebUI != nil && p.rec.Manifest.WebUI.Port > 0 {
 				hosts = append(hosts, id)
 			}
@@ -300,6 +303,9 @@ func (m *Manager) publishLocked() {
 				}
 			}
 		}
+	}
+	if rssBytes > 0 {
+		sum.MemoryUsedMB = int((rssBytes + (1 << 20) - 1) >> 20)
 	}
 	if free, err := m.o.Free(m.o.Root); err == nil {
 		sum.FlashFreeBytes = free
@@ -1536,7 +1542,7 @@ func (m *Manager) syncNetworkLocked(ctx context.Context, p *managedPlugin) error
 	}
 	var err error
 	if s != nil && (s.RedirectTCPPort > 0 || s.RedirectUDPPort > 0) && enabled(c.RedirectScope) {
-		_, _, err = n.AttachPluginRedirect(ctx, id, s.RedirectTCPPort, s.RedirectUDPPort, c.RedirectScope, c.Devices)
+		_, _, err = n.AttachPluginRedirect(ctx, id, s.RedirectTCPPort, s.RedirectUDPPort, c.RedirectScope, c.Devices, s.RedirectCIDRs)
 	} else if active, _, _ := n.PluginRedirectState(id); active {
 		err = n.DetachPluginRedirect(ctx, id)
 	}
@@ -1775,10 +1781,14 @@ func (m *Manager) Tick(ctx context.Context) {
 	defer m.mu.Unlock()
 	now := m.o.Now()
 	changed := false
+	hasRunning := false
 	for _, id := range m.order {
 		p := m.plugins[id]
 		if p == nil || p.rec.Manifest.Kind == rpkg.KindPage {
 			continue
+		}
+		if p.state == "running" && p.proc != nil && p.proc.alive() {
+			hasRunning = true
 		}
 		if p.state == "running" && p.proc != nil && !p.proc.alive() {
 			changed = true
@@ -1839,7 +1849,7 @@ func (m *Manager) Tick(ctx context.Context) {
 			}()
 		}
 	}
-	if changed {
+	if changed || hasRunning {
 		m.publishLocked()
 	}
 }

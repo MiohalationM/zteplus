@@ -71,15 +71,16 @@ type HostEntry struct {
 
 // Config wires a Server.
 type Config struct {
-	PluginHost func(string) netip.Addr
-	Listen     string
-	Upstream   string
-	BlockMode  string // nxdomain | refused
-	Lists      []string
-	Whitelist  []string
-	Blacklist  []string
-	RingSize   int
-	Now        func() time.Time
+	PluginHost     func(string) netip.Addr
+	Listen         string
+	UpstreamListen string
+	Upstream       string
+	BlockMode      string // nxdomain | refused
+	Lists          []string
+	Whitelist      []string
+	Blacklist      []string
+	RingSize       int
+	Now            func() time.Time
 
 	// Filtering toggles adblock domain filtering.  A nil value defaults to true
 	// for backwards compatibility.
@@ -135,6 +136,8 @@ type Server struct {
 
 	udp               *net.UDPConn
 	tcp               net.Listener
+	upUDP             *net.UDPConn
+	upTCP             net.Listener
 	closed            chan struct{}
 	lifecycleMu       sync.Mutex
 	permanentlyClosed bool
@@ -302,8 +305,21 @@ func (s *Server) Start() error {
 		_ = t.Close()
 		return err
 	}
+	var (
+		upU *net.UDPConn
+		upT net.Listener
+	)
+	if upListen := strings.TrimSpace(s.cfg.UpstreamListen); upListen != "" {
+		upT, upU, err = bindLoopbackPair(upListen)
+		if err != nil {
+			_ = t.Close()
+			_ = u.Close()
+			return err
+		}
+	}
 	s.mu.Lock()
 	s.udp, s.tcp = u, t
+	s.upUDP, s.upTCP = upU, upT
 	s.mu.Unlock()
 
 	closed := make(chan struct{})
@@ -311,12 +327,74 @@ func (s *Server) Start() error {
 	s.closed = closed
 	s.started = true
 	s.closing = false
-	s.wg.Add(2)
+	workers := 2
+	if upU != nil && upT != nil {
+		workers += 2
+	}
+	s.wg.Add(workers)
 	s.workerMu.Unlock()
 
 	go s.serveUDP(u, closed)
 	go s.serveTCP(t, closed)
+	if upU != nil && upT != nil {
+		go s.serveUpstreamUDP(upU, closed)
+		go s.serveUpstreamTCP(upT, closed)
+	}
 	return nil
+}
+
+func bindLoopbackPair(addr string) (net.Listener, *net.UDPConn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dnsguard: invalid upstream_listen %q: %w", addr, err)
+	}
+	if host != "127.0.0.1" && host != "::1" && !strings.EqualFold(host, "localhost") {
+		return nil, nil, fmt.Errorf("dnsguard: upstream_listen %q must bind loopback only", addr)
+	}
+	ephemeral := port == "0"
+	attempts := 1
+	if ephemeral {
+		attempts = 4
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		t, err := net.Listen("tcp", addr)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		bound := t.Addr().String()
+		ua, err := net.ResolveUDPAddr("udp", bound)
+		if err != nil {
+			_ = t.Close()
+			return nil, nil, err
+		}
+		u, err := net.ListenUDP("udp", ua)
+		if err == nil {
+			return t, u, nil
+		}
+		_ = t.Close()
+		lastErr = err
+	}
+	return nil, nil, lastErr
+}
+
+// UpstreamAddr returns the loopback-only host upstream DNS address (UDP+TCP)
+// exposed to plugins via RPKG_UPSTREAM_DNS, or "" when disabled/stopped.
+func (s *Server) UpstreamAddr() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.upUDP == nil {
+		return ""
+	}
+	return s.upUDP.LocalAddr().String()
+}
+
+// StockUpstream returns the configured fallback upstream address (host:port).
+func (s *Server) StockUpstream() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.upstream
 }
 
 // UDPAddr returns the bound UDP address (tests).
@@ -372,13 +450,21 @@ func (s *Server) stopLocked() error {
 
 	s.mu.Lock()
 	u, t := s.udp, s.tcp
+	upU, upT := s.upUDP, s.upTCP
 	s.udp, s.tcp = nil, nil
+	s.upUDP, s.upTCP = nil, nil
 	s.mu.Unlock()
 	if u != nil {
 		_ = u.Close()
 	}
 	if t != nil {
 		_ = t.Close()
+	}
+	if upU != nil {
+		_ = upU.Close()
+	}
+	if upT != nil {
+		_ = upT.Close()
 	}
 
 	s.wg.Wait()
@@ -556,6 +642,141 @@ func clientIP(a net.Addr) string {
 		return a.String()
 	}
 	return host
+}
+
+func (s *Server) serveUpstreamUDP(c *net.UDPConn, closed <-chan struct{}) {
+	defer s.wg.Done()
+	buf := make([]byte, 4097)
+	for {
+		n, addr, err := c.ReadFromUDP(buf)
+		if err != nil {
+			select {
+			case <-closed:
+				return
+			default:
+				continue
+			}
+		}
+		if n == len(buf) {
+			if resp := ErrorResponse(buf[:n], rcodeFormErr); resp != nil {
+				_, _ = c.WriteToUDP(resp, addr)
+			}
+			continue
+		}
+		select {
+		case s.sem <- struct{}{}:
+			if !s.startWorker() {
+				<-s.sem
+				return
+			}
+			msg := append([]byte(nil), buf[:n]...)
+			go func() {
+				defer s.wg.Done()
+				defer func() { <-s.sem }()
+				resp := s.ProcessUpstream(msg, "udp")
+				if resp != nil {
+					_, _ = c.WriteToUDP(resp, addr)
+				}
+			}()
+		default:
+			if resp := ErrorResponse(buf[:n], rcodeServFail); resp != nil {
+				_, _ = c.WriteToUDP(resp, addr)
+			}
+		}
+	}
+}
+
+func (s *Server) serveUpstreamTCP(l net.Listener, closed <-chan struct{}) {
+	defer s.wg.Done()
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			select {
+			case <-closed:
+				return
+			default:
+				continue
+			}
+		}
+		select {
+		case s.tcpSem <- struct{}{}:
+			if !s.startTCPWorker(conn) {
+				<-s.tcpSem
+				_ = conn.Close()
+				return
+			}
+		default:
+			_ = conn.Close()
+			continue
+		}
+		go s.handleUpstreamTCP(conn, closed)
+	}
+}
+
+func (s *Server) handleUpstreamTCP(c net.Conn, closed <-chan struct{}) {
+	defer s.finishTCPWorker(c)
+	defer func() { <-s.tcpSem }()
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	for {
+		select {
+		case <-closed:
+			return
+		default:
+		}
+		var lb [2]byte
+		if _, err := io.ReadFull(c, lb[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(lb[:]))
+		if n < 12 || n > 4096 {
+			return
+		}
+		msg := make([]byte, n)
+		if _, err := io.ReadFull(c, msg); err != nil {
+			return
+		}
+		resp := s.ProcessUpstream(msg, "tcp")
+		if resp == nil {
+			return
+		}
+		var out [2]byte
+		binary.BigEndian.PutUint16(out[:], uint16(len(resp)))
+		if _, err := c.Write(out[:]); err != nil {
+			return
+		}
+		if _, err := c.Write(resp); err != nil {
+			return
+		}
+	}
+}
+
+// ProcessUpstream resolves a raw DNS message directly through the host's
+// configured optimiser (LRU cache + probed DoT/DoH/UDP/stock upstreams) without
+// adblock filtering, LAN-host overrides, or plugin DNS forwarding. Bound only
+// to loopback so plugins can share the host resolver without forwarding loops.
+func (s *Server) ProcessUpstream(msg []byte, network string) []byte {
+	if s.policy != nil {
+		s = s.policy
+	}
+	q, err := parseQueryView(msg)
+	if err != nil {
+		return ErrorResponse(msg, rcodeFormErr)
+	}
+	var resp []byte
+	var ferr error
+	if r := s.getResolver(); r != nil {
+		resp, _, _, _, ferr = r.resolve(msg, q, network)
+	} else {
+		resp, _, ferr = s.forward(msg, network)
+	}
+	if ferr != nil {
+		return BuildResponse(q, rcodeServFail)
+	}
+	if network == "udp" && len(resp) > q.maxUDPSize() {
+		resp = truncateUDPResponse(q, resp)
+	}
+	return resp
 }
 
 // Process answers one raw DNS message.  It is exported so the HTTP layer and

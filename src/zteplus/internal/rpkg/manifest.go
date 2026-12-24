@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path"
 	"regexp"
 	"strconv"
@@ -87,6 +88,7 @@ type NetworkSpec struct {
 	DNSPort         int      `json:"dns_port,omitempty"`
 	RedirectTCPPort int      `json:"redirect_tcp_port,omitempty"`
 	RedirectUDPPort int      `json:"redirect_udp_port,omitempty"`
+	RedirectCIDRs   []string `json:"redirect_cidrs,omitempty"`
 	LANPorts        []string `json:"lan_ports,omitempty"`
 	NetUp           string   `json:"net_up,omitempty"`
 	NetDown         string   `json:"net_down,omitempty"`
@@ -375,6 +377,28 @@ func (m *Manifest) NormalizeAndValidate() error {
 		}
 		if n.RedirectUDPPort != 0 && (n.RedirectUDPPort < 1024 || n.RedirectUDPPort > 65535) {
 			return fmt.Errorf("rpkg: invalid network.redirect_udp_port %d", n.RedirectUDPPort)
+		}
+		if len(n.RedirectCIDRs) > 0 {
+			if n.RedirectTCPPort == 0 && n.RedirectUDPPort == 0 {
+				return errors.New("rpkg: network.redirect_cidrs requires redirect_tcp_port or redirect_udp_port")
+			}
+			if len(n.RedirectCIDRs) > 16 {
+				return errors.New("rpkg: network.redirect_cidrs exceeds 16 entries")
+			}
+			seenCIDR := make(map[string]bool, len(n.RedirectCIDRs))
+			normCIDRs := make([]string, 0, len(n.RedirectCIDRs))
+			for _, raw := range n.RedirectCIDRs {
+				p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+				if err != nil || !p.IsValid() || p.Bits() == 0 {
+					return fmt.Errorf("rpkg: invalid network.redirect_cidrs entry %q", raw)
+				}
+				canon := p.Masked().String()
+				if !seenCIDR[canon] {
+					seenCIDR[canon] = true
+					normCIDRs = append(normCIDRs, canon)
+				}
+			}
+			n.RedirectCIDRs = normCIDRs
 		}
 		for _, spec := range n.LANPorts {
 			matches := lanPortRE.FindStringSubmatch(strings.ToLower(strings.TrimSpace(spec)))
