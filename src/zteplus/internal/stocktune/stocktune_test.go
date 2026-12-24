@@ -309,6 +309,19 @@ func TestInspectHardwarePerfAndWiFi(t *testing.T) {
 		t.Fatalf("mtd mismatch: count=%d bad=%d", perf.MTDCount, perf.MTDBadBlocks)
 	}
 
+	// Verify whole-flash mtd0 is not double-counted alongside child partitions.
+	fs.files["/sys/class/mtd/mtd0/name"] = "whole flash\n"
+	fs.files["/sys/class/mtd/mtd0/bad_blocks"] = "4\n"
+	fs.files["/sys/class/mtd/mtd1/name"] = "plugin\n"
+	fs.files["/sys/class/mtd/mtd1/bad_blocks"] = "4\n"
+	perf2, err := eng.InspectHardwarePerf(context.Background())
+	if err != nil {
+		t.Fatalf("InspectHardwarePerf(dedup): %v", err)
+	}
+	if perf2.MTDBadBlocks != 4 {
+		t.Fatalf("MTDBadBlocks = %d, want 4 (mtd0 whole flash must not double-count)", perf2.MTDBadBlocks)
+	}
+
 	wifiRep, err := eng.InspectWiFi(context.Background(), hwprofile.Profile{WiFiVendor: "qualcomm", HasMLO: true})
 	if err != nil {
 		t.Fatalf("InspectWiFi: %v", err)

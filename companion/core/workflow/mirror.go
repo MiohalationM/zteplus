@@ -15,11 +15,16 @@ import (
 	"unicode"
 )
 
+// DefaultOfficialCDNBase is the official Cloudflare-accelerated mirror origin
+// for MiohalationM/zteplus GitHub Releases assets.
+const DefaultOfficialCDNBase = "https://dl.zteplus.org/"
+
 // DefaultGitHubMirrorPrefixes are the built-in HTTPS acceleration prefixes used
-// as fallback (or primary in "mirror" mode) for GitHub Releases downloads.
+// as primary/fallback mirrors for GitHub Releases downloads.
 // All fetched manifests remain Ed25519-verified against BuiltinReleasePublicKey
 // and all binaries remain SHA-256 verified.
 var DefaultGitHubMirrorPrefixes = []string{
+	DefaultOfficialCDNBase,
 	"https://gh-proxy.org/",
 	"https://edgeone.gh-proxy.org/",
 	"https://gh-proxy.com/",
@@ -124,6 +129,46 @@ func MirrorCandidates(rawURL, mode, customPrefix string) ([]string, error) {
 	return out, nil
 }
 
+// OfficialCDNURL maps an official MiohalationM/zteplus GitHub Releases URL to
+// its corresponding path on https://dl.zteplus.org/ ("/<tag|latest>/<asset>").
+// Non-official URLs return ("", false).
+func OfficialCDNURL(rawURL string) (string, bool) {
+	trimmed := strings.TrimSpace(rawURL)
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Host, "github.com") ||
+		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	const latestPrefix = "/MiohalationM/zteplus/releases/latest/download/"
+	if strings.HasPrefix(u.Path, latestPrefix) {
+		asset := strings.TrimPrefix(u.Path, latestPrefix)
+		if asset != "" && !strings.Contains(asset, "/") && asset != "." && asset != ".." {
+			return DefaultOfficialCDNBase + "latest/" + asset, true
+		}
+		return "", false
+	}
+	const tagPrefix = "/MiohalationM/zteplus/releases/download/"
+	if strings.HasPrefix(u.Path, tagPrefix) {
+		rest := strings.TrimPrefix(u.Path, tagPrefix)
+		parts := strings.Split(rest, "/")
+		if len(parts) == 2 && parts[0] != "" && parts[1] != "" &&
+			parts[0] != "." && parts[0] != ".." && parts[1] != "." && parts[1] != ".." {
+			return DefaultOfficialCDNBase + parts[0] + "/" + parts[1], true
+		}
+	}
+	return "", false
+}
+
+func rewriteMirrorURL(prefix, rawURL string) (string, bool) {
+	if prefix == "" {
+		return rawURL, true
+	}
+	if strings.EqualFold(prefix, DefaultOfficialCDNBase) {
+		return OfficialCDNURL(rawURL)
+	}
+	return prefix + rawURL, true
+}
+
 func mirrorCandidatesWithPreferred(rawURL, mode, customPrefix, preferredPrefix string) ([]mirrorCandidate, error) {
 	normMode, normCustom, err := validateMirrorConfig(mode, customPrefix)
 	if err != nil {
@@ -140,11 +185,8 @@ func mirrorCandidatesWithPreferred(rawURL, mode, customPrefix, preferredPrefix s
 	var ordered []mirrorCandidate
 	seen := map[string]bool{}
 	add := func(prefix string) {
-		u := trimmed
-		if prefix != "" {
-			u = prefix + trimmed
-		}
-		if seen[u] {
+		u, ok := rewriteMirrorURL(prefix, trimmed)
+		if !ok || seen[u] {
 			return
 		}
 		seen[u] = true
@@ -170,6 +212,9 @@ func mirrorCandidatesWithPreferred(rawURL, mode, customPrefix, preferredPrefix s
 		if normCustom != "" {
 			add(normCustom)
 		}
+		// Prefer official Cloudflare-accelerated mirror first when applicable,
+		// then GitHub direct, then third-party proxy fallbacks.
+		add(DefaultOfficialCDNBase)
 		add("")
 		for _, p := range DefaultGitHubMirrorPrefixes {
 			if np := normalizeBuiltinMirrorPrefix(p); np != "" {
@@ -185,9 +230,19 @@ func mirrorCandidatesWithPreferred(rawURL, mode, customPrefix, preferredPrefix s
 func unwrapMirroredURL(rawURL string) string {
 	trimmed := strings.TrimSpace(rawURL)
 	low := strings.ToLower(trimmed)
+	if strings.HasPrefix(low, strings.ToLower(DefaultOfficialCDNBase)) {
+		rest := trimmed[len(DefaultOfficialCDNBase):]
+		parts := strings.Split(rest, "/")
+		if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+			if parts[0] == "latest" {
+				return "https://github.com/MiohalationM/zteplus/releases/latest/download/" + parts[1]
+			}
+			return "https://github.com/MiohalationM/zteplus/releases/download/" + parts[0] + "/" + parts[1]
+		}
+	}
 	for _, prefix := range DefaultGitHubMirrorPrefixes {
 		np := normalizeBuiltinMirrorPrefix(prefix)
-		if np != "" && strings.HasPrefix(low, strings.ToLower(np)) {
+		if np != "" && !strings.EqualFold(np, DefaultOfficialCDNBase) && strings.HasPrefix(low, strings.ToLower(np)) {
 			return trimmed[len(np):]
 		}
 	}
@@ -202,6 +257,9 @@ func unwrapMirroredURL(rawURL string) string {
 func mirrorSourceLabel(prefix string) string {
 	if prefix == "" {
 		return "GitHub 直连"
+	}
+	if strings.EqualFold(prefix, DefaultOfficialCDNBase) {
+		return "官方加速 dl.zteplus.org"
 	}
 	if u, err := url.Parse(prefix); err == nil && u.Host != "" {
 		return "镜像 " + u.Host

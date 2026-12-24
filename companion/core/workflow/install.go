@@ -16,6 +16,13 @@ import (
 	"zteplus-companion/core/ztecfg"
 )
 
+// MaxAllowedNANDBadBlocks is the upper bound of non-overlapping SPI-NAND bad
+// blocks tolerated during installation. Retail 128–256 MiB SPI-NAND chips
+// commonly ship with 1–10 factory-marked bad blocks handled transparently by
+// MTD/JFFS2; counts above this threshold indicate abnormal flash degradation
+// and abort installation fail-closed.
+const MaxAllowedNANDBadBlocks = 20
+
 // ErrLocalPackageValidation marks pre-write local package or option validation
 // failures where the router has not been touched yet.
 var ErrLocalPackageValidation = errors.New("workflow: 本地安装包预校验失败")
@@ -305,10 +312,16 @@ func runInstallPreflight(
 		return nil, fmt.Errorf("workflow: 未能读取任何 MTD NAND 坏块计数（/sys/class/mtd 不可读），拒绝按 0 坏块安装")
 	}
 	pf.badBlocks = bad
-	if bad != 0 {
-		return nil, fmt.Errorf("workflow: 检测到 %d 个 NAND 坏块，拒绝安装", bad)
+	if bad > MaxAllowedNANDBadBlocks {
+		return nil, fmt.Errorf("workflow: 检测到 %d 个 NAND 坏块（超过安全阈值 %d），闪存健康状况异常，拒绝安装", bad, MaxAllowedNANDBadBlocks)
 	}
-	Emit(emit, StepPreflight, TotalSteps, "NAND 坏块检查通过", "0", LevelInfo, 35)
+	if bad > 0 {
+		Emit(emit, StepPreflight, TotalSteps, "NAND 坏块检查通过（含少量出厂坏块）",
+			fmt.Sprintf("检测到 %d 个坏块（在 SPI-NAND 正常容差 ≤%d 内，JFFS2 会自动跳过）", bad, MaxAllowedNANDBadBlocks),
+			LevelWarn, 35)
+	} else {
+		Emit(emit, StepPreflight, TotalSteps, "NAND 坏块检查通过", "0", LevelInfo, 35)
+	}
 
 	// 3) PluginInfo ownership gate (S2), or QDCfg + /Plugin/uuplugin safety
 	// gate for QDUU autostart models (such as ZXSLC SR7011).

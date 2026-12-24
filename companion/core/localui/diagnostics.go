@@ -192,6 +192,8 @@ func classifyDiagnosticError(err error) string {
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
+	case strings.Contains(msg, "坏块"):
+		return "nand_bad_blocks"
 	case strings.Contains(msg, "下载") || strings.Contains(msg, "manifest") || strings.Contains(msg, "镜像") || strings.Contains(msg, "release"):
 		return "cloud_download_failed"
 	case strings.Contains(msg, "software caused connection abort") || strings.Contains(msg, "connection reset by peer") || strings.Contains(msg, "broken pipe"):

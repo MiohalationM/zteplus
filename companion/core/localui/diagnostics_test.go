@@ -224,6 +224,9 @@ func TestQuietInspectSkipsSSEAndPreservesFailureState(t *testing.T) {
 	if lastFailure == nil || lastFailure.ErrorCode != "telnet_connection_aborted" {
 		t.Fatalf("quiet inspect clobbered lastFailure: %+v", lastFailure)
 	}
+	if got := classifyDiagnosticError(errors.New("workflow: 检测到 25 个 NAND 坏块（超过安全阈值 20），拒绝安装")); got != "nand_bad_blocks" {
+		t.Fatalf("classifyDiagnosticError(bad_blocks) = %q, want nand_bad_blocks", got)
+	}
 }
 
 func containsStr(list []string, target string) bool {

@@ -83,10 +83,12 @@ type updateStateDisk struct {
 // moveBinaryRename, writeUpdateSHAFile, writeUpdatePackageFile, and
 // updateMirrorPrefixes are package-internal test hooks.
 var (
-	moveBinaryRename            = os.Rename
-	writeUpdateSHAFile          = util.AtomicWriteFile
-	writeUpdatePackageFile      = copyFileAtomic
-	defaultUpdateMirrorPrefixes = []string{
+	moveBinaryRename             = os.Rename
+	writeUpdateSHAFile           = util.AtomicWriteFile
+	writeUpdatePackageFile       = copyFileAtomic
+	defaultOfficialUpdateCDNBase = "https://dl.zteplus.org/"
+	defaultUpdateMirrorPrefixes  = []string{
+		defaultOfficialUpdateCDNBase,
 		"https://gh-proxy.org/",
 		"https://edgeone.gh-proxy.org/",
 		"https://gh-proxy.com/",
@@ -1491,6 +1493,44 @@ func normalizeUpdateMirrorPrefix(prefix string) string {
 	return p
 }
 
+func officialUpdateCDNURL(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Opaque != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	if u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") {
+		return "", false
+	}
+	const latestPrefix = "/MiohalationM/zteplus/releases/latest/download/"
+	if strings.HasPrefix(u.Path, latestPrefix) {
+		asset := strings.TrimPrefix(u.Path, latestPrefix)
+		if asset != "" && !strings.Contains(asset, "/") && asset != "." && asset != ".." {
+			return defaultOfficialUpdateCDNBase + "latest/" + asset, true
+		}
+		return "", false
+	}
+	const tagPrefix = "/MiohalationM/zteplus/releases/download/"
+	if strings.HasPrefix(u.Path, tagPrefix) {
+		rest := strings.TrimPrefix(u.Path, tagPrefix)
+		parts := strings.Split(rest, "/")
+		if len(parts) == 2 && parts[0] != "" && parts[1] != "" &&
+			parts[0] != "." && parts[0] != ".." && parts[1] != "." && parts[1] != ".." {
+			return defaultOfficialUpdateCDNBase + parts[0] + "/" + parts[1], true
+		}
+	}
+	return "", false
+}
+
+func buildUpdateMirrorURL(prefix, rawURL string) (string, bool) {
+	if prefix == "" {
+		return rawURL, true
+	}
+	if strings.EqualFold(prefix, defaultOfficialUpdateCDNBase) {
+		return officialUpdateCDNURL(rawURL)
+	}
+	return prefix + rawURL, true
+}
+
 type mirrorManifestResult struct {
 	prefix string
 	man    server.UpdateManifest
@@ -1514,7 +1554,11 @@ func (a *App) fetchVerifiedManifestFromMirrors(ctx context.Context, rawURL, pubK
 
 	resCh := make(chan mirrorManifestResult, len(prefixes))
 	launch := func(prefix string) {
-		mirrored := prefix + rawURL
+		mirrored, ok := buildUpdateMirrorURL(prefix, rawURL)
+		if !ok {
+			resCh <- mirrorManifestResult{prefix: prefix, err: errors.New("不支持该发布地址的官方加速映射")}
+			return
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1714,11 +1758,8 @@ func (a *App) fetchUpdatePackageWithMirrorsAndLimit(ctx context.Context, targetU
 	var candidates []updateMirrorCandidate
 	seen := make(map[string]bool, len(updateMirrorPrefixes)+2)
 	addCandidate := func(mirror string) {
-		u := targetURL
-		if mirror != "" {
-			u = mirror + targetURL
-		}
-		if seen[u] {
+		u, ok := buildUpdateMirrorURL(mirror, targetURL)
+		if !ok || seen[u] {
 			return
 		}
 		seen[u] = true

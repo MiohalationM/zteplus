@@ -2324,14 +2324,20 @@ func TestSelfUpdateMirrorFallback(t *testing.T) {
 				t.Fatalf("isOfficialGitHubReleaseURL(%q) = true, want false", u)
 			}
 		}
-		if len(defaultUpdateMirrorPrefixes) != 3 {
-			t.Fatalf("defaultUpdateMirrorPrefixes = %v, want 3 built-in prefixes", defaultUpdateMirrorPrefixes)
+		if len(defaultUpdateMirrorPrefixes) != 4 || defaultUpdateMirrorPrefixes[0] != defaultOfficialUpdateCDNBase {
+			t.Fatalf("defaultUpdateMirrorPrefixes = %v, want 4 built-in prefixes starting with %s", defaultUpdateMirrorPrefixes, defaultOfficialUpdateCDNBase)
 		}
 		for _, p := range defaultUpdateMirrorPrefixes {
-			mirrored := normalizeUpdateMirrorPrefix(p) + officialManifestURL
+			mirrored, ok := buildUpdateMirrorURL(normalizeUpdateMirrorPrefix(p), officialManifestURL)
+			if !ok {
+				t.Fatalf("buildUpdateMirrorURL(%q, %q) failed", p, officialManifestURL)
+			}
 			if err := validatePublicFeedURL(mirrored); err != nil {
 				t.Fatalf("validatePublicFeedURL(%q) rejected built-in mirror: %v", mirrored, err)
 			}
+		}
+		if got, ok := officialUpdateCDNURL(officialPkgURL); !ok || got != "https://dl.zteplus.org/v9.12.0/zteplus.xz" {
+			t.Fatalf("officialUpdateCDNURL(%q) = (%q, %v)", officialPkgURL, got, ok)
 		}
 	})
 

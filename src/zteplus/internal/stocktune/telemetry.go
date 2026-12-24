@@ -580,8 +580,10 @@ func (e *Engine) InspectHardwarePerf(ctx context.Context) (HardwarePerfReport, e
 		}
 	}
 
-	// 8. MTD bad_blocks summary
+	// 8. MTD bad_blocks summary (skip whole-flash aggregate mtd0 when child
+	// partitions are present to avoid double-counting factory bad blocks).
 	if entries, err := e.fs.ReadDir("/sys/class/mtd"); err == nil {
+		var childBad, childCount, wholeBad int
 		for _, ent := range entries {
 			name := ent.Name()
 			if !strings.HasPrefix(name, "mtd") || strings.HasSuffix(name, "ro") {
@@ -591,11 +593,26 @@ func (e *Engine) InspectHardwarePerf(ctx context.Context) (HardwarePerfReport, e
 				continue
 			}
 			rep.MTDCount++
+			label := ""
+			if nb, err := e.fs.ReadFile(filepath.Join("/sys/class/mtd", name, "name")); err == nil {
+				label = strings.ToLower(strings.TrimSpace(string(nb)))
+			}
+			isWhole := label == "whole flash" || label == "full flash" || label == "all" || label == "spi-nand" || label == "spinand"
 			if b, err := e.fs.ReadFile(filepath.Join("/sys/class/mtd", name, "bad_blocks")); err == nil {
-				if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n > 0 {
-					rep.MTDBadBlocks += n
+				if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n >= 0 {
+					if isWhole {
+						wholeBad += n
+					} else {
+						childBad += n
+						childCount++
+					}
 				}
 			}
+		}
+		if childCount > 0 {
+			rep.MTDBadBlocks = childBad
+		} else {
+			rep.MTDBadBlocks = wholeBad
 		}
 	}
 

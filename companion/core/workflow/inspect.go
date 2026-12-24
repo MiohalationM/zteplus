@@ -324,8 +324,10 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 		res.Warnings = append(res.Warnings,
 			fmt.Sprintf("固件 %s 低于支持基线 %s", res.Firmware, firstNonEmpty(profile.FirmwareMin, ztecfg.FirmwareMin)))
 	}
-	if res.BadBlocks > 0 {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("检测到 %d 个 NAND 坏块", res.BadBlocks))
+	if res.BadBlocks > MaxAllowedNANDBadBlocks {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("检测到 %d 个 NAND 坏块（超过安全阈值 %d，闪存健康异常）", res.BadBlocks, MaxAllowedNANDBadBlocks))
+	} else if res.BadBlocks > 0 {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("检测到 %d 个 NAND 坏块（在 SPI-NAND 正常容差 ≤%d 内，不影响安装）", res.BadBlocks, MaxAllowedNANDBadBlocks))
 	}
 	open := 0
 	for _, sw := range res.Switches {
@@ -607,7 +609,13 @@ func collectSSHFactsForProfile(ctx context.Context, tr Transport, res *InspectRe
 		res.Warnings = append(res.Warnings, "未能读取任何 MTD NAND 坏块计数（/sys/class/mtd 不可读），无法确认坏块为 0")
 	} else {
 		res.BadBlocks = bad
-		addFact("NAND 坏块", strconv.Itoa(bad), bad == 0, "")
+		if bad == 0 {
+			addFact("NAND 坏块", "0", true, "")
+		} else if bad <= MaxAllowedNANDBadBlocks {
+			addFact("NAND 坏块", fmt.Sprintf("%d（正常容差内）", bad), true, fmt.Sprintf("SPI-NAND 出厂允许少量坏块（≤%d），系统会自动跳过", MaxAllowedNANDBadBlocks))
+		} else {
+			addFact("NAND 坏块", strconv.Itoa(bad), false, fmt.Sprintf("超过安全阈值 %d，建议先评估闪存健康状况", MaxAllowedNANDBadBlocks))
+		}
 	}
 
 	// Silent-upgrade switches.
@@ -741,18 +749,27 @@ func dfBytes(ctx context.Context, tr Transport, path string) (int64, error) {
 	return 0, fmt.Errorf("cannot parse df output: %q", truncate(strings.TrimSpace(out), 160))
 }
 
-// readNANDBadBlocks sums every readable MTD bad-block counter and also reports
-// whether at least one sysfs counter file was actually readable.
+// readNANDBadBlocks sums every readable non-overlapping MTD bad-block counter
+// and also reports whether at least one sysfs counter file was actually
+// readable.
+//
+// ZTE routers expose mtd0 as "whole flash" / "Whole flash" covering mtd1..mtdN.
+// Including mtd0 alongside child partitions double-counts every bad block, so
+// whole-flash aggregate entries are tracked separately and only used as a
+// fallback when no child MTD partitions are readable.
 //
 // Real routers emit "<sum> <readable_count>". When readable_count is 0,
 // verified is false so unreadable sysfs is never silently treated as 0 bad
 // blocks. Single-integer outputs (e.g. "0") from legacy mock transports remain
 // accepted with verified=true.
 func readNANDBadBlocks(ctx context.Context, tr Transport) (int, bool, error) {
-	const cmd = `n=0; c=0; for f in /sys/class/mtd/mtd*/bad_blocks; do ` +
+	const cmd = `n=0; c=0; w=0; wc=0; for f in /sys/class/mtd/mtd*/bad_blocks; do ` +
 		`[ -r "$f" ] || continue; v=$(cat "$f" 2>/dev/null) || continue; ` +
 		`case "$v" in ''|*[!0-9]*) continue;; esac; ` +
-		`n=$((n + v)); c=$((c + 1)); done; echo "$n $c"`
+		`d=${f%/bad_blocks}; nm=$(cat "$d/name" 2>/dev/null | tr 'A-Z' 'a-z' || true); ` +
+		`case "$nm" in "whole flash"|"full flash"|all|spi-nand|spinand) w=$((w + v)); wc=$((wc + 1)); continue;; esac; ` +
+		`n=$((n + v)); c=$((c + 1)); done; ` +
+		`if [ "$c" -gt 0 ]; then echo "$n $c"; else echo "$w $wc"; fi`
 	out, _, code, err := tr.Run(ctx, cmd)
 	if err != nil {
 		return 0, false, err

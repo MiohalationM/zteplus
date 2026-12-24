@@ -392,9 +392,9 @@ func TestS3SetupSSHFlashFloorAndInstallEarlyPreflight(t *testing.T) {
 			wantErr: "固件",
 		},
 		{
-			name: "nonzero_bad_blocks",
+			name: "excessive_bad_blocks",
 			setup: func(env *testEnv) {
-				env.shell.badBlocks = 2
+				env.shell.badBlocks = MaxAllowedNANDBadBlocks + 1
 			},
 			wantErr: "坏块",
 		},
@@ -1659,9 +1659,9 @@ func TestPhase2S3TelnetB64PeakAndPreStageBeforeTelnet(t *testing.T) {
 			eventsOrder = append(eventsOrder, "open_telnet")
 			return origOpenTelnet(ctx, req)
 		}
-		// Abort cleanly at preflight (bad_blocks=1) after Telnet opens so we test
+		// Abort cleanly at preflight (bad_blocks > MaxAllowedNANDBadBlocks) after Telnet opens so we test
 		// pure ordering without needing full dropbear key verification.
-		env.shell.badBlocks = 1
+		env.shell.badBlocks = MaxAllowedNANDBadBlocks + 1
 		req := env.req()
 		req.TelnetPassword = "telpw"
 

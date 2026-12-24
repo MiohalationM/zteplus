@@ -775,15 +775,38 @@ func TestInstallZTEPlusRejectsInsufficientFlash(t *testing.T) {
 }
 
 func TestInstallZTEPlusRejectsBadBlocks(t *testing.T) {
-	env := newTestEnv(t)
-	daemon, _ := installFixtures(t)
-	env.shell.badBlocks = 1
-	_, err := InstallZTEPlus(context.Background(), env.req(), env.deps, InstallOptions{
-		ZteplusXZPath: daemon,
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "坏块") {
-		t.Fatalf("error = %v, want a bad-block rejection", err)
-	}
+	t.Run("tolerates_factory_bad_blocks_with_warning", func(t *testing.T) {
+		env := newTestEnv(t)
+		daemon, _ := installFixtures(t)
+		env.shell.badBlocks = 4
+		var sawWarn bool
+		emit := func(ev Event) {
+			if ev.Level == LevelWarn && strings.Contains(ev.Title, "坏块") {
+				sawWarn = true
+			}
+		}
+		_, err := InstallZTEPlus(context.Background(), env.req(), env.deps, InstallOptions{
+			ZteplusXZPath: daemon,
+		}, emit)
+		if err != nil && strings.Contains(err.Error(), "坏块") {
+			t.Fatalf("factory bad_blocks=4 should not be rejected: %v", err)
+		}
+		if !sawWarn {
+			t.Fatal("expected warning event for factory bad_blocks=4")
+		}
+	})
+
+	t.Run("rejects_excessive_bad_blocks", func(t *testing.T) {
+		env := newTestEnv(t)
+		daemon, _ := installFixtures(t)
+		env.shell.badBlocks = MaxAllowedNANDBadBlocks + 1
+		_, err := InstallZTEPlus(context.Background(), env.req(), env.deps, InstallOptions{
+			ZteplusXZPath: daemon,
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "坏块") {
+			t.Fatalf("error = %v, want a bad-block rejection", err)
+		}
+	})
 }
 
 func TestInstallZTEPlusRejectsOldFirmware(t *testing.T) {

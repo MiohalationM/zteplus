@@ -306,7 +306,7 @@ func TestManifestSignatureVerificationEndToEnd(t *testing.T) {
 		env := newTestEnv(t)
 		binaryDownloaded := false
 		env.deps.DownloadArtifact = func(_ context.Context, url, _ string) ([]byte, error) {
-			if url == DefaultManifestURL {
+			if url == DefaultManifestURL || url == "https://dl.zteplus.org/latest/manifest.json" {
 				return tamperedRaw, nil
 			}
 			binaryDownloaded = true

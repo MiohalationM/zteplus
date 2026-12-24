@@ -260,8 +260,9 @@ func TestCLIInstallDefaultsManifestWhenArtifactMissing(t *testing.T) {
 			opts.WorkDir = t.TempDir()
 			var out, errOut bytes.Buffer
 			_ = runCLI(&out, opts, &errOut)
-			if seenURL != workflow.DefaultManifestURL {
-				t.Fatalf("manifest URL fetched = %q, want %q", seenURL, workflow.DefaultManifestURL)
+			wantURL := "https://dl.zteplus.org/latest/manifest.json"
+			if seenURL != wantURL {
+				t.Fatalf("manifest URL fetched = %q, want %q", seenURL, wantURL)
 			}
 		})
 	}

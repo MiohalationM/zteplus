@@ -61,6 +61,7 @@ func TestMirrorCandidates(t *testing.T) {
 			t.Fatalf("MirrorCandidates: %v", err)
 		}
 		want := []string{
+			"https://dl.zteplus.org/latest/manifest.json",
 			ghURL,
 			"https://gh-proxy.org/" + ghURL,
 			"https://edgeone.gh-proxy.org/" + ghURL,
@@ -77,6 +78,7 @@ func TestMirrorCandidates(t *testing.T) {
 			t.Fatalf("MirrorCandidates: %v", err)
 		}
 		want := []string{
+			"https://dl.zteplus.org/latest/manifest.json",
 			"https://gh-proxy.org/" + ghURL,
 			"https://edgeone.gh-proxy.org/" + ghURL,
 			"https://gh-proxy.com/" + ghURL,
@@ -99,13 +101,14 @@ func TestMirrorCandidates(t *testing.T) {
 	})
 
 	t.Run("custom_prefix_in_auto_tries_custom_first_and_deduplicates", func(t *testing.T) {
-		// Custom prefix without trailing slash matches first built-in -> deduplicated!
+		// Custom prefix without trailing slash matches built-in -> deduplicated!
 		got, err := MirrorCandidates(ghURL, "auto", "https://gh-proxy.org")
 		if err != nil {
 			t.Fatalf("MirrorCandidates: %v", err)
 		}
 		want := []string{
 			"https://gh-proxy.org/" + ghURL,
+			"https://dl.zteplus.org/latest/manifest.json",
 			ghURL,
 			"https://edgeone.gh-proxy.org/" + ghURL,
 			"https://gh-proxy.com/" + ghURL,
@@ -114,13 +117,14 @@ func TestMirrorCandidates(t *testing.T) {
 			t.Fatalf("got=%v\nwant=%v", got, want)
 		}
 
-		// Distinct custom prefix in auto mode: custom -> direct -> builtins.
+		// Distinct custom prefix in auto mode: custom -> dl.zteplus.org -> direct -> builtins.
 		got2, err := MirrorCandidates(ghURL, "", "https://my-proxy.example/gh")
 		if err != nil {
 			t.Fatalf("MirrorCandidates: %v", err)
 		}
 		want2 := []string{
 			"https://my-proxy.example/gh/" + ghURL,
+			"https://dl.zteplus.org/latest/manifest.json",
 			ghURL,
 			"https://gh-proxy.org/" + ghURL,
 			"https://edgeone.gh-proxy.org/" + ghURL,
@@ -138,6 +142,7 @@ func TestMirrorCandidates(t *testing.T) {
 		}
 		want := []string{
 			"https://my-proxy.example/" + ghURL,
+			"https://dl.zteplus.org/latest/manifest.json",
 			"https://gh-proxy.org/" + ghURL,
 			"https://edgeone.gh-proxy.org/" + ghURL,
 			"https://gh-proxy.com/" + ghURL,
@@ -145,6 +150,18 @@ func TestMirrorCandidates(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got=%v\nwant=%v", got, want)
+		}
+	})
+
+	t.Run("official_cdn_rewrite_and_unwrap", func(t *testing.T) {
+		if u, ok := OfficialCDNURL("https://github.com/MiohalationM/zteplus/releases/download/v2.0.4/zteplus.xz"); !ok || u != "https://dl.zteplus.org/v2.0.4/zteplus.xz" {
+			t.Fatalf("OfficialCDNURL tag = (%q, %v)", u, ok)
+		}
+		if _, ok := OfficialCDNURL("https://github.com/OtherUser/zteplus/releases/latest/download/manifest.json"); ok {
+			t.Fatal("non-official repo must not map to dl.zteplus.org")
+		}
+		if !isOfficialManifestURL("https://dl.zteplus.org/latest/manifest.json") {
+			t.Fatal("dl.zteplus.org official manifest must enforce signature policy")
 		}
 	})
 
@@ -282,6 +299,7 @@ func TestInstallZTEPlusMirrorFallbackAndSignatureEnforcement(t *testing.T) {
 			t.Fatalf("unexpected install result: %+v", res)
 		}
 		wantOrder := []string{
+			"https://dl.zteplus.org/latest/manifest.json",
 			DefaultManifestURL,
 			"https://gh-proxy.org/" + DefaultManifestURL,
 			winningPrefix + DefaultManifestURL,
@@ -322,8 +340,8 @@ func TestInstallZTEPlusMirrorFallbackAndSignatureEnforcement(t *testing.T) {
 		if m.Version != "1.2.0" || used != "https://edgeone.gh-proxy.org/" {
 			t.Fatalf("got version=%q used=%q, want 1.2.0 / https://edgeone.gh-proxy.org/", m.Version, used)
 		}
-		if len(fetched) != 2 {
-			t.Fatalf("fetched = %v, want 2 attempts", fetched)
+		if len(fetched) != 3 {
+			t.Fatalf("fetched = %v, want 3 attempts (dl.zteplus.org -> gh-proxy -> edgeone)", fetched)
 		}
 	})
 
@@ -387,7 +405,7 @@ func TestInstallZTEPlusMirrorFallbackAndSignatureEnforcement(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
-		if !reflect.DeepEqual(fetched, []string{DefaultManifestURL}) {
+		if !reflect.DeepEqual(fetched, []string{"https://dl.zteplus.org/latest/manifest.json"}) {
 			t.Fatalf("fallback continued after context.Canceled: %v", fetched)
 		}
 	})
@@ -907,6 +925,7 @@ func TestCheckUpdatesAndDownloadVerifiedToolUpdate(t *testing.T) {
 			t.Fatalf("downloaded bytes mismatch")
 		}
 		wantOrder := []string{
+			"https://dl.zteplus.org/latest/manifest.json",
 			DefaultManifestURL,
 			"https://gh-proxy.org/" + DefaultManifestURL,
 			winningMirror + DefaultManifestURL,

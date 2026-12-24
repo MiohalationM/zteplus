@@ -311,8 +311,9 @@ func TestHandleInstallDefaultsManifestWhenArtifactMissing(t *testing.T) {
 			_ = do(t, srv.routes(), http.MethodPost, "/api/install", strings.NewReader(tc.body), map[string]string{
 				"X-ZTEPlus-Token": srv.token,
 			})
-			if seenURL != workflow.DefaultManifestURL {
-				t.Fatalf("manifest URL fetched = %q, want %q", seenURL, workflow.DefaultManifestURL)
+			wantURL := "https://dl.zteplus.org/latest/manifest.json"
+			if seenURL != wantURL {
+				t.Fatalf("manifest URL fetched = %q, want %q", seenURL, wantURL)
 			}
 		})
 	}
