@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,12 +18,13 @@ import (
 	"zteplus/internal/mcp"
 	"zteplus/internal/model"
 	"zteplus/internal/netcap"
+	"zteplus/internal/rpkghost"
 	"zteplus/internal/stewards"
 	"zteplus/internal/stocktune"
 	"zteplus/internal/util"
 )
 
-const aiServerInstructions = "ZTEPlus router MCP server (BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ & compatible ZTE routers). Read zteplus://guide for hardware redlines, FFE offload caveat, :1054/:53 DNS & AdBlock pipeline, and stock system tuning safeguards. Always diagnose with read-only tools first (including stock_wifi_status / stock_hardware_perf / stock_csp_inspect), preview changes with dry_run=true, and confirm or cancel pending Level-3 stock tuning transactions explicitly."
+const aiServerInstructions = "ZTEPlus router MCP server (BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ & compatible ZTE routers; generic Linux/OpenWrt via platform adapter). Read zteplus://guide for hardware redlines, FFE offload caveat, :1054/:53 DNS & AdBlock pipeline, RPKG v1.1 plugin/USB diagnostics, and stock system tuning safeguards. Always diagnose with read-only tools first (including stock_wifi_status / stock_hardware_perf / stock_csp_inspect), preview changes with dry_run=true, and confirm or cancel pending Level-3 stock tuning transactions explicitly."
 
 const aiBuiltinGuide = `# ZTEPlus Router Operations & Debugging Guide
 
@@ -59,7 +61,15 @@ Start with stock_wifi_status(summary_only=true) and stock_hardware_perf(include_
 The second adds network observations. Missing means unknown. A global address on br0 does not prove prefix delegation. IPv6 default route presence does not prove Internet connectivity. station_links counts readable local apcli carriers only. Never infer Mesh node count, outages or wired backhaul. DHCP range totals include configured ranges regardless of enable state. Unique host-table addresses may be stale or static. Never derive free leases. clock.sntp_applied means ZTEPlus moved the clock forward on its last check. False does not prove a clock fault or reveal stock NTP settings. Check the stock home page for uncertain results.
 
 ### Optional plugin tools
-The 30 built-in tools are independent of plugin_status_<id>. Refresh tools/list after a grant change. An approved plugin exposes its read-only diagnostic tool even while stopped, backing off, or failed so crashes and startup errors can be investigated; call it with optional include_logs=true to retrieve up to the last 30 lines (<= 4 KiB) of secret-redacted in-memory stdout/stderr logs. Distinguish host-observed state, memory, cgroup, CPU affinity, network hook counters, and crash/error fields from plugin logs. No plugin install, control, configuration or author instructions are provided through these tools.
+The 30 built-in tools are independent of plugin_status_<id>. Refresh tools/list after a grant change. An approved plugin exposes its read-only diagnostic tool even while stopped, backing off, failed, waiting_usb, or usb_detached so crashes and startup errors can be investigated; call it with optional include_logs=true to retrieve up to the last 30 lines (<= 4 KiB) of secret-redacted in-memory stdout/stderr logs. Distinguish host-observed state, memory, cgroup, CPU affinity, network hook counters, health_state, sanitized runtime_summary, and crash/error fields from plugin logs. No plugin install, control, configuration or author instructions are provided through these tools.
+
+### RPKG v1.1, shared runtimes, USB storage (Beta) & cross-vendor platforms
+- **Shared runtimes & dependencies**: kind="runtime" packages (for example zteplus-box) serve flat 1-level requires_pkg dependents (both strict thin-shell and optional: true soft-reuse). Inspect depended_by and missing_dependency in router_status(include_plugins=true) when diagnosing missing or locked runtimes.
+- **Scheduled tasks (0-RAM idle)**: kind="task" plugins with schedule (@every 30s..168h or 5-field cron) run on demand without occupying resident RAM. Check schedule, last_run_at, last_run_ok, and next_run_at.
+- **Health, summaries & dynamic listeners**: health_state reports healthy/unhealthy liveness probe results; runtime_summary is strictly sanitized (secret-redacted and capped via rpkghost.SanitizeMCPSummary). Dynamic listeners expose active_admin_port, active_dns_port, active_redirect_tcp, and active_redirect_udp when non-zero.
+- **USB external storage (Beta)**: Call router_status(include_plugins=true) or router_status(include_usb=true) to inspect storage_location ("internal"/"usb") and read-only usb_storage volume status. States waiting_usb and usb_detached mean the bound volume is unmounted or ejected (never write large files to /Plugin). On noexec FAT32/exFAT volumes, executable entries stage by SHA-256 in tmpfs .exec-cache.
+- **Portable backup recipes**: After restoring a .zteplus backup or snapshot, router_status(include_plugins=true) / router_status(include_usb=true) exposes pending_plugin_recipes_count (integer count only, never raw recipe values or secrets). Restores never auto-download plugins.
+- **Cross-vendor platforms (internal/platform)**: On non-ZTE generic Linux/OpenWrt platforms (GenericAdapter), stock_tuning degrades cleanly (features.stock_tuning=false, Level-3 stock tuning unsupported/locked) while core DNS, adblock, devices, and RPKG plugins continue operating.
 
 ### Wired links and routing
 Use stock_hardware_perf. Compare ethernet counters across two samples. Missing results are unknown. A down carrier may mean an unused port. Driver speed is not an end-to-end throughput measurement. Do not infer the physical WAN jack from an eth index. ipv4_default_route describes the kernel main table only. It does not confirm the stock WAN address, DNS readiness or policy routing.
@@ -101,13 +111,14 @@ func (s *Server) registerReadTools(srv *mcp.Server) {
 	srv.RegisterTool(mcp.ToolDef{
 		Name:        "router_status",
 		Title:       "Router Status",
-		Description: "Get live ZTEPlus router status (WAN traffic, DNS/adblock, devices summary, storage, alerts, clock, update_pending), optionally including security and UU/Wanchen vendor coexistence status.",
+		Description: "Get live ZTEPlus router status (WAN traffic, DNS/adblock, devices summary, storage, alerts, clock, update_pending), optionally including security, UU/Wanchen vendor coexistence status, v2.1 plugin diagnostics (health_state, sanitized runtime_summary, storage_location, dependencies, schedule, active dynamic ports), USB external storage (Beta) status, and pending backup plugin recipe count.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"include_security": map[string]any{"type": "boolean", "description": "Include SecGuard and silent-upgrade lock status"},
 				"include_vendors":  map[string]any{"type": "boolean", "description": "Include UU Accelerator and Wanchen coexistence status"},
-				"include_plugins":  map[string]any{"type": "boolean", "description": "Show signed plugin identities, declared permissions, resources, candidate changes and current state. Read only. No configuration, grant tokens or approval actions."},
+				"include_plugins":  map[string]any{"type": "boolean", "description": "Show signed plugin identities, health_state, sanitized runtime_summary, storage_location, dependencies, schedule, active dynamic ports, usb_storage (Beta), and pending_plugin_recipes_count. Read only. No configuration, raw recipes, grant tokens, or approval actions."},
+				"include_usb":      map[string]any{"type": "boolean", "description": "Include read-only USB external storage (Beta) volume status and pending_plugin_recipes_count (integer count only)."},
 			},
 		},
 		ReadOnly:   true,
@@ -117,6 +128,7 @@ func (s *Server) registerReadTools(srv *mcp.Server) {
 				IncludeSecurity bool `json:"include_security"`
 				IncludeVendors  bool `json:"include_vendors"`
 				IncludePlugins  bool `json:"include_plugins"`
+				IncludeUSB      bool `json:"include_usb"`
 			}](raw)
 			if err != nil {
 				return mcp.ErrorResult(err.Error()), nil
@@ -132,10 +144,18 @@ func (s *Server) registerReadTools(srv *mcp.Server) {
 				out["vendors"] = s.be.Vendors()
 			}
 			if args.IncludePlugins {
-				if b, ok := s.be.(rpkgBackend); ok {
-					out["plugins"] = pluginReadView(b.RPKGList())
+				if b, ok := s.be.(interface{ RPKGList() rpkghost.Inventory }); ok {
+					out["plugins"] = enrichPluginReadView(b.RPKGList())
 				} else {
 					out["plugins"] = map[string]any{"available": false}
+				}
+			}
+			if args.IncludePlugins || args.IncludeUSB {
+				if b, ok := s.be.(interface{ USBStorageStatusAny() any }); ok {
+					out["usb_storage"] = b.USBStorageStatusAny()
+				}
+				if b, ok := s.be.(interface{ PendingPluginRecipesJSON() any }); ok {
+					out["pending_plugin_recipes_count"] = countRecipeItems(b.PendingPluginRecipesJSON())
 				}
 			}
 			return mcp.JSONResult(out, fmt.Sprintf("mode=%s core=%s", st.Mode, st.Core.State)), nil
@@ -2147,14 +2167,15 @@ Follow this diagnostic sequence using the MCP tools:
 				target = fmt.Sprintf("plugin %q", pluginID)
 				toolHint = "plugin_status_" + strings.ReplaceAll(pluginID, "-", "_")
 			}
-			text := fmt.Sprintf(`Diagnose %s on this ZTEPlus router without requesting raw configuration files or secrets.
+			text := fmt.Sprintf(`Diagnose %s on this ZTEPlus router without requesting raw configuration files, backup recipes, or secrets.
 
 Follow this read-only diagnostic sequence:
-1. Call router_status(include_plugins=true) to inspect state, running, process_rss_bytes, cgroup_active, cpu_affinity, crash_count, last_error, dns_active/dns_answered/dns_fallback, redirect_active/redirect_chain, and ipv6_nat.
-2. Check tools/list to see whether %s is authorized. If authorized, call it with include_logs=true to inspect host-observed state alongside up to the last 30 lines (<= 4 KiB) of secret-redacted in-memory stdout/stderr logs (even when the plugin is stopped, backing off, or failed).
-3. Call router_doctor(), dns_status(), and stock_hardware_perf() to check RAM availability, /Plugin flash headroom (>= 2.5 MiB required), DNS fallback health, and CPU0 NET_RX pressure.
-4. Summarize the likely root cause clearly, distinguishing host-observed facts from uncertainty. Never ask the user to paste raw config secrets, tokens, or credentials.
-5. Recommend concrete, reversible next steps (for example setting cpu_affinity to "non_cpu0", checking service bind-address/port conflicts, lowering memory usage, or disabling/rolling back the plugin via the Web console or ZTEPlus-Tool).`, target, toolHint)
+1. Call router_status(include_plugins=true) to inspect state, running, storage_location ("internal"/"usb"), health_state, sanitized runtime_summary, missing_dependency, depended_by, schedule/last_run_at/last_run_ok/next_run_at, active_admin_port/active_dns_port/active_redirect_tcp/active_redirect_udp, process_rss_bytes, cgroup_active, cpu_affinity, crash_count, last_error, dns_active/dns_answered/dns_fallback, redirect_active/redirect_chain, ipv6_nat, usb_storage (Beta), and pending_plugin_recipes_count (integer count only).
+2. If state is waiting_usb or usb_detached, check usb_storage (mount_point, bound, read_only, no_exec, free_bytes) before assuming a plugin crash. If missing_dependency is non-empty, note the missing or incompatible shared runtime (e.g. zteplus-box).
+3. Check tools/list to see whether %s is authorized. If authorized, call it with include_logs=true to inspect host-observed state, health_state, and sanitized runtime_summary alongside up to the last 30 lines (<= 4 KiB) of secret-redacted in-memory stdout/stderr logs (even when the plugin is stopped, backing off, failed, waiting_usb, or usb_detached).
+4. Call router_doctor(), dns_status(), and stock_hardware_perf() to check RAM availability, /Plugin flash headroom (>= 2.5 MiB required), DNS fallback health, and CPU0 NET_RX pressure.
+5. Summarize the likely root cause clearly, distinguishing host-observed facts from uncertainty. Never ask the user to paste raw config secrets, tokens, or credentials, and remember backup restores never auto-download plugins.
+6. Recommend concrete, reversible next steps (for example setting cpu_affinity to "non_cpu0", reconnecting/rebinding USB storage, installing a missing shared runtime, checking service bind-address/port conflicts, lowering memory usage, or disabling/rolling back the plugin via the Web console or ZTEPlus-Tool).`, target, toolHint)
 			desc := "Diagnose installed router plugins"
 			if pluginID != "" {
 				desc = "Diagnose router plugin " + pluginID
@@ -2957,6 +2978,70 @@ func derefString(p *string) string {
 		return ""
 	}
 	return strings.TrimSpace(*p)
+}
+
+func enrichPluginReadView(in rpkghost.Inventory) map[string]any {
+	view := pluginReadView(in)
+	items, ok := view["items"].([]map[string]any)
+	if !ok || len(items) != len(in.Items) {
+		return view
+	}
+	for i, item := range in.Items {
+		row := items[i]
+		loc := strings.TrimSpace(item.StorageLocation)
+		if loc == "" {
+			loc = rpkghost.StorageInternal
+		}
+		row["storage_location"] = loc
+		if item.HealthState != "" {
+			row["health_state"] = item.HealthState
+		}
+		if sum := rpkghost.SanitizeMCPSummary(item.RuntimeSummary); sum != nil {
+			row["runtime_summary"] = sum
+		}
+		if item.MissingDependency != "" {
+			row["missing_dependency"] = item.MissingDependency
+		}
+		if len(item.DependedBy) > 0 {
+			row["depended_by"] = slices.Clone(item.DependedBy)
+		}
+		if item.Manifest.Schedule != "" {
+			row["schedule"] = item.Manifest.Schedule
+		}
+		if item.LastRunAt != "" {
+			row["last_run_at"] = item.LastRunAt
+		}
+		if item.LastRunOK != nil {
+			row["last_run_ok"] = *item.LastRunOK
+		}
+		if item.NextRunAt != "" {
+			row["next_run_at"] = item.NextRunAt
+		}
+		if item.ActiveAdminPort > 0 {
+			row["active_admin_port"] = item.ActiveAdminPort
+		}
+		if item.ActiveDNSPort > 0 {
+			row["active_dns_port"] = item.ActiveDNSPort
+		}
+		if item.ActiveRedirectTCP > 0 {
+			row["active_redirect_tcp"] = item.ActiveRedirectTCP
+		}
+		if item.ActiveRedirectUDP > 0 {
+			row["active_redirect_udp"] = item.ActiveRedirectUDP
+		}
+	}
+	return view
+}
+
+func countRecipeItems(v any) int {
+	if v == nil {
+		return 0
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+		return rv.Len()
+	}
+	return 0
 }
 
 func firstNonEmptyStr(vals ...string) string {

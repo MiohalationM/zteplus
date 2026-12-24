@@ -91,7 +91,7 @@ var aiToolIndex = func() map[string]AIToolItem {
 	return m
 }()
 
-// AIToolCatalog returns a copy of the ordered 38-tool catalog.
+// AIToolCatalog returns a copy of the ordered 30-tool catalog.
 func AIToolCatalog() []AIToolItem {
 	return slices.Clone(aiToolCatalog)
 }

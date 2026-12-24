@@ -32,6 +32,21 @@ Before touching any file, read:
 
 ---
 
+## Cross-Vendor Platform Adapter Layer (`v2.1`: `src/zteplus/internal/platform`)
+
+For non-ZTE Linux/OpenWrt targets or downstream brand forks, ZTEPlus v2.1 provides a zero-overhead `Adapter` registry in `src/zteplus/internal/platform` so vendor conditionals do not spread across core packages:
+
+- **Registry & priority**: `platform.Register(priority, factory)` (`PriorityZTE = 100`, `PriorityGeneric = 10`), `platform.Resolve(ctx, fs)` (highest-priority matching `Detect()` wins, falling back to `ZTEAdapter` on non-Linux dev hosts), `platform.ResolveByName(name)`, and `platform.RegisteredNames()`.
+- **Built-in adapters**:
+  - `ZTEAdapter` (`zte.go`): `Name() == "zte"`, `SupportsStockTuning() == true`, `DefaultDataDir() == "/Plugin/zteplus"`, `DefaultLANBridge() == "br0"`, detects `/proc/capability/boardtype`.
+  - `GenericAdapter` (`generic.go`): `Name() == "generic"`, `SupportsStockTuning() == false`, `DefaultDataDir() == "/data/zteplus"`, `DefaultLANBridge() == "br-lan"`, detects `/etc/openwrt_release`, `/etc/os-release`, or `/proc/version`, and counts non-root-hub USB devices in `/sys/bus/usb/devices` when `/proc/capability/portinfo` is absent.
+- **Downstream vendor fork pattern**: Implement `platform.Adapter` in a single new file inside `src/zteplus/internal/platform/` and call `Register(priority, ...)` in `init()` (choose priority between `PriorityGeneric` and `PriorityZTE`, or higher if matching a vendor-specific procfs marker).
+- **Vendor-neutral capability probing**:
+  - Plugins and UI read the active bridge via `RPKG_LAN_BRIDGE` / `GET /api/v1/rpkg-sdk/context` (`lan_bridge`, `vendor`, `hw_tier`, `usb_present`, `usb_connected`) rather than hardcoding `br0`.
+  - `StockTuningSupported()` drives `features.stock_tuning` in `/api/v1/system/info` and cleanly locks/disables all 6 Level-3 `stock_tuning` MCP tools on non-ZTE adapters (while DNS, adblock, devices, and `.rpkg` plugins stay fully functional).
+
+---
+
 ## Step 1.5: Offline-First Bench Rule (Mandatory for New Bench Routers)
 
 When adapting a brand-new or factory-reset router on a local bench:

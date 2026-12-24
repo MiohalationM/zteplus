@@ -19,6 +19,7 @@ import (
 	"zteplus/internal/devmock"
 	"zteplus/internal/dnsguard"
 	"zteplus/internal/mcp"
+	"zteplus/internal/rpkg"
 	"zteplus/internal/rpkghost"
 	"zteplus/internal/server"
 	"zteplus/internal/stewards"
@@ -343,6 +344,11 @@ func TestMCPCatalogReadOnlyModeResourcesAndPrompts(t *testing.T) {
 			if !strings.Contains(string(raw), "config_backups_list") || !strings.Contains(string(raw), "baseline") {
 				t.Fatalf("zteplus://guide missing snapshot baseline guidance: %s", raw)
 			}
+			for _, term := range []string{"requires_pkg", "waiting_usb", "usb_detached", "pending_plugin_recipes", "GenericAdapter", "stock_tuning"} {
+				if !strings.Contains(string(raw), term) {
+					t.Fatalf("zteplus://guide missing v2.1 guidance term %q", term)
+				}
+			}
 		}
 		if uri == "zteplus://config" {
 			for _, secret := range []string{tok, be.HAToken(), be.PasswordHash(), "devmock-core-secret"} {
@@ -383,8 +389,12 @@ func TestMCPCatalogReadOnlyModeResourcesAndPrompts(t *testing.T) {
 		if tc.name == "optimize-network" && (!strings.Contains(string(raw), "config_backups_list") || !strings.Contains(string(raw), "baseline")) {
 			t.Fatalf("optimize-network prompt missing baseline snapshot guidance: %s", raw)
 		}
-		if tc.name == "diagnose-plugin" && (!strings.Contains(string(raw), "plugin_status_lan_speed") || !strings.Contains(string(raw), "include_logs=true") || !strings.Contains(string(raw), "non_cpu0")) {
-			t.Fatalf("diagnose-plugin prompt missing expected guidance: %s", raw)
+		if tc.name == "diagnose-plugin" {
+			for _, term := range []string{"plugin_status_lan_speed", "include_logs=true", "non_cpu0", "health_state", "runtime_summary", "storage_location", "missing_dependency", "usb_storage"} {
+				if !strings.Contains(string(raw), term) {
+					t.Fatalf("diagnose-plugin prompt missing expected guidance %q: %s", term, raw)
+				}
+			}
 		}
 	}
 
@@ -1784,5 +1794,194 @@ func TestMCPNetProbeModes(t *testing.T) {
 		if code != http.StatusOK || isErr != wantErr {
 			t.Fatalf("mode=%q status=%d isErr=%t body=%s", mode, code, isErr, raw)
 		}
+	}
+}
+
+type pluginV21StatusStubBackend struct {
+	*devmock.Backend
+	inv     rpkghost.Inventory
+	usb     map[string]any
+	recipes []map[string]any
+}
+
+func (b *pluginV21StatusStubBackend) RPKGList() rpkghost.Inventory {
+	return b.inv
+}
+
+func (b *pluginV21StatusStubBackend) USBStorageStatusAny() any {
+	return b.usb
+}
+
+func (b *pluginV21StatusStubBackend) PendingPluginRecipesJSON() any {
+	return b.recipes
+}
+
+func TestMCPRouterStatusPluginsV21AndRedaction(t *testing.T) {
+	base, err := devmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(base.Close)
+	hash, err := auth.HashPassword("test-password-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := base.SetPasswordHash(hash); err != nil {
+		t.Fatal(err)
+	}
+	lastRunOK := true
+	stub := &pluginV21StatusStubBackend{
+		Backend: base,
+		inv: rpkghost.Inventory{
+			Available: true,
+			Items: []rpkghost.Item{
+				{
+					ID:                "usb-demo",
+					StorageLocation:   rpkghost.StorageUSB,
+					State:             "running",
+					Running:           true,
+					HealthState:       "unhealthy",
+					MissingDependency: "zteplus-box (>= 2.1.0)",
+					ActiveAdminPort:   18123,
+					ActiveDNSPort:     18153,
+					ActiveRedirectTCP: 18200,
+					ActiveRedirectUDP: 18201,
+					Manifest: rpkg.Manifest{
+						ID:      "usb-demo",
+						Name:    "USB Demo",
+						Version: "2.1.0",
+						Arch:    "arm64",
+						Kind:    "service",
+					},
+					RuntimeSummary: &rpkghost.RuntimeSummary{
+						Text:      "sync failed token=sum-secret-11 Bearer bearer-secret-33",
+						UpdatedAt: "2026-12-25T00:00:00Z",
+						Metrics: map[string]string{
+							"api_key": "metric-secret-22",
+							"peers":   "4",
+						},
+					},
+				},
+				{
+					ID:         "zteplus-box",
+					State:      "stopped",
+					DependedBy: []string{"demo-thin"},
+					LastRunAt:  "2026-12-25T00:00:00Z",
+					LastRunOK:  &lastRunOK,
+					NextRunAt:  "2026-12-25T04:00:00Z",
+					Manifest: rpkg.Manifest{
+						ID:       "zteplus-box",
+						Name:     "ZTEPlus Box",
+						Version:  "2.1.0",
+						Arch:     "arm64",
+						Kind:     "task",
+						Schedule: "0 4 * * *",
+					},
+				},
+			},
+		},
+		usb: map[string]any{
+			"bound_volume_id": "vol-test-01",
+			"beta":            true,
+			"volumes":         []map[string]any{{"mount_point": "/mnt/usb0", "free_bytes": 1073741824, "bound": true, "no_exec": true}},
+		},
+		recipes: []map[string]any{
+			{"id": "one", "values": map[string]any{"note": "recipe-secret-should-not-appear"}},
+			{"id": "two", "values": map[string]any{"mode": "auto"}},
+		},
+	}
+	srv := server.New(stub, server.Config{
+		Listen:      "127.0.0.1:0",
+		MaxFailures: 3, Window: time.Minute, Lockout: 2 * time.Minute,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	c := newClient(t, ts)
+	c.login()
+	tok := enableAI(t, c)
+
+	// Default router_status omits plugins, usb_storage, and pending_plugin_recipes_count.
+	code, defOut, isErr, raw := mcpCallTool(t, ts, tok, "router_status", nil)
+	if code != http.StatusOK || isErr {
+		t.Fatalf("default router_status failed: code=%d isErr=%v raw=%s", code, isErr, raw)
+	}
+	for _, k := range []string{"plugins", "usb_storage", "pending_plugin_recipes_count"} {
+		if _, exists := defOut[k]; exists {
+			t.Fatalf("unexpected %q in default router_status: %s", k, raw)
+		}
+	}
+
+	// include_plugins=true returns enriched v2.1 fields, usb_storage, and integer recipe count only.
+	code, plugOut, isErr, raw := mcpCallTool(t, ts, tok, "router_status", map[string]any{"include_plugins": true})
+	if code != http.StatusOK || isErr {
+		t.Fatalf("router_status(include_plugins=true) failed: code=%d isErr=%v raw=%s", code, isErr, raw)
+	}
+	rawStr := string(raw)
+	for _, leaked := range []string{"sum-secret-11", "bearer-secret-33", "metric-secret-22", "recipe-secret-should-not-appear"} {
+		if strings.Contains(rawStr, leaked) {
+			t.Fatalf("router_status leaked sensitive value %q: %s", leaked, rawStr)
+		}
+	}
+	if _, hasRawRecipes := plugOut["pending_plugin_recipes"]; hasRawRecipes {
+		t.Fatalf("router_status exposed raw pending_plugin_recipes: %s", rawStr)
+	}
+	if plugOut["pending_plugin_recipes_count"] != float64(2) {
+		t.Fatalf("pending_plugin_recipes_count=%v want 2 (raw=%s)", plugOut["pending_plugin_recipes_count"], rawStr)
+	}
+	usbOut, _ := plugOut["usb_storage"].(map[string]any)
+	if usbOut["bound_volume_id"] != "vol-test-01" || usbOut["beta"] != true {
+		t.Fatalf("unexpected usb_storage: %+v", usbOut)
+	}
+	plugins, _ := plugOut["plugins"].(map[string]any)
+	items, _ := plugins["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 plugin items, got %d (%s)", len(items), rawStr)
+	}
+	first := items[0].(map[string]any)
+	for k, want := range map[string]any{
+		"storage_location":    "usb",
+		"health_state":        "unhealthy",
+		"missing_dependency":  "zteplus-box (>= 2.1.0)",
+		"active_admin_port":   float64(18123),
+		"active_dns_port":     float64(18153),
+		"active_redirect_tcp": float64(18200),
+		"active_redirect_udp": float64(18201),
+	} {
+		if first[k] != want {
+			t.Fatalf("first[%s]=%v want %v", k, first[k], want)
+		}
+	}
+	sum := first["runtime_summary"].(map[string]any)
+	metrics := sum["metrics"].(map[string]any)
+	if metrics["api_key"] != "[REDACTED]" || metrics["peers"] != "4" {
+		t.Fatalf("unexpected sanitized runtime_summary metrics: %+v", metrics)
+	}
+
+	second := items[1].(map[string]any)
+	if second["storage_location"] != "internal" || second["schedule"] != "0 4 * * *" ||
+		second["last_run_at"] != "2026-12-25T00:00:00Z" || second["last_run_ok"] != true ||
+		second["next_run_at"] != "2026-12-25T04:00:00Z" {
+		t.Fatalf("unexpected second plugin v2.1 fields: %+v", second)
+	}
+	depBy, _ := second["depended_by"].([]any)
+	if len(depBy) != 1 || depBy[0] != "demo-thin" {
+		t.Fatalf("unexpected depended_by: %+v", second["depended_by"])
+	}
+	for _, zeroPort := range []string{"active_admin_port", "active_dns_port", "active_redirect_tcp", "active_redirect_udp"} {
+		if _, exists := second[zeroPort]; exists {
+			t.Fatalf("expected zero %s omitted on second plugin: %+v", zeroPort, second)
+		}
+	}
+
+	// include_usb=true works without include_plugins.
+	code, usbOnly, isErr, raw := mcpCallTool(t, ts, tok, "router_status", map[string]any{"include_usb": true})
+	if code != http.StatusOK || isErr {
+		t.Fatalf("router_status(include_usb=true) failed: code=%d isErr=%v raw=%s", code, isErr, raw)
+	}
+	if _, hasPlugins := usbOnly["plugins"]; hasPlugins {
+		t.Fatalf("include_usb=true should not return plugins: %s", raw)
+	}
+	if usbOnly["pending_plugin_recipes_count"] != float64(2) || usbOnly["usb_storage"] == nil {
+		t.Fatalf("include_usb=true missing usb_storage or recipe count: %s", raw)
 	}
 }
