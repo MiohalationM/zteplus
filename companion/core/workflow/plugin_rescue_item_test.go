@@ -352,3 +352,59 @@ func TestRescueScriptPluginProbes(t *testing.T) {
 		})
 	}
 }
+
+func TestLiteStoppedCheckWithoutReadlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX sh")
+	}
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("requires POSIX sh")
+	}
+
+	tools := t.TempDir()
+	for _, name := range []string{"tr", "sed", "grep"} {
+		tool, err := exec.LookPath(name)
+		if err != nil {
+			t.Skipf("requires %s", name)
+		}
+		if err := os.Symlink(tool, filepath.Join(tools, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		cmdline string
+		wantOK  bool
+	}{
+		{name: "clean", cmdline: "/bin/sh\x00-c\x00sleep 10\x00", wantOK: true},
+		{name: "daemon", cmdline: "/tmp/zteplus-lite/bin/zteplus-lite\x00", wantOK: false},
+		{name: "supervisor", cmdline: "/bin/sh\x00/tmp/zteplus-lite/supervise.sh\x00", wantOK: false},
+		{name: "plugin", cmdline: "/bin/sh\x00/tmp/zteplus-lite/rpkg-v1/pkg/bin/run.sh\x00", wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			procDir := filepath.Join(dir, "1")
+			if err := os.MkdirAll(procDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(procDir, "cmdline"), []byte(tc.cmdline), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/bin/sh", filepath.Join(procDir, "exe")); err != nil {
+				t.Fatal(err)
+			}
+
+			probe := strings.ReplaceAll(strings.ReplaceAll(liteStoppedCheck, "/proc/self/cmdline", "./1/cmdline"), "/proc/", "./")
+			c := exec.Command(shell, "-c", probe)
+			c.Dir = dir
+			// Only the scanner's required applets are on PATH: readlink is absent.
+			c.Env = []string{"PATH=" + tools}
+			err := c.Run()
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("got err=%v, wantOK=%v", err, tc.wantOK)
+			}
+		})
+	}
+}

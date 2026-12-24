@@ -1142,7 +1142,9 @@ func stopLiteDropbearCmd(detached bool) string {
 
 // Check the live process table, not a removable pidfile. Include the
 // supervisor since it may otherwise launch another daemon during repair.
-const liteStoppedCheck = `test -r /proc/self/cmdline && command -v readlink >/dev/null || exit 1; for d in /proc/[0-9]*; do case "$(readlink "$d/exe" 2>/dev/null)" in /tmp/zteplus-lite/bin/zteplus-lite*|*/rpkg-v1/*) exit 1;; esac; pid=${d##*/}; if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "$d/cmdline" ]; then arg=$(tr "\000" "\n" < "$d/cmdline" 2>/dev/null | sed -n '1,2p'); if printf '%s\n' "$arg" | grep -qx '/tmp/zteplus-lite/supervise.sh' || printf '%s\n' "$arg" | grep -qE '^/[^[:space:]]*/rpkg-v1/'; then exit 1; fi; fi; done; true`
+// readlink is optional: some BusyBox v1.17.2 builds do not ship it. Fall back
+// to cmdline scanning for the daemon as well as the supervisor and plugins.
+const liteStoppedCheck = `test -r /proc/self/cmdline || exit 1; has_readlink=0; if command -v readlink >/dev/null 2>&1; then has_readlink=1; fi; for d in /proc/[0-9]*; do if [ "$has_readlink" = 1 ]; then case "$(readlink "$d/exe" 2>/dev/null)" in /tmp/zteplus-lite/bin/zteplus-lite*|*/rpkg-v1/*) exit 1;; esac; fi; pid=${d##*/}; if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "$d/cmdline" ]; then arg=$(tr "\000" "\n" < "$d/cmdline" 2>/dev/null | sed -n '1,2p'); if printf '%s\n' "$arg" | grep -qx '/tmp/zteplus-lite/supervise.sh' || printf '%s\n' "$arg" | grep -qE '^/[^[:space:]]*/rpkg-v1/' || printf '%s\n' "$arg" | grep -qE '(^|/)zteplus-lite$'; then exit 1; fi; fi; done; true`
 
 func stopLiteDaemonCmd() string {
 	killPass := func(sig string) string {
