@@ -48,6 +48,11 @@ type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT'
 export interface ApiOptions {
   timeoutMs?: number
 }
+export interface UploadProgress {
+  loaded: number
+  total: number
+  speedBps: number
+}
 export async function api<T = void>(
   path: string,
   method: Method = 'GET',
@@ -98,6 +103,68 @@ export async function api<T = void>(
   } finally {
     clearTimeout(timer)
   }
+}
+
+export function uploadForm<T = void>(
+  path: string,
+  form: FormData,
+  onProgress?: (progress: UploadProgress) => void,
+  options?: ApiOptions,
+): Promise<T> {
+  if (typeof XMLHttpRequest === 'undefined') {
+    return api<T>(path, 'POST', form, options)
+  }
+  const timeoutMs =
+    typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : 150000
+  const token = csrf
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    const started = Date.now()
+    xhr.open('POST', `/api/v1${path}`, true)
+    xhr.timeout = timeoutMs
+    xhr.withCredentials = false
+    if (token) xhr.setRequestHeader('X-CSRF-Token', token)
+    xhr.setRequestHeader('Cache-Control', 'no-store')
+    if (onProgress) {
+      xhr.upload.onprogress = (ev) => {
+        const loaded = ev.loaded || 0
+        const total = ev.lengthComputable ? ev.total : 0
+        const elapsedSec = (Date.now() - started) / 1000
+        const speedBps = elapsedSec >= 0.1 ? Math.round(loaded / elapsedSec) : 0
+        onProgress({ loaded, total, speedBps })
+      }
+    }
+    xhr.onerror = () => reject(new Error(t.disconnected))
+    xhr.ontimeout = () => reject(new Error(t.timedOut))
+    xhr.onabort = () => reject(new Error(t.timedOut))
+    xhr.onload = () => {
+      const raw = xhr.responseText ?? ''
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const err = parseApiError(xhr.status, raw, xhr.getResponseHeader('Retry-After'))
+        if (token && token === csrf && (err.code === 'unauthorized' || err.code === 'csrf_invalid')) {
+          setSession()
+          window.dispatchEvent(new CustomEvent('session-expired', { detail: t.errors[err.code] }))
+        }
+        if (xhr.status === 423 || err.code === 'update_pending_readonly') {
+          window.dispatchEvent(new CustomEvent('update-pending-readonly'))
+        }
+        reject(err)
+        return
+      }
+      if (!raw) {
+        resolve(undefined as T)
+        return
+      }
+      try {
+        resolve(JSON.parse(raw) as T)
+      } catch {
+        reject(new Error(t.invalid))
+      }
+    }
+    xhr.send(form)
+  })
 }
 
 export type Remote<T> = {

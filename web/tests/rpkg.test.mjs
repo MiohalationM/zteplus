@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  allSchemaFields, canInstallMarketPackage, devicePluginBadges, formatCpuAffinity, formatHookLabel,
-  formatPackageOptionLabel, hasNetworkHook, marketPackageHint, marketVariantLabel,
+  allSchemaFields, canInstallMarketPackage, describeMarketProgress, describeUploadProgress,
+  devicePluginBadges, formatCpuAffinity, formatHookLabel, formatPackageOptionLabel,
+  formatTransferBytes, hasNetworkHook, marketPackageHint, marketVariantLabel,
   menuPlacements, pickRecommendedPackage, sigLabel, validateIconFile, validateUploadFile,
 } from '../src/rpkg.ts'
 
@@ -232,4 +233,54 @@ test('no explicit architecture match leaves selection empty and installation dis
     assert.doesNotMatch(formatPackageOptionLabel(arm5, 1, '1 KiB'), /推荐/)
     assert.match(marketPackageHint(rel)?.text ?? '', /暂无适配本机架构/)
   }
+})
+
+test('market and local upload transfer progress formatting', () => {
+  assert.equal(formatTransferBytes(0), '0 B')
+  assert.equal(formatTransferBytes(1536), '1.5 KiB')
+  assert.equal(formatTransferBytes(2 * 1024 * 1024), '2 MiB')
+
+  const meta = describeMarketProgress(undefined, 'net-capture-arm64.rpkg', 3)
+  assert.equal(meta.indeterminate, true)
+  assert.match(meta.label, /核对 GitHub/)
+  assert.match(meta.detail, /已耗时 3s/)
+
+  const pub = describeMarketProgress({ active: true, phase: 'pubkey', downloaded_bytes: 0, total_bytes: 2048 }, 'net-capture-arm64.rpkg', 1)
+  assert.equal(pub.indeterminate, true)
+  assert.match(pub.label, /公钥/)
+
+  const dl = describeMarketProgress(
+    { active: true, phase: 'downloading', file_name: 'net-capture-arm64.rpkg', downloaded_bytes: 1024 * 1024, total_bytes: 2 * 1024 * 1024, speed_bps: 512 * 1024 },
+    '',
+    4,
+  )
+  assert.equal(dl.indeterminate, false)
+  assert.equal(dl.ratio, 0.5)
+  assert.match(dl.label, /正在下载 net-capture-arm64\.rpkg/)
+  assert.match(dl.detail, /1 MiB \/ 2 MiB/)
+  assert.match(dl.detail, /50%/)
+  assert.match(dl.detail, /512 KiB\/s/)
+  assert.match(dl.detail, /已耗时 4s/)
+
+  const inst = describeMarketProgress({ active: true, phase: 'installing', file_name: 'net-capture-arm64.rpkg', downloaded_bytes: 2048, total_bytes: 2048 }, '', 6)
+  assert.equal(inst.ratio, 1)
+  assert.equal(inst.indeterminate, true)
+  assert.match(inst.label, /验签并安装/)
+
+  const upMid = describeUploadProgress('install', 'demo.rpkg', 512 * 1024, 1024 * 1024, 256 * 1024, 2)
+  assert.equal(upMid.indeterminate, false)
+  assert.equal(upMid.ratio, 0.5)
+  assert.match(upMid.label, /正在上传 demo\.rpkg/)
+  assert.match(upMid.detail, /50%/)
+  assert.match(upMid.detail, /256 KiB\/s/)
+
+  const upDone = describeUploadProgress('install', 'demo.rpkg', 1024 * 1024, 1024 * 1024, 256 * 1024, 3)
+  assert.equal(upDone.indeterminate, true)
+  assert.match(upDone.label, /写入 \/Plugin/)
+
+  const inspectDone = describeUploadProgress('inspect', 'demo.rpkg', 1024, 1024, 0, 1)
+  assert.match(inspectDone.label, /解析清单与签名/)
+
+  const starting = describeUploadProgress('start', 'demo.rpkg', 1024, 1024, 0, 5)
+  assert.match(starting.label, /启动插件/)
 })

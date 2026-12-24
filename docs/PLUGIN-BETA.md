@@ -55,5 +55,5 @@
 
 ## 5. 管理接口概览
 
-- 完整版（`/api/v1`）：`GET /rpkg`、`GET /rpkg/placements`、`POST /rpkg/inspect`、`POST /rpkg/install`、`POST /rpkg/script`、`GET /rpkg/{id}/config`、`PUT /rpkg/{id}/config`、`GET/PUT/DELETE /rpkg/{id}/icon`、`POST /rpkg/{id}/{start|stop|restart|rollback|remove}`、`GET /rpkg/{id}/logs`、`POST /rpkg/{id}/action/{action}`、`ANY /rpkg-ui/{id}/{rest...}`，以及社区市场 `POST /rpkg/market`。
+- 完整版（`/api/v1`）：`GET /rpkg`、`GET /rpkg/placements`、`POST /rpkg/inspect`、`POST /rpkg/install`、`POST /rpkg/script`、`GET /rpkg/{id}/config`、`PUT /rpkg/{id}/config`、`GET/PUT/DELETE /rpkg/{id}/icon`、`POST /rpkg/{id}/{start|stop|restart|rollback|remove}`、`GET /rpkg/{id}/logs`、`POST /rpkg/{id}/action/{action}`、`ANY /rpkg-ui/{id}/{rest...}`，以及社区市场 `POST /rpkg/market` 与 `GET /rpkg/market/progress`。
 - Lite 单槽（`/api/slot`）：`GET /api/slot`、`POST /api/slot/install`、`POST /api/slot/{config|start|stop|rollback|remove}`、`GET /api/slot/logs`。

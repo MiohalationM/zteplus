@@ -1,16 +1,17 @@
-import { api } from './api'
+import { api, uploadForm, type UploadProgress } from './api'
 import {
   validateIconFile,
   validateUploadFile,
   type ActionResult,
   type ConfigPatch,
   type MarketAsset,
+  type MarketProgress,
   type MarketRelease,
   type PluginItem,
   type RpkgReport,
 } from './rpkg'
 
-export type { MarketAsset, MarketRelease }
+export type { MarketAsset, MarketProgress, MarketRelease, UploadProgress }
 
 function makeUploadForm(pkg: File): FormData {
   validateUploadFile(pkg)
@@ -19,12 +20,18 @@ function makeUploadForm(pkg: File): FormData {
   return form
 }
 
-export async function inspectPackage(pkg: File): Promise<RpkgReport> {
-  return api<RpkgReport>('/rpkg/inspect', 'POST', makeUploadForm(pkg))
+export async function inspectPackage(
+  pkg: File,
+  onProgress?: (progress: UploadProgress) => void,
+): Promise<RpkgReport> {
+  return uploadForm<RpkgReport>('/rpkg/inspect', makeUploadForm(pkg), onProgress)
 }
 
-export async function installPackage(pkg: File): Promise<PluginItem> {
-  return api<PluginItem>('/rpkg/install', 'POST', makeUploadForm(pkg))
+export async function installPackage(
+  pkg: File,
+  onProgress?: (progress: UploadProgress) => void,
+): Promise<PluginItem> {
+  return uploadForm<PluginItem>('/rpkg/install', makeUploadForm(pkg), onProgress)
 }
 
 export async function fetchPluginConfig(id: string): Promise<Record<string, string>> {
@@ -85,4 +92,8 @@ export function marketRelease(repo: string): Promise<MarketRelease> {
 
 export function marketInstall(repo: string, pkgId: number, keyId = 0): Promise<PluginItem> {
   return api<PluginItem>('/rpkg/market', 'POST', { repo, package: pkgId, key: keyId, install: true })
+}
+
+export function marketProgress(): Promise<MarketProgress> {
+  return api<MarketProgress>('/rpkg/market/progress')
 }

@@ -7,13 +7,13 @@ import { api, useRemote } from './api'
 import type { Device } from './model'
 import { Marketplace } from './plugin-market'
 import {
-  allSchemaFields, formatCpuAffinity, hasNetworkHook, sigLabel,
+  allSchemaFields, describeUploadProgress, formatCpuAffinity, hasNetworkHook, sigLabel,
   type ActionResult, type NetworkScope, type PluginInventory, type PluginItem,
   type RpkgReport, type UIField,
 } from './rpkg'
 import {
   configurePlugin, deletePluginIcon, fetchPluginConfig, fetchPluginLogs, inspectPackage, installPackage,
-  pluginControl, runCustomAction, uploadPluginIcon,
+  pluginControl, runCustomAction, uploadPluginIcon, type UploadProgress,
 } from './rpkg-api'
 import { Badge, Button, bytes, Card, Confirm, Failure, Loader, Modal, Password, Select, Selection, Toggle, useAction, useConsole, useModalClose, type Close } from './ui'
 
@@ -87,6 +87,9 @@ function ImportModal({
   const [inspecting, setInspecting] = useState(false)
   const [inspectError, setInspectError] = useState('')
   const [busyOp, setBusyOp] = useState<'' | 'install' | 'install_start'>('')
+  const [transferStage, setTransferStage] = useState<'' | 'inspect' | 'install' | 'start'>('')
+  const [uploadState, setUploadState] = useState<UploadProgress>({ loaded: 0, total: 0, speedBps: 0 })
+  const [elapsedSec, setElapsedSec] = useState(0)
 
   const existing = report ? items.find((i) => i.id === report.manifest.id) : undefined
   const isUpgrade = !!existing
@@ -96,6 +99,18 @@ function ImportModal({
   useEffect(() => () => {
     reqIdRef.current += 1
   }, [])
+
+  useEffect(() => {
+    if (!transferStage) {
+      setElapsedSec(0)
+      return
+    }
+    const started = Date.now()
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - started) / 1000))
+    }, 500)
+    return () => clearInterval(timer)
+  }, [transferStage])
 
   useEffect(() => {
     if (!initialFile) return
@@ -110,18 +125,26 @@ function ImportModal({
     setInspectError('')
     if (!file) {
       setInspecting(false)
+      setTransferStage('')
       return
     }
     setInspecting(true)
+    setTransferStage('inspect')
+    setUploadState({ loaded: 0, total: file.size, speedBps: 0 })
     try {
-      const next = await inspectPackage(file)
+      const next = await inspectPackage(file, (p) => {
+        if (reqIdRef.current === reqId) setUploadState(p)
+      })
       if (reqIdRef.current === reqId) setReport(next)
     } catch (e) {
       if (reqIdRef.current === reqId) {
         setInspectError(e instanceof Error ? e.message : String(e))
       }
     } finally {
-      if (reqIdRef.current === reqId) setInspecting(false)
+      if (reqIdRef.current === reqId) {
+        setInspecting(false)
+        setTransferStage('')
+      }
     }
   }
 
@@ -134,11 +157,14 @@ function ImportModal({
   async function doInstall(startNow: boolean) {
     if (!pkgFile) return
     setBusyOp(startNow ? 'install_start' : 'install')
+    setTransferStage('install')
+    setUploadState({ loaded: 0, total: pkgFile.size, speedBps: 0 })
     try {
-      const installed = await installPackage(pkgFile)
+      const installed = await installPackage(pkgFile, (p) => setUploadState(p))
       const shouldStart = startNow && installed.manifest.kind !== 'page'
       let startErr = ''
       if (shouldStart && !installed.running) {
+        setTransferStage('start')
         try {
           await pluginControl(installed.id, 'start')
         } catch (e) {
@@ -160,11 +186,23 @@ function ImportModal({
       )
     } finally {
       setBusyOp('')
+      setTransferStage('')
     }
   }
 
   const isPage = report?.manifest.kind === 'page'
   const canInstall = !!pkgFile && !inspecting && !inspectError && !action.busy
+  const progressView =
+    transferStage && pkgFile
+      ? describeUploadProgress(
+          transferStage,
+          pkgFile.name,
+          uploadState.loaded,
+          uploadState.total || pkgFile.size,
+          uploadState.speedBps,
+          elapsedSec,
+        )
+      : undefined
 
   return (
     <Modal title={isUpgrade ? '更新插件' : '导入插件'} close={close} busy={action.busy} wide>
@@ -208,10 +246,24 @@ function ImportModal({
           />
         </div>
 
-        {inspecting && (
-          <div class="inset row rpkg-gap-xs rpkg-preview">
-            <LoaderCircle size={16} class="spin muted" />
-            <small class="muted">正在读取插件信息…</small>
+        {progressView && transferStage === 'inspect' && (
+          <div class="inset rpkg-progress" role="status" aria-live="polite">
+            <div class="row between rpkg-gap-xs">
+              <span class="rpkg-progress-label">
+                <LoaderCircle size={14} class="spin" />
+                {progressView.label}
+              </span>
+              {!progressView.indeterminate && (
+                <span class="rpkg-progress-pct">{Math.round(progressView.ratio * 100)}%</span>
+              )}
+            </div>
+            <div class={`rpkg-progress-track ${progressView.indeterminate ? 'indeterminate' : ''}`}>
+              <div
+                class="rpkg-progress-fill"
+                style={progressView.indeterminate ? undefined : { transform: `scaleX(${progressView.ratio})` }}
+              />
+            </div>
+            {progressView.detail && <small class="rpkg-progress-meta">{progressView.detail}</small>}
           </div>
         )}
 
@@ -250,6 +302,27 @@ function ImportModal({
                 {report.warnings.map((w) => <small key={w}>{w}</small>)}
               </div>
             )}
+          </div>
+        )}
+
+        {progressView && transferStage !== 'inspect' && (
+          <div class="inset rpkg-progress" role="status" aria-live="polite">
+            <div class="row between rpkg-gap-xs">
+              <span class="rpkg-progress-label">
+                <LoaderCircle size={14} class="spin" />
+                {progressView.label}
+              </span>
+              {!progressView.indeterminate && (
+                <span class="rpkg-progress-pct">{Math.round(progressView.ratio * 100)}%</span>
+              )}
+            </div>
+            <div class={`rpkg-progress-track ${progressView.indeterminate ? 'indeterminate' : ''}`}>
+              <div
+                class="rpkg-progress-fill"
+                style={progressView.indeterminate ? undefined : { transform: `scaleX(${progressView.ratio})` }}
+              />
+            </div>
+            {progressView.detail && <small class="rpkg-progress-meta">{progressView.detail}</small>}
           </div>
         )}
 

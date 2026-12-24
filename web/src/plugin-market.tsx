@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import {
-  ArrowUpRight, Clock, Download, Package, RotateCw, Search, Star, Store, X,
+  ArrowUpRight, Clock, Download, LoaderCircle, Package, RotateCw, Search, Star, Store, X,
 } from 'lucide-preact'
 import {
   canInstallMarketPackage,
+  describeMarketProgress,
   formatPackageOptionLabel,
   marketPackageHint,
   marketVariantLabel,
   pickRecommendedPackage,
+  type MarketProgress,
   type PluginItem,
 } from './rpkg'
 import {
-  marketInstall, marketRelease, marketSearch,
+  marketInstall, marketProgress, marketRelease, marketSearch,
   type MarketRelease, type MarketRepo, type MarketSort,
 } from './rpkg-api'
 import { Badge, Button, bytes, Failure, Loader, Modal, Select, Selection, useConsole, useModalClose } from './ui'
@@ -94,6 +96,43 @@ function ReleaseModal({
   const [keyId, setKeyId] = useState(0)
   const [installing, setInstalling] = useState(false)
   const [installError, setInstallError] = useState('')
+  const [progress, setProgress] = useState<MarketProgress>()
+  const [elapsedSec, setElapsedSec] = useState(0)
+
+  useEffect(() => {
+    if (!installing) {
+      setProgress(undefined)
+      setElapsedSec(0)
+      return
+    }
+    let cancelled = false
+    const started = Date.now()
+    const poll = async () => {
+      try {
+        const snap = await marketProgress()
+        if (cancelled) return
+        if (
+          snap.repo?.toLowerCase() === repo.toLowerCase() &&
+          snap.package_id === pkgId &&
+          (snap.active || snap.phase === 'done' || snap.phase === 'installing')
+        ) {
+          setProgress(snap)
+        }
+      } catch {
+        /* transient poll error while router is busy downloading */
+      }
+    }
+    void poll()
+    const pollTimer = window.setInterval(() => void poll(), 350)
+    const tickTimer = window.setInterval(() => {
+      if (!cancelled) setElapsedSec(Math.floor((Date.now() - started) / 1000))
+    }, 500)
+    return () => {
+      cancelled = true
+      clearInterval(pollTimer)
+      clearInterval(tickTimer)
+    }
+  }, [installing, repo, pkgId])
 
   async function fetchRelease() {
     const reqId = ++reqIdRef.current
@@ -128,6 +167,10 @@ function ReleaseModal({
   const selectedPkg = pkgs.find((a) => a.id === pkgId)
   const canInstall = canInstallMarketPackage(selectedPkg) && !installing
   const pkgHint = release ? marketPackageHint(release, selectedPkg) : undefined
+  const progressView = installing
+    ? describeMarketProgress(progress, selectedPkg?.name ?? '', elapsedSec)
+    : undefined
+  const needRefreshRelease = installError.includes('发布附件不匹配')
   const { name } = splitRepo(repo)
   const repoUrl = safeHttpUrl(repoMeta?.html_url)
   const published = formatUpdated(release?.published_at)
@@ -279,7 +322,35 @@ function ReleaseModal({
               </div>
             )}
 
-            <Failure error={installError} />
+            {progressView && (
+              <div class="inset rpkg-progress" role="status" aria-live="polite">
+                <div class="row between rpkg-gap-xs">
+                  <span class="rpkg-progress-label">
+                    <LoaderCircle size={14} class="spin" />
+                    {progressView.label}
+                  </span>
+                  {!progressView.indeterminate && (
+                    <span class="rpkg-progress-pct">{Math.round(progressView.ratio * 100)}%</span>
+                  )}
+                </div>
+                <div class={`rpkg-progress-track ${progressView.indeterminate ? 'indeterminate' : ''}`}>
+                  <div
+                    class="rpkg-progress-fill"
+                    style={progressView.indeterminate ? undefined : { transform: `scaleX(${progressView.ratio})` }}
+                  />
+                </div>
+                {progressView.detail && <small class="rpkg-progress-meta">{progressView.detail}</small>}
+              </div>
+            )}
+
+            <Failure
+              error={installError}
+              retry={
+                installError && !installing
+                  ? () => void (needRefreshRelease ? fetchRelease() : doInstall())
+                  : undefined
+              }
+            />
             <div class="modal-foot">
               <Button disabled={installing} onClick={() => dismissRef.current()}>取消</Button>
               {pkgs.length > 0 && (
@@ -290,7 +361,11 @@ function ReleaseModal({
                   disabled={!canInstall}
                   onClick={() => void doInstall()}
                 >
-                  {installed ? '下载并更新' : '下载并安装'}
+                  {installing
+                    ? '正在下载安装…'
+                    : installed
+                      ? '下载并更新'
+                      : '下载并安装'}
                 </Button>
               )}
             </div>

@@ -7,13 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"zteplus/internal/config"
@@ -753,5 +757,242 @@ func TestMarketStorageBudget(t *testing.T) {
 				t.Fatalf("budget=%d want=%d asset=%+v", budget, tc.want, assets[0])
 			}
 		})
+	}
+}
+
+type failAfterReadCloser struct {
+	data []byte
+	pos  int
+	err  error
+}
+
+func (f *failAfterReadCloser) Read(p []byte) (int, error) {
+	if f.pos >= len(f.data) {
+		return 0, f.err
+	}
+	n := copy(p, f.data[f.pos:])
+	f.pos += n
+	return n, nil
+}
+
+func (f *failAfterReadCloser) Close() error { return nil }
+
+func TestMarketErrorClassificationAndSanitizedLogging(t *testing.T) {
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+
+	pkgBytes, key := makeMarketDemoRPKG(t)
+
+	type mode string
+	const (
+		modeInterruptedIO mode = "interrupted_io"
+		modeTruncated     mode = "truncated"
+		modeTimeout       mode = "timeout"
+		modeOversize      mode = "oversize"
+		modeMissingAsset  mode = "missing_asset"
+		modeSignedURLFail mode = "signed_url_fail"
+	)
+
+	for _, tc := range []struct {
+		m       mode
+		wantErr string
+	}{
+		{modeInterruptedIO, marketInterrupted.Error()},
+		{modeTruncated, marketInterrupted.Error()},
+		{modeTimeout, marketTimeout.Error()},
+		{modeOversize, marketChanged.Error()},
+		{modeMissingAsset, marketChanged.Error()},
+		{modeSignedURLFail, marketInterrupted.Error()},
+	} {
+		t.Run(string(tc.m), func(t *testing.T) {
+			transport := marketTransport(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/repos/a/demo/releases/latest":
+					body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"a.rpkg","size":%d},{"state":"uploaded","id":5,"name":"a.pub","size":%d}]}`, len(pkgBytes), len(key)))
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}, ContentLength: int64(len(body)), Request: req}, nil
+				case "/repos/a/demo/releases/assets/5":
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(key)), Header: http.Header{}, ContentLength: int64(len(key)), Request: req}, nil
+				case "/repos/a/demo/releases/assets/4":
+					switch tc.m {
+					case modeInterruptedIO:
+						return &http.Response{
+							StatusCode:    200,
+							Body:          &failAfterReadCloser{data: pkgBytes[:len(pkgBytes)/2], err: io.ErrUnexpectedEOF},
+							Header:        http.Header{},
+							ContentLength: int64(len(pkgBytes)),
+							Request:       req,
+						}, nil
+					case modeTruncated:
+						return &http.Response{
+							StatusCode:    200,
+							Body:          io.NopCloser(bytes.NewReader(pkgBytes[:len(pkgBytes)/2])),
+							Header:        http.Header{},
+							ContentLength: -1,
+							Request:       req,
+						}, nil
+					case modeTimeout:
+						return &http.Response{
+							StatusCode:    200,
+							Body:          &failAfterReadCloser{data: pkgBytes[:10], err: context.DeadlineExceeded},
+							Header:        http.Header{},
+							ContentLength: int64(len(pkgBytes)),
+							Request:       req,
+						}, nil
+					case modeOversize:
+						extra := append(append([]byte{}, pkgBytes...), 'X')
+						return &http.Response{
+							StatusCode:    200,
+							Body:          io.NopCloser(bytes.NewReader(extra)),
+							Header:        http.Header{},
+							ContentLength: -1,
+							Request:       req,
+						}, nil
+					case modeSignedURLFail:
+						return nil, &url.Error{
+							Op:  "Get",
+							URL: "https://release-assets.githubusercontent.com/file?sig=SUPER_SECRET_TOKEN",
+							Err: io.ErrUnexpectedEOF,
+						}
+					}
+				}
+				t.Fatalf("unexpected route: %s", req.URL.Path)
+				return nil, nil
+			})
+			var logBuf bytes.Buffer
+			hc := &http.Client{Transport: transport, CheckRedirect: marketRedirect}
+			s := &Server{
+				be:  &marketGateStubBackend{client: hc},
+				log: log.New(&logBuf, "", 0),
+			}
+			pkgID := 4
+			if tc.m == modeMissingAsset {
+				pkgID = 999
+			}
+			payload := fmt.Sprintf(`{"repo":"a/demo","package":%d,"key":5}`, pkgID)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			s.handleMarket(w, req)
+			if w.Code != http.StatusBadGateway {
+				t.Fatalf("status=%d body=%s want 502", w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), tc.wantErr) {
+				t.Fatalf("body=%s want %q", w.Body.String(), tc.wantErr)
+			}
+			logged := logBuf.String()
+			if !strings.Contains(logged, "market: repo=a/demo") {
+				t.Fatalf("expected diagnostic log line, got %q", logged)
+			}
+			if strings.Contains(logged, "SUPER_SECRET_TOKEN") {
+				t.Fatalf("signed URL query leaked into log: %q", logged)
+			}
+		})
+	}
+}
+
+type gatedReadCloser struct {
+	data    []byte
+	pos     int
+	mid     int
+	hitMid  chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (g *gatedReadCloser) Read(p []byte) (int, error) {
+	if g.pos >= len(g.data) {
+		return 0, io.EOF
+	}
+	if g.pos >= g.mid {
+		g.once.Do(func() { close(g.hitMid) })
+		<-g.release
+	}
+	end := len(g.data)
+	if g.pos < g.mid && g.mid < end {
+		end = g.mid
+	}
+	n := copy(p, g.data[g.pos:end])
+	g.pos += n
+	return n, nil
+}
+
+func (g *gatedReadCloser) Close() error { return nil }
+
+func TestMarketProgressTrackingNonBlocking(t *testing.T) {
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+	gated := &gatedReadCloser{
+		data:    pkgBytes,
+		mid:     len(pkgBytes) / 2,
+		hitMid:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	transport := marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/a/demo/releases/latest":
+			body := []byte(fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo-arm64.rpkg","size":%d}]}`, len(pkgBytes)))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}, ContentLength: int64(len(body)), Request: req}, nil
+		case "/repos/a/demo/releases/assets/4":
+			return &http.Response{StatusCode: 200, Body: gated, Header: http.Header{}, ContentLength: int64(len(pkgBytes)), Request: req}, nil
+		}
+		t.Fatalf("unexpected route: %s", req.URL.Path)
+		return nil, nil
+	})
+	hc := &http.Client{Transport: transport, CheckRedirect: marketRedirect}
+	s := &Server{be: &marketGateStubBackend{client: hc}}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.handleMarket(w, req)
+		done <- w
+	}()
+
+	select {
+	case <-gated.hitMid:
+	case <-time.After(5 * time.Second):
+		close(gated.release)
+		t.Fatal("timed out waiting for mid-download pause")
+	}
+
+	// Progress endpoint must not block while marketGate & rpkgGate are held.
+	pw := httptest.NewRecorder()
+	s.handleMarketProgress(pw, httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil))
+	if pw.Code != http.StatusOK {
+		close(gated.release)
+		t.Fatalf("progress status=%d body=%s", pw.Code, pw.Body.String())
+	}
+	var snap marketProgress
+	if err := json.Unmarshal(pw.Body.Bytes(), &snap); err != nil {
+		close(gated.release)
+		t.Fatal(err)
+	}
+	if !snap.Active || snap.Phase != "downloading" || snap.FileName != "demo-arm64.rpkg" || snap.TotalBytes != int64(len(pkgBytes)) {
+		close(gated.release)
+		t.Fatalf("unexpected active progress snapshot: %+v", snap)
+	}
+
+	close(gated.release)
+	w := <-done
+	if w.Code != http.StatusOK {
+		t.Fatalf("market inspect failed: %d %s", w.Code, w.Body.String())
+	}
+
+	pw2 := httptest.NewRecorder()
+	s.handleMarketProgress(pw2, httptest.NewRequest(http.MethodGet, "/api/v1/rpkg/market/progress", nil))
+	var finalSnap marketProgress
+	if err := json.Unmarshal(pw2.Body.Bytes(), &finalSnap); err != nil {
+		t.Fatal(err)
+	}
+	if finalSnap.Active || finalSnap.Phase != "done" || finalSnap.DownloadedBytes != int64(len(pkgBytes)) {
+		t.Fatalf("unexpected final progress snapshot: %+v", finalSnap)
 	}
 }

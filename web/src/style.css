@@ -1999,6 +1999,51 @@ dd { text-align: right; min-width: 0; }
   border: 1px solid var(--border);
 }
 .market-pkg-name { font-size: 13px; overflow-wrap: anywhere; }
+.rpkg-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.rpkg-progress-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rpkg-progress-label > svg.lucide { flex: none; color: var(--primary-text); }
+.rpkg-progress-pct { font-size: 12.5px; font-weight: 600; color: var(--primary-text); flex: none; }
+.rpkg-progress-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--meter-track);
+  overflow: hidden;
+}
+.rpkg-progress-fill {
+  height: 100%;
+  width: 100%;
+  border-radius: inherit;
+  background: var(--primary);
+  transform-origin: left;
+  transition: transform .18s var(--ease);
+}
+.rpkg-progress-track.indeterminate .rpkg-progress-fill {
+  width: 38%;
+  transform: none;
+  animation: rpkg-indeterminate 1.25s ease-in-out infinite;
+}
+@keyframes rpkg-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
+}
+.rpkg-progress-meta { font-size: 12px; color: var(--muted); line-height: 1.45; }
 .rpkg-frame { display: block; width: 100%; height: clamp(420px, calc(100dvh - 210px), 860px); border: 0; border-radius: 12px; background: var(--panel); }
 .rpkg-standalone .rpkg-frame { height: calc(100dvh - 130px); min-height: 420px; border: 0; }
 .rpkg-embed { gap: 12px; }

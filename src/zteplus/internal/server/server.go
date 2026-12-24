@@ -41,20 +41,22 @@ type Config struct {
 
 // Server is the LAN console.
 type Server struct {
-	marketGate sync.Mutex
-	backupGate sync.Mutex
-	feedGate   sync.Mutex
-	rpkgGate   sync.Mutex
-	addrMu     sync.RWMutex
-	be         Backend
-	cfg        Config
-	boundAddr  string
-	sessions   *auth.SessionManager
-	limiter    *auth.Limiter
-	log        *log.Logger
-	srv        *http.Server
-	mcpSrv     *mcp.Server
-	started    time.Time
+	marketGate   sync.Mutex
+	marketProgMu sync.RWMutex
+	marketProg   marketProgress
+	backupGate   sync.Mutex
+	feedGate     sync.Mutex
+	rpkgGate     sync.Mutex
+	addrMu       sync.RWMutex
+	be           Backend
+	cfg          Config
+	boundAddr    string
+	sessions     *auth.SessionManager
+	limiter      *auth.Limiter
+	log          *log.Logger
+	srv          *http.Server
+	mcpSrv       *mcp.Server
+	started      time.Time
 }
 
 // New creates the HTTP server.  It does not bind a socket.
@@ -166,6 +168,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/rpkg/install", s.authMutate(s.handleRPKGInstall))
 	mux.HandleFunc("POST /api/v1/rpkg/script", s.authMutate(s.handleRPKGInstallScript))
 	mux.HandleFunc("POST /api/v1/rpkg/market", s.authMutate(s.handleMarket))
+	mux.HandleFunc("GET /api/v1/rpkg/market/progress", s.authRead(s.handleMarketProgress))
 	mux.HandleFunc("GET /api/v1/rpkg/{id}/config", s.authRead(s.handleRPKGConfigFiles))
 	mux.HandleFunc("PUT /api/v1/rpkg/{id}/config", s.authMutate(s.handleRPKGConfigure))
 	mux.HandleFunc("GET /api/v1/rpkg/{id}/icon", s.authRead(s.handleRPKGIconGet))

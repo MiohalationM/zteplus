@@ -346,3 +346,124 @@ export function marketPackageHint(
   }
   return undefined
 }
+
+export type MarketProgress = {
+  active: boolean
+  repo?: string
+  package_id?: number
+  file_name?: string
+  phase?: 'metadata' | 'pubkey' | 'downloading' | 'installing' | 'done' | 'error' | ''
+  downloaded_bytes: number
+  total_bytes: number
+  speed_bps?: number
+  started_at?: number
+  error?: string
+}
+
+export type TransferView = {
+  label: string
+  detail: string
+  ratio: number
+  indeterminate: boolean
+}
+
+export function formatTransferBytes(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return '0 B'
+  const power = value > 0 ? Math.min(4, Math.floor(Math.log(value) / Math.log(1024))) : 0
+  return `${Number((value / 1024 ** power).toFixed(power >= 2 ? 2 : 1))} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][power]}`
+}
+
+export function describeMarketProgress(
+  progress: MarketProgress | undefined,
+  fallbackName = '',
+  elapsedSec = 0,
+): TransferView {
+  const name = progress?.file_name || fallbackName
+  const secSuffix = elapsedSec >= 2 ? `已耗时 ${elapsedSec}s` : ''
+  const phase = progress?.phase || 'metadata'
+  if (phase === 'pubkey') {
+    return {
+      label: '正在获取并核验发布者公钥…',
+      detail: [name, secSuffix].filter(Boolean).join(' · '),
+      ratio: 0,
+      indeterminate: true,
+    }
+  }
+  if (phase === 'downloading') {
+    const total = progress?.total_bytes ?? 0
+    const downloaded = Math.max(0, Math.min(progress?.downloaded_bytes ?? 0, total || Number.MAX_SAFE_INTEGER))
+    const hasTotal = total > 0
+    const ratio = hasTotal ? Math.max(0, Math.min(1, downloaded / total)) : 0
+    const pct = hasTotal ? `${Math.round(ratio * 100)}%` : ''
+    const speed = (progress?.speed_bps ?? 0) > 0 ? `${formatTransferBytes(progress!.speed_bps!)}/s` : ''
+    const sizeText = hasTotal
+      ? `${formatTransferBytes(downloaded)} / ${formatTransferBytes(total)}`
+      : downloaded > 0
+        ? formatTransferBytes(downloaded)
+        : ''
+    return {
+      label: name ? `正在下载 ${name}` : '正在下载插件包…',
+      detail: [sizeText, pct, speed, secSuffix].filter(Boolean).join(' · ') || '正在连接 GitHub 下载节点…',
+      ratio,
+      indeterminate: !hasTotal || downloaded === 0,
+    }
+  }
+  if (phase === 'installing' || phase === 'done') {
+    return {
+      label: '下载完成，正在验签并安装到路由器…',
+      detail: [name, secSuffix].filter(Boolean).join(' · '),
+      ratio: 1,
+      indeterminate: true,
+    }
+  }
+  return {
+    label: '正在核对 GitHub 最新发布信息…',
+    detail: [name, secSuffix].filter(Boolean).join(' · '),
+    ratio: 0,
+    indeterminate: true,
+  }
+}
+
+export function describeUploadProgress(
+  stage: 'inspect' | 'install' | 'start',
+  fileName: string,
+  loaded: number,
+  total: number,
+  speedBps = 0,
+  elapsedSec = 0,
+): TransferView {
+  const secSuffix = elapsedSec >= 2 ? `已耗时 ${elapsedSec}s` : ''
+  if (stage === 'start') {
+    return {
+      label: '安装完成，正在启动插件…',
+      detail: [fileName, secSuffix].filter(Boolean).join(' · '),
+      ratio: 1,
+      indeterminate: true,
+    }
+  }
+  const hasTotal = total > 0
+  const clamped = hasTotal ? Math.max(0, Math.min(loaded, total)) : Math.max(0, loaded)
+  const ratio = hasTotal ? clamped / total : 0
+  const uploadDone = hasTotal && clamped >= total
+  if (uploadDone) {
+    return {
+      label: stage === 'inspect' ? '上传完成，正在解析清单与签名…' : '上传完成，正在验签并写入 /Plugin…',
+      detail: [fileName, formatTransferBytes(total), secSuffix].filter(Boolean).join(' · '),
+      ratio: 1,
+      indeterminate: true,
+    }
+  }
+  const pct = hasTotal ? `${Math.round(ratio * 100)}%` : ''
+  const speed = speedBps > 0 ? `${formatTransferBytes(speedBps)}/s` : ''
+  const sizeText = hasTotal
+    ? `${formatTransferBytes(clamped)} / ${formatTransferBytes(total)}`
+    : clamped > 0
+      ? formatTransferBytes(clamped)
+      : ''
+  return {
+    label: stage === 'inspect' ? `正在上传 ${fileName} 以读取信息` : `正在上传 ${fileName}`,
+    detail: [sizeText, pct, speed, secSuffix].filter(Boolean).join(' · ') || '正在发送安装包…',
+    ratio,
+    indeterminate: !hasTotal || clamped === 0,
+  }
+}
