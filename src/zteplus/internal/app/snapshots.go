@@ -656,7 +656,7 @@ func (a *App) RestoreSnapshot(ctx context.Context, id, clientIP string) (outcome
 		return server.SnapshotRestoreResult{}, err
 	}
 	// Verify committed config is re-readable before deleting the old target snapshot.
-	if _, rErr := config.ValidateFile(a.store.Path()); rErr != nil {
+	if _, rErr := a.store.ValidateFile(); rErr != nil {
 		if rollbackAuto != nil {
 			rErr = errors.Join(rErr, rollbackAuto())
 		}
