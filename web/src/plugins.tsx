@@ -1020,7 +1020,7 @@ function PluginCard({
         ? 'blue'
         : item.state === 'failed'
           ? 'red'
-          : item.state === 'backoff'
+          : item.state === 'backoff' || item.state === 'waiting_usb' || item.state === 'usb_detached'
             ? 'amber'
             : isScheduledTask && item.autostart
               ? 'teal'
@@ -1035,11 +1035,15 @@ function PluginCard({
           ? '启动中'
           : item.state === 'backoff'
             ? '重试中'
-            : item.state === 'failed'
-              ? '异常'
-              : isScheduledTask && item.autostart
-                ? '定时待命'
-                : '已停止'
+            : item.state === 'waiting_usb'
+              ? '等待 U 盘'
+              : item.state === 'usb_detached'
+                ? 'U 盘已移除'
+                : item.state === 'failed'
+                  ? '异常'
+                  : isScheduledTask && item.autostart
+                    ? '定时待命'
+                    : '已停止'
   const hasWebUI = !!(item.web_ui_path && (item.running || isPage))
   const customActions = m.actions ?? []
   const canRestart = item.running && !isPage && !isRuntime
@@ -1129,6 +1133,9 @@ function PluginCard({
           >
             {sigLabel(item.signature_status)}
           </span>
+          {item.storage_location === 'usb' && (
+            <Badge tone="teal">USB 存储</Badge>
+          )}
           {isRuntime && (
             <span class="rpkg-meta-item">
               {item.depended_by?.length ? `被 ${item.depended_by.length} 个插件依赖` : '暂无插件依赖'}

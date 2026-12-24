@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -107,6 +108,11 @@ func isMaxBytesError(err error) bool {
 
 func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, install bool) {
 	w.Header().Set("Cache-Control", "no-store")
+	storageTarget := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("storage")))
+	if storageTarget != "" && storageTarget != rpkghost.StorageInternal && storageTarget != rpkghost.StorageUSB {
+		writeError(w, http.StatusBadRequest, "invalid_storage", "无效的存储目标（仅支持 internal 或 usb）")
+		return
+	}
 	b, ok := s.be.(rpkgBackend)
 	if install && !ok {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "插件宿主未就绪")
@@ -127,11 +133,34 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 		defer release()
 	}
 
+	maxPkgCap := int64(rpkg.MaxPackage)
+	maxExpCap := int64(rpkg.MaxExpanded)
+	stageDir := ""
+	if storageTarget == rpkghost.StorageUSB {
+		usbStageBe, ok := s.be.(interface{ ActiveUSBStageDir() (string, error) })
+		if !ok {
+			writeError(w, http.StatusConflict, "usb_unavailable", rpkghost.ErrUSBUnavailable.Error())
+			return
+		}
+		dir, err := usbStageBe.ActiveUSBStageDir()
+		if err != nil {
+			writeError(w, http.StatusConflict, "usb_unavailable", err.Error())
+			return
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "temp_unavailable", "无法创建 USB 暂存目录")
+			return
+		}
+		stageDir = dir
+		maxPkgCap = rpkghost.USBMaxPackage
+		maxExpCap = rpkghost.USBMaxExpanded
+	}
+
 	control := http.NewResponseController(w)
 	_ = control.SetReadDeadline(time.Now().Add(2 * time.Minute))
 	defer func() { _ = control.SetReadDeadline(time.Time{}) }()
 
-	r.Body = http.MaxBytesReader(w, r.Body, rpkg.MaxPackage+(256<<10))
+	r.Body = http.MaxBytesReader(w, r.Body, maxPkgCap+(256<<10))
 	mr, err := r.MultipartReader()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_upload", "请上传 .rpkg 插件包（multipart/form-data）")
@@ -161,7 +190,7 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 		}
 		if err != nil {
 			if isMaxBytesError(err) {
-				writeError(w, http.StatusRequestEntityTooLarge, "too_large", "上传请求超过 32 MiB 限制")
+				writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("上传请求超过 %d MiB 限制", maxPkgCap>>20))
 				return
 			}
 			writeError(w, http.StatusBadRequest, "invalid_upload", "请上传 .rpkg 插件包（multipart/form-data）")
@@ -179,13 +208,24 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 				writeError(w, http.StatusBadRequest, "invalid_package", "插件包文件必须以 .rpkg 结尾")
 				return
 			}
-			copyLimit, freeErr := tmpfsCopyBudget(config.DefaultFlashFloorBytes)
+			var copyLimit int64
+			var freeErr error
+			if stageDir != "" {
+				free, ferr := tmpFreeSpace(stageDir)
+				if ferr != nil || free-rpkghost.USBFloorBytes <= 0 {
+					freeErr = errors.New("insufficient usb space")
+				} else {
+					copyLimit = min(free-rpkghost.USBFloorBytes, maxPkgCap)
+				}
+			} else {
+				copyLimit, freeErr = tmpfsCopyBudget(config.DefaultFlashFloorBytes)
+			}
 			if freeErr != nil {
 				_ = part.Close()
 				writeError(w, http.StatusServiceUnavailable, "temp_unavailable", "临时空间不足或不可用，无法暂存插件包")
 				return
 			}
-			f, err := os.CreateTemp("", "zteplus-rpkg-*.rpkg")
+			f, err := os.CreateTemp(stageDir, "zteplus-rpkg-*.rpkg")
 			if err != nil {
 				_ = part.Close()
 				writeError(w, http.StatusServiceUnavailable, "temp_unavailable", "无法创建临时文件")
@@ -196,7 +236,7 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 			n, copyErr := io.Copy(tmp, io.LimitReader(part, copyLimit+1))
 			if copyErr != nil {
 				if isMaxBytesError(copyErr) {
-					writeError(w, http.StatusRequestEntityTooLarge, "too_large", "插件包超过 32 MiB 限制")
+					writeError(w, http.StatusRequestEntityTooLarge, "too_large", "插件包超过大小限制")
 					return
 				}
 				writeError(w, http.StatusBadRequest, "invalid_upload", "插件包读取失败")
@@ -207,8 +247,8 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 				writeError(w, http.StatusBadRequest, "invalid_package", "插件包大小无效")
 				return
 			}
-			if n > rpkg.MaxPackage {
-				writeError(w, http.StatusRequestEntityTooLarge, "too_large", "插件包超过 32 MiB 限制")
+			if n > maxPkgCap {
+				writeError(w, http.StatusRequestEntityTooLarge, "too_large", "插件包超过大小限制")
 				return
 			}
 			if n > copyLimit {
@@ -222,7 +262,7 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 			_ = part.Close()
 			if readErr != nil {
 				if isMaxBytesError(readErr) {
-					writeError(w, http.StatusRequestEntityTooLarge, "too_large", "上传请求超过 32 MiB 限制")
+					writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("上传请求超过 %d MiB 限制", maxPkgCap>>20))
 					return
 				}
 				writeError(w, http.StatusBadRequest, "invalid_upload", "公钥字段读取失败")
@@ -250,7 +290,7 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 			_ = part.Close()
 			if drainErr != nil {
 				if isMaxBytesError(drainErr) {
-					writeError(w, http.StatusRequestEntityTooLarge, "too_large", "上传请求超过 32 MiB 限制")
+					writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("上传请求超过 %d MiB 限制", maxPkgCap>>20))
 					return
 				}
 				writeError(w, http.StatusBadRequest, "invalid_upload", "上传表单字段无效")
@@ -269,7 +309,7 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 	}
 
 	if !install {
-		rep, err := rpkg.Inspect(r.Context(), tmp, pkgSize, pubKey)
+		rep, err := rpkg.InspectWithLimits(r.Context(), tmp, pkgSize, pubKey, maxPkgCap, maxExpCap)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "inspect_failed", err.Error())
 			return
@@ -278,9 +318,21 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 		return
 	}
 
-	item, err := b.RPKGInstall(r.Context(), tmp, pkgSize, pubKey, "", 0)
-	if err != nil {
-		writeError(w, http.StatusConflict, "install_failed", err.Error())
+	var (
+		item rpkghost.Item
+		ierr error
+	)
+	if storageTarget == rpkghost.StorageUSB {
+		if optBe, ok := s.be.(rpkgInstallOptsBackend); ok {
+			item, ierr = optBe.RPKGInstallWithOptions(r.Context(), tmp, pkgSize, pubKey, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB})
+		} else {
+			ierr = rpkghost.ErrUSBUnavailable
+		}
+	} else {
+		item, ierr = b.RPKGInstall(r.Context(), tmp, pkgSize, pubKey, "", 0)
+	}
+	if ierr != nil {
+		writeError(w, http.StatusConflict, "install_failed", ierr.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, item)

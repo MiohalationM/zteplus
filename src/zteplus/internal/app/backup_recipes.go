@@ -137,10 +137,8 @@ func (a *App) capturePluginRecipes() []PluginRecipe {
 		if !rpkg.ValidID(item.ID) {
 			continue
 		}
-		// StorageLocation reflects manifest.requires.storage until rpkghost.Item
-		// exposes the active mount location.
-		storageLoc := ""
-		if item.Manifest.Requires != nil {
+		storageLoc := strings.TrimSpace(item.StorageLocation)
+		if storageLoc == "" && item.Manifest.Requires != nil {
 			storageLoc = item.Manifest.Requires.Storage
 		}
 		recipes = append(recipes, PluginRecipe{
@@ -238,6 +236,15 @@ func (a *App) PendingPluginRecipes() []PluginRecipe {
 	pendingRecipesMu.Lock()
 	defer pendingRecipesMu.Unlock()
 	return clonePluginRecipes(pendingRecipes[wp])
+}
+
+// PendingPluginRecipesJSON returns PendingPluginRecipes as a non-nil slice for HTTP JSON responses.
+func (a *App) PendingPluginRecipesJSON() any {
+	list := a.PendingPluginRecipes()
+	if list == nil {
+		return []PluginRecipe{}
+	}
+	return list
 }
 
 // ClearPendingPluginRecipes discards all pending imported plugin recipes.

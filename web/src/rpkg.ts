@@ -153,9 +153,11 @@ export type PluginItem = {
   signature_status: 'verified' | 'signed_unverified' | 'unsigned'
   publisher?: string
   package_sha256: string
-  state: 'stopped' | 'starting' | 'running' | 'backoff' | 'failed'
+  state: 'stopped' | 'starting' | 'running' | 'backoff' | 'failed' | 'waiting_usb' | 'usb_detached'
   running: boolean
   autostart: boolean
+  storage_location?: 'internal' | 'usb'
+  usb_volume_id?: string
   pid?: number
   rss_bytes?: number
   cgroup_active?: boolean

@@ -171,6 +171,7 @@ func (a *App) RPKGSDKContext() map[string]any {
 	if !a.StockTuningSupported() {
 		vendor = "generic"
 	}
+	usbMnt, usbID, _ := a.activeUSBVolume()
 	return map[string]any{
 		"version":       model.Version,
 		"lan_bridge":    br,
@@ -181,6 +182,8 @@ func (a *App) RPKGSDKContext() map[string]any {
 		"vendor":        vendor,
 		"usb_present":   hw.USB.Present,
 		"usb_connected": hw.USB.ConnectedDevices,
+		"usb_bound":     usbID != "",
+		"usb_mount":     usbMnt,
 	}
 }
 
@@ -203,6 +206,7 @@ func (a *App) signedHostOptions() rpkghost.Options {
 		DNSPort:          cfg.DNS.EffectiveRealDNSPort(),
 		UpstreamDNS:      a.pluginUpstreamDNS,
 		EnableHostBridge: true,
+		USBActiveVolume:  a.activeUSBVolume,
 		DevicesSnapshot: func() any {
 			return a.Devices()
 		},
@@ -213,6 +217,7 @@ func (a *App) signedHostOptions() rpkghost.Options {
 			if a.pluginIP.IsValid() {
 				lanIP = a.pluginIP.String()
 			}
+			usbMnt, usbID, _ := a.activeUSBVolume()
 			return map[string]any{
 				"lan_ip":        lanIP,
 				"lan_bridge":    cur.Dataplane.BrIface,
@@ -223,6 +228,8 @@ func (a *App) signedHostOptions() rpkghost.Options {
 				"hw_tier":       hw.Tier,
 				"usb_present":   hw.USB.Present,
 				"usb_connected": hw.USB.ConnectedDevices,
+				"usb_bound":     usbID != "",
+				"usb_mount":     usbMnt,
 			}
 		},
 		Free:    a.freeFunc,

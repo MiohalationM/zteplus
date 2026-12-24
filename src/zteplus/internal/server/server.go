@@ -148,6 +148,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/telemetry/live", s.authRead(s.handleLive))
 
 	mux.HandleFunc("POST /api/v1/system/backup", s.authMutate(s.handleBackup))
+	mux.HandleFunc("GET /api/v1/system/backup/plugin-recipes", s.authRead(s.handleBackupPluginRecipesGet))
+	mux.HandleFunc("POST /api/v1/system/backup/plugin-recipes/{id}/apply", s.authMutate(s.handleBackupPluginRecipeApply))
+	mux.HandleFunc("DELETE /api/v1/system/backup/plugin-recipes", s.authMutate(s.handleBackupPluginRecipesClear))
 	mux.HandleFunc("GET /api/v1/system/snapshots", s.authRead(s.handleSnapshotsList))
 	mux.HandleFunc("POST /api/v1/system/snapshots", s.authMutate(s.handleSnapshotCreate))
 	mux.HandleFunc("POST /api/v1/system/snapshots/{id}/preview", s.authMutate(s.handleSnapshotPreview))
@@ -182,6 +185,10 @@ func (s *Server) Handler() http.Handler {
 	// Plugins (.rpkg v1).
 	mux.HandleFunc("GET /api/v1/rpkg", s.authRead(s.handleRPKGList))
 	mux.HandleFunc("GET /api/v1/rpkg/placements", s.authRead(s.handlePlacements))
+	mux.HandleFunc("GET /api/v1/rpkg/usb", s.authRead(s.handleRPKGUSBStatus))
+	mux.HandleFunc("POST /api/v1/rpkg/usb/bind", s.authMutate(s.handleRPKGUSBBind))
+	mux.HandleFunc("POST /api/v1/rpkg/usb/eject", s.authMutate(s.handleRPKGUSBEject))
+	mux.HandleFunc("POST /api/v1/rpkg/usb/unbind", s.authMutate(s.handleRPKGUSBUnbind))
 	mux.HandleFunc("POST /api/v1/plugins/inspect", s.authMutate(s.handleRPKGInspect))
 	mux.HandleFunc("POST /api/v1/rpkg/inspect", s.authMutate(s.handleRPKGInspect))
 	mux.HandleFunc("POST /api/v1/rpkg/install", s.authMutate(s.handleRPKGInstall))

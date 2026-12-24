@@ -663,6 +663,7 @@ type PluginConfig struct {
 	CurrentFirmware  string `json:"current_firmware"`
 	RequireSignature bool   `json:"require_signature"`
 	PublicKeyPath    string `json:"public_key_path,omitempty"`
+	USBVolumeID      string `json:"usb_volume_id,omitempty"`
 }
 
 // Leave room for a second daemon image during a firmware-independent upgrade.

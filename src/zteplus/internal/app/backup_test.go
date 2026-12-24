@@ -369,7 +369,7 @@ func TestBackupPluginRecipesRoundtripAndSecretIsolation(t *testing.T) {
 				t.Fatalf("runtime recipe mismatch: %+v", pending[0])
 			}
 			svc := pending[1]
-			if svc.Kind != rpkg.KindService || svc.StorageLocation != rpkg.StorageUSBPreferred ||
+			if svc.Kind != rpkg.KindService || svc.StorageLocation != rpkghost.StorageInternal ||
 				!svc.Autostart || !svc.MCPEnabled || svc.Network.DNSScope != "devices" ||
 				!reflect.DeepEqual(svc.Network.Devices, []string{"192.0.2.10"}) {
 				t.Fatalf("service recipe mismatch: %+v", svc)
