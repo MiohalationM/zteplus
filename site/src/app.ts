@@ -17,13 +17,29 @@ function announce(msg: string) {
   })
 }
 
-one('#theme').onclick = () => {
-  const value = theme.dataset.theme === 'dark' ? 'light' : 'dark'
+const darkMQ = matchMedia('(prefers-color-scheme: dark)')
+
+function applySiteTheme(value: 'light' | 'dark', fromUser: boolean) {
   theme.dataset.theme = value
   try {
-    localStorage.setItem('site-theme', value)
+    const sys = darkMQ.matches ? 'dark' : 'light'
+    if (!fromUser || value === sys) {
+      localStorage.removeItem('site-theme')
+      localStorage.removeItem('zteplus-theme')
+    } else {
+      localStorage.setItem('site-theme', value)
+      localStorage.setItem('zteplus-theme', value)
+    }
   } catch {}
 }
+
+one('#theme').onclick = () => {
+  applySiteTheme(theme.dataset.theme === 'dark' ? 'light' : 'dark', true)
+}
+
+darkMQ.addEventListener('change', (e) => {
+  applySiteTheme(e.matches ? 'dark' : 'light', false)
+})
 
 for (const button of all('[data-open]'))
   button.onclick = () => {
@@ -54,11 +70,15 @@ for (const dialog of document.querySelectorAll('dialog')) {
 const zoom = one<HTMLDialogElement>('#zoom')
 for (const button of all('[data-zoom]'))
   button.onclick = () => {
-    const imgs = [...button.querySelectorAll<HTMLImageElement>('img')]
-    const visibleInBtn = imgs.find((i) => getComputedStyle(i).display !== 'none')
+    const pickVisible = (root: ParentNode | null) =>
+      root
+        ? [...root.querySelectorAll<HTMLImageElement>('img')].find(
+            (i) => getComputedStyle(i).display !== 'none',
+          )
+        : undefined
     const shot =
-      visibleInBtn ||
-      one<HTMLImageElement>('.gallery-panel:not([hidden]) .screen:not([hidden]) img')
+      pickVisible(button) ||
+      pickVisible(document.querySelector('.gallery-panel:not([hidden]) .screen:not([hidden])'))
     if (!shot) return
     const img = one<HTMLImageElement>('img', zoom)
     img.src = shot.src

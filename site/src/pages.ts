@@ -15,8 +15,8 @@ const features = [
   ['undo-2', '两档一键还原', '标准卸载保留 SSH，彻底还原会一并移除。两种方式默认都保留宽带和 Wi-Fi 设置。'],
 ]
 
-const previews = [
-  ['overview-light', '网络总览'],
+const previews: [string, string, string?][] = [
+  ['overview-light', '网络总览', 'overview-dark'],
   ['devices-light', '联网设备'],
   ['dns-adblock-light', 'DNS 与过滤'],
   ['utilities-light', '实用工具'],
@@ -25,7 +25,7 @@ const previews = [
   ['ai-mcp-light', 'AI 与 MCP'],
   ['toolbox-desktop', '工具箱'],
 ]
-const mobile = [
+const mobile: [string, string, string?][] = [
   ['mobile-overview', '网络总览'],
   ['mobile-devices', '联网设备'],
   ['mobile-dns', 'DNS 与过滤'],
@@ -38,24 +38,28 @@ function gallery() {
     ['smartphone', '手机'],
     ['moon', '深色'],
   ]
+  const panels: [string, string, string?][][] = [previews, mobile, [['overview-dark', '网络总览']]]
   return `<section class="gallery wrap" id="preview" aria-label="界面预览">
     <div class="gallery-bar"><div class="switcher" role="group" aria-label="预览模式">${modes
       .map(
         ([glyph, label], i) =>
-          `<button data-mode="${i}" aria-pressed="${!i}">${icon(glyph)}${label}</button>`,
+          `<button type="button" data-mode="${i}" aria-pressed="${!i}">${icon(glyph)}${label}</button>`,
       )
       .join('')}</div>
-      <button class="expand" data-zoom aria-label="放大当前截图">${icon('maximize-2')}</button></div>
-    ${[previews, mobile, [['overview-dark', '网络总览']]]
+      <button type="button" class="expand" data-zoom aria-label="放大当前截图">${icon('maximize-2')}</button></div>
+    ${panels
       .map(
         (shots, m) => `<div class="gallery-panel" ${m ? 'hidden' : ''}>
       <div class="stage">${shots
-        .map(
-          ([file, title], i) =>
-            `<button class="screen" aria-label="放大${title}" data-zoom ${i ? 'hidden' : ''}><img ${m || i ? 'loading="lazy"' : ''} src="/assets/${file}.png" alt="${modes[m][1]} · ${title}"></button>`,
-        )
+        .map(([file, title, darkFile], i) => {
+          const lazy = m || i ? 'loading="lazy" ' : ''
+          const imgs = darkFile
+            ? `<img class="theme-img-light" ${lazy}src="/assets/${file}.png" alt="${modes[m][1]} · ${title}"><img class="theme-img-dark" ${lazy}src="/assets/${darkFile}.png" alt="${modes[m][1]} · ${title}（深色）">`
+            : `<img ${file.includes('dark') ? 'class="is-dark-shot" ' : ''}${lazy}src="/assets/${file}.png" alt="${modes[m][1]} · ${title}">`
+          return `<button type="button" class="screen" aria-label="放大${title}" data-zoom ${i ? 'hidden' : ''}>${imgs}</button>`
+        })
         .join('')}</div>
-      ${shots.length > 1 ? `<div class="shot-tabs" role="group" aria-label="选择截图">${shots.map(([, label], i) => `<button aria-pressed="${!i}">${label}</button>`).join('')}</div>` : ''}
+      ${shots.length > 1 ? `<div class="shot-tabs" role="group" aria-label="选择截图">${shots.map(([, label], i) => `<button type="button" aria-pressed="${!i}">${label}</button>`).join('')}</div>` : ''}
     </div>`,
       )
       .join('')}

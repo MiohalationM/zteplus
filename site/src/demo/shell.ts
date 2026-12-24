@@ -1,4 +1,5 @@
-import { cpSync, mkdirSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { plugins } from '../pages.ts'
 import { build } from 'esbuild'
 import { assetVersions, devices, icon, read, origin, source } from '../shared.ts'
@@ -60,14 +61,17 @@ export async function buildDemo() {
       DEMO_SKILL: JSON.stringify(source('skills/zteplus-router/SKILL.md')),
     },
   })
+  const hashOf = (p: string) => createHash('sha256').update(readFileSync(p)).digest('hex').slice(0, 8)
+  const demoCssV = hashOf('dist/demo/demo.css')
+  const toolbarV = hashOf('dist/demo/toolbar.js')
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="color-scheme" content="light dark">
     <title>在线体验 · ZTEPlus</title><link rel="canonical" href="${origin}/demo/">
     <meta name="description" content="在浏览器中体验真实 ZTEPlus 控制台。无需路由器，模拟家庭网络、加密 DNS 和插件安装。">
-    <script>try{document.documentElement.dataset.theme=localStorage.getItem('site-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light')}catch{}</script>
+    <script>try{var s=localStorage.getItem('site-theme');var m=matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light';var t=(s==='light'||s==='dark')?s:m;document.documentElement.dataset.theme=t;if(s==='light'||s==='dark'){localStorage.setItem('zteplus-theme',s)}else{localStorage.removeItem('zteplus-theme')}}catch{}</script>
     <link rel="icon" href="/assets/mark.svg"><link rel="stylesheet" href="/assets/style.css${assetVersions.style ? '?v=' + assetVersions.style : ''}">
-    <link rel="stylesheet" href="/demo/demo.css"><script defer src="/demo/toolbar.js"></script>
+    <link rel="stylesheet" href="/demo/demo.css?v=${demoCssV}"><script defer src="/demo/toolbar.js?v=${toolbarV}"></script>
     </head><body><header>
     <a href="/" class="brand" aria-label="返回官网" title="返回官网">${icon('chevron-left')}<img src="/assets/mark.svg" width="27" height="27" alt="">ZTEPlus</a>
     <div class="badge"><h1>在线交互演示</h1><span>本地模拟数据，不改动任何真实设备</span></div>

@@ -553,6 +553,10 @@ p a,
 .shot img {
   width: 100%;
 }
+[data-theme='dark'] .screen img:not(.theme-img-dark):not(.is-dark-shot),
+[data-theme='dark'] .shot img:not(.theme-img-dark):not(.is-dark-shot) {
+  filter: brightness(0.88) contrast(1.04);
+}
 .gallery-panel:nth-child(3) .stage {
   gap: 3%;
   padding: 3% 1%;
