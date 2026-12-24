@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -304,5 +306,86 @@ func TestCheckFlagHasZeroSideEffects(t *testing.T) {
 	}
 	if string(afterRaw) != "{}" || !afterInfo.ModTime().Equal(origInfo.ModTime()) {
 		t.Fatalf("ValidateFile mutated %s: content=%q mod=%v vs %v", empty, string(afterRaw), afterInfo.ModTime(), origInfo.ModTime())
+	}
+}
+
+func TestMaybeDispatchBuiltinApplet(t *testing.T) {
+	orig := builtinApplets
+	builtinApplets = map[string]func(){}
+	t.Cleanup(func() { builtinApplets = orig })
+
+	var gotArgs []string
+	var called string
+	registerBuiltinApplet("zeta", func() {
+		called = "zeta"
+		gotArgs = append([]string(nil), os.Args...)
+	})
+	registerBuiltinApplet("alpha", func() {
+		called = "alpha"
+		gotArgs = append([]string(nil), os.Args...)
+	})
+	registerBuiltinApplet("", func() {})
+	registerBuiltinApplet("ignored", nil)
+
+	// 1. BusyBox symlink argv[0] dispatch.
+	var out, errBuf bytes.Buffer
+	handled, code := maybeDispatchBuiltinApplet([]string{"/tmp/bin/alpha", "-flag", "1"}, &out, &errBuf)
+	if !handled || code != 0 || called != "alpha" {
+		t.Fatalf("symlink dispatch=(%v,%d) called=%q", handled, code, called)
+	}
+
+	// 2. --applet --list emits sorted names one per line.
+	out.Reset()
+	errBuf.Reset()
+	handled, code = maybeDispatchBuiltinApplet([]string{"zteplus", "--applet", "--list"}, &out, &errBuf)
+	if !handled || code != 0 || out.String() != "alpha\nzeta\n" {
+		t.Fatalf("--list=(%v,%d) out=%q err=%q", handled, code, out.String(), errBuf.String())
+	}
+
+	// 3. --applet --has hit / miss / missing arg.
+	if handled, code = maybeDispatchBuiltinApplet([]string{"zteplus", "--applet", "--has", "alpha"}, &out, &errBuf); !handled || code != 0 {
+		t.Fatalf("--has hit=(%v,%d)", handled, code)
+	}
+	if handled, code = maybeDispatchBuiltinApplet([]string{"zteplus", "--applet", "--has", "missing"}, &out, &errBuf); !handled || code != 1 {
+		t.Fatalf("--has miss=(%v,%d)", handled, code)
+	}
+	if handled, code = maybeDispatchBuiltinApplet([]string{"zteplus", "--applet", "--has"}, &out, &errBuf); !handled || code != 2 {
+		t.Fatalf("--has missing arg=(%v,%d)", handled, code)
+	}
+
+	// 4. --applet alone prints usage and exits 2.
+	errBuf.Reset()
+	if handled, code = maybeDispatchBuiltinApplet([]string{"zteplus", "--applet"}, &out, &errBuf); !handled || code != 2 || !strings.Contains(errBuf.String(), "usage:") {
+		t.Fatalf("--applet alone=(%v,%d) err=%q", handled, code, errBuf.String())
+	}
+
+	// 5. --applet <unknown> prints error and exits 127.
+	errBuf.Reset()
+	if handled, code = maybeDispatchBuiltinApplet([]string{"zteplus", "--applet", "nope"}, &out, &errBuf); !handled || code != 127 || !strings.Contains(errBuf.String(), "unknown applet") {
+		t.Fatalf("--applet unknown=(%v,%d) err=%q", handled, code, errBuf.String())
+	}
+
+	// 6. --applet <name> [extra...] forwards os.Args cleanly and restores original os.Args.
+	origOSArgs := append([]string(nil), os.Args...)
+	called = ""
+	gotArgs = nil
+	handled, code = maybeDispatchBuiltinApplet([]string{"zteplus", "--applet", "zeta", "-listen", "127.0.0.1:0"}, &out, &errBuf)
+	if !handled || code != 0 || called != "zeta" || !reflect.DeepEqual(gotArgs, []string{"zeta", "-listen", "127.0.0.1:0"}) {
+		t.Fatalf("--applet forward=(%v,%d) called=%q gotArgs=%v", handled, code, called, gotArgs)
+	}
+	if !reflect.DeepEqual(os.Args, origOSArgs) {
+		t.Fatalf("os.Args not restored: got %v want %v", os.Args, origOSArgs)
+	}
+
+	// 7. Standard CLI args pass through untouched.
+	for _, argv := range [][]string{
+		{"zteplus", "ctl", "status"},
+		{"zteplus", "--version"},
+		{"zteplus", "--check"},
+		{"zteplus"},
+	} {
+		if handled, code = maybeDispatchBuiltinApplet(argv, &out, &errBuf); handled || code != 0 {
+			t.Fatalf("passthrough %v = (%v,%d), want (false,0)", argv, handled, code)
+		}
 	}
 }

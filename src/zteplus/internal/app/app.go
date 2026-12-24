@@ -29,6 +29,7 @@ import (
 	"zteplus/internal/dnsguard"
 	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
+	"zteplus/internal/platform"
 	"zteplus/internal/server"
 	"zteplus/internal/stewards"
 	"zteplus/internal/stocktune"
@@ -39,13 +40,16 @@ import (
 
 // Options are the daemon launch parameters.
 type Options struct {
-	DataDir    string
-	ConfigPath string
-	RuntimeDir string
-	PanelDir   string
-	Listen     string
-	Logger     *log.Logger
-	Hardware   *hwprofile.Profile
+	DataDir        string
+	ConfigPath     string
+	RuntimeDir     string
+	PanelDir       string
+	Listen         string
+	Logger         *log.Logger
+	Platform       platform.Adapter
+	Hardware       *hwprofile.Profile
+	BuiltinBoxPath string
+	BuiltinApplets []string
 
 	// Plane overrides the iptables engine.  Production leaves it nil; tests
 	// inject a fake so no real kernel is touched.
@@ -117,25 +121,29 @@ type Plane interface {
 
 // App is the production daemon.
 type App struct {
-	pluginIP   netip.Addr
-	events     timeline.Log
-	automation automationState
-	opts       Options
-	log        *log.Logger
-	store      *config.Store
-	dp         Plane
-	dns        *dnsguard.Server
-	devs       *stewards.DeviceRegistry
-	mon        *stewards.Monitor
-	links      stewards.LinkMeter
-	vendor     *stewards.VendorOrch
-	notify     *stewards.Center
-	sec        *stewards.SecGuard
-	wol        *stewards.WOLPro
-	ip6        *stewards.IPv6Guard
-	sidestore  *stewards.SideStoreReflector
-	pluginHost pluginHost
-	stock      *stocktune.Engine
+	pluginIP       netip.Addr
+	events         timeline.Log
+	automation     automationState
+	opts           Options
+	plat           platform.Adapter
+	builtinBoxPath string
+	builtinApplets []string
+	usbProbe       usbProbeCacheEntry
+	log            *log.Logger
+	store          *config.Store
+	dp             Plane
+	dns            *dnsguard.Server
+	devs           *stewards.DeviceRegistry
+	mon            *stewards.Monitor
+	links          stewards.LinkMeter
+	vendor         *stewards.VendorOrch
+	notify         *stewards.Center
+	sec            *stewards.SecGuard
+	wol            *stewards.WOLPro
+	ip6            *stewards.IPv6Guard
+	sidestore      *stewards.SideStoreReflector
+	pluginHost     pluginHost
+	stock          *stocktune.Engine
 
 	hwMu        sync.Mutex
 	hwRefreshMu sync.Mutex // prevents concurrent 2s subprocess probes without blocking hwMu readers
@@ -306,15 +314,31 @@ func New(opts Options) (*App, error) {
 	}
 
 	a := &App{
-		opts: opts, log: opts.Logger, store: store,
-		alerts:      util.NewRing[model.Alert](50),
-		aiAudit:     util.NewRing[server.AIAuditEvent](50),
-		alertReady:  make(chan struct{}, 1),
-		deviceReads: make(chan struct{}, 1),
-		teleSubs:    map[chan model.TrafficSample]struct{}{},
-		started:     time.Now(),
-		binDir:      binDir,
-		freeFunc:    util.FreeSpace,
+		opts:           opts,
+		builtinBoxPath: strings.TrimSpace(opts.BuiltinBoxPath),
+		log:            opts.Logger,
+		store:          store,
+		alerts:         util.NewRing[model.Alert](50),
+		aiAudit:        util.NewRing[server.AIAuditEvent](50),
+		alertReady:     make(chan struct{}, 1),
+		deviceReads:    make(chan struct{}, 1),
+		teleSubs:       map[chan model.TrafficSample]struct{}{},
+		started:        time.Now(),
+		binDir:         binDir,
+		freeFunc:       util.FreeSpace,
+	}
+	if opts.Platform != nil {
+		a.plat = opts.Platform
+	} else if opts.Plane != nil {
+		// Offline unit tests inject a fake Plane: preserve the BE5100 baseline.
+		a.plat = platform.ZTEAdapter{}
+	} else {
+		a.plat = platform.Resolve(context.Background(), nil)
+	}
+	if len(opts.BuiltinApplets) > 0 {
+		names := slices.Clone(opts.BuiltinApplets)
+		sort.Strings(names)
+		a.builtinApplets = names
 	}
 	if opts.FreeSpace != nil {
 		a.freeFunc = opts.FreeSpace
@@ -339,7 +363,7 @@ func New(opts Options) (*App, error) {
 			Limits:       hwprofile.LimitsForTier(hwprofile.TierStandard),
 		}
 	} else {
-		a.hw = hwprofile.Probe(context.Background(), nil, nil)
+		a.hw = a.plat.ProbeHardware(context.Background(), nil, nil)
 	}
 	if a.hw.Capabilities == nil {
 		a.hw.Capabilities = []string{}
@@ -733,6 +757,17 @@ func (a *App) setClockResult(res clock.StartupResult) {
 
 // Store exposes the config store.
 func (a *App) Store() *config.Store { return a.store }
+
+// BuiltinApplets returns a sorted copy of built-in multi-call applets compiled
+// into this host binary.
+func (a *App) BuiltinApplets() []string {
+	if len(a.builtinApplets) == 0 {
+		return nil
+	}
+	out := slices.Clone(a.builtinApplets)
+	sort.Strings(out)
+	return out
+}
 
 // buildResolverConfig turns the persisted DNS block into the :1054 real-IP
 // engine contract.  Only domestic upstreams belong on the direct :1054 path;

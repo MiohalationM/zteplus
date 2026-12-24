@@ -53,6 +53,7 @@ type BackupResult struct {
 	AdblockEnabled   *bool  `json:"adblock_enabled,omitempty"`
 	IPv6Rules        int    `json:"ipv6_rules,omitempty"`
 	SideStoreEnabled *bool  `json:"sidestore_enabled,omitempty"`
+	PluginRecipes    int    `json:"plugin_recipes,omitempty"`
 	Data             []byte `json:"data,omitempty"`
 	Confirm          string `json:"confirm,omitempty"`
 	Created          string `json:"created,omitempty"`

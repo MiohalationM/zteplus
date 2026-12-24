@@ -24,8 +24,8 @@ import (
 	"zteplus/internal/app"
 	"zteplus/internal/config"
 	"zteplus/internal/core"
-	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
+	"zteplus/internal/platform"
 	"zteplus/internal/server"
 	"zteplus/internal/util"
 )
@@ -43,6 +43,9 @@ func main() {
 		model.Version = buildVersion
 	} else {
 		buildVersion = model.Version
+	}
+	if handled, code := maybeDispatchBuiltinApplet(os.Args, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
 	}
 	if err := run(); err != nil {
 		log.Printf("fatal: %v", err)
@@ -111,9 +114,10 @@ func run() error {
 		logger.Printf("cpu affinity unlock: %v", err)
 	}
 
-	// Probe router hardware tier (standard 512M / pro 1G / ultra 2G+) and set a
-	// matching soft Go heap limit unless the caller explicitly pinned GOMEMLIMIT.
-	hw := hwprofile.Probe(context.Background(), nil, nil)
+	// Probe router platform & hardware tier (standard 512M / pro 1G / ultra 2G+)
+	// and set a matching soft Go heap limit unless GOMEMLIMIT is pinned.
+	plat := platform.Resolve(context.Background(), nil)
+	hw := plat.ProbeHardware(context.Background(), nil, nil)
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(int64(hw.EffectiveLimits().GoMemoryLimitMB) << 20)
 	}
@@ -121,11 +125,20 @@ func run() error {
 		runtime.GOMAXPROCS(n)
 	}
 
+	var builtinBoxPath string
+	builtinApplets := builtinAppletNames()
+	if len(builtinApplets) > 0 {
+		if exe, err := os.Executable(); err == nil {
+			builtinBoxPath = exe
+		}
+	}
+
 	ensureRuntimeTmpDir(*runtimeDir, logger)
 	a, err := app.New(app.Options{
 		DataDir: *dataDir, ConfigPath: *cfgPath, RuntimeDir: *runtimeDir, PanelDir: *panelDir,
 		Listen: *listen, Logger: logger, NoClockWrite: *noClock,
-		Hardware: &hw,
+		Platform: plat, Hardware: &hw,
+		BuiltinBoxPath: builtinBoxPath, BuiltinApplets: builtinApplets,
 	})
 	if err != nil {
 		return err

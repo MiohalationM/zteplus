@@ -3974,3 +3974,228 @@ func TestMarketPubKeyMirrorCacheAndParallel(t *testing.T) {
 		t.Fatalf("expected cached release reuse (1 metadata call), got %d", handleMetaCalls.Load())
 	}
 }
+
+type marketUSBAndBoxStubBackend struct {
+	*marketGateStubBackend
+	applets        []string
+	usbBound       bool
+	usbFreeBytes   int64
+	stageDir       string
+	stageErr       error
+	installedOpts  *rpkghost.InstallOptions
+	installedPath  string
+	installedBytes int64
+	installedRepo  string
+	installedPkgID int64
+}
+
+func (b *marketUSBAndBoxStubBackend) BuiltinApplets() []string { return b.applets }
+
+func (b *marketUSBAndBoxStubBackend) ActiveUSBFreeSpace() (int64, bool) {
+	if !b.usbBound {
+		return 0, false
+	}
+	return b.usbFreeBytes, true
+}
+
+func (b *marketUSBAndBoxStubBackend) ActiveUSBStageDir() (string, error) {
+	if b.stageErr != nil {
+		return "", b.stageErr
+	}
+	return b.stageDir, nil
+}
+
+func (b *marketUSBAndBoxStubBackend) RPKGInstallWithOptions(_ context.Context, r io.ReaderAt, size int64, _ ed25519.PublicKey, repo string, assetID int64, opts rpkghost.InstallOptions) (rpkghost.Item, error) {
+	if f, ok := r.(*os.File); ok {
+		b.installedPath = f.Name()
+	}
+	cp := opts
+	b.installedOpts = &cp
+	b.installedBytes = size
+	b.installedRepo = repo
+	b.installedPkgID = assetID
+	return rpkghost.Item{ID: "big-usb", StorageLocation: opts.Storage}, nil
+}
+
+func TestMarketUSBStorageAndBuiltinApplets(t *testing.T) {
+	const MiB = int64(1 << 20)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+
+	tmpDir := t.TempDir()
+	usbStage := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+	var hits atomic.Int32
+	transport := marketTransport(func(req *http.Request) (*http.Response, error) {
+		hits.Add(1)
+		var body []byte
+		switch req.URL.Path {
+		case "/repos/example/suite/releases/latest":
+			body = []byte(fmt.Sprintf(`{"tag_name":"v2.1.0","assets":[
+				{"state":"uploaded","id":1,"name":"suite-arm64.rpkg","size":%d},
+				{"state":"uploaded","id":2,"name":"suite-arm64-slim.rpkg","size":%d},
+				{"state":"uploaded","id":3,"name":"suite-any-shared.rpkg","size":%d},
+				{"state":"uploaded","id":4,"name":"suite-big-arm64.rpkg","size":%d},
+				{"state":"uploaded","id":5,"name":"suite-demo-arm64.rpkg","size":%d}
+			]}`, 12*MiB, 5*MiB, 2*1024, 40*MiB, len(pkgBytes)))
+		case "/repos/example/suite/releases/assets/5":
+			body = pkgBytes
+		case "/repos/example/suite/releases/assets/4":
+			t.Fatalf("oversized internal download should fail before fetching asset")
+		default:
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Body:          io.NopCloser(bytes.NewReader(body)),
+			Header:        http.Header{},
+			ContentLength: int64(len(body)),
+			Request:       req,
+		}, nil
+	})
+	hc := &http.Client{Transport: transport, CheckRedirect: marketRedirect}
+	const usbFree = 256 * MiB
+	stub := &marketUSBAndBoxStubBackend{
+		marketGateStubBackend: &marketGateStubBackend{
+			client: hc,
+			status: model.Status{
+				Storage: model.StorageStatus{
+					PluginFreeBytes:  10 * MiB,
+					PluginFloorBytes: config.DefaultFlashFloorBytes,
+				},
+			},
+		},
+		applets:      []string{"home-dns", "ddns"},
+		usbBound:     true,
+		usbFreeBytes: usbFree,
+		stageDir:     usbStage,
+	}
+	s := &Server{be: stub, log: log.New(io.Discard, "", 0)}
+
+	call := func(payload string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.handleMarket(w, req)
+		return w
+	}
+
+	// 1. Invalid storage is rejected with 400 invalid_storage before hitting upstream.
+	w := call(`{"repo":"example/suite","storage":"nfs"}`)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"invalid_storage"`) {
+		t.Fatalf("invalid storage got %d %s, want 400 invalid_storage", w.Code, w.Body.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("invalid storage should not hit upstream, got %d hits", hits.Load())
+	}
+
+	// 2. Release metadata exposes sorted builtin_applets, prefers -shared.rpkg,
+	//    and reports USB budget + fits_usb=true while fits_storage=false for 40 MiB package.
+	w = call(`{"repo":"example/suite"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("release fetch failed: %d %s", w.Code, w.Body.String())
+	}
+	var rel marketRelease
+	if err := json.Unmarshal(w.Body.Bytes(), &rel); err != nil {
+		t.Fatal(err)
+	}
+	wantApplets := `["ddns","home-dns"]`
+	if gotApplets, _ := json.Marshal(rel.BuiltinApplets); string(gotApplets) != wantApplets {
+		t.Fatalf("builtin_applets=%s want %s", gotApplets, wantApplets)
+	}
+	if rel.RecommendedPackageID != 3 {
+		t.Fatalf("RecommendedPackageID=%d want 3 (-shared.rpkg)", rel.RecommendedPackageID)
+	}
+	wantUSBBudget := usbFree - rpkghost.USBFloorBytes - 64*1024
+	if !rel.USBBound || rel.USBFreeBytes != usbFree || rel.USBBudgetBytes != wantUSBBudget {
+		t.Fatalf("USB release fields=(bound=%v free=%d budget=%d) want (true,%d,%d)",
+			rel.USBBound, rel.USBFreeBytes, rel.USBBudgetBytes, usbFree, wantUSBBudget)
+	}
+	var bigAsset *marketAsset
+	for i := range rel.Assets {
+		if rel.Assets[i].ID == 4 {
+			bigAsset = &rel.Assets[i]
+			break
+		}
+	}
+	if bigAsset == nil {
+		t.Fatalf("40 MiB .rpkg asset was dropped from release: %+v", rel.Assets)
+	}
+	if bigAsset.FitsStorage || !bigAsset.FitsUSB {
+		t.Fatalf("40 MiB asset flags=(fits_storage=%v fits_usb=%v), want (false,true)",
+			bigAsset.FitsStorage, bigAsset.FitsUSB)
+	}
+
+	// 3. Internal flash rejects >32 MiB package with clear USB hint before downloading.
+	tmpFreeSpace = func(string) (int64, error) { return 256 * MiB, nil }
+	w = call(`{"repo":"example/suite","package":4,"install":true}`)
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "USB") {
+		t.Fatalf("oversized internal install got %d %s, want USB guidance", w.Code, w.Body.String())
+	}
+
+	// 4. storage="usb" with install=true stages inside ActiveUSBStageDir (NOT /tmp)
+	//    and invokes RPKGInstallWithOptions with Storage="usb".
+	var checkedDir string
+	tmpFreeSpace = func(dir string) (int64, error) {
+		checkedDir = dir
+		return 256 * MiB, nil
+	}
+	w = call(`{"repo":"example/suite","package":5,"install":true,"storage":"usb"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("usb install failed: %d %s", w.Code, w.Body.String())
+	}
+	if checkedDir != usbStage {
+		t.Fatalf("tmpFreeSpace checked %q, want usb stage dir %q", checkedDir, usbStage)
+	}
+	if stub.installedOpts == nil || stub.installedOpts.Storage != rpkghost.StorageUSB {
+		t.Fatalf("installedOpts=%+v want Storage=usb", stub.installedOpts)
+	}
+	if filepath.Dir(stub.installedPath) != usbStage {
+		t.Fatalf("staged file %q not under usb stage dir %q", stub.installedPath, usbStage)
+	}
+	if entries, err := os.ReadDir(tmpDir); err != nil || len(entries) != 0 {
+		t.Fatalf("TMPDIR must remain empty on USB install, entries=%v err=%v", entries, err)
+	}
+	if entries, err := os.ReadDir(usbStage); err != nil || len(entries) != 0 {
+		t.Fatalf("USB stage file must be cleaned up after install, entries=%v err=%v", entries, err)
+	}
+
+	// 5. storage="usb" with install=false runs InspectWithLimits cleanly.
+	checkedDir = ""
+	w = call(`{"repo":"example/suite","package":5,"install":false,"storage":"usb"}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"signed_unverified"`) || checkedDir != usbStage {
+		t.Fatalf("usb inspect failed: %d checkedDir=%q body=%s", w.Code, checkedDir, w.Body.String())
+	}
+
+	// 6. storage="usb" without RPKGInstallWithOptions returns ErrUSBUnavailable.
+	plainUSB := &marketGateStubBackend{client: hc}
+	err := serveMarketWithBackend(t.Context(), httptest.NewRecorder(), hc, marketQuery{
+		Repo: "example/suite", Package: 5, Install: true, Storage: "usb",
+	}, plainUSB, nil, unknownMarketHost(), nil, nil, &rel)
+	if !errors.Is(err, rpkghost.ErrUSBUnavailable) {
+		t.Fatalf("expected ErrUSBUnavailable without ActiveUSBStageDir, got %v", err)
+	}
+
+	err = serveMarketWithBackend(t.Context(), httptest.NewRecorder(), hc, marketQuery{
+		Repo: "example/suite", Package: 5, Install: true, Storage: "usb",
+	}, &stageOnlyStub{dir: usbStage}, nil, unknownMarketHost(), nil, nil, &rel)
+	if !errors.Is(err, rpkghost.ErrUSBUnavailable) {
+		t.Fatalf("expected ErrUSBUnavailable without RPKGInstallWithOptions, got %v", err)
+	}
+
+	// 7. Insufficient USB free space fails cleanly before downloading.
+	tmpFreeSpace = func(string) (int64, error) { return rpkghost.USBFloorBytes - 1, nil }
+	err = serveMarketWithBackend(t.Context(), httptest.NewRecorder(), hc, marketQuery{
+		Repo: "example/suite", Package: 5, Install: true, Storage: "usb",
+	}, stub, nil, unknownMarketHost(), nil, nil, &rel)
+	if err == nil || !strings.Contains(err.Error(), "USB") {
+		t.Fatalf("expected USB space error, got %v", err)
+	}
+}
+
+type stageOnlyStub struct{ dir string }
+
+func (s *stageOnlyStub) ActiveUSBStageDir() (string, error) { return s.dir, nil }

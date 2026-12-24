@@ -156,6 +156,18 @@ func (a *App) pluginNotify(ctx context.Context, msg rpkghost.PluginNotifyMessage
 	return nil
 }
 
+func (a *App) hostVendor() string {
+	if a.plat != nil {
+		if name := strings.TrimSpace(a.plat.Name()); name != "" && name != "zte" {
+			return name
+		}
+	}
+	if !a.StockTuningSupported() {
+		return "generic"
+	}
+	return "zte"
+}
+
 func (a *App) RPKGSDKContext() map[string]any {
 	cur := a.store.Get()
 	hw := a.Hardware()
@@ -167,10 +179,7 @@ func (a *App) RPKGSDKContext() map[string]any {
 	if lanIP == "" && a.pluginIP.IsValid() {
 		lanIP = a.pluginIP.String()
 	}
-	vendor := "zte"
-	if !a.StockTuningSupported() {
-		vendor = "generic"
-	}
+	vendor := a.hostVendor()
 	usbMnt, usbID, _ := a.activeUSBVolume()
 	return map[string]any{
 		"version":       model.Version,
@@ -199,7 +208,7 @@ func (a *App) signedHostOptions() rpkghost.Options {
 		Floor:            cfg.Plugins.FlashFloorBytes,
 		MemoryCapMB:      a.hwLimits.PluginMemoryCapMB,
 		HostVersion:      model.Version,
-		HostVendor:       "zte",
+		HostVendor:       a.hostVendor(),
 		HWTier:           string(a.hw.Tier),
 		LANIP:            a.pluginIP,
 		LANBridge:        cfg.Dataplane.BrIface,
@@ -207,6 +216,7 @@ func (a *App) signedHostOptions() rpkghost.Options {
 		UpstreamDNS:      a.pluginUpstreamDNS,
 		EnableHostBridge: true,
 		USBActiveVolume:  a.activeUSBVolume,
+		BuiltinBoxPath:   a.builtinBoxPath,
 		DevicesSnapshot: func() any {
 			return a.Devices()
 		},
@@ -224,7 +234,7 @@ func (a *App) signedHostOptions() rpkghost.Options {
 				"lan_cidr":      cur.Dataplane.LanCIDR,
 				"wan_iface":     cur.Dataplane.WanIface,
 				"dns_port":      cur.DNS.EffectiveRealDNSPort(),
-				"host_vendor":   "zte",
+				"host_vendor":   a.hostVendor(),
 				"hw_tier":       hw.Tier,
 				"usb_present":   hw.USB.Present,
 				"usb_connected": hw.USB.ConnectedDevices,

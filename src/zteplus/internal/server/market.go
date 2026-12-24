@@ -40,6 +40,7 @@ type marketQuery struct {
 	Refresh     bool   `json:"refresh,omitempty"`
 	OpID        string `json:"op_id,omitempty"`
 	IncludeRepo bool   `json:"include_repo,omitempty"`
+	Storage     string `json:"storage,omitempty"`
 }
 
 type marketRepo struct {
@@ -63,7 +64,8 @@ type marketAsset struct {
 	Downloads   int    `json:"download_count,omitempty"`
 	Variant     string `json:"variant,omitempty"` // "full" | "slim" | "shared" | ""
 	ArchMatch   bool   `json:"arch_match"`        // matches current host arch or "any"/unspecified
-	FitsStorage bool   `json:"fits_storage"`      // fits within effective install/upgrade budget
+	FitsStorage bool   `json:"fits_storage"`      // fits within effective internal flash budget
+	FitsUSB     bool   `json:"fits_usb,omitempty"`
 	sha256Hex   string `json:"-"`
 	downloadURL string `json:"-"`
 }
@@ -103,7 +105,11 @@ type marketRelease struct {
 	HostArch             string        `json:"host_arch,omitempty"`
 	PluginFreeBytes      int64         `json:"plugin_free_bytes,omitempty"`
 	PluginBudgetBytes    int64         `json:"plugin_budget_bytes,omitempty"`
+	USBBound             bool          `json:"usb_bound,omitempty"`
+	USBFreeBytes         int64         `json:"usb_free_bytes,omitempty"`
+	USBBudgetBytes       int64         `json:"usb_budget_bytes,omitempty"`
 	InstalledRuntimes    []string      `json:"installed_runtimes,omitempty"`
+	BuiltinApplets       []string      `json:"builtin_applets,omitempty"`
 	Assets               []marketAsset `json:"assets"`
 }
 
@@ -112,6 +118,8 @@ type marketHostInfo struct {
 	PluginFreeBytes   int64             // -1 when unknown
 	PluginFloorBytes  int64             // minimum free space after installation
 	ReclaimableBytes  int64             // existing pkg + pkg.prev bytes when upgrading same repo
+	USBBound          bool              // true when a writable external USB volume is bound
+	USBFreeBytes      int64             // -1 when unknown or unbound
 	InstalledRuntimes map[string]string // installed kind=runtime plugin ID -> version
 	BuiltinApplets    []string          // optional built-in multi-call applets provided by host
 	HasSharedRuntime  bool              // true when InstalledRuntimes or BuiltinApplets is non-empty
@@ -129,6 +137,7 @@ func unknownMarketHost() marketHostInfo {
 		Arch:             marketHostArch(),
 		PluginFreeBytes:  -1,
 		PluginFloorBytes: config.DefaultFlashFloorBytes,
+		USBFreeBytes:     -1,
 	}
 }
 
@@ -163,6 +172,19 @@ func marketHostInfoWithItems(be any, reclaimable int64, items []rpkghost.Item, h
 			if st.PluginFloorBytes > 0 {
 				info.PluginFloorBytes = st.PluginFloorBytes
 			}
+		}
+	}
+	if bb, ok := be.(interface{ BuiltinApplets() []string }); ok {
+		if applets := bb.BuiltinApplets(); len(applets) > 0 {
+			cp := append([]string(nil), applets...)
+			sort.Strings(cp)
+			info.BuiltinApplets = cp
+		}
+	}
+	if ub, ok := be.(interface{ ActiveUSBFreeSpace() (int64, bool) }); ok {
+		if free, bound := ub.ActiveUSBFreeSpace(); bound && free >= 0 {
+			info.USBBound = true
+			info.USBFreeBytes = free
 		}
 	}
 	if !haveItems {
@@ -267,6 +289,13 @@ func pickSmallestMarketAsset(assets []marketAsset, idxs []int) int {
 	return best
 }
 
+func marketUSBBudget(host marketHostInfo) int64 {
+	if !host.USBBound || host.USBFreeBytes < 0 {
+		return -1
+	}
+	return max(0, host.USBFreeBytes-rpkghost.USBFloorBytes-64*1024)
+}
+
 func selectMarketPackage(assets []marketAsset, host marketHostInfo) (annotated []marketAsset, rec marketAsset, reason string, budget int64, ambiguous bool) {
 	arch := host.Arch
 	if arch == "" {
@@ -278,6 +307,7 @@ func selectMarketPackage(assets []marketAsset, host marketHostInfo) (annotated [
 	} else {
 		budget = -1
 	}
+	usbBudget := marketUSBBudget(host)
 
 	annotated = make([]marketAsset, len(assets))
 	copy(annotated, assets)
@@ -294,7 +324,8 @@ func selectMarketPackage(assets []marketAsset, host marketHostInfo) (annotated [
 		variants[i] = vTag
 		annotated[i].Variant = vTag
 		annotated[i].ArchMatch = false
-		annotated[i].FitsStorage = budget < 0 || annotated[i].Size <= budget
+		annotated[i].FitsStorage = annotated[i].Size <= rpkg.MaxPackage && (budget < 0 || annotated[i].Size <= budget)
+		annotated[i].FitsUSB = usbBudget >= 0 && annotated[i].Size <= rpkghost.USBMaxPackage && annotated[i].Size <= usbBudget
 		rpkgIdxs = append(rpkgIdxs, i)
 		switch {
 		case aTag == arch || aTag == "any":
@@ -703,6 +734,9 @@ func cloneMarketRelease(in marketRelease) marketRelease {
 	}
 	if len(in.InstalledRuntimes) > 0 {
 		in.InstalledRuntimes = append([]string(nil), in.InstalledRuntimes...)
+	}
+	if len(in.BuiltinApplets) > 0 {
+		in.BuiltinApplets = append([]string(nil), in.BuiltinApplets...)
 	}
 	return in
 }
@@ -2571,6 +2605,11 @@ func (s *Server) handleMarket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_market", "请输入关键词或 GitHub 仓库地址")
 		return
 	}
+	q.Storage = strings.ToLower(strings.TrimSpace(q.Storage))
+	if q.Storage != "" && q.Storage != rpkghost.StorageInternal && q.Storage != rpkghost.StorageUSB {
+		writeError(w, http.StatusBadRequest, "invalid_storage", "无效的存储目标（仅支持 internal 或 usb）")
+		return
+	}
 
 	var rb rpkgBackend
 	if b, ok := s.be.(rpkgBackend); ok {
@@ -2789,7 +2828,7 @@ func (s *Server) handleMarket(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	err = serveMarketInternal(ctx, w, c, q, rb, unknownMarketHost(), obs, &s.marketCache, cachedRel)
+	err = serveMarketWithBackend(ctx, w, c, q, s.be, rb, unknownMarketHost(), obs, &s.marketCache, cachedRel)
 	s.setMarketLastByteAt(time.Time{})
 	canceled := s.finalizeMarketDownloadResult(op, err, r.Context().Err() != nil, obs.phase)
 	if err != nil {
@@ -2954,7 +2993,7 @@ func fetchMarketRelease(ctx context.Context, c *http.Client, repo string, obs *m
 		}
 		name := strings.ToLower(a.Name)
 		switch {
-		case strings.HasSuffix(name, ".rpkg") && a.Size <= rpkg.MaxPackage:
+		case strings.HasSuffix(name, ".rpkg") && a.Size <= rpkghost.USBMaxPackage:
 			totalDownloads += a.Downloads
 		case strings.HasSuffix(name, ".pub") && a.Size <= 256:
 		default:
@@ -2983,6 +3022,15 @@ func annotateMarketRelease(raw marketRelease, host marketHostInfo) marketRelease
 	if budget >= 0 {
 		rel.PluginBudgetBytes = budget
 	}
+	if host.USBBound && host.USBFreeBytes >= 0 {
+		rel.USBBound = true
+		rel.USBFreeBytes = host.USBFreeBytes
+		rel.USBBudgetBytes = max(0, marketUSBBudget(host))
+	} else {
+		rel.USBBound = false
+		rel.USBFreeBytes = 0
+		rel.USBBudgetBytes = 0
+	}
 	if len(host.InstalledRuntimes) > 0 {
 		ids := make([]string, 0, len(host.InstalledRuntimes))
 		for id := range host.InstalledRuntimes {
@@ -2992,6 +3040,13 @@ func annotateMarketRelease(raw marketRelease, host marketHostInfo) marketRelease
 		rel.InstalledRuntimes = ids
 	} else {
 		rel.InstalledRuntimes = nil
+	}
+	if len(host.BuiltinApplets) > 0 {
+		applets := append([]string(nil), host.BuiltinApplets...)
+		sort.Strings(applets)
+		rel.BuiltinApplets = applets
+	} else {
+		rel.BuiltinApplets = nil
 	}
 	return rel
 }
@@ -3016,6 +3071,14 @@ func serveMarketWithObserver(ctx context.Context, w http.ResponseWriter, c *http
 }
 
 func serveMarketInternal(ctx context.Context, w http.ResponseWriter, c *http.Client, q marketQuery, rb rpkgBackend, host marketHostInfo, obs *marketObserver, cache *marketCache, cachedRel *marketRelease) error {
+	return serveMarketWithBackend(ctx, w, c, q, rb, rb, host, obs, cache, cachedRel)
+}
+
+func serveMarketWithBackend(ctx context.Context, w http.ResponseWriter, c *http.Client, q marketQuery, hostBe any, rb rpkgBackend, host marketHostInfo, obs *marketObserver, cache *marketCache, cachedRel *marketRelease) error {
+	storage := strings.ToLower(strings.TrimSpace(q.Storage))
+	if storage != "" && storage != rpkghost.StorageInternal && storage != rpkghost.StorageUSB {
+		return errors.New("无效的存储目标（仅支持 internal 或 usb）")
+	}
 	if q.Repo == "" {
 		rows, err := fetchMarketRepos(ctx, c, q, obs)
 		if err != nil {
@@ -3055,13 +3118,45 @@ func serveMarketInternal(ctx context.Context, w http.ResponseWriter, c *http.Cli
 		p.TotalBytes = pkg.Size
 	})
 
-	free, err := tmpFreeSpace(os.TempDir())
-	if err != nil || free < pkg.Size+config.DefaultFlashFloorBytes {
-		obs.recordCause(err)
-		return errors.New("路由器临时空间不足或不可用，无法下载该插件包")
+	useUSB := storage == rpkghost.StorageUSB
+	stageDir := ""
+	if useUSB {
+		if pkg.Size > rpkghost.USBMaxPackage {
+			return fmt.Errorf("插件包超过 USB 扩展存储上限（%d MiB）", rpkghost.USBMaxPackage>>20)
+		}
+		usbStageBe, ok := hostBe.(interface{ ActiveUSBStageDir() (string, error) })
+		if !ok {
+			return rpkghost.ErrUSBUnavailable
+		}
+		dir, err := usbStageBe.ActiveUSBStageDir()
+		if err != nil || strings.TrimSpace(dir) == "" {
+			if err != nil {
+				return err
+			}
+			return rpkghost.ErrUSBUnavailable
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			obs.recordCause(err)
+			return errors.New("无法创建 USB 暂存目录")
+		}
+		free, err := tmpFreeSpace(dir)
+		if err != nil || free < pkg.Size+rpkghost.USBFloorBytes {
+			obs.recordCause(err)
+			return errors.New("USB 扩展存储可用空间不足或不可用，无法下载该插件包")
+		}
+		stageDir = dir
+	} else {
+		if pkg.Size > rpkg.MaxPackage {
+			return fmt.Errorf("插件包超过内置闪存上限（%d MiB），请选择外接 USB 扩展存储安装", rpkg.MaxPackage>>20)
+		}
+		free, err := tmpFreeSpace(os.TempDir())
+		if err != nil || free < pkg.Size+config.DefaultFlashFloorBytes {
+			obs.recordCause(err)
+			return errors.New("路由器临时空间不足或不可用，无法下载该插件包")
+		}
 	}
 
-	tmp, err := os.CreateTemp("", "zteplus-market-*.rpkg")
+	tmp, err := os.CreateTemp(stageDir, "zteplus-market-*.rpkg")
 	if err != nil {
 		obs.recordCause(err)
 		return errors.New("无法创建临时下载文件")
@@ -3143,10 +3238,22 @@ func serveMarketInternal(ctx context.Context, w http.ResponseWriter, c *http.Cli
 	installCtx, installCancel := context.WithTimeout(context.WithoutCancel(ctx), marketInstallTimeout)
 	defer installCancel()
 	if q.Install {
-		if rb == nil {
-			return errors.New("插件宿主尚未就绪")
+		var (
+			item rpkghost.Item
+			err  error
+		)
+		if useUSB {
+			optBe, ok := hostBe.(rpkgInstallOptsBackend)
+			if !ok {
+				return rpkghost.ErrUSBUnavailable
+			}
+			item, err = optBe.RPKGInstallWithOptions(installCtx, tmp, n, pubKey, q.Repo, pkg.ID, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB})
+		} else {
+			if rb == nil {
+				return errors.New("插件宿主尚未就绪")
+			}
+			item, err = rb.RPKGInstall(installCtx, tmp, n, pubKey, q.Repo, pkg.ID)
 		}
-		item, err := rb.RPKGInstall(installCtx, tmp, n, pubKey, q.Repo, pkg.ID)
 		if err != nil {
 			obs.recordCause(err)
 			return err
@@ -3157,7 +3264,12 @@ func serveMarketInternal(ctx context.Context, w http.ResponseWriter, c *http.Cli
 		writeJSON(w, http.StatusOK, item)
 		return nil
 	}
-	rep, err := rpkg.Inspect(installCtx, tmp, n, pubKey)
+	var rep *rpkg.Report
+	if useUSB {
+		rep, err = rpkg.InspectWithLimits(installCtx, tmp, n, pubKey, rpkghost.USBMaxPackage, rpkghost.USBMaxExpanded)
+	} else {
+		rep, err = rpkg.Inspect(installCtx, tmp, n, pubKey)
+	}
 	if err != nil {
 		obs.recordCause(err)
 		return err

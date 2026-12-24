@@ -11,7 +11,11 @@ reproduce ARM64 size + Linux smaps_rollup PSS benchmarks.
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
+import io
 import json
+import lzma
 import os
 import platform
 import re
@@ -19,11 +23,14 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+RPKG_VERSION_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,63}$")
 
 
 @dataclass(frozen=True)
@@ -271,7 +278,7 @@ def generate_box_module(
 
 
 def emit_thin_shims(shim_root: Path, specs: list[AppletSpec]) -> None:
-    """Emit example thin-shim run.sh scripts showing shared-box delegation with standalone fallback."""
+    """Emit thin-shim run.sh scripts resolving DEP_BIN -> SHARED_BOX -> BUILTIN_BOX -> fallback."""
     shim_root.mkdir(parents=True, exist_ok=True)
     for spec in specs:
         d = shim_root / spec.name / "bin"
@@ -281,18 +288,191 @@ def emit_thin_shims(shim_root: Path, specs: list[AppletSpec]) -> None:
             f"""#!/bin/sh
 set -eu
 umask 077
-# Prefer host-provided shared multi-call binary (avoids duplicate flash/tmpfs/code-page RAM).
+# 1. Prefer RPKG v1.1 requires_pkg: zteplus-box runtime binary.
+if [ -n "${{RPKG_DEP_BIN:-}}" ] && [ -x "$RPKG_DEP_BIN" ] && "$RPKG_DEP_BIN" --has {spec.name} >/dev/null 2>&1; then
+  export GOMEMLIMIT="${{GOMEMLIMIT:-20MiB}}" GOMAXPROCS="${{GOMAXPROCS:-1}}"
+  exec "$RPKG_DEP_BIN" {spec.name} "$@"
+fi
+# 2. Prefer host-provided shared multi-call binary (avoids duplicate flash/tmpfs/code-page RAM).
 if [ -n "${{RPKG_SHARED_BOX:-}}" ] && [ -x "$RPKG_SHARED_BOX" ] && "$RPKG_SHARED_BOX" --has {spec.name} >/dev/null 2>&1; then
   export GOMEMLIMIT="${{GOMEMLIMIT:-20MiB}}" GOMAXPROCS="${{GOMAXPROCS:-1}}"
   exec "$RPKG_SHARED_BOX" {spec.name} "$@"
 fi
-# Fallback path when running as a standalone .rpkg without shared runtime.
-echo "{spec.name}: shared runtime RPKG_SHARED_BOX unavailable (install zteplus-box or standalone .rpkg)" >&2
+# 3. Prefer compact host binary with built-in pure-stdlib applets.
+if [ -n "${{RPKG_BUILTIN_BOX:-}}" ] && [ -x "$RPKG_BUILTIN_BOX" ] && "$RPKG_BUILTIN_BOX" --applet --has {spec.name} >/dev/null 2>&1; then
+  export GOMEMLIMIT="${{GOMEMLIMIT:-20MiB}}" GOMAXPROCS="${{GOMAXPROCS:-1}}"
+  exec "$RPKG_BUILTIN_BOX" --applet {spec.name} "$@"
+fi
+# 4. Fallback path when running as a standalone .rpkg without shared or built-in runtime.
+echo "{spec.name}: shared runtime unavailable (install zteplus-box runtime, compact host, or standalone .rpkg)" >&2
 exit 1
 """,
             encoding="utf-8",
         )
         run_sh.chmod(0o755)
+
+
+def xz_compress_bytes(raw: bytes) -> bytes:
+    """Compress bytes into XZ (CRC32, 2 MiB LZMA2 dict) using Python stdlib lzma."""
+    return lzma.compress(
+        raw,
+        format=lzma.FORMAT_XZ,
+        check=lzma.CHECK_CRC32,
+        filters=[{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 2 << 20}],
+    )
+
+
+def pack_runtime_rpkg(
+    bin_path: Path,
+    out_rpkg: Path,
+    version: str = "2.1.0",
+    arch: str = "arm64",
+    xz_path: Path | None = None,
+) -> Path:
+    """Pack a compiled zteplus-box binary into a deterministic RPKG v1.1 runtime archive."""
+    ver = version.strip()
+    if not RPKG_VERSION_RE.fullmatch(ver):
+        raise ValueError(f"invalid --version {version!r}")
+    manifest_arch = arch if arch in ("arm64", "armv5", "any") else "any"
+    if xz_path is not None and xz_path.is_file():
+        xz_data = xz_path.read_bytes()
+    else:
+        xz_data = xz_compress_bytes(bin_path.read_bytes())
+
+    entry_xz_rel = "bin/zteplus-box.xz"
+    manifest = {
+        "format": 1,
+        "id": "zteplus-box",
+        "name": "ZTEPlus Shared Runtime",
+        "version": ver,
+        "description": "Shared multi-call Go runtime for ZTEPlus thin plugins",
+        "arch": manifest_arch,
+        "kind": "runtime",
+        "entry": "bin/zteplus-box",
+        "entry_mode": "xz_runtime",
+        "files": {
+            entry_xz_rel: hashlib.sha256(xz_data).hexdigest(),
+        },
+    }
+    manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+    out_rpkg.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_rpkg, "wb") as raw_fh:
+        with gzip.GzipFile(filename="", fileobj=raw_fh, mode="wb", mtime=0, compresslevel=9) as gz_fh:
+            with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                for name, payload, mode in (
+                    ("manifest.json", manifest_bytes, 0o644),
+                    (entry_xz_rel, xz_data, 0o755),
+                ):
+                    ti = tarfile.TarInfo(name=name)
+                    ti.size = len(payload)
+                    ti.mode = mode
+                    ti.mtime = 0
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = ""
+                    ti.gname = ""
+                    tf.addfile(ti, io.BytesIO(payload))
+    return out_rpkg
+
+
+def _has_third_party_require(go_mod_path: Path) -> bool:
+    """Return True if go.mod declares any require dependency entry."""
+    if not go_mod_path.is_file():
+        return False
+    in_block = False
+    for raw_line in go_mod_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if in_block:
+            if line == ")":
+                in_block = False
+                continue
+            return True
+        if line == "require (":
+            in_block = True
+            continue
+        if line.startswith("require ") and line != "require ()":
+            return True
+    return False
+
+
+def generate_compact_host_module(
+    compact_dir: Path,
+    host_src: Path,
+    plugins_dir: Path,
+    specs: list[AppletSpec],
+) -> None:
+    """Copy host_src into compact_dir and wire selected pure-stdlib applets via registerBuiltinApplet."""
+    non_stdlib = [s.name for s in specs if not s.pure_stdlib]
+    if non_stdlib:
+        raise ValueError(
+            f"compact-host mode only supports pure-stdlib applets (rejected: {', '.join(non_stdlib)})"
+        )
+    if not (host_src / "go.mod").is_file():
+        raise FileNotFoundError(f"missing go.mod in --compact-host-src {host_src}")
+    if not (host_src / "builtin_box.go").is_file():
+        raise FileNotFoundError(f"missing builtin_box.go in --compact-host-src {host_src}")
+
+    repo_dirs: dict[str, Path] = {}
+    for spec in specs:
+        repo_dir = resolve_repo_dir(plugins_dir, spec)
+        if _has_third_party_require(repo_dir / "go.mod"):
+            raise ValueError(
+                f"compact-host mode rejects applet {spec.name!r}: {repo_dir / 'go.mod'} declares third-party require dependencies"
+            )
+        repo_dirs[spec.name] = repo_dir
+
+    if compact_dir.exists():
+        shutil.rmtree(compact_dir)
+    shutil.copytree(host_src, compact_dir, ignore=shutil.ignore_patterns(".git"))
+
+    go_mod_text = (compact_dir / "go.mod").read_text(encoding="utf-8")
+    mod_match = re.search(r"^module\s+(\S+)", go_mod_text, flags=re.M)
+    module_name = mod_match.group(1) if mod_match else "zteplus"
+
+    imports: list[str] = []
+    registrations: list[str] = []
+    for spec in specs:
+        repo_dir = repo_dirs[spec.name]
+        rewrite_main_package(repo_dir / "cmd" / spec.cmd_subdir, compact_dir / "applets" / spec.pkg, spec.pkg)
+        imports.append(f'\t"{module_name}/applets/{spec.pkg}"')
+        registrations.append(f"\tregisterBuiltinApplet({json.dumps(spec.name)}, {spec.pkg}.Main)")
+
+    gen_lines = [
+        "// Code generated by tools/multicall_box/build_box.py --compact-host-src; DO NOT EDIT.",
+        "",
+        "package main",
+        "",
+        "import (",
+        *imports,
+        ")",
+        "",
+        "func init() {",
+        *registrations,
+        "}",
+        "",
+    ]
+    (compact_dir / "builtin_applets_gen.go").write_text("\n".join(gen_lines), encoding="utf-8")
+
+
+def build_compact_host(
+    compact_dir: Path,
+    out_path: Path,
+    arch: str,
+    offline: bool = True,
+) -> Path:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "go", "build",
+        "-trimpath", "-buildvcs=false",
+        f"-ldflags={GO_LDFLAGS}",
+        "-o", str(out_path),
+        ".",
+    ]
+    run_cmd(cmd, cwd=compact_dir, env=go_build_env(arch, offline=offline))
+    return out_path
 
 
 def host_go_arch() -> str:
@@ -500,11 +680,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--arch", choices=("arm64", "amd64", "host"), default="arm64", help="Target Go architecture.")
     ap.add_argument("--out", type=Path, help="Output binary path (default: <work-dir>/zteplus-box).")
     ap.add_argument("--xz", action="store_true", help="Also emit official xz -9e compressed <out>.xz.")
+    ap.add_argument("--pack-rpkg", type=Path, help="Pack built zteplus-box into an RPKG v1.1 runtime package (.rpkg).")
+    ap.add_argument("--version", default="2.1.0", help="Runtime package version used with --pack-rpkg (default: 2.1.0).")
+    ap.add_argument(
+        "--compact-host-src",
+        type=Path,
+        help="Copy src/zteplus into temp build dir, embed pure-stdlib applets, and build zteplus-compact.",
+    )
     ap.add_argument("--emit-shims", type=Path, help="Optional directory to emit example thin-shim run.sh scripts.")
     ap.add_argument("--work-dir", type=Path, help="Keep generated Go module in this directory (default: temp dir).")
     ap.add_argument("--online-go", action="store_true", help="Allow Go module downloads (needed if wg-panel deps are not cached).")
     ap.add_argument("--benchmark", action="store_true", help="Run full ARM64 size matrix + Linux 5-process PSS benchmark.")
     args = ap.parse_args(argv)
+
+    if args.pack_rpkg and args.compact_host_src:
+        raise SystemExit("--pack-rpkg cannot be combined with --compact-host-src")
 
     tmp_root: Path | None = None
     try:
@@ -525,6 +715,25 @@ def main(argv: list[str] | None = None) -> int:
             run_benchmark(plugins_dir, work_dir)
             return 0
 
+        if args.compact_host_src is not None:
+            compact_dir = work_dir / "compact-host"
+            generate_compact_host_module(compact_dir, args.compact_host_src, plugins_dir, specs)
+            out_path = args.out or (work_dir / f"zteplus-compact-{args.arch}")
+            if args.out is None and tmp_root is not None:
+                raise SystemExit("specify --out <path> (or --work-dir) so the built binary is kept after exit")
+            build_compact_host(compact_dir, out_path, arch=args.arch, offline=not args.online_go)
+            raw_bytes = out_path.stat().st_size
+            print(f"Built {out_path} ({raw_bytes:,} B / {raw_bytes/1048576:.2f} MiB) with built-in applets: {[s.name for s in specs]}")
+            if args.xz:
+                xz_path = Path(str(out_path) + ".xz")
+                xz_compress(out_path, xz_path)
+                xz_bytes = xz_path.stat().st_size
+                print(f"Compressed {xz_path} ({xz_bytes:,} B / {xz_bytes/1048576:.2f} MiB)")
+            if args.emit_shims:
+                emit_thin_shims(args.emit_shims, specs)
+                print(f"Emitted thin shim scripts under {args.emit_shims}")
+            return 0
+
         mod_dir = work_dir / "box"
         generate_box_module(mod_dir, plugins_dir, specs)
         out_path = args.out or (work_dir / f"zteplus-box-{args.arch}")
@@ -535,11 +744,17 @@ def main(argv: list[str] | None = None) -> int:
         raw_bytes = out_path.stat().st_size
         print(f"Built {out_path} ({raw_bytes:,} B / {raw_bytes/1048576:.2f} MiB) with applets: {[s.name for s in specs]}")
 
+        xz_path: Path | None = None
         if args.xz:
             xz_path = Path(str(out_path) + ".xz")
             xz_compress(out_path, xz_path)
             xz_bytes = xz_path.stat().st_size
             print(f"Compressed {xz_path} ({xz_bytes:,} B / {xz_bytes/1048576:.2f} MiB)")
+
+        if args.pack_rpkg:
+            pack_runtime_rpkg(out_path, args.pack_rpkg, version=args.version, arch=args.arch, xz_path=xz_path)
+            rpkg_bytes = args.pack_rpkg.stat().st_size
+            print(f"Packed runtime RPKG {args.pack_rpkg} ({rpkg_bytes:,} B / {rpkg_bytes/1048576:.2f} MiB)")
 
         if args.emit_shims:
             emit_thin_shims(args.emit_shims, specs)

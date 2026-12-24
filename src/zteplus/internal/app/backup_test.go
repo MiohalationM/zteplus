@@ -350,6 +350,9 @@ func TestBackupPluginRecipesRoundtripAndSecretIsolation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("preview failed: %v", err)
 			}
+			if preview.PluginRecipes != 2 {
+				t.Fatalf("preview.PluginRecipes = %d, want 2", preview.PluginRecipes)
+			}
 			req.Action = "restore"
 			req.Confirm = preview.Confirm
 			if _, err := dst.Backup(ctx, req); err != nil {

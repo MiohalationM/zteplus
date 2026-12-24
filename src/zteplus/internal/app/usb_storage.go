@@ -30,18 +30,8 @@ type usbProbeCacheEntry struct {
 	vols    []usbstore.Volume
 }
 
-var usbProbeCaches sync.Map // *App -> *usbProbeCacheEntry
-
-func (a *App) usbCache() *usbProbeCacheEntry {
-	if v, ok := usbProbeCaches.Load(a); ok {
-		return v.(*usbProbeCacheEntry)
-	}
-	v, _ := usbProbeCaches.LoadOrStore(a, &usbProbeCacheEntry{})
-	return v.(*usbProbeCacheEntry)
-}
-
 func (a *App) discoverUSBVolumes(force bool) []usbstore.Volume {
-	c := a.usbCache()
+	c := &a.usbProbe
 	now := a.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -62,11 +52,26 @@ func (a *App) discoverUSBVolumes(force bool) []usbstore.Volume {
 }
 
 func (a *App) invalidateUSBCache() {
-	c := a.usbCache()
+	c := &a.usbProbe
 	c.mu.Lock()
 	c.checked = time.Time{}
 	c.vols = nil
 	c.mu.Unlock()
+}
+
+// ActiveUSBFreeSpace returns the free space in bytes of the currently bound
+// writable USB volume (using the 2s cached probe).
+func (a *App) ActiveUSBFreeSpace() (int64, bool) {
+	boundID := strings.TrimSpace(a.store.Get().Plugins.USBVolumeID)
+	if boundID == "" {
+		return 0, false
+	}
+	vols := a.discoverUSBVolumes(false)
+	vol, ok := usbstore.ResolveBoundVolume(vols, boundID)
+	if !ok || vol.ReadOnly {
+		return 0, false
+	}
+	return max(0, vol.FreeBytes), true
 }
 
 func (a *App) activeUSBVolume() (mountPoint, volumeID string, execCapable bool) {

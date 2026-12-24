@@ -257,6 +257,7 @@ func (a *App) checkBackup(_ context.Context, p *portableSettings, client string)
 	if p.IPv6 != nil {
 		info.IPv6Rules = len(*p.IPv6)
 	}
+	info.PluginRecipes = len(p.PluginRecipes)
 	if p.SideStoreEnabled != nil {
 		en := *p.SideStoreEnabled
 		info.SideStoreEnabled = &en

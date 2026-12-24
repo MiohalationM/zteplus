@@ -15,17 +15,29 @@ python3 tools/multicall_box/build_box.py \
   --arch arm64 --xz \
   --out /tmp/zteplus-box-arm64
 
-# 3. 自定义子集（如仅 ddns + home-dns）并生成薄壳 run.sh 示例
+# 3. 打包为 RPKG v1.1 共享运行时包（kind=runtime, entry_mode=xz_runtime，可用 verify_rpkg.py 校验）
 python3 tools/multicall_box/build_box.py \
   --fetch \
+  --applets stdlib-5 \
+  --arch arm64 --xz \
+  --version 2.1.0 \
+  --pack-rpkg /tmp/zteplus-box-arm64.rpkg \
+  --emit-shims /tmp/zteplus-shims \
+  --out /tmp/zteplus-box-arm64
+
+# 4. 在临时目录内将纯标准库 applet 编译进 zteplus-compact 单文件宿主（不修改仓库源码树与 go.mod）
+python3 tools/multicall_box/build_box.py \
+  --plugins-dir /path/to/plugins \
+  --compact-host-src src/zteplus \
   --applets ddns,home-dns \
   --arch arm64 --xz \
-  --emit-shims /tmp/zteplus-shims \
-  --out /tmp/zteplus-box-mini
+  --out /tmp/zteplus-compact-arm64
 
-# 4. 复现全部 7 插件 ARM64 体积矩阵 + Linux 5 进程 smaps_rollup PSS 对比
+# 5. 复现全部 7 插件 ARM64 体积矩阵 + Linux 5 进程 smaps_rollup PSS 对比
 python3 tools/multicall_box/build_box.py --fetch --benchmark
 ```
 
+薄壳 `run.sh` 按以下顺序自动解析共享运行时：`RPKG_DEP_BIN` → `RPKG_SHARED_BOX` → `RPKG_BUILTIN_BOX --applet` → 独立运行提示。
+
 > 若已本地克隆各插件仓库（位于 `<dir>/zteplus-plugin-*`），传入 `--plugins-dir <dir>` 即可完全离线构建（不加 `--fetch`）。
-> 若包含 `wg-panel`（WireGuard）且本机 Go 模块缓存未预热，可追加 `--online-go`。
+> 若包含 `wg-panel`（WireGuard）且本机 Go 模块缓存未预热，可追加 `--online-go`；`--compact-host-src` 仅允许零第三方依赖的纯标准库 applet。
