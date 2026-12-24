@@ -150,7 +150,7 @@ const benchmarks: {
   note: string
 }[] = [
   {
-    model: 'SR7310 · 问天 BE6800 Pro+',
+    model: '问天 BE6800 Pro+ · SR7310',
     title: '解除 CPU0 限制 · 本机慢路径吞吐',
     badge: '+34%',
     bars: [
@@ -160,7 +160,7 @@ const benchmarks: {
     note: '有线本机 TCP 4 流慢路径对照，避开与 CPU0 网卡中断争抢。',
   },
   {
-    model: 'E2631 · 巡天 AX3000 Lite',
+    model: '巡天 AX3000（Lite）· E2631',
     title: '解除 CPU0 限制 · 3.5 万条过滤 DNS',
     badge: '2.07×',
     bars: [
@@ -170,7 +170,7 @@ const benchmarks: {
     note: '满载 3.5 万条过滤规则，双核调度吞吐翻倍。',
   },
   {
-    model: 'SR7110 · 巡天 BE5100 Pro+',
+    model: '巡天 BE5100 Pro+ · SR7110',
     title: '高并发零指针 DNS 过滤引擎',
     badge: '32 并发',
     bars: [
@@ -180,7 +180,7 @@ const benchmarks: {
     note: '规则常驻内存、日常零闪存磨损。',
   },
   {
-    model: 'SR7011 · 巡天 BE3600 Pro (256M)',
+    model: '巡天 BE3600 Pro (256M) · SR7011',
     title: '小内存紧凑档稳健运行',
     badge: '余 60+ MiB',
     kpis: [
