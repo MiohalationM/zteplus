@@ -11,24 +11,24 @@ export function router() {
   const tile = (glyph: string, x: number, y: number, turn: number, size: number) => `
     <g transform="translate(${x} ${y}) rotate(${turn}) scale(${size})">
     <rect x="-34" y="-26" width="68" height="68" rx="21" fill="#0b956c" opacity=".19" filter="url(#soft)"/>
-    <rect x="-34" y="-31" width="68" height="68" rx="20" fill="#b0e2d4"/>
-    <rect x="-34" y="-34" width="68" height="68" rx="20" fill="url(#glass)" stroke="white" stroke-width="2"/>
-    <g transform="translate(-18 -18) scale(1.5)" color="#079871">${icon(glyph)}</g></g>`
+    <rect x="-34" y="-31" width="68" height="68" rx="20" fill="var(--r-tile-base)"/>
+    <rect x="-34" y="-34" width="68" height="68" rx="20" fill="url(#glass)" stroke="var(--r-tile-stroke)" stroke-width="2"/>
+    <g transform="translate(-18 -18) scale(1.5)" color="var(--r-tile-icon)">${icon(glyph)}</g></g>`
   return `<svg class="router" viewBox="0 0 730 540" aria-hidden="true" fill="none">
     <defs>
       <linearGradient id="lid" x2=".28" y2="1">
-        <stop stop-color="#edf6f5"/><stop offset=".46" stop-color="white"/><stop offset="1" stop-color="#f3faf9"/>
+        <stop stop-color="var(--r-lid-a)"/><stop offset=".46" stop-color="var(--r-lid-b)"/><stop offset="1" stop-color="var(--r-lid-c)"/>
       </linearGradient>
       <linearGradient id="shell">
-        <stop stop-color="#d6e4e2"/><stop offset=".036" stop-color="#f6fbfb"/><stop offset=".48" stop-color="#eaf1f1"/>
-        <stop offset=".62" stop-color="#e3eceb"/><stop offset=".66" stop-color="#edf6f6"/><stop offset=".7" stop-color="#bdcfce"/>
-        <stop offset=".77" stop-color="#afc4c3"/><stop offset=".962" stop-color="#d1dfdd"/><stop offset="1" stop-color="#b5c9c5"/>
+        <stop stop-color="var(--r-shell-a)"/><stop offset=".036" stop-color="var(--r-shell-b)"/><stop offset=".48" stop-color="var(--r-lid-a)"/>
+        <stop offset=".62" stop-color="var(--r-shell-a)"/><stop offset=".66" stop-color="var(--r-lid-a)"/><stop offset=".7" stop-color="var(--r-shell-c)"/>
+        <stop offset=".77" stop-color="var(--r-shell-d)"/><stop offset=".962" stop-color="var(--r-shell-a)"/><stop offset="1" stop-color="var(--r-shell-c)"/>
       </linearGradient>
       <linearGradient id="rod">
-        <stop stop-color="#d0dedc"/><stop offset=".09" stop-color="white"/><stop offset=".36" stop-color="#f7fbfb"/>
-        <stop offset=".68" stop-color="#dfebea"/><stop offset=".73" stop-color="#c1d3d1"/><stop offset="1" stop-color="#a6bfb9"/>
+        <stop stop-color="var(--r-shell-a)"/><stop offset=".09" stop-color="var(--r-lid-b)"/><stop offset=".36" stop-color="var(--r-shell-b)"/>
+        <stop offset=".68" stop-color="var(--r-lid-a)"/><stop offset=".73" stop-color="var(--r-shell-c)"/><stop offset="1" stop-color="var(--r-shell-d)"/>
       </linearGradient>
-      <linearGradient id="glass" x2=".6" y2="1"><stop stop-color="white"/><stop offset="1" stop-color="#e7fbf4"/></linearGradient>
+      <linearGradient id="glass" x2=".6" y2="1"><stop stop-color="var(--r-glass-a)"/><stop offset="1" stop-color="var(--r-glass-b)"/></linearGradient>
       <filter id="soft" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="10"/></filter>
       <filter id="blur" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="25"/></filter>
       <filter id="led"><feGaussianBlur stdDeviation="2"/></filter>
@@ -45,30 +45,30 @@ export function router() {
     <use href="#routes" class="traces" stroke="currentColor" stroke-width="2.1" stroke-dasharray="4 6" stroke-linecap="round"/>
     <use href="#plate" transform="translate(3 88)" fill="#006551" opacity=".21" filter="url(#blur)"/>
     <use href="#plate" transform="translate(0 66)" fill="#0b5c50" opacity=".28" filter="url(#soft)"/>
-    <use href="#plate" transform="translate(16 67) scale(.955)" fill="#819a96"/>
+    <use href="#plate" transform="translate(16 67) scale(.955)" fill="var(--r-shell-d)"/>
     ${antennas
       .map(
         ([x, y, r]) => `<g transform="translate(${x} ${y}) rotate(${r})">
       <rect x="-10" y="-35" width="20" height="42" rx="8" fill="url(#rod)"/>
       <path d="M-13 -33 -10 -162Q-10 -168 -4 -169L4 -170Q11 -169 11 -164L14 -34Q14 -28 9 -26L-7 -26Q-13 -27 -13 -33Z" fill="url(#rod)" stroke="#92b9b4" stroke-opacity=".35"/>
-      <path d="M-9 -162Q-9 -168 -3 -168L4 -169" stroke="white" stroke-width="2" stroke-linecap="round"/>
-      <path d="M-12 -42Q0 -38 13 -42" stroke="#b3c8c6" stroke-width="1.4"/>
+      <path d="M-9 -162Q-9 -168 -3 -168L4 -169" stroke="var(--r-tile-stroke)" stroke-width="2" stroke-linecap="round" opacity=".7"/>
+      <path d="M-12 -42Q0 -38 13 -42" stroke="var(--r-vent)" stroke-width="1.4"/>
     </g>`,
       )
       .join('')}
     <path d="M94 277 94 324Q94 337 111 343L403 437Q435 447 455 434L591 346Q604 338 603 326V280Z" fill="url(#shell)"/>
     <path d="M94 314Q94 326 111 332L403 426Q435 436 455 423L591 335Q604 327 603 316" stroke="#789b96" stroke-width="1.3" opacity=".55"/>
-    <path d="M95 316Q95 328 111 334L403 428Q435 438 455 425L591 337Q604 329 603 318" stroke="white" opacity=".7"/>
+    <path d="M95 316Q95 328 111 334L403 428Q435 438 455 425L591 337Q604 329 603 318" stroke="var(--r-tile-stroke)" opacity=".5"/>
     <g transform="matrix(1 -.647 0 1 467 390)">
-    ${Array.from({ length: 24 }, (_, i) => `<rect x="${i * 4.8}" width="2.55" height="23" rx="1.2" fill="#78918f"/>`).join('')}
+    ${Array.from({ length: 24 }, (_, i) => `<rect x="${i * 4.8}" width="2.55" height="23" rx="1.2" fill="var(--r-side-vent)"/>`).join('')}
     </g>
-    <use href="#plate" fill="url(#lid)" stroke="white" stroke-width="2"/>
+    <use href="#plate" fill="url(#lid)" stroke="var(--r-tile-stroke)" stroke-width="2"/>
     <g transform="matrix(.947 .304 -.8 .52 260 180)">
-    ${Array.from({ length: 53 }, (_, i) => `<rect x="${i * 6.3}" y="1" width="3" height="${i % 2 ? 14 : 20}" rx="1.5" fill="#c2d3d1"/>`).join('')}
+    ${Array.from({ length: 53 }, (_, i) => `<rect x="${i * 6.3}" y="1" width="3" height="${i % 2 ? 14 : 20}" rx="1.5" fill="var(--r-vent)"/>`).join('')}
     </g>
     <g transform="matrix(.96 .307 -.76 .525 306 240)">
       <image href="/assets/mark.svg" width="39" height="39"/>
-      <text x="47" y="29" fill="#64817b" font-size="27" letter-spacing="-1.4" font-weight="750">ZTEPlus</text>
+      <text x="47" y="29" fill="var(--r-text)" font-size="27" letter-spacing="-1.4" font-weight="750">ZTEPlus</text>
     </g>
     <g transform="matrix(1 .321 0 1 129 317)">
     ${[0, 1, 2, 3, 4].map((i) => `<circle cx="${i * 16}" r="4" fill="#39f8af" filter="url(#led)"/><circle cx="${i * 16}" r="2.6" fill="#00be87"/>`).join('')}

@@ -134,14 +134,15 @@ function pluginCards(full = false) {
     ${full ? `<p>${text}</p><div class="row meta"><span class="pkg">ARM64　约 ${size}</span><span class="repo">${githubIcon}GitHub ${icon('arrow-up-right')}</span></div>` : ''}</a>`,
     )
     .join('')}
-    ${full ? `<a class="author" href="/docs/plugins/"><span class="glyph">${icon('code-xml')}</span><h3>发布你的插件</h3><p>使用 RPKG v1 打包，在独立仓库添加 zteplus-plugin 话题，上传 Release 后即可被市场发现。</p><span>查看上架指南 →</span></a>` : ''}</div>`
+    ${full ? `<a class="author" href="/docs/plugins/"><span class="glyph">${icon('code-xml')}</span><h3>发布你的插件</h3><p>使用 RPKG v1 打包，在独立仓库添加 zteplus-plugin 话题，上传 Release 后即可被市场发现。</p><span class="author-cta">查看上架指南${icon('arrow-right')}</span></a>` : ''}</div>`
 }
 
 const benchmarks: {
   model: string
   title: string
   badge: string
-  bars: [string, string, number, 'base' | 'accent' | 'soft'][]
+  bars?: [string, string, number, 'base' | 'accent' | 'soft'][]
+  kpis?: [string, string][]
   note: string
 }[] = [
   {
@@ -178,30 +179,42 @@ const benchmarks: {
     model: 'SR7011 · 巡天 BE3600 Pro (256M)',
     title: '小内存紧凑档稳健运行',
     badge: '余 60+ MiB',
-    bars: [
-      ['8 并发 DNS · P99 11.15 ms', '1,154.7 QPS', 78, 'accent'],
-      ['带载运行态剩余内存', '60.5–72.5 MiB', 62, 'soft'],
+    kpis: [
+      ['8 并发 DNS · P99 11.15 ms', '1,154.7 QPS'],
+      ['带载运行态剩余内存', '60.5–72.5 MiB'],
     ],
     note: '面向 256 MiB 机型独立调优，保持充裕安全余量。',
   },
 ]
 
-function benchmarkSection() {
-  return `<div class="bench-block">
-    <div class="row bench-head"><div><h3>底层优化与真机实测参考</h3><p>启动时自动解除原厂启动器遗留的 CPU0 单核限制，释放多核服务 DNS 过滤与路由器本机插件。</p></div>${textLink('/docs/design/device-validation/', '完整测试与复测口径')}</div>
-    <div class="bench-grid">${benchmarks
+function benchmarkSection(compact = false) {
+  const list = compact ? benchmarks.slice(0, 2) : benchmarks
+  const headTag = compact ? 'h3' : 'h2'
+  const cardTag = compact ? 'h4' : 'h3'
+  const link = compact
+    ? textLink('/devices/#benchmarks', '查看全部 4 项实测')
+    : textLink('/docs/design/device-validation/', '完整测试与复测口径')
+  return `<div class="bench-block"${compact ? '' : ' id="benchmarks"'}>
+    <div class="row bench-head"><div><${headTag} class="bench-title">底层优化与真机实测参考</${headTag}><p>启动时自动解除原厂启动器遗留的 CPU0 单核限制，释放多核服务 DNS 过滤与路由器本机插件。</p></div>${link}</div>
+    <div class="bench-grid">${list
       .map(
         (b) => `<article class="bench-card">
       <div class="row bench-top"><span class="bench-model">${b.model}</span><small>${b.badge}</small></div>
-      <h4>${b.title}</h4>
-      <div class="bench-bars">${b.bars
-        .map(
-          ([label, value, pct, tone]) => `<div class="bench-bar">
+      <${cardTag} class="bench-card-title">${b.title}</${cardTag}>
+      ${
+        b.bars
+          ? `<div class="bench-bars">${b.bars
+              .map(
+                ([label, value, pct, tone]) => `<div class="bench-bar">
         <div class="bench-bar-meta"><span>${label}</span><strong class="${tone}">${value}</strong></div>
         <div class="bench-track"><span class="bench-fill ${tone}" style="width:${pct}%"></span></div>
       </div>`,
-        )
-        .join('')}</div>
+              )
+              .join('')}</div>`
+          : `<div class="bench-kpis">${(b.kpis || [])
+              .map(([label, value]) => `<div class="bench-kpi"><span>${label}</span><strong>${value}</strong></div>`)
+              .join('')}</div>`
+      }
       <p class="bench-note">${b.note}</p>
     </article>`,
       )
@@ -240,11 +253,11 @@ export function home() {
   const verifiedCount = devices.filter((d) => d.verified).length
   return `<div class="hero-bg"><section class="wrap hero">
     <div class="hero-copy"><a class="release" href="/docs/versions/v2.0.1/"><i></i>ZTEPlus v2.0.1<span></span>版本说明 ${icon('chevron-right')}</a>
-      <h1>不刷机，<br><em>只加能力。</em></h1>
+      <h1>原厂固件，<br><em>无损增强。</em></h1>
       <p>为中兴原厂路由器打造的开源增强套件。<br>一部手机，搞定安装、管理与还原。</p>
       <div class="actions">${cta}<a class="btn" href="/demo/">${icon('circle-play')}在线体验</a></div>
     </div>${router()}</section>${gallery()}</div>
-    <div class="trio wrap features">${features.map(([glyph, title, text]) => `<div>${icon(glyph)}<h3>${title}</h3><p>${text}</p></div>`).join('')}</div>
+    <section class="wrap features-wrap" aria-labelledby="core-features-heading"><h2 id="core-features-heading" class="sr-only">核心设计特点</h2><div class="trio features">${features.map(([glyph, title, text]) => `<div>${icon(glyph)}<h3>${title}</h3><p>${text}</p></div>`).join('')}</div></section>
     <section class="band"><div class="wrap split"><div>
       <div class="eyebrow">${icon('smartphone')}ZTEPlus 工具箱</div>
       <h2>连上 Wi-Fi，<br>从手机开始。</h2>
@@ -267,7 +280,7 @@ export function home() {
     <section class="wrap space"><div class="eyebrow">${icon('router')}支持机型</div>
       <div class="row"><h2>已支持 ${devices.length} 款路由器（${verifiedCount} 款全链路验证）</h2>${textLink('/devices/', '查询固件与硬件')}</div>
       <div class="model-list">${devices.map((d) => `<a href="${d.path}"><strong>${d.name}</strong><span>${d.code}</span><small>${d.statusLabel}</small>${icon('chevron-right')}</a>`).join('')}</div>
-      ${benchmarkSection()}
+      ${benchmarkSection(true)}
     </section>
     <section class="band start"><div class="wrap space"><div class="eyebrow">${icon('timer')}预计 3–5 分钟</div><h2>三步上手 ZTEPlus</h2>${steps()}
     <div class="actions">${cta}${textLink('/docs/install-and-restore/', '完整安装与恢复指南')}</div></div></section>`
@@ -281,18 +294,19 @@ export function devicePage() {
   <div class="filter"><label>${icon('search')}<input type="search" placeholder="搜索机型或板号，如 BE5100、E3710P" aria-label="搜索机型或板号"></label>
     <div class="switcher" role="group" aria-label="支持档位">${tiers.map((t, i) => `<button aria-pressed="${!i}" data-tier="${i ? t : ''}">${t}</button>`).join('')}</div></div>
   <div class="row results"><span role="status">共 ${devices.length} 款支持机型（${verifiedCount} 款全链路验证）</span>${textLink('/docs/compatibility/', '完整兼容性矩阵')}</div>
+  <h2 class="sr-only">支持机型列表</h2>
   <div class="models">${devices
     .map(
       (
         d,
-      ) => `<a href="${d.path}" class="model" data-model="${[d.name, d.code, d.board, ...d.aliases].join(' ')}" data-grade="${d.tier}">
-    <div class="row"><h2>${d.name}</h2><small>${d.statusLabel}</small></div><span>${d.codes}</span>
+      ) => `<a href="${d.path}" class="model" data-model="${[d.name, d.code, d.board, ...d.aliases].join(' ')}" data-grade="${d.tier}" data-verified="${d.verified}">
+    <div class="row"><h3>${d.name}</h3><small>${d.statusLabel}</small></div><span>${d.codes}</span>
     <dl><dt>最低固件</dt><dd>${d.min_firmware}</dd><dt>芯片 / 内存</dt><dd>${d.chip} · ${d.ram}</dd><dt>无线方案</dt><dd>${d.wifi}</dd></dl>
     <span class="text-link">查看硬件档案${icon('arrow-right')}</span></a>`,
     )
     .join('')}</div>
-  <div id="empty" hidden>没有找到匹配的机型。<button>清除筛选</button></div>
-  ${benchmarkSection()}
+  <div id="empty" hidden>没有找到匹配的机型。<button type="button">清除筛选</button></div>
+  ${benchmarkSection(false)}
   <aside class="notice">${icon('info')}<div>紧凑完整版适配 256 MiB 内存。Lite (Beta) 提供轻量控制台和加密 DoT，不含 AI MCP 或原厂无线调优。插件 Beta 的实测范围请查看<a href="/docs/versions/v2.0.0-validation/">版本验证记录</a>。</div></aside>
   <div class="actions">${textLink(github + '/issues/new?template=device_adaptation.yml', '申请适配机型')}${textLink('/docs/device-adaptation/', '参与机型适配')}</div></div>`
 }
@@ -361,18 +375,19 @@ export function downloadPage() {
     <div class="row release-status"><span id="version" role="status">v2.0.1 · GitHub Releases</span>${textLink(releases, '所有版本')}</div>
     <div class="platforms">${platforms
       .map(
-        ([glyph, os, info, hint, assets]) => `<section><div class="glyph">${icon(glyph)}</div>
+        ([glyph, os, info, hint, assets]) => `<section data-os="${os.toLowerCase()}"><div class="platform-top"><div class="glyph">${icon(glyph)}</div><span class="os-badge" hidden>推荐 · 当前系统</span></div>
       <h2>${os}</h2><small>${info}</small>
       <div class="asset-list">${assets.map(([label, file]) => `<a class="btn primary" data-asset="ZTEPlus-Tool-${file}" title="ZTEPlus-Tool-${file}" href="${releases}/download/v2.0.1/ZTEPlus-Tool-${file}">${icon('download')}${label}</a>`).join('')}</div>
-      <details><summary>文件名与首次运行</summary>${assets.map(([, file]) => `<code>ZTEPlus-Tool-${file}</code>`).join('')}<p>${hint}</p></details></section>`,
+      <p class="os-hint">${hint}</p>
+      <details><summary>查看文件名</summary>${assets.map(([, file]) => `<code>ZTEPlus-Tool-${file}</code>`).join('')}</details></section>`,
       )
       .join('')}</div>
     <details class="verify"><summary>${icon('shield-check')}如何校验下载文件？</summary><p>打开同一版本的 <a href="${releases}/download/v2.0.1/SHA256SUMS.txt" data-asset="SHA256SUMS.txt">SHA256SUMS.txt</a>，按文件名找到对应的 SHA256 值。用下方命令计算本地文件摘要，将「文件名」替换为下载文件的实际名称。Android 可使用本地文件校验工具。逐位核对，一致后再打开。</p>
     <dl><dt>Windows PowerShell</dt><dd><code>Get-FileHash -Algorithm SHA256 "文件名"</code></dd><dt>macOS</dt><dd><code>shasum -a 256 "文件名"</code></dd><dt>Linux</dt><dd><code>sha256sum "文件名"</code></dd></dl></details>
     <section class="quick"><h2>首次安装 · 约 3–5 分钟</h2>${steps()}
     <aside class="notice">${icon('hard-drive')}<div><strong>请单独保存备份。</strong> Android 冷备后点「导出」另存，桌面端备份与 SSH 私钥位于用户目录的 <code>Documents/ZTEPlus</code>。请勿公开这些文件。</div></aside>
-    <p>首次启用临时 Telnet 时，路由器会重启约 1 分钟，请勿断电。确认回连同一 Wi-Fi 后等待向导继续。默认控制台地址为 <code>http://192.168.5.1:9099</code>，如已更改网关，请替换为实际地址。</p>
+    <aside class="notice warn">${icon('triangle-alert')}<div><strong>首次开启临时 Telnet 时路由器会重启约 1 分钟，请勿断电。</strong> 确认设备回连同一 Wi-Fi 后等待向导继续；装好后默认控制台地址为 <code>http://192.168.5.1:9099</code>（若改过网关请替换为实际地址）。</div></aside>
     <div class="actions">${textLink('/docs/install-and-restore/', '安装与恢复指南')}${textLink('/docs/companion/', '工具箱使用手册')}</div></section></div>`
 }
 
-export const notFound = `<div class="wrap missing"><div class="eyebrow">${icon('unplug')}404</div><h1>这条链接已断开</h1><p>页面可能已移动。试试搜索文档，或从首页重新出发。</p><div class="actions"><a class="btn primary" href="/">返回首页</a><button class="btn" data-search>${icon('search')}搜索文档</button></div></div>`
+export const notFound = `<div class="wrap missing"><div class="eyebrow">${icon('unplug')}404</div><h1>这条链接已断开</h1><p>页面可能已移动。试试搜索文档，或从首页重新出发。</p><div class="actions"><a class="btn primary" href="/">返回首页</a><button type="button" class="btn" data-search>${icon('search')}搜索文档</button></div></div>`

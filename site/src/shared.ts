@@ -52,12 +52,12 @@ ${path === '/404.html' ? '<meta name="robots" content="noindex">' : `<link rel="
 <a class="skip" href="#main">跳至正文</a>
 <header class="topbar"><div class="wrap top-inner">${logo}<nav aria-label="主导航">${links}</nav>
 <div class="tools">
-<button class="search-open" data-search aria-label="搜索文档">${icon('search')}<span>搜索文档</span><kbd>⌘ K</kbd></button>
-<button id="theme" aria-label="切换明暗主题" title="切换明暗主题">${icon('moon')}${icon('sun')}</button>
+<button type="button" class="search-open" data-search aria-label="搜索文档">${icon('search')}<span>搜索文档</span><kbd>⌘ K</kbd></button>
+<button type="button" id="theme" aria-label="切换明暗主题" title="切换明暗主题">${icon('moon')}${icon('sun')}</button>
 <a class="git" href="${github}" aria-label="GitHub 仓库" title="GitHub">${githubIcon}</a>
-<button class="mobile-menu" data-open="menu" aria-label="打开导航">${icon('menu')}</button>
+<button type="button" class="mobile-menu" data-open="menu" aria-label="打开导航">${icon('menu')}</button>
 </div></div></header>
-<dialog id="menu" class="drawer"><div class="drawer-top">${logo}<button data-close aria-label="关闭导航">${icon('x')}</button></div><nav>${links}<a href="${github}">GitHub ${icon('arrow-up-right')}</a></nav></dialog>
+<dialog id="menu" class="drawer"><div class="drawer-top">${logo}<button type="button" data-close aria-label="关闭导航">${icon('x')}</button></div><nav>${links}<a href="${github}">GitHub ${icon('arrow-up-right')}</a></nav></dialog>
 <main id="main">${main}</main>
 ${
   docs
@@ -65,16 +65,18 @@ ${
     : `<footer><div class="wrap"><div class="footer-top">${logo}<nav>${links}<a href="${github}">GitHub ${icon('arrow-up-right')}</a></nav></div>
 <div class="footer-bottom"><span>独立开源社区项目，与中兴通讯无关联。仅用于自有零售设备。</span><a href="${github}/blob/main/LICENSE">核心 GPL-3.0</a><span>官方插件 MIT</span></div></div></footer>`
 }
-<dialog id="search" aria-label="搜索文档"><div class="search-field">${icon('search')}<input aria-label="输入关键词" type="search" placeholder="搜索文档、机型、命令…" autocomplete="off"><button data-close aria-label="关闭搜索">${icon('x')}</button></div>
+<dialog id="search" aria-label="搜索文档"><div class="search-field">${icon('search')}<input aria-label="输入关键词" type="search" placeholder="搜索文档、机型、命令…" autocomplete="off"><button type="button" class="search-clear" hidden aria-label="清空搜索">${icon('x')}</button><button type="button" data-close aria-label="关闭搜索">${icon('x')}</button></div>
 <div class="search-list"><div role="status"></div><div id="results"></div></div>
 <div class="search-hints">↑ ↓ 切换　 ↵ 打开　 Esc 关闭</div></dialog>
-<dialog id="zoom" aria-label="截图预览"><button data-close aria-label="关闭预览">${icon('x')}</button><img alt=""></dialog>
+<dialog id="zoom" aria-label="截图预览"><button type="button" data-close aria-label="关闭预览">${icon('x')}</button><img alt=""></dialog>
+<div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 </body></html>`
 }
 
 export interface SearchItem {
   path: string
   title: string
+  group: string
   section: string
   body: string
 }

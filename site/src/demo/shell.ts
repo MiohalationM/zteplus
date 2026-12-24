@@ -65,6 +65,7 @@ export async function buildDemo() {
     <meta name="color-scheme" content="light dark">
     <title>在线体验 · ZTEPlus</title><link rel="canonical" href="${origin}/demo/">
     <meta name="description" content="在浏览器中体验真实 ZTEPlus 控制台。无需路由器，模拟家庭网络、加密 DNS 和插件安装。">
+    <script>try{document.documentElement.dataset.theme=localStorage.getItem('site-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light')}catch{}</script>
     <link rel="icon" href="/assets/mark.svg"><link rel="stylesheet" href="/assets/style.css">
     <link rel="stylesheet" href="/demo/demo.css"><script defer src="/demo/toolbar.js"></script>
     </head><body><header>

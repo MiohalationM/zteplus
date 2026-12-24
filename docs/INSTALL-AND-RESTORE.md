@@ -51,7 +51,7 @@
 `tools/` 目录已收敛为 **零 `pip` 依赖的 Python 3.10+ 离线核验与只读巡检脚本**（详见 [`tools/README.md`](../tools/README.md)）：
 
 ```bash
-# 1) 离线查看 6 款已登记机型并解码/往返校验原厂 config.bin
+# 1) 离线查看全部已登记机型并解码/往返校验原厂 config.bin
 python3 tools/zte_cfg.py --list-profiles
 python3 tools/zte_cfg.py backups/stock/config.bin
 
@@ -143,7 +143,7 @@ ZTEPlus-Tool mcp
 | [`companion/README.md`](../companion/README.md) | 四端工具箱 `ZTEPlus-Tool` 使用与构建说明 |
 | [`tools/README.md`](../tools/README.md) | 离线核验、只读巡检与静态 Dropbear 可复现构建脚本 |
 | [`docs/COMPATIBILITY.md`](COMPATIBILITY.md) | 机型、固件与宿主机兼容性矩阵 |
-| [`docs/devices/README.md`](devices/README.md) | 6 款已验证真机硬件档案索引 |
+| [`docs/devices/README.md`](devices/README.md) | 7 款支持机型硬件档案索引（6 款全链路验证） |
 | [`SOURCE-OFFER.md`](../SOURCE-OFFER.md) | GPL-3.0 对应源码与可复现构建命令 |
 | [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) | 第三方许可证声明与 2.0 正式发行的 15 个文件清单 |
 | [`docs/design/API-CONTRACT.md`](design/API-CONTRACT.md) | HTTP API v1 与 Streamable HTTP MCP 契约 |

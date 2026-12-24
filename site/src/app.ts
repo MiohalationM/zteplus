@@ -7,6 +7,16 @@ const all = (selector: string, root: ParentNode = document) => [
 ]
 const pressed = (el: HTMLElement, on: boolean) => el.setAttribute('aria-pressed', String(on))
 const theme = document.documentElement
+
+function announce(msg: string) {
+  const box = document.getElementById('live-announcer')
+  if (!box) return
+  box.textContent = ''
+  requestAnimationFrame(() => {
+    box.textContent = msg
+  })
+}
+
 one('#theme').onclick = () => {
   const value = theme.dataset.theme === 'dark' ? 'light' : 'dark'
   theme.dataset.theme = value
@@ -20,6 +30,11 @@ for (const button of all('[data-open]'))
     const target = one('#' + button.dataset.open)
     if (target instanceof HTMLDialogElement) return target.showModal()
     const drawer = one<HTMLDialogElement>('#doc-drawer')
+    const titleEl = drawer.querySelector('.drawer-title')
+    if (titleEl && button.dataset.drawerTitle) {
+      titleEl.textContent = button.dataset.drawerTitle
+    }
+    drawer.dataset.side = button.dataset.drawerSide || 'right'
     const prev = drawer.querySelector('nav')
     prev?.remove()
     const nav = target.cloneNode(true) as HTMLElement
@@ -28,18 +43,23 @@ for (const button of all('[data-open]'))
     drawer.showModal()
     nav.querySelector('[aria-current]')?.scrollIntoView({ block: 'center' })
   }
+
 for (const dialog of document.querySelectorAll('dialog')) {
   dialog.onclick = (event) => {
     const target = event.target as Element
     if (target === dialog || target.closest('a, [data-close]')) dialog.close()
   }
 }
+
 const zoom = one<HTMLDialogElement>('#zoom')
 for (const button of all('[data-zoom]'))
   button.onclick = () => {
+    const imgs = [...button.querySelectorAll<HTMLImageElement>('img')]
+    const visibleInBtn = imgs.find((i) => getComputedStyle(i).display !== 'none')
     const shot =
-      one<HTMLImageElement>('img', button) ||
+      visibleInBtn ||
       one<HTMLImageElement>('.gallery-panel:not([hidden]) .screen:not([hidden]) img')
+    if (!shot) return
     const img = one<HTMLImageElement>('img', zoom)
     img.src = shot.src
     img.alt = shot.alt
@@ -47,6 +67,7 @@ for (const button of all('[data-zoom]'))
   }
 one('img', zoom).onclick = () => zoom.close()
 
+// Homepage preview gallery: always show full 8-tab desktop gallery on desktop (never trap dark mode in 1 image).
 const panels = all('.gallery-panel')
 const modes = all('[data-mode]')
 function mode(index: number) {
@@ -56,7 +77,7 @@ function mode(index: number) {
   })
 }
 if (modes.length) {
-  mode(matchMedia('(max-width:740px)').matches ? 1 : theme.dataset.theme === 'dark' ? 2 : 0)
+  mode(matchMedia('(max-width:740px)').matches ? 1 : 0)
   modes.forEach((button, i) => (button.onclick = () => mode(i)))
   for (const panel of panels) {
     const tabs = all('.shot-tabs button', panel)
@@ -74,6 +95,7 @@ if (modes.length) {
   }
 }
 
+// Devices page filter: truthfully track both total matching models and fully-verified count.
 const filter = one<HTMLInputElement>('.filter input')
 if (filter) {
   const models = all('[data-model]')
@@ -82,14 +104,20 @@ if (filter) {
   let selected = ''
   function update() {
     let n = 0
+    let verified = 0
     for (const item of models) {
       item.hidden =
         (!!selected && item.dataset.grade !== selected) ||
         !normalize(item.dataset.model!).includes(normalize(filter.value))
-      if (!item.hidden) n++
+      if (!item.hidden) {
+        n++
+        if (item.dataset.verified !== 'false') verified++
+      }
     }
     buttons.forEach((b) => pressed(b, b.dataset.tier === selected))
-    one('.results [role=status]').textContent = `共 ${n} 款真机验证`
+    const statusEl = one('.results [role=status]')
+    statusEl.textContent =
+      verified < n ? `共 ${n} 款支持机型（${verified} 款全链路验证）` : `共 ${n} 款全链路验证机型`
     one('#empty').hidden = n > 0
   }
   filter.oninput = update
@@ -106,6 +134,29 @@ if (filter) {
     filter.focus()
   }
   update()
+}
+
+// Download page: detect current OS, promote matching card CTA, demote secondary OS buttons.
+const osCards = all('.platforms section[data-os]')
+if (osCards.length) {
+  const ua = navigator.userAgent || ''
+  let detected = ''
+  if (/Android/i.test(ua)) detected = 'android'
+  else if (/Macintosh|Mac OS X/i.test(ua) && !/iPhone|iPad|iPod/i.test(ua)) detected = 'macos'
+  else if (/Windows/i.test(ua)) detected = 'windows'
+  else if (/Linux/i.test(ua)) detected = 'linux'
+
+  if (detected) {
+    for (const card of osCards) {
+      const match = card.dataset.os === detected
+      card.classList.toggle('is-recommended', match)
+      const badge = card.querySelector<HTMLElement>('.os-badge')
+      if (badge) badge.hidden = !match
+      for (const btn of all('.asset-list .btn', card)) {
+        btn.classList.toggle('primary', match)
+      }
+    }
+  }
 }
 
 const version = one('#version')
@@ -135,32 +186,75 @@ if (version) {
     })
 }
 
-for (const button of all('[data-copy]'))
-  button.onclick = async () => {
-    const code = one('code', button.closest('.code-block')!)
-    const label = one('span', button)
-    try {
-      await navigator.clipboard.writeText(code.textContent || '')
-      label.textContent = '已复制'
-    } catch {
+// Tactile copy buttons (code blocks & Skill raw copy) with race-free timers & aria-live announcements.
+const copyTimers = new WeakMap<HTMLElement, number>()
+async function handleCopyClick(button: HTMLElement, text: string, fallbackNode: HTMLElement | null, idleLabel: string) {
+  const label = one('span', button)
+  const prevTimer = copyTimers.get(button)
+  if (prevTimer) window.clearTimeout(prevTimer)
+  let delay = 2000
+  try {
+    await navigator.clipboard.writeText(text)
+    label.textContent = '已复制'
+    button.classList.add('is-copied')
+    announce('已复制到剪贴板')
+  } catch {
+    if (fallbackNode) {
       const range = document.createRange()
-      range.selectNodeContents(code)
+      range.selectNodeContents(fallbackNode)
       getSelection()?.removeAllRanges()
       getSelection()?.addRange(range)
-      label.textContent = '已选中，请手动复制'
     }
-    setTimeout(() => (label.textContent = '复制'), 2000)
+    label.textContent = '已选中，请手动复制'
+    delay = 4000
+    announce('请按快捷键手动复制已选中内容')
   }
+  const timer = window.setTimeout(() => {
+    label.textContent = idleLabel
+    button.classList.remove('is-copied')
+    copyTimers.delete(button)
+  }, delay)
+  copyTimers.set(button, timer)
+}
 
+for (const button of all('[data-copy]')) {
+  button.onclick = () => {
+    const code = one('code', button.closest('.code-block')!)
+    void handleCopyClick(button, code.textContent || '', code, '复制')
+  }
+}
+
+for (const button of all('[data-copy-raw]')) {
+  button.onclick = () => {
+    const ta = button.closest('.skill-guide')?.querySelector<HTMLTextAreaElement>('textarea')
+    if (!ta) return
+    void handleCopyClick(button, ta.value, null, '复制 Skill 原文')
+  }
+}
+
+// Docs sidebar viewport scroll (only when hidden), outline scrollspy (including bottom-of-page), and mobile back-to-top.
 if (one('.side')) {
   const side = one('.side')
-  const current = one('[aria-current]', side)
-  side.scrollTop = current.offsetTop - side.clientHeight / 2
+  const current = side.querySelector<HTMLElement>('[aria-current]')
+  if (current) {
+    const top = current.offsetTop
+    if (top < side.scrollTop + 40 || top + current.offsetHeight > side.scrollTop + side.clientHeight - 40) {
+      side.scrollTop = Math.max(0, top - side.clientHeight / 2)
+    }
+  }
   const toc = all('.outline .h2, .outline .h3')
-  const headings = toc.map((a) => document.getElementById(a.getAttribute('href')!.slice(1))!)
+  const headings = toc.map((a) => document.getElementById(a.getAttribute('href')!.slice(1))!).filter(Boolean)
+  const mobileTop = document.querySelector<HTMLElement>('.mobile-top')
   let previous = -1
   function track() {
-    const index = headings.findLastIndex((h) => h.getBoundingClientRect().top <= 150)
+    if (mobileTop) {
+      mobileTop.classList.toggle('is-visible', window.scrollY > 420)
+    }
+    if (!headings.length) return
+    const atBottom = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 24
+    const index = atBottom
+      ? headings.length - 1
+      : headings.findLastIndex((h) => h.getBoundingClientRect().top <= 150)
     if (index === previous) return
     toc[previous]?.removeAttribute('aria-current')
     if (index >= 0) {
@@ -179,8 +273,10 @@ if (one('.side')) {
   track()
 }
 
+// Local document search with CJK/ASCII boundary tokenization, group labels, clear button & retry recovery.
 const search = one<HTMLDialogElement>('#search')
 const query = one<HTMLInputElement>('input', search)
+const clearBtn = search.querySelector<HTMLButtonElement>('.search-clear')
 const results = one('#results')
 const status = one('[role=status]', search)
 const suggested = [
@@ -192,38 +288,34 @@ const suggested = [
 let items: SearchItem[] = []
 let cursor = -1
 
-function showMatches() {
-  if (!items.length) return
-  const terms = query.value.trim().toLowerCase().split(/\s+/).filter(Boolean)
-  const matches = items
-    .map((item) => {
-      if (!terms.length) return { item, score: suggested.includes(item.path) ? 1 : 0 }
-      const [title, section, body] = [item.title, item.section, item.body].map((text) => text.toLowerCase())
-      let score = 0
-      for (const t of terms) {
-        const points = section.includes(t) ? 10 : title.includes(t) ? 6 : body.includes(t) ? 1 : 0
-        if (!points) return { item, score: 0 }
-        score += points
-      }
-      return { item, score: score + Number(!section) }
-    })
-    .filter((m) => m.score)
-    .sort((a, b) => b.score - a.score)
-  status.textContent = !terms.length
-    ? '常用文档'
-    : !matches.length
-      ? '没有找到相关内容，试试缩短关键词。'
-      : `找到 ${matches.length} 个段落${matches.length > 35 ? '，显示前 35 个' : ''}`
-  cursor = -1
-  results.replaceChildren()
-  for (const { item } of matches.slice(0, 35)) {
-    const link = document.createElement('a')
-    link.href = item.path
-    const name = document.createElement('strong')
-    name.textContent = item.title + (item.section ? ' / ' + item.section : '')
-    const p = document.createElement('span')
-    const pos = Math.max(0, item.body.toLowerCase().indexOf(terms[0]) - 30)
-    p.textContent = (pos ? '…' : '') + item.body.slice(pos, pos + 115)
+function tokenizeQuery(raw: string): string[] {
+  const spaced = raw
+    .trim()
+    .toLowerCase()
+    .replace(/([\u4e00-\u9fff])([a-z0-9])/g, '$1 $2')
+    .replace(/([a-z0-9])([\u4e00-\u9fff])/g, '$1 $2')
+  return spaced.split(/\s+/).filter(Boolean)
+}
+
+function renderResultRow(item: SearchItem, terms: string[]) {
+  const link = document.createElement('a')
+  link.href = item.path
+  const head = document.createElement('div')
+  head.className = 'res-head'
+  const name = document.createElement('strong')
+  name.textContent = item.title + (item.section ? ' / ' + item.section : '')
+  head.append(name)
+  if (item.group) {
+    const tag = document.createElement('em')
+    tag.className = 'res-group'
+    tag.textContent = item.group
+    head.append(tag)
+  }
+  const p = document.createElement('span')
+  const firstTerm = terms[0] || ''
+  const pos = firstTerm ? Math.max(0, item.body.toLowerCase().indexOf(firstTerm) - 30) : 0
+  p.textContent = (pos ? '…' : '') + item.body.slice(pos, pos + 115)
+  if (terms.length) {
     for (const node of [name, p]) {
       const value = node.textContent!
       const term = terms.find((t) => value.toLowerCase().includes(t))
@@ -233,25 +325,96 @@ function showMatches() {
       mark.textContent = value.slice(start, start + term.length)
       node.replaceChildren(value.slice(0, start), mark, value.slice(start + term.length))
     }
-    link.append(name, p)
-    results.append(link)
+  }
+  link.append(head, p)
+  return link
+}
+
+function showMatches() {
+  if (clearBtn) clearBtn.hidden = !query.value.trim()
+  if (!items.length) return
+  const terms = tokenizeQuery(query.value)
+  const matches = items
+    .map((item) => {
+      if (!terms.length) return { item, score: suggested.includes(item.path) ? 1 : 0 }
+      const [title, section, group, body] = [item.title, item.section, item.group || '', item.body].map(
+        (text) => text.toLowerCase(),
+      )
+      let score = 0
+      for (const t of terms) {
+        const points = section.includes(t)
+          ? 10
+          : title.includes(t)
+            ? 6
+            : group.includes(t)
+              ? 3
+              : body.includes(t)
+                ? 1
+                : 0
+        if (!points) return { item, score: 0 }
+        score += points
+      }
+      return { item, score: score + Number(!section) }
+    })
+    .filter((m) => m.score)
+    .sort((a, b) => b.score - a.score)
+
+  cursor = -1
+  results.replaceChildren()
+
+  if (terms.length && !matches.length) {
+    status.textContent = '没有找到相关内容，试试缩短关键词或浏览常用文档：'
+    for (const item of items.filter((it) => suggested.includes(it.path))) {
+      results.append(renderResultRow(item, []))
+    }
+    return
+  }
+
+  status.textContent = !terms.length
+    ? '常用文档'
+    : `找到 ${matches.length} 个段落${matches.length > 35 ? '，显示前 35 个' : ''}`
+
+  for (const { item } of matches.slice(0, 35)) {
+    results.append(renderResultRow(item, terms))
   }
   results.parentElement!.scrollTop = 0
 }
+
+async function loadIndex() {
+  status.textContent = '正在加载本地索引…'
+  results.replaceChildren()
+  try {
+    const res = await fetch('/assets/search.json')
+    if (!res.ok) throw new Error('HTTP ' + res.status)
+    items = await res.json()
+    showMatches()
+  } catch {
+    status.textContent = '未能读取索引，请检查网络后重试。'
+    const retry = document.createElement('button')
+    retry.type = 'button'
+    retry.className = 'search-retry'
+    retry.textContent = '重新加载索引'
+    retry.onclick = () => void loadIndex()
+    results.replaceChildren(retry)
+  }
+}
+
 async function openSearch() {
   search.showModal()
   query.focus()
   query.select()
   if (items.length) return showMatches()
-  status.textContent = '正在加载本地索引…'
-  try {
-    const res = await fetch('/assets/search.json')
-    items = await res.json()
+  await loadIndex()
+}
+
+if (clearBtn) {
+  clearBtn.onclick = () => {
+    query.value = ''
     showMatches()
-  } catch {
-    status.textContent = '未能读取索引，请检查网络后重新打开搜索。'
+    query.focus()
   }
 }
+
 all('[data-search]').forEach((button) => (button.onclick = openSearch))
 query.oninput = showMatches
 query.onkeydown = (event) => {
@@ -272,4 +435,8 @@ document.addEventListener('keydown', (event) => {
     openSearch()
   }
 })
-if (!/Mac|iPhone|iPad/.test(navigator.platform)) one('kbd').textContent = 'Ctrl K'
+if (!/Mac|iPhone|iPad/i.test(navigator.userAgent || '')) {
+  for (const kbd of all('kbd')) {
+    if (kbd.textContent?.includes('⌘')) kbd.textContent = 'Ctrl K'
+  }
+}
