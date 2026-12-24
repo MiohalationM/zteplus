@@ -27,7 +27,7 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 	ui := *p.rec.Manifest.WebUI
 	ports := p.ports
 	running := p.rec.Manifest.Kind == "page" || (p.proc != nil && p.proc.alive())
-	pkgDir := m.pkgDir(id)
+	pkgDir, pkgOK := m.pkgDirForLocked(p.rec)
 	m.mu.Unlock()
 
 	if ui.UnixSocket || ui.AutoPort || ui.Port > 0 {
@@ -115,6 +115,10 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 
 	if ui.StaticDir == "" {
 		http.Error(w, "plugin web ui unavailable", http.StatusNotFound)
+		return
+	}
+	if !pkgOK {
+		http.Error(w, "USB 存储卷未挂载，暂无法访问插件静态界面", http.StatusServiceUnavailable)
 		return
 	}
 	rootDir := filepath.Join(pkgDir, filepath.FromSlash(ui.StaticDir))

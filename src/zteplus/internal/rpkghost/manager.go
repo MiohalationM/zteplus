@@ -64,6 +64,8 @@ type pluginRecord struct {
 	ID              string        `json:"id"`
 	Manifest        rpkg.Manifest `json:"manifest"`
 	PackageSHA256   string        `json:"package_sha256"`
+	StorageLocation string        `json:"storage_location,omitempty"`
+	USBVolumeID     string        `json:"usb_volume_id,omitempty"`
 	Autostart       bool          `json:"autostart"`
 	Network         NetworkConfig `json:"network"`
 	MCPEnabled      bool          `json:"mcp_enabled,omitempty"`
@@ -86,8 +88,10 @@ type managedPlugin struct {
 	cancelStart     context.CancelFunc
 	netUpRan        bool
 	logs            *logRing
-	state           string // stopped | starting | running | backoff | failed
+	state           string // stopped | starting | running | backoff | failed | waiting_usb | usb_detached
 	lastErr         string
+	usbStarting     bool
+	usbEjected      bool
 	crashes         []time.Time
 	retryAt         time.Time
 	lastRunAt       time.Time
@@ -125,6 +129,9 @@ func New(o Options) (*Manager, error) {
 	}
 	if o.Free == nil {
 		o.Free = util.FreeSpace
+	}
+	if o.USBFree == nil {
+		o.USBFree = o.Free
 	}
 	if o.Floor < 2621440 {
 		o.Floor = 2621440
@@ -209,7 +216,128 @@ func (m *Manager) configDir(id string) string  { return filepath.Join(m.o.Root, 
 func (m *Manager) dataDir(id string) string    { return filepath.Join(m.o.Root, id, "data") }
 func (m *Manager) runtimeDir(id string) string { return filepath.Join(m.o.Runtime, id) }
 func (m *Manager) valuesPath(id string) string { return filepath.Join(m.o.Root, id, "values.json") }
+
+func normalizeStorageLocation(s string) string {
+	if strings.EqualFold(strings.TrimSpace(s), StorageUSB) {
+		return StorageUSB
+	}
+	return StorageInternal
+}
+
+func isUSBRecord(rec *pluginRecord) bool {
+	return rec != nil && normalizeStorageLocation(rec.StorageLocation) == StorageUSB
+}
+
+func (m *Manager) usbPluginRoot(mountPoint, id string) string {
+	return filepath.Join(filepath.Clean(mountPoint), ".zteplus", "plugins", id)
+}
+
+func (m *Manager) usbActiveForLocked(rec *pluginRecord) (mountPoint, volID string, execCapable, ok bool) {
+	if m.o.USBActiveVolume == nil {
+		return "", "", false, false
+	}
+	mnt, vid, execCap := m.o.USBActiveVolume()
+	mnt = strings.TrimSpace(mnt)
+	vid = strings.TrimSpace(vid)
+	if mnt == "" {
+		return "", "", false, false
+	}
+	if rec != nil && rec.USBVolumeID != "" && vid != rec.USBVolumeID {
+		return "", "", false, false
+	}
+	return filepath.Clean(mnt), vid, execCap, true
+}
+
+func (m *Manager) heavyRootForLocked(rec *pluginRecord) (string, bool) {
+	if !isUSBRecord(rec) {
+		return m.pluginRoot(rec.ID), true
+	}
+	mnt, _, _, ok := m.usbActiveForLocked(rec)
+	if !ok {
+		return "", false
+	}
+	return m.usbPluginRoot(mnt, rec.ID), true
+}
+
+func (m *Manager) pkgDirForLocked(rec *pluginRecord) (string, bool) {
+	root, ok := m.heavyRootForLocked(rec)
+	if !ok {
+		return "", false
+	}
+	return filepath.Join(root, "pkg"), true
+}
+
+func (m *Manager) prevPkgDirForLocked(rec *pluginRecord) (string, bool) {
+	root, ok := m.heavyRootForLocked(rec)
+	if !ok {
+		return "", false
+	}
+	return filepath.Join(root, "pkg.prev"), true
+}
+
+func (m *Manager) pluginDirsLocked(rec *pluginRecord) pluginRuntimeDirs {
+	if !isUSBRecord(rec) {
+		dirs := pluginRuntimeDirs{
+			pkgDir:      m.pkgDir(rec.ID),
+			dataDir:     m.dataDir(rec.ID),
+			storageTier: "flash",
+			execCapable: true,
+			usbOK:       true,
+		}
+		if mnt, _, _, ok := m.usbActiveForLocked(nil); ok {
+			dirs.usbDir = mnt
+		}
+		return dirs
+	}
+	mnt, _, execCap, ok := m.usbActiveForLocked(rec)
+	if !ok {
+		return pluginRuntimeDirs{
+			storageTier: "usb",
+			execCapable: false,
+			usbOK:       false,
+		}
+	}
+	root := m.usbPluginRoot(mnt, rec.ID)
+	return pluginRuntimeDirs{
+		pkgDir:      filepath.Join(root, "pkg"),
+		dataDir:     filepath.Join(root, "data"),
+		storageTier: "usb",
+		usbDir:      root,
+		execCapable: execCap,
+		usbOK:       true,
+	}
+}
+
+func (m *Manager) refreshUSBSchemaLocked(p *managedPlugin) {
+	if p == nil || !isUSBRecord(p.rec) {
+		return
+	}
+	pkgDir, ok := m.pkgDirForLocked(p.rec)
+	if !ok {
+		return
+	}
+	schemaRaw, err := os.ReadFile(filepath.Join(pkgDir, "ui-schema.json"))
+	if err != nil {
+		return
+	}
+	schema, err := rpkg.ParseUISchema(schemaRaw)
+	if err != nil || schema == nil {
+		return
+	}
+	p.schema = schema
+	if len(p.values) == 0 {
+		p.values = rpkg.Defaults(schema)
+	}
+}
+
 func (m *Manager) reclaimableBytesLocked(id string) int64 {
+	if p := m.plugins[id]; p != nil && isUSBRecord(p.rec) {
+		root, ok := m.heavyRootForLocked(p.rec)
+		if !ok {
+			return 0
+		}
+		return util.DirSizeBytes(filepath.Join(root, "pkg")) + util.DirSizeBytes(filepath.Join(root, "pkg.prev"))
+	}
 	if m.o.Root == "" {
 		return 0
 	}
@@ -239,8 +367,12 @@ func (m *Manager) load() error {
 			m.quarantined++
 			continue
 		}
-		schemaRaw, _ := os.ReadFile(filepath.Join(m.pkgDir(rec.ID), "ui-schema.json"))
-		schema, _ := rpkg.ParseUISchema(schemaRaw)
+		rec.StorageLocation = normalizeStorageLocation(rec.StorageLocation)
+		var schema *rpkg.UISchema
+		if pkgDir, ok := m.pkgDirForLocked(rec); ok {
+			schemaRaw, _ := os.ReadFile(filepath.Join(pkgDir, "ui-schema.json"))
+			schema, _ = rpkg.ParseUISchema(schemaRaw)
+		}
 		vals := map[string]any{}
 		if vb, err := os.ReadFile(m.valuesPath(rec.ID)); err == nil {
 			_ = json.Unmarshal(vb, &vals)
@@ -481,17 +613,19 @@ func (m *Manager) ConfigBundle(id string) (ConfigBundle, error) {
 		bundle.ConfigFiles[cf.Name] = string(b)
 	}
 	if p.rec.InlineScript {
-		if entry := p.rec.Manifest.Entry; entry != "" {
-			if clean, err := rpkg.SafeRelPath(entry); err == nil {
-				if s, ok := readEditableScript(filepath.Join(m.pkgDir(id), filepath.FromSlash(clean)), maxRunScriptBytes); ok {
-					bundle.RunScript = s
+		if pkgDir, ok := m.pkgDirForLocked(p.rec); ok {
+			if entry := p.rec.Manifest.Entry; entry != "" {
+				if clean, err := rpkg.SafeRelPath(entry); err == nil {
+					if s, ok := readEditableScript(filepath.Join(pkgDir, filepath.FromSlash(clean)), maxRunScriptBytes); ok {
+						bundle.RunScript = s
+					}
 				}
 			}
-		}
-		if stop := p.rec.Manifest.Stop; stop != "" {
-			if clean, err := rpkg.SafeRelPath(stop); err == nil {
-				if s, ok := readEditableScript(filepath.Join(m.pkgDir(id), filepath.FromSlash(clean)), maxStopScriptBytes); ok {
-					bundle.StopScript = s
+			if stop := p.rec.Manifest.Stop; stop != "" {
+				if clean, err := rpkg.SafeRelPath(stop); err == nil {
+					if s, ok := readEditableScript(filepath.Join(pkgDir, filepath.FromSlash(clean)), maxStopScriptBytes); ok {
+						bundle.StopScript = s
+					}
 				}
 			}
 		}
@@ -549,11 +683,17 @@ func (m *Manager) itemLocked(p *managedPlugin) Item {
 	}
 	editable := false
 	if rec.InlineScript && rec.Manifest.Entry != "" {
-		if clean, err := rpkg.SafeRelPath(rec.Manifest.Entry); err == nil {
-			_, editable = readEditableScript(filepath.Join(m.pkgDir(rec.ID), filepath.FromSlash(clean)), maxRunScriptBytes)
+		if pkgDir, ok := m.pkgDirForLocked(rec); ok {
+			if clean, err := rpkg.SafeRelPath(rec.Manifest.Entry); err == nil {
+				_, editable = readEditableScript(filepath.Join(pkgDir, filepath.FromSlash(clean)), maxRunScriptBytes)
+			}
 		}
 	}
-	_, prevErr := os.Stat(m.prevPkgDir(rec.ID))
+	prevAvailable := false
+	if prevDir, ok := m.prevPkgDirForLocked(rec); ok {
+		_, prevErr := os.Stat(prevDir)
+		prevAvailable = prevErr == nil && rec.PreviousVersion != ""
+	}
 	_, _, iconURL, hasCustomIcon := m.iconMetaLocked(p)
 	_, missingDep := m.checkDependencyLocked(rec.Manifest)
 	var dependedBy []string
@@ -587,6 +727,8 @@ func (m *Manager) itemLocked(p *managedPlugin) Item {
 		SignatureStatus:   rec.SignatureStatus,
 		Publisher:         rec.Publisher,
 		PackageSHA256:     rec.PackageSHA256,
+		StorageLocation:   normalizeStorageLocation(rec.StorageLocation),
+		USBVolumeID:       rec.USBVolumeID,
 		State:             p.state,
 		Running:           running,
 		Autostart:         rec.Autostart,
@@ -623,7 +765,7 @@ func (m *Manager) itemLocked(p *managedPlugin) Item {
 		AutoUpdate:        rec.AutoUpdate,
 		UpdateStatus:      p.updateStatus,
 		DiskBytes:         m.reclaimableBytesLocked(rec.ID),
-		RollbackAvailable: prevErr == nil && rec.PreviousVersion != "",
+		RollbackAvailable: prevAvailable,
 		PreviousVersion:   rec.PreviousVersion,
 		InstalledAt:       rec.InstalledAt,
 		ETag:              p.etag,
@@ -634,14 +776,34 @@ func (m *Manager) itemLocked(p *managedPlugin) Item {
 // Public key is optional: signed packages verify when pubKey is given; unsigned
 // packages install cleanly with SignatureStatus == "unsigned".
 func (m *Manager) Install(ctx context.Context, r io.ReaderAt, size int64, pubKey ed25519.PublicKey, marketRepo string, marketAsset int64) (Item, error) {
-	return m.install(ctx, r, size, pubKey, marketRepo, marketAsset, nil)
+	return m.install(ctx, r, size, pubKey, marketRepo, marketAsset, nil, InstallOptions{})
 }
 
-func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey ed25519.PublicKey, marketRepo string, marketAsset int64, auto *UpdateTarget) (Item, error) {
+// InstallWithOptions extracts and installs (or upgrades) an .rpkg archive using
+// explicit placement options (internal flash vs bound external USB storage).
+func (m *Manager) InstallWithOptions(ctx context.Context, r io.ReaderAt, size int64, pubKey ed25519.PublicKey, marketRepo string, marketAsset int64, opts InstallOptions) (Item, error) {
+	return m.install(ctx, r, size, pubKey, marketRepo, marketAsset, nil, opts)
+}
+
+func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey ed25519.PublicKey, marketRepo string, marketAsset int64, auto *UpdateTarget, opts InstallOptions) (Item, error) {
 	if err := m.guardErr(); err != nil {
 		return Item{}, err
 	}
-	rep, err := rpkg.Inspect(ctx, r, size, pubKey)
+	explicitStorage := strings.ToLower(strings.TrimSpace(opts.Storage))
+	if explicitStorage != "" && explicitStorage != StorageInternal && explicitStorage != StorageUSB {
+		return Item{}, fmt.Errorf("不支持的插件存储位置 %q", opts.Storage)
+	}
+	inspectMaxPkg, inspectMaxExp := int64(rpkg.MaxPackage), int64(rpkg.MaxExpanded)
+	if explicitStorage == StorageUSB {
+		inspectMaxPkg, inspectMaxExp = USBMaxPackage, USBMaxExpanded
+	} else if explicitStorage == "" && auto != nil {
+		m.mu.Lock()
+		if ex := m.plugins[auto.ID]; ex != nil && isUSBRecord(ex.rec) {
+			inspectMaxPkg, inspectMaxExp = USBMaxPackage, USBMaxExpanded
+		}
+		m.mu.Unlock()
+	}
+	rep, err := rpkg.InspectWithLimits(ctx, r, size, pubKey, inspectMaxPkg, inspectMaxExp)
 	if err != nil {
 		return Item{}, err
 	}
@@ -662,11 +824,51 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	if auto != nil && (existing == nil || id != auto.ID || !existing.rec.AutoUpdate || existing.rec.MarketRepo != auto.Repo || existing.rec.MarketAssetID != auto.AssetID || !existing.rec.trustedMarket() || existing.rec.Publisher != rep.Publisher || rep.SignatureStatus != rpkg.SigVerified || rep.Manifest.Files == nil) {
 		return Item{}, rpkg.ErrInvalidSignature
 	}
+	target := explicitStorage
+	if target == "" {
+		if existing != nil {
+			target = normalizeStorageLocation(existing.rec.StorageLocation)
+		} else {
+			target = StorageInternal
+		}
+	}
+	if existing != nil && normalizeStorageLocation(existing.rec.StorageLocation) != target {
+		return Item{}, fmt.Errorf("插件 %s 当前安装在 %s，请先卸载后再切换存储位置到 %s", id, normalizeStorageLocation(existing.rec.StorageLocation), target)
+	}
+	if rep.Manifest.Requires != nil && rep.Manifest.Requires.Storage == rpkg.StorageUSBRequired && target != StorageUSB {
+		return Item{}, fmt.Errorf("%w: 插件 %s 声明 requires.storage=usb_required，请选择 USB 存储安装", ErrUSBRequired, id)
+	}
+
+	isUSB := target == StorageUSB
+	internalRoot := m.pluginRoot(id)
+	heavyRoot := internalRoot
+	var usbMount, usbVolID string
+	var freeFn func(string) (int64, error)
+	var freePath string
+	var floor int64
+	if isUSB {
+		var ok bool
+		usbMount, usbVolID, _, ok = m.usbActiveForLocked(nil)
+		if !ok || usbVolID == "" {
+			return Item{}, ErrUSBUnavailable
+		}
+		if existing != nil && existing.rec.USBVolumeID != "" && existing.rec.USBVolumeID != usbVolID {
+			return Item{}, fmt.Errorf("%w: 插件 %s 绑定到其他 USB 卷", ErrUSBUnavailable, id)
+		}
+		heavyRoot = m.usbPluginRoot(usbMount, id)
+		freeFn = m.o.USBFree
+		freePath = usbMount
+		floor = USBFloorBytes
+	} else {
+		freeFn = m.o.Free
+		freePath = m.o.Root
+		floor = m.o.Floor
+	}
+
 	// The extracted entry may coexist with its compressed file. Limit the
 	// actual decompressor output to the free budget as well as preflighting it.
-	root := m.pluginRoot(id)
-	free, err := m.o.Free(m.o.Root)
-	budget := free - m.o.Floor - 64*1024
+	free, err := freeFn(freePath)
+	budget := free - floor - 64*1024
 	peak := rep.ExpandedBytes
 	var xzSize int64
 	for _, f := range rep.Files {
@@ -684,42 +886,59 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 		return Item{}, ErrSpace
 	}
 	if budget < needed && existing != nil {
-		prevBytes := util.DirSizeBytes(filepath.Join(root, "pkg.prev")) +
-			util.DirSizeBytes(filepath.Join(root, "config.prev")) +
-			util.DirSizeBytes(filepath.Join(root, "values.json.prev"))
-		livePkgBytes := util.DirSizeBytes(filepath.Join(root, "pkg"))
+		prevBytes := util.DirSizeBytes(filepath.Join(heavyRoot, "pkg.prev"))
+		livePkgBytes := util.DirSizeBytes(filepath.Join(heavyRoot, "pkg"))
+		if !isUSB {
+			prevBytes += util.DirSizeBytes(filepath.Join(internalRoot, "config.prev")) +
+				util.DirSizeBytes(filepath.Join(internalRoot, "values.json.prev"))
+		}
 		if budget+prevBytes >= needed {
-			// Reclaiming stale rollback backup frees enough flash for a full staged upgrade.
-			_ = os.RemoveAll(filepath.Join(root, "pkg.prev"))
-			_ = os.RemoveAll(filepath.Join(root, "config.prev"))
-			_ = os.RemoveAll(filepath.Join(root, "values.json.prev"))
-			if f2, e2 := m.o.Free(m.o.Root); e2 == nil {
+			// Reclaiming stale rollback backup frees enough space for a full staged upgrade.
+			_ = os.RemoveAll(filepath.Join(heavyRoot, "pkg.prev"))
+			_ = os.RemoveAll(filepath.Join(internalRoot, "config.prev"))
+			_ = os.RemoveAll(filepath.Join(internalRoot, "values.json.prev"))
+			if f2, e2 := freeFn(freePath); e2 == nil {
 				free = f2
-				budget = free - m.o.Floor - 64*1024
+				budget = free - floor - 64*1024
 			}
-		} else if budget+prevBytes+livePkgBytes >= needed {
+		} else if !isUSB && budget+prevBytes+livePkgBytes >= needed {
 			// Tight-flash same-ID upgrade: reclaim old pkg/ after stopping while keeping config/ & data/ intact.
 			inPlace = true
 		}
 	}
 	// Reserve at least the compressed size for a staged raw executable.
-	// ExtractLimited enforces the real expansion against the remaining budget.
+	// ExtractLimited/ExtractWithLimits enforce the real expansion against the remaining budget.
 	if !inPlace && budget < needed {
-		return Item{}, formatSpaceError(free, needed, m.o.Floor)
+		if isUSB {
+			return Item{}, fmt.Errorf("%w: USB 可用空间不足（当前可用 %.1f MiB，本次需约 %.1f MiB，安全底线 %.1f MiB）",
+				ErrSpace, float64(max(free, 0))/(1024*1024), float64(needed)/(1024*1024), float64(floor)/(1024*1024))
+		}
+		return Item{}, formatSpaceError(free, needed, floor)
 	}
-	if err := os.MkdirAll(root, 0755); err != nil {
+	if isUSB {
+		// Ensure internal flash still has headroom for config/, values.json, and registry.json.
+		if err := m.checkFlashLocked(64 * 1024); err != nil {
+			return Item{}, err
+		}
+		if err := os.MkdirAll(heavyRoot, 0755); err != nil {
+			return Item{}, err
+		}
+	}
+	if err := os.MkdirAll(internalRoot, 0755); err != nil {
 		return Item{}, err
 	}
+	root := internalRoot
 	wasRunning := existing != nil && existing.proc.alive()
 	oldVer := ""
 	if existing != nil {
 		oldVer = existing.rec.Manifest.Version
 	}
-	livePkg := filepath.Join(root, "pkg")
+	livePkg := filepath.Join(heavyRoot, "pkg")
 	liveConfig := m.configDir(id)
 	liveValues := m.valuesPath(id)
 	var ramBak string
 	var stage string
+	var heavyStage string
 	var hasPkgBackup, hasConfigBackup, hasValuesBackup bool
 	var pkgBytes, configBytes, valuesBytes int64
 	keepRAMBackup := false
@@ -886,20 +1105,34 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 			return failInPlace(formatSpaceError(free, needed, m.o.Floor))
 		}
 	}
-	stage, err = os.MkdirTemp(root, ".stage-*")
+	stage, err = os.MkdirTemp(internalRoot, ".stage-*")
 	if err != nil {
 		return failInPlace(err)
 	}
 	defer os.RemoveAll(stage)
-	pkg, config := filepath.Join(stage, "pkg"), filepath.Join(stage, "config")
-	report, err := rpkg.ExtractLimited(ctx, r, size, pkg, pubKey, budget)
+	heavyStage = stage
+	if isUSB {
+		heavyStage, err = os.MkdirTemp(heavyRoot, ".stage-*")
+		if err != nil {
+			return failInPlace(err)
+		}
+		defer os.RemoveAll(heavyStage)
+	}
+	pkg, config := filepath.Join(heavyStage, "pkg"), filepath.Join(stage, "config")
+	var report *rpkg.Report
+	if isUSB {
+		report, err = rpkg.ExtractWithLimits(ctx, r, size, pkg, pubKey, USBMaxPackage, min(int64(USBMaxExpanded), budget))
+	} else {
+		report, err = rpkg.ExtractLimited(ctx, r, size, pkg, pubKey, budget)
+	}
 	if err != nil {
 		return failInPlace(err)
 	}
 	if report.SHA256 != rep.SHA256 {
 		return failInPlace(errors.New("安装包内容已变更"))
 	}
-	if err := os.MkdirAll(m.dataDir(id), 0755); err != nil {
+	dataDir := filepath.Join(heavyRoot, "data")
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		return failInPlace(err)
 	}
 	if err := os.Mkdir(config, 0700); err != nil {
@@ -936,11 +1169,13 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	}
 
 	rec := &pluginRecord{
-		ID:            id,
-		Manifest:      rep.Manifest,
-		packageSource: packageSource{SignatureStatus: rep.SignatureStatus, Publisher: rep.Publisher, MarketRepo: marketRepo, MarketAssetID: marketAsset},
-		PackageSHA256: rep.SHA256,
-		InstalledAt:   m.o.Now().UTC().Format(time.RFC3339),
+		ID:              id,
+		Manifest:        rep.Manifest,
+		packageSource:   packageSource{SignatureStatus: rep.SignatureStatus, Publisher: rep.Publisher, MarketRepo: marketRepo, MarketAssetID: marketAsset},
+		PackageSHA256:   rep.SHA256,
+		StorageLocation: target,
+		USBVolumeID:     usbVolID,
+		InstalledAt:     m.o.Now().UTC().Format(time.RFC3339),
 	}
 	if rep.SignatureStatus == rpkg.SigVerified && rep.Manifest.Files != nil {
 		rec.PublisherPubKey = append(ed25519.PublicKey(nil), pubKey...)
@@ -1025,7 +1260,7 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	if existing != nil {
 		mp.logs = existing.logs
 	}
-	if err := m.switchVersionLocked(mp, stage, false, inPlace); err != nil {
+	if err := m.switchVersionLocked(mp, heavyStage, stage, false, inPlace); err != nil {
 		return failInPlace(err)
 	}
 	m.emitEvent("plugin.install", "success")
@@ -1060,12 +1295,13 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	}
 	// After a healthy dual-slot upgrade, reclaim large or low-headroom rollback snapshots automatically.
 	if !inPlace && existing != nil {
-		prevPkgBytes := util.DirSizeBytes(filepath.Join(root, "pkg.prev"))
-		freeNow, freeErr := m.o.Free(m.o.Root)
-		if prevPkgBytes >= autoReclaimPrevMinBytes || (freeErr == nil && freeNow < m.o.Floor+autoReclaimHeadroomBytes) {
-			_ = os.RemoveAll(filepath.Join(root, "pkg.prev"))
-			_ = os.RemoveAll(filepath.Join(root, "config.prev"))
-			_ = os.RemoveAll(filepath.Join(root, "values.json.prev"))
+		prevPkgBytes := util.DirSizeBytes(filepath.Join(heavyRoot, "pkg.prev"))
+		freeNow, freeErr := freeFn(freePath)
+		shouldReclaim := (!isUSB && prevPkgBytes >= autoReclaimPrevMinBytes) || (freeErr == nil && freeNow < floor+autoReclaimHeadroomBytes)
+		if shouldReclaim {
+			_ = os.RemoveAll(filepath.Join(heavyRoot, "pkg.prev"))
+			_ = os.RemoveAll(filepath.Join(internalRoot, "config.prev"))
+			_ = os.RemoveAll(filepath.Join(internalRoot, "values.json.prev"))
 			mp.rec.PreviousVersion = ""
 			mp.rec.PreviousSHA = ""
 			mp.rec.PreviousSource = packageSource{}
@@ -1290,7 +1526,7 @@ func (m *Manager) InstallScript(ctx context.Context, spec ScriptSpec) (Item, err
 	if existing != nil {
 		mp.logs = existing.logs
 	}
-	if err := m.switchVersionLocked(mp, stage, false, false); err != nil {
+	if err := m.switchVersionLocked(mp, stage, stage, false, false); err != nil {
 		return Item{}, err
 	}
 	m.emitEvent("plugin.install", "success")
@@ -1426,8 +1662,10 @@ func (m *Manager) Configure(ctx context.Context, id string, patch ConfigPatch) (
 
 	// Re-render templates only when values/files changed & reconcile live state.
 	if configChanged {
-		if err := m.renderConfigLocked(p); err != nil {
-			return Item{}, err
+		if !isUSBRecord(p.rec) || m.pluginDirsLocked(p.rec).usbOK {
+			if err := m.renderConfigLocked(p); err != nil {
+				return Item{}, err
+			}
 		}
 	}
 	running := p.state == "running" && p.proc != nil && p.proc.alive()
@@ -1440,14 +1678,17 @@ func (m *Manager) Configure(ctx context.Context, id string, patch ConfigPatch) (
 						reloaded = true
 					}
 				} else {
-					res := runOneShot(ctx, p.rec.Manifest, p.rec.Manifest.Reload, nil,
-						m.pluginVarsFull(p.rec.Manifest, p.notifyToken, p.ports, p.depDir, p.depBin),
-						5*time.Second)
-					if res.Output != "" {
-						_, _ = p.logs.Write([]byte(res.Output))
-					}
-					if res.OK {
-						reloaded = true
+					dirs := m.pluginDirsLocked(p.rec)
+					if dirs.usbOK {
+						res := runOneShotWithExec(ctx, p.rec.Manifest, p.rec.Manifest.Reload, nil,
+							m.pluginVarsWithDirs(p.rec.Manifest, p.notifyToken, p.ports, p.depDir, p.depBin, dirs),
+							5*time.Second, m.execCacheRoot(), dirs.execCapable)
+						if res.Output != "" {
+							_, _ = p.logs.Write([]byte(res.Output))
+						}
+						if res.OK {
+							reloaded = true
+						}
 					}
 				}
 			}
@@ -1530,12 +1771,23 @@ func (m *Manager) renderConfigLocked(p *managedPlugin) error {
 }
 
 func (m *Manager) renderConfigWithVarsLocked(p *managedPlugin, ap activePorts, depDir, depBin string) error {
+	dirs := m.pluginDirsLocked(p.rec)
+	if !dirs.usbOK {
+		return ErrUSBUnavailable
+	}
 	extra := map[string]string{
-		"RPKG_ID":          p.rec.ID,
-		"RPKG_DATA_DIR":    m.dataDir(p.rec.ID),
-		"RPKG_RUNTIME_DIR": m.runtimeDir(p.rec.ID),
-		"RPKG_LAN_IP":      m.o.LANIP.String(),
-		"RPKG_LAN_BRIDGE":  m.o.LANBridge,
+		"RPKG_ID":           p.rec.ID,
+		"RPKG_DATA_DIR":     dirs.dataDir,
+		"RPKG_RUNTIME_DIR":  m.runtimeDir(p.rec.ID),
+		"RPKG_LAN_IP":       m.o.LANIP.String(),
+		"RPKG_LAN_BRIDGE":   m.o.LANBridge,
+		"RPKG_STORAGE_TIER": dirs.storageTier,
+	}
+	if dirs.usbDir != "" {
+		extra["RPKG_USB_DIR"] = dirs.usbDir
+	}
+	if box := strings.TrimSpace(m.o.BuiltinBoxPath); box != "" {
+		extra["RPKG_BUILTIN_BOX"] = box
 	}
 	if depDir != "" {
 		extra["RPKG_DEP_DIR"] = depDir
@@ -1564,7 +1816,7 @@ func (m *Manager) renderConfigWithVarsLocked(p *managedPlugin, ap activePorts, d
 			opts.PreserveMain = true
 		}
 	}
-	return rpkg.RenderTemplates(m.pkgDir(p.rec.ID), m.configDir(p.rec.ID), p.values, extra, opts)
+	return rpkg.RenderTemplates(dirs.pkgDir, m.configDir(p.rec.ID), p.values, extra, opts)
 }
 
 // Start starts a plugin, runs net_up (if privileged), and attaches DNS/REDIRECT hooks.
@@ -1585,6 +1837,7 @@ func (m *Manager) Start(ctx context.Context, id string) (Item, error) {
 	}
 	p.crashes = nil
 	p.retryAt = time.Time{}
+	p.usbEjected = false
 	err := m.startLocked(ctx, p)
 	if err == nil && p.rec.Manifest.Kind != rpkg.KindPage && !p.rec.Autostart {
 		p.rec.Autostart = true
@@ -1611,6 +1864,20 @@ func (m *Manager) Start(ctx context.Context, id string) (Item, error) {
 func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 	if p.rec.Manifest.Kind == rpkg.KindRuntime {
 		return errors.New("共享运行时包无需单独启动")
+	}
+	dirs := m.pluginDirsLocked(p.rec)
+	if isUSBRecord(p.rec) {
+		if !dirs.usbOK {
+			if p.state != "usb_detached" {
+				p.state = "waiting_usb"
+			}
+			p.lastErr = ErrUSBUnavailable.Error()
+			p.etag = newNonce()
+			return ErrUSBUnavailable
+		}
+		if p.schema == nil {
+			m.refreshUSBSchemaLocked(p)
+		}
 	}
 	if p.rec.Manifest.Kind == rpkg.KindPage {
 		p.state = "running"
@@ -1639,7 +1906,7 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 		p.state, p.lastErr = "failed", err.Error()
 		return err
 	}
-	entryPath, err := resolveEntryExecPath(ctx, m.pkgDir(p.rec.ID), p.rec.Manifest.Entry, p.rec.Manifest.EntryMode, m.execCacheRoot())
+	entryPath, err := resolveEntryExecPathWithExec(ctx, dirs.pkgDir, p.rec.Manifest.Entry, p.rec.Manifest.EntryMode, m.execCacheRoot(), dirs.execCapable)
 	if err != nil {
 		p.state, p.lastErr = "failed", err.Error()
 		return err
@@ -1666,7 +1933,7 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 		notifyToken = m.notify.issue(p.rec.ID, p.rec.Manifest.Name, p.rec.Manifest.HostAPI)
 		p.notifyToken = notifyToken
 	}
-	vars := m.pluginVarsFull(p.rec.Manifest, notifyToken, ap, depDir, depBin)
+	vars := m.pluginVarsWithDirs(p.rec.Manifest, notifyToken, ap, depDir, depBin, dirs)
 	targets := pluginListeners(p.rec.Manifest, vars["RPKG_LAN_IP"], ap)
 	for _, target := range targets {
 		if err := target.checkAvailable(); err != nil {
@@ -1697,11 +1964,12 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 	done := make(chan bool, 1)
 	p.startDone, p.cancelStart = done, cancel
 	logs := p.logs
+	cacheRoot := m.execCacheRoot()
 	m.mu.Unlock()
 	err = rp.waitReady(boot, manifest.Kind, targets)
 	ran := false
 	if ns := manifest.Network; err == nil && rp.alive() && manifest.Privileged && ns != nil && ns.NetUp != "" {
-		res := runOneShot(boot, manifest, ns.NetUp, nil, m.pluginVarsFull(manifest, notifyToken, ap, depDir, depBin), 15*time.Second)
+		res := runOneShotWithExec(boot, manifest, ns.NetUp, nil, m.pluginVarsWithDirs(manifest, notifyToken, ap, depDir, depBin, dirs), 15*time.Second, cacheRoot, dirs.execCapable)
 		ran = res.started
 		if res.Output != "" {
 			_, _ = logs.Write([]byte(res.Output))
@@ -1833,15 +2101,18 @@ func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 	err := m.detachNetworkLocked(ctx, id)
 	notifyToken := p.notifyToken
 	curPorts, depDir, depBin := p.ports, p.depDir, p.depBin
+	dirs := m.pluginDirsLocked(p.rec)
 	if p.netUpRan {
 		p.netUpRan = false
-		if net := p.rec.Manifest.Network; net != nil && net.NetDown != "" {
-			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, net.NetDown, nil, m.pluginVarsFull(p.rec.Manifest, notifyToken, curPorts, depDir, depBin), 15*time.Second)
-			if res.Output != "" {
-				_, _ = p.logs.Write([]byte(res.Output))
-			}
-			if !res.OK {
-				err = errors.Join(err, fmt.Errorf("net_down 钩子执行失败 (exit %d)", res.ExitCode))
+		if dirs.usbOK {
+			if net := p.rec.Manifest.Network; net != nil && net.NetDown != "" {
+				res := runOneShotWithExec(context.WithoutCancel(ctx), p.rec.Manifest, net.NetDown, nil, m.pluginVarsWithDirs(p.rec.Manifest, notifyToken, curPorts, depDir, depBin, dirs), 15*time.Second, m.execCacheRoot(), dirs.execCapable)
+				if res.Output != "" {
+					_, _ = p.logs.Write([]byte(res.Output))
+				}
+				if !res.OK {
+					err = errors.Join(err, fmt.Errorf("net_down 钩子执行失败 (exit %d)", res.ExitCode))
+				}
 			}
 		}
 	}
@@ -1852,11 +2123,11 @@ func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 		}
 		p.proc = nil
 	}
-	if hadProc && p.rec.Manifest.Stop != "" {
+	if hadProc && dirs.usbOK && p.rec.Manifest.Stop != "" {
 		if clean, pathErr := rpkg.SafeRelPath(p.rec.Manifest.Stop); pathErr != nil {
 			err = errors.Join(err, errors.New("stop 钩子路径无效"))
 		} else {
-			res := runOneShot(context.WithoutCancel(ctx), p.rec.Manifest, clean, nil, m.pluginVarsFull(p.rec.Manifest, notifyToken, curPorts, depDir, depBin), 5*time.Second)
+			res := runOneShotWithExec(context.WithoutCancel(ctx), p.rec.Manifest, clean, nil, m.pluginVarsWithDirs(p.rec.Manifest, notifyToken, curPorts, depDir, depBin, dirs), 5*time.Second, m.execCacheRoot(), dirs.execCapable)
 			if res.Output != "" {
 				_, _ = p.logs.Write([]byte(res.Output))
 			}
@@ -1902,6 +2173,7 @@ func (m *Manager) Restart(ctx context.Context, id string) (Item, error) {
 	}
 	p.crashes = nil
 	p.retryAt = time.Time{}
+	p.usbEjected = false
 	err := m.startLocked(ctx, p)
 	m.publishLocked()
 	return m.itemLocked(p), err
@@ -1928,7 +2200,10 @@ func (m *Manager) Rollback(ctx context.Context, id string) (Item, error) {
 
 func (m *Manager) rollbackLocked(ctx context.Context, p *managedPlugin, clearAutostart bool) error {
 	id := p.rec.ID
-	prevDir := m.prevPkgDir(id)
+	prevDir, ok := m.prevPkgDirForLocked(p.rec)
+	if !ok {
+		return ErrUSBUnavailable
+	}
 	if _, err := os.Stat(prevDir); err != nil {
 		return errors.New("没有可回退的旧版本")
 	}
@@ -1967,7 +2242,7 @@ func (m *Manager) rollbackLocked(ctx context.Context, p *managedPlugin, clearAut
 	}
 	staged := *p
 	staged.rec, staged.schema, staged.values, staged.etag = &rec, prevSchema, vals, newNonce()
-	if err = m.switchVersionLocked(&staged, "", true, false); err != nil {
+	if err = m.switchVersionLocked(&staged, "", "", true, false); err != nil {
 		return err
 	}
 	*p = staged
@@ -1993,6 +2268,13 @@ func (m *Manager) Remove(ctx context.Context, id string) error {
 	}
 	if err := os.RemoveAll(m.runtimeDir(id)); err != nil {
 		return err
+	}
+	if isUSBRecord(p.rec) {
+		if heavyRoot, ok := m.heavyRootForLocked(p.rec); ok {
+			if err := os.RemoveAll(heavyRoot); err != nil {
+				return err
+			}
+		}
 	}
 	if err := os.RemoveAll(m.pluginRoot(id)); err != nil {
 		return err
@@ -2024,6 +2306,17 @@ func (m *Manager) Autostart(ctx context.Context) {
 		if p == nil || !p.rec.Autostart || p.rec.Manifest.Kind == rpkg.KindRuntime {
 			continue
 		}
+		if isUSBRecord(p.rec) {
+			if _, _, _, ok := m.usbActiveForLocked(p.rec); !ok {
+				p.state = "waiting_usb"
+				p.lastErr = ""
+				p.etag = newNonce()
+				continue
+			}
+			if p.schema == nil {
+				m.refreshUSBSchemaLocked(p)
+			}
+		}
 		if p.rec.Manifest.Kind == rpkg.KindTask && p.rec.Manifest.Schedule != "" {
 			if sched, err := rpkg.ParseSchedule(p.rec.Manifest.Schedule); err == nil {
 				p.nextRunAt = sched.Next(now)
@@ -2035,6 +2328,40 @@ func (m *Manager) Autostart(ctx context.Context) {
 	m.publishLocked()
 }
 
+// EjectUSB cleanly stops all active USB-resident plugins and marks them
+// "usb_detached". While the volume remains mounted after an explicit eject,
+// Tick will not auto-restart them until the drive is detached and reattached
+// (or Start/Restart is called manually).
+func (m *Manager) EjectUSB(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var firstErr error
+	for _, id := range m.order {
+		p := m.plugins[id]
+		if p == nil || !isUSBRecord(p.rec) {
+			continue
+		}
+		p.retryAt = time.Time{}
+		p.crashes = nil
+		wasActive := p.proc != nil || p.startDone != nil || p.state == "running" || p.state == "starting" || p.state == "backoff"
+		if wasActive {
+			err := m.stopLocked(ctx, p)
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			p.state = "usb_detached"
+			if err == nil {
+				p.lastErr = ""
+			}
+			p.usbEjected = true
+			p.etag = newNonce()
+		}
+	}
+	m.publishLocked()
+	m.emitEvent("plugin.usb_eject", outcomeStr(firstErr))
+	return firstErr
+}
+
 // Tick monitors running processes, scheduled tasks, healthchecks, crash backoff & circuit breaking, and refreshes summaries.
 func (m *Manager) Tick(ctx context.Context) {
 	m.mu.Lock()
@@ -2044,7 +2371,75 @@ func (m *Manager) Tick(ctx context.Context) {
 	hasRunning := false
 	for _, id := range m.order {
 		p := m.plugins[id]
-		if p == nil || p.rec.Manifest.Kind == rpkg.KindPage || p.rec.Manifest.Kind == rpkg.KindRuntime {
+		if p == nil || p.rec.Manifest.Kind == rpkg.KindRuntime {
+			continue
+		}
+		if isUSBRecord(p.rec) {
+			_, _, _, usbOK := m.usbActiveForLocked(p.rec)
+			if !usbOK {
+				p.usbEjected = false
+				if p.proc != nil || p.startDone != nil || p.state == "running" || p.state == "starting" || p.state == "backoff" {
+					_ = m.stopLocked(ctx, p)
+					p.crashes = nil
+					p.retryAt = time.Time{}
+					p.state = "usb_detached"
+					p.lastErr = ""
+					p.etag = newNonce()
+					changed = true
+					m.emitEvent("plugin.usb_detached", "success")
+				}
+				continue
+			}
+			if p.state == "waiting_usb" || p.state == "usb_detached" {
+				if p.schema == nil {
+					m.refreshUSBSchemaLocked(p)
+				}
+				if p.usbEjected {
+					continue
+				}
+				if !p.rec.Autostart {
+					p.state = "stopped"
+					p.lastErr = ""
+					p.etag = newNonce()
+					changed = true
+					continue
+				}
+				if p.rec.Manifest.Kind == rpkg.KindPage {
+					p.state = "running"
+					p.lastErr = ""
+					p.etag = newNonce()
+					changed = true
+					continue
+				}
+				if p.rec.Manifest.Kind == rpkg.KindTask && p.rec.Manifest.Schedule != "" {
+					if sched, err := rpkg.ParseSchedule(p.rec.Manifest.Schedule); err == nil {
+						p.nextRunAt = sched.Next(now)
+					}
+					p.state = "stopped"
+					p.lastErr = ""
+					p.etag = newNonce()
+					changed = true
+					continue
+				}
+				if p.usbStarting || p.startDone != nil || p.proc != nil {
+					continue
+				}
+				p.usbStarting = true
+				changed = true
+				go func(plugID string, target *managedPlugin) {
+					m.mu.Lock()
+					defer m.mu.Unlock()
+					target.usbStarting = false
+					if m.plugins[plugID] != target || !target.rec.Autostart || target.usbEjected || (target.state != "waiting_usb" && target.state != "usb_detached") || ctx.Err() != nil || m.guardErr() != nil {
+						return
+					}
+					_ = m.startLocked(ctx, target)
+					m.publishLocked()
+				}(id, p)
+				continue
+			}
+		}
+		if p.rec.Manifest.Kind == rpkg.KindPage {
 			continue
 		}
 		if p.rec.Manifest.Kind == rpkg.KindTask && p.rec.Manifest.Schedule != "" && p.rec.Autostart && p.proc == nil && p.startDone == nil {
@@ -2446,6 +2841,12 @@ func (m *Manager) RunAction(ctx context.Context, id, actionID string) (ActionRes
 	}
 	manifest := p.rec.Manifest
 	curPorts := p.ports
+	dirs := m.pluginDirsLocked(p.rec)
+	if !dirs.usbOK {
+		m.mu.Unlock()
+		return ActionResult{}, ErrUSBUnavailable
+	}
+	cacheRoot := m.execCacheRoot()
 	depDir, depBin, depErr := m.resolveDependencyVarsLocked(ctx, manifest)
 	m.mu.Unlock()
 	if depErr != nil {
@@ -2459,9 +2860,9 @@ func (m *Manager) RunAction(ctx context.Context, id, actionID string) (ActionRes
 		actionTok = m.notify.issue(manifest.ID, manifest.Name, manifest.HostAPI)
 		defer m.notify.revoke(actionTok)
 	}
-	res := runOneShot(ctx, manifest, spec.Command, spec.Args,
-		m.pluginVarsFull(manifest, actionTok, curPorts, depDir, depBin),
-		time.Duration(spec.Timeout)*time.Second)
+	res := runOneShotWithExec(ctx, manifest, spec.Command, spec.Args,
+		m.pluginVarsWithDirs(manifest, actionTok, curPorts, depDir, depBin, dirs),
+		time.Duration(spec.Timeout)*time.Second, cacheRoot, dirs.execCapable)
 	return res, nil
 }
 
@@ -2525,17 +2926,19 @@ func (m *Manager) iconMetaLocked(p *managedPlugin) (filePath, filename, url stri
 		}
 	}
 	if rel := p.rec.Manifest.Icon; rel != "" {
-		if clean, err := rpkg.ValidIconPath(rel); err == nil {
-			full := filepath.Join(m.pkgDir(id), filepath.FromSlash(clean))
-			if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= rpkg.MaxIconSize {
-				tag := p.rec.PackageSHA256
-				if len(tag) > 12 {
-					tag = tag[:12]
+		if pkgDir, ok := m.pkgDirForLocked(p.rec); ok {
+			if clean, err := rpkg.ValidIconPath(rel); err == nil {
+				full := filepath.Join(pkgDir, filepath.FromSlash(clean))
+				if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= rpkg.MaxIconSize {
+					tag := p.rec.PackageSHA256
+					if len(tag) > 12 {
+						tag = tag[:12]
+					}
+					if tag == "" && len(p.etag) >= 8 {
+						tag = p.etag[:8]
+					}
+					return full, clean, "/api/v1/rpkg/" + id + "/icon?v=" + tag, false
 				}
-				if tag == "" && len(p.etag) >= 8 {
-					tag = p.etag[:8]
-				}
-				return full, clean, "/api/v1/rpkg/" + id + "/icon?v=" + tag, false
 			}
 		}
 	}
@@ -2904,7 +3307,7 @@ func (m *Manager) AutoInstall(ctx context.Context, t UpdateTarget, assetID int64
 	}
 	key := p.rec.PublisherPubKey
 	m.mu.Unlock()
-	_, err := m.install(ctx, r, size, key, t.Repo, assetID, &t)
+	_, err := m.install(ctx, r, size, key, t.Repo, assetID, &t, InstallOptions{})
 	return err
 }
 
@@ -3094,10 +3497,18 @@ func formatSpaceError(free, need, floor int64) error {
 		ErrSpace, mib(free), mib(need), mib(floor))
 }
 
-func (m *Manager) switchVersionLocked(next *managedPlugin, stage string, rollback, inPlace bool) (err error) {
+func (m *Manager) switchVersionLocked(next *managedPlugin, heavyStage, internalStage string, rollback, inPlace bool) (err error) {
 	id := next.rec.ID
 	old := m.plugins[id]
-	root := m.pluginRoot(id)
+	internalRoot := m.pluginRoot(id)
+	heavyRoot := internalRoot
+	if isUSBRecord(next.rec) {
+		mnt, _, _, ok := m.usbActiveForLocked(next.rec)
+		if !ok {
+			return ErrUSBUnavailable
+		}
+		heavyRoot = m.usbPluginRoot(mnt, id)
+	}
 	var moved [][2]string
 	move := func(from, to string) error {
 		if e := os.Rename(from, to); e != nil {
@@ -3114,9 +3525,17 @@ func (m *Manager) switchVersionLocked(next *managedPlugin, stage string, rollbac
 			err = errors.Join(err, os.Rename(moved[i][1], moved[i][0]))
 		}
 	}()
-	for _, name := range []string{"pkg", "config", "values.json"} {
-		live := filepath.Join(root, name)
-		from, to := filepath.Join(stage, name), live+".prev"
+	for _, slot := range []struct {
+		name  string
+		root  string
+		stage string
+	}{
+		{"pkg", heavyRoot, heavyStage},
+		{"config", internalRoot, internalStage},
+		{"values.json", internalRoot, internalStage},
+	} {
+		live := filepath.Join(slot.root, slot.name)
+		from, to := filepath.Join(slot.stage, slot.name), live+".prev"
 		if rollback {
 			from, to = to, live+".old"
 		}
@@ -3129,11 +3548,11 @@ func (m *Manager) switchVersionLocked(next *managedPlugin, stage string, rollbac
 					return err
 				}
 			} else if inPlace {
-				if err = move(live, filepath.Join(stage, name+".discard")); err != nil && !os.IsNotExist(err) {
+				if err = move(live, filepath.Join(slot.stage, slot.name+".discard")); err != nil && !os.IsNotExist(err) {
 					return err
 				}
 			} else {
-				if err = move(to, filepath.Join(stage, name+".discard")); err != nil && !os.IsNotExist(err) {
+				if err = move(to, filepath.Join(slot.stage, slot.name+".discard")); err != nil && !os.IsNotExist(err) {
 					return err
 				}
 				if err = move(live, to); err != nil {

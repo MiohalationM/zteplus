@@ -153,7 +153,32 @@ func (host *Manager) pluginVarsWithNotify(m rpkg.Manifest, notifyToken string) m
 	return host.pluginVarsFull(m, notifyToken, activePorts{}, "", "")
 }
 
+type pluginRuntimeDirs struct {
+	pkgDir      string
+	dataDir     string
+	storageTier string // "flash" | "usb"
+	usbDir      string // bound USB plugin root (for usb plugins) or active USB mountpoint (for flash plugins)
+	execCapable bool
+	usbOK       bool
+}
+
 func (host *Manager) pluginVarsFull(m rpkg.Manifest, notifyToken string, ap activePorts, depDir, depBin string) map[string]string {
+	dirs := pluginRuntimeDirs{
+		pkgDir:      host.pkgDir(m.ID),
+		dataDir:     host.dataDir(m.ID),
+		storageTier: "flash",
+		execCapable: true,
+		usbOK:       true,
+	}
+	if host.o.USBActiveVolume != nil {
+		if mnt, _, _ := host.o.USBActiveVolume(); strings.TrimSpace(mnt) != "" {
+			dirs.usbDir = filepath.Clean(mnt)
+		}
+	}
+	return host.pluginVarsWithDirs(m, notifyToken, ap, depDir, depBin, dirs)
+}
+
+func (host *Manager) pluginVarsWithDirs(m rpkg.Manifest, notifyToken string, ap activePorts, depDir, depBin string, dirs pluginRuntimeDirs) map[string]string {
 	lanIP := ""
 	if host.o.LANIP.IsValid() {
 		lanIP = host.o.LANIP.String()
@@ -170,13 +195,25 @@ func (host *Manager) pluginVarsFull(m rpkg.Manifest, notifyToken string, ap acti
 	if hwTier == "" {
 		hwTier = "standard"
 	}
+	storageTier := dirs.storageTier
+	if storageTier == "" {
+		storageTier = "flash"
+	}
+	pkgDir := dirs.pkgDir
+	if pkgDir == "" {
+		pkgDir = host.pkgDir(m.ID)
+	}
+	dataDir := dirs.dataDir
+	if dataDir == "" {
+		dataDir = host.dataDir(m.ID)
+	}
 	vars := map[string]string{
 		"RPKG_ID":           m.ID,
 		"RPKG_INSTANCE":     m.ID + "-" + strconv.FormatInt(time.Now().UnixNano(), 36),
 		"RPKG_VERSION":      m.Version,
-		"RPKG_PKG_DIR":      host.pkgDir(m.ID),
+		"RPKG_PKG_DIR":      pkgDir,
 		"RPKG_CONFIG_DIR":   host.configDir(m.ID),
-		"RPKG_DATA_DIR":     host.dataDir(m.ID),
+		"RPKG_DATA_DIR":     dataDir,
 		"RPKG_RUNTIME_DIR":  host.runtimeDir(m.ID),
 		"RPKG_LAN_IP":       lanIP,
 		"RPKG_LAN_BRIDGE":   host.o.LANBridge,
@@ -184,7 +221,13 @@ func (host *Manager) pluginVarsFull(m rpkg.Manifest, notifyToken string, ap acti
 		"RPKG_UPSTREAM_DNS": upstreamDNS,
 		"RPKG_HOST_VENDOR":  vendor,
 		"RPKG_HW_TIER":      hwTier,
-		"RPKG_STORAGE_TIER": "flash",
+		"RPKG_STORAGE_TIER": storageTier,
+	}
+	if dirs.usbDir != "" {
+		vars["RPKG_USB_DIR"] = dirs.usbDir
+	}
+	if box := strings.TrimSpace(host.o.BuiltinBoxPath); box != "" {
+		vars["RPKG_BUILTIN_BOX"] = box
 	}
 	if host.notify != nil && notifyToken != "" {
 		vars["RPKG_NOTIFY_URL"] = host.notify.URL()
@@ -318,12 +361,23 @@ func resolveTargetCPU(spec string, online int) (int, bool) {
 }
 
 func runOneShot(ctx context.Context, m rpkg.Manifest, relCmd string, args []string, vars map[string]string, timeout time.Duration) ActionResult {
+	return runOneShotWithExec(ctx, m, relCmd, args, vars, timeout, "", true)
+}
+
+func runOneShotWithExec(ctx context.Context, m rpkg.Manifest, relCmd string, args []string, vars map[string]string, timeout time.Duration, cacheRoot string, execCapable bool) ActionResult {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmdPath := filepath.Join(vars["RPKG_PKG_DIR"], filepath.FromSlash(relCmd))
+	if !execCapable && cacheRoot != "" {
+		resolved, err := resolveEntryExecPathWithExec(runCtx, vars["RPKG_PKG_DIR"], relCmd, "", cacheRoot, false)
+		if err != nil {
+			return ActionResult{started: false, OK: false, ExitCode: 1, Output: err.Error()}
+		}
+		cmdPath = resolved
+	}
 
 	cmd := exec.CommandContext(runCtx, cmdPath, expandPluginArgs(args, vars)...)
 	cmd.Dir = vars["RPKG_DATA_DIR"]

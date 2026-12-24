@@ -41,15 +41,63 @@ func (m *Manager) execCacheRoot() string {
 // Under entry_mode == "xz_runtime", <entry>.xz stays compressed on flash and is
 // unpacked once by SHA-256 into tmpfs (.exec-cache) for zero-copy sharing.
 func resolveEntryExecPath(ctx context.Context, pkgDir, entry, entryMode, cacheRoot string) (string, error) {
+	return resolveEntryExecPathWithExec(ctx, pkgDir, entry, entryMode, cacheRoot, true)
+}
+
+// resolveEntryExecPathWithExec extends resolveEntryExecPath for non-exec USB
+// filesystems (e.g. exFAT/NTFS/vfat or noexec mounts) by staging a
+// content-addressed executable copy into tmpfs (.exec-cache/<sha256>/).
+func resolveEntryExecPathWithExec(ctx context.Context, pkgDir, entry, entryMode, cacheRoot string, execCapable bool) (string, error) {
 	if entry == "" {
 		return "", nil
 	}
 	if entryMode != rpkg.EntryModeXZRuntime {
 		p := filepath.Join(pkgDir, filepath.FromSlash(entry))
-		if _, err := os.Stat(p); err != nil {
+		fi, err := os.Stat(p)
+		if err != nil {
 			return "", fmt.Errorf("入口程序不存在: %w", err)
 		}
-		return p, nil
+		if execCapable {
+			return p, nil
+		}
+		if !fi.Mode().IsRegular() {
+			return "", fmt.Errorf("入口程序不是普通文件: %s", entry)
+		}
+		if fi.Size() > USBMaxExpanded {
+			return "", fmt.Errorf("入口程序超过执行缓存大小上限: %d", fi.Size())
+		}
+		sum, err := fileSHA256(p)
+		if err != nil {
+			return "", fmt.Errorf("读取入口程序失败: %w", err)
+		}
+		dir := filepath.Join(cacheRoot, sum)
+		target := filepath.Join(dir, filepath.Base(entry))
+		if cfi, err := os.Stat(target); err == nil && cfi.Mode().IsRegular() && cfi.Size() == fi.Size() {
+			if cfi.Mode().Perm()&0o111 == 0 {
+				_ = os.Chmod(target, 0o755)
+			}
+			return target, nil
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", fmt.Errorf("创建执行缓存目录失败: %w", err)
+		}
+		tmpPath := target + ".tmp-" + newNonce()[:8]
+		if err := copyExecFile(p, tmpPath, USBMaxExpanded); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", fmt.Errorf("复制入口至执行缓存失败: %w", err)
+		}
+		if err := os.Chmod(tmpPath, 0o755); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", err
+		}
+		if err := os.Rename(tmpPath, target); err != nil {
+			_ = os.Remove(tmpPath)
+			if cfi, statErr := os.Stat(target); statErr == nil && cfi.Mode().IsRegular() {
+				return target, nil
+			}
+			return "", err
+		}
+		return target, nil
 	}
 	xzPath := filepath.Join(pkgDir, filepath.FromSlash(entry+".xz"))
 	sum, err := fileSHA256(xzPath)
@@ -87,6 +135,27 @@ func resolveEntryExecPath(ctx context.Context, pkgDir, entry, entryMode, cacheRo
 	return target, nil
 }
 
+func copyExecFile(srcPath, dstPath string, limit int64) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	n, copyErr := io.Copy(dst, io.LimitReader(src, limit+1))
+	closeErr := dst.Close()
+	if copyErr != nil || closeErr != nil {
+		return errors.Join(copyErr, closeErr)
+	}
+	if n > limit {
+		return rpkg.ErrTooLarge
+	}
+	return nil
+}
+
 func fileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -104,7 +173,7 @@ func (m *Manager) dependedByLocked(runtimeID string) []string {
 	var users []string
 	for _, id := range m.order {
 		p := m.plugins[id]
-		if p != nil && p.rec.Manifest.RequiresPkg != nil && p.rec.Manifest.RequiresPkg.ID == runtimeID {
+		if p != nil && p.rec.Manifest.RequiresPkg != nil && !p.rec.Manifest.RequiresPkg.Optional && p.rec.Manifest.RequiresPkg.ID == runtimeID {
 			users = append(users, id)
 		}
 	}
@@ -117,23 +186,34 @@ func (m *Manager) checkDependencyLocked(manifest rpkg.Manifest) (dep *managedPlu
 	if req == nil {
 		return nil, ""
 	}
+	miss := func(msg string) (*managedPlugin, string) {
+		if req.Optional {
+			return nil, ""
+		}
+		return nil, msg
+	}
 	cand := m.plugins[req.ID]
 	if cand == nil {
 		if req.MinVersion != "" {
-			return nil, fmt.Sprintf("%s (>= %s)", req.ID, req.MinVersion)
+			return miss(fmt.Sprintf("%s (>= %s)", req.ID, req.MinVersion))
 		}
-		return nil, req.ID
+		return miss(req.ID)
 	}
 	if cand.rec.Manifest.Kind != rpkg.KindRuntime {
-		return nil, fmt.Sprintf("%s (非共享运行时)", req.ID)
+		return miss(fmt.Sprintf("%s (非共享运行时)", req.ID))
 	}
 	if req.MinVersion != "" {
 		if cmp, ok := rpkg.CompareSemver(cand.rec.Manifest.Version, req.MinVersion); ok {
 			if cmp < 0 {
-				return nil, fmt.Sprintf("%s (>= %s, 当前 %s)", req.ID, req.MinVersion, cand.rec.Manifest.Version)
+				return miss(fmt.Sprintf("%s (>= %s, 当前 %s)", req.ID, req.MinVersion, cand.rec.Manifest.Version))
 			}
 		} else if cand.rec.Manifest.Version != req.MinVersion {
-			return nil, fmt.Sprintf("%s (%s, 当前 %s)", req.ID, req.MinVersion, cand.rec.Manifest.Version)
+			return miss(fmt.Sprintf("%s (%s, 当前 %s)", req.ID, req.MinVersion, cand.rec.Manifest.Version))
+		}
+	}
+	if isUSBRecord(cand.rec) {
+		if _, _, _, ok := m.usbActiveForLocked(cand.rec); !ok {
+			return miss(fmt.Sprintf("%s (USB 存储未挂载)", req.ID))
 		}
 	}
 	return cand, ""
@@ -147,10 +227,23 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 	if missing != "" {
 		return "", "", fmt.Errorf("%w: %s", ErrDependencyMissing, missing)
 	}
-	depDir = m.pkgDir(dep.rec.ID)
+	if dep == nil {
+		return "", "", nil
+	}
+	depDirs := m.pluginDirsLocked(dep.rec)
+	if !depDirs.usbOK {
+		if manifest.RequiresPkg.Optional {
+			return "", "", nil
+		}
+		return "", "", fmt.Errorf("%w: %s (USB 存储未挂载)", ErrDependencyMissing, dep.rec.ID)
+	}
+	depDir = depDirs.pkgDir
 	if dep.rec.Manifest.Entry != "" {
-		depBin, err = resolveEntryExecPath(ctx, depDir, dep.rec.Manifest.Entry, dep.rec.Manifest.EntryMode, m.execCacheRoot())
+		depBin, err = resolveEntryExecPathWithExec(ctx, depDir, dep.rec.Manifest.Entry, dep.rec.Manifest.EntryMode, m.execCacheRoot(), depDirs.execCapable)
 		if err != nil {
+			if manifest.RequiresPkg.Optional {
+				return "", "", nil
+			}
 			return "", "", fmt.Errorf("准备共享运行时 %s 失败: %w", dep.rec.ID, err)
 		}
 	}

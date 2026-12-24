@@ -12,6 +12,15 @@ import (
 	"zteplus/internal/rpkg"
 )
 
+const (
+	StorageInternal = "internal"
+	StorageUSB      = "usb"
+
+	USBMaxPackage  = 128 << 20 // 128 MiB USB plugin upload cap
+	USBMaxExpanded = 256 << 20 // 256 MiB USB plugin extracted cap
+	USBFloorBytes  = 64 << 20  // 64 MiB minimum free space retained on USB volume
+)
+
 var (
 	ErrNotFound          = errors.New("未找到指定插件")
 	ErrUnavailable       = errors.New("插件宿主尚未就绪")
@@ -23,7 +32,14 @@ var (
 	ErrIncompatibleHost  = errors.New("当前 ZTEPlus 版本低于插件要求")
 	ErrPortConflict      = errors.New("插件端口与已运行插件冲突")
 	ErrNetworkConflict   = errors.New("插件网络作用域与已运行插件冲突")
+	ErrUSBUnavailable    = errors.New("未检测到已挂载且已绑定的 USB 扩展存储卷")
+	ErrUSBRequired       = errors.New("该插件要求安装到外接 USB 扩展存储")
 )
+
+// InstallOptions configures optional placement settings for InstallWithOptions.
+type InstallOptions struct {
+	Storage string // "" | "internal" | "usb"
+}
 
 // RuntimeSummary holds optional bounded status text and metrics pushed by a
 // running plugin through POST $RPKG_HOST_API/v1/summary (kept in RAM only).
@@ -72,6 +88,9 @@ type Options struct {
 	NetworkSnapshot  func() any
 	EnableHostBridge bool
 	Free             func(string) (int64, error)
+	USBFree          func(string) (int64, error)
+	USBActiveVolume  func() (mountPoint, volumeID string, execCapable bool)
+	BuiltinBoxPath   string
 	Guard            func() error
 	Now              func() time.Time
 	Network          NetworkHook
@@ -138,7 +157,9 @@ type Item struct {
 	SignatureStatus   string            `json:"signature_status"`
 	Publisher         string            `json:"publisher,omitempty"`
 	PackageSHA256     string            `json:"package_sha256"`
-	State             string            `json:"state"` // stopped | running | backoff | failed
+	StorageLocation   string            `json:"storage_location,omitempty"`
+	USBVolumeID       string            `json:"usb_volume_id,omitempty"`
+	State             string            `json:"state"` // stopped | running | backoff | failed | waiting_usb | usb_detached
 	Running           bool              `json:"running"`
 	Autostart         bool              `json:"autostart"`
 	PID               int               `json:"pid,omitempty"`
