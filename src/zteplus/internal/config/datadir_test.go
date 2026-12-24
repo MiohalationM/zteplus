@@ -77,6 +77,84 @@ func TestEnvDataDirAndOpenWithDataDir(t *testing.T) {
 	}
 }
 
+func TestExplicitPlatformPathsBeforeFirstWrite(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	t.Setenv(EnvDataDir, "")
+	raw := `{"data_dir":"/data/zteplus","dataplane":{"br_iface":"br-lan","bind_address":"192.0.2.1","lan_cidr":"192.0.2.0/24"}}`
+	for _, directory := range []string{"relative", root, DefaultDataDir} {
+		if err := os.WriteFile("config.json", []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		options := FileOptions{ExplicitPlatform: true, DataDir: directory}
+		if _, err := options.ValidateFile("config.json"); err == nil {
+			t.Errorf("check accepted inconsistent data directory %q", directory)
+		}
+		if _, err := options.Open("config.json"); err == nil {
+			t.Errorf("open accepted inconsistent data directory %q", directory)
+		}
+		if data, err := os.ReadFile("config.json"); err != nil || string(data) != raw {
+			t.Errorf("initial write before validating %q", directory)
+		}
+	}
+	options := FileOptions{ExplicitPlatform: true, DataDir: "/data/zteplus"}
+	store, err := options.Open("config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Path() != filepath.Join(root, "config.json") {
+		t.Fatalf("config path not resolved before first write: %q", store.Path())
+	}
+}
+
+func TestExplicitPlatformFileOptions(t *testing.T) {
+	t.Setenv(EnvDataDir, "")
+	root := t.TempDir()
+	path := filepath.Join(root, "config.json")
+	raw := `{"dataplane":{"br_iface":"br-lan","bind_address":"192.0.2.1","lan_cidr":"192.0.2.0/24"},"adblock":{"enabled":true}}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	options := FileOptions{ExplicitPlatform: true}
+	if _, err := options.ValidateFile(path); err == nil {
+		t.Error("explicit platform mode silently inherited /Plugin")
+	}
+	t.Setenv(EnvDataDir, root)
+	checked, err := options.ValidateFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != raw {
+		t.Fatal("validation modified the config")
+	}
+	store, err := options.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range []Config{checked, store.Get()} {
+		if !cfg.Adblock.Enabled || cfg.Listen != "127.0.0.1:9099" || cfg.Plugins.Dir != filepath.Join(root, "plugins") {
+			t.Errorf("unexpected defaults: adblock=%v listen=%q plugins=%q", cfg.Adblock.Enabled, cfg.Listen, cfg.Plugins.Dir)
+		}
+		if cfg.Update.OnlineEnabledOrDefault() || cfg.Update.AutoCheckOrDefault() {
+			t.Errorf("explicit platform mode enabled online updates by default: online=%v auto=%v", cfg.Update.OnlineEnabledOrDefault(), cfg.Update.AutoCheckOrDefault())
+		}
+	}
+	for _, bridge := range []string{"", "lo", "br+", "br lan", "br-lan/other"} {
+		if err := store.UpdateHotRestore(func(cfg *Config) error {
+			cfg.Dataplane.BrIface = bridge
+			return nil
+		}); err == nil {
+			t.Errorf("restored invalid bridge %q", bridge)
+		}
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ValidateFile(); err == nil {
+		t.Error("store revalidation accepted missing explicit LAN settings")
+	}
+}
+
 func TestDefaultBE5100BaselineUnchanged(t *testing.T) {
 	t.Setenv(EnvDataDir, "")
 	if DefaultDataDir != "/Plugin/zteplus" {

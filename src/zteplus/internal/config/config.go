@@ -1002,6 +1002,7 @@ func (c Config) Clone() Config {
 type Store struct {
 	mu         sync.RWMutex
 	path       string
+	options    FileOptions
 	cfg        Config
 	restarting bool
 }
@@ -1009,29 +1010,104 @@ type Store struct {
 // ErrAlreadySetup is returned when first-time console setup already happened.
 var ErrAlreadySetup = errors.New("config: console setup is already complete")
 
+// FileOptions controls optional strict layout validation when opening or
+// validating a configuration file. The zero value preserves legacy /Plugin and
+// br0 defaults unchanged.
+type FileOptions struct {
+	DataDir          string
+	ExplicitPlatform bool
+}
+
+func (opts *FileOptions) resolvePath(path string) (string, error) {
+	opts.DataDir = strings.TrimSpace(opts.DataDir)
+	if opts.ExplicitPlatform {
+		opts.DataDir = ResolveDataDir(opts.DataDir)
+		if !filepath.IsAbs(opts.DataDir) || opts.DataDir == DefaultDataDir {
+			return "", errors.New("config: specify an absolute --data-dir or ZTEPLUS_DATA_DIR outside the default /Plugin layout")
+		}
+	}
+	if path == "" {
+		path = ConfigPathForDataDir(opts.DataDir)
+	}
+	if opts.ExplicitPlatform {
+		return filepath.Abs(path)
+	}
+	return path, nil
+}
+
+func (opts FileOptions) validatePlatform(cfg *Config) error {
+	if !opts.ExplicitPlatform {
+		return nil
+	}
+	if filepath.Clean(cfg.DataDir) != opts.DataDir {
+		return errors.New("config: data_dir must match --data-dir or ZTEPLUS_DATA_DIR")
+	}
+	lan := cfg.Dataplane
+	bridge := lan.BrIface
+	if bridge == "" || bridge == "lo" || len(bridge) > 15 || strings.ContainsAny(bridge, "/:+\x00") || strings.IndexFunc(bridge, unicode.IsSpace) >= 0 {
+		return errors.New("config: explicit LAN bridge name required in br_iface")
+	}
+	addr, addrErr := netip.ParseAddr(lan.BindAddress)
+	prefix, prefixErr := netip.ParsePrefix(lan.LanCIDR)
+	if addrErr != nil || !addr.Is4() || !addr.IsGlobalUnicast() || prefixErr != nil || prefix.Bits() == 0 || !prefix.Contains(addr) {
+		return errors.New("config: router bind_address must lie within lan_cidr")
+	}
+	if cfg.Listen == "" {
+		return errors.New("config: listen must not be empty")
+	}
+	return nil
+}
+
+func (opts FileOptions) decode(path string, data []byte) (Config, error) {
+	cfg := Default()
+	if opts.DataDir != "" {
+		cfg = DefaultWithDataDir(opts.DataDir)
+	}
+	if opts.ExplicitPlatform {
+		cfg.Listen = "127.0.0.1:9099"
+		cfg.ModelName = ""
+		cfg.Plugins.CurrentFirmware = ""
+		cfg.Dataplane.BrIface = ""
+		cfg.Dataplane.BindAddress = ""
+		cfg.Dataplane.LanCIDR = ""
+		cfg.Dataplane.DefaultRole = model.RoleDirectClean
+		cfg.Adblock.Enabled = false
+		cfg.Update.OnlineEnabled = new(false)
+		cfg.Update.AutoCheck = new(false)
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, fmt.Errorf("config: parse %s: %w", path, err)
+	}
+	if err := opts.validatePlatform(&cfg); err != nil {
+		return Config{}, err
+	}
+	fillZeroDefaultsWithDataDir(&cfg, opts.DataDir)
+	return cfg, nil
+}
+
 // ValidateFile performs a zero-side-effect read-only parse and validation of path.
 // It never creates missing files, generates secrets, or rewrites the file on disk.
 func ValidateFile(path string) (Config, error) {
-	if path == "" {
-		path = DefaultConfigPath()
+	return FileOptions{}.ValidateFile(path)
+}
+
+func (opts FileOptions) ValidateFile(path string) (Config, error) {
+	path, err := opts.resolvePath(path)
+	if err != nil {
+		return Config{}, err
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Config{}, err
 	}
-	cfg := Default()
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return Config{}, fmt.Errorf("config: parse %s: %w", path, err)
+	cfg, err := opts.decode(path, data)
+	if err != nil {
+		return Config{}, err
 	}
-	fillZeroDefaults(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
-}
-
-func fillZeroDefaults(cfg *Config) {
-	fillZeroDefaultsWithDataDir(cfg, "")
 }
 
 func fillZeroDefaultsWithDataDir(cfg *Config, dataDir string) {
@@ -1104,43 +1180,26 @@ func Open(path string) (*Store, error) {
 // OpenWithDataDir loads path, using dataDir to derive default paths when
 // creating a new config or resolving the default config path.
 func OpenWithDataDir(path, dataDir string) (*Store, error) {
-	dataDir = strings.TrimSpace(dataDir)
-	if dataDir != "" {
-		dataDir = filepath.Clean(dataDir)
-	}
-	if path == "" {
-		path = ConfigPathForDataDir(dataDir)
-	}
-	def := Default()
-	if dataDir != "" {
-		def = DefaultWithDataDir(dataDir)
-	}
-	s := &Store{path: path}
-	// Start from the production defaults so a JSON file written by an older
-	// tool (or by zteplus_setup.py) that omits whole blocks still yields a valid
-	// configuration instead of zero-valued ports and thresholds.
-	s.cfg = def
-	data, err := os.ReadFile(path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		s.cfg = def
-		if _, err := s.cfg.EnsureSecrets(); err != nil {
-			return nil, err
-		}
-		if err := s.cfg.Validate(); err != nil {
-			return nil, err
-		}
-		if err := s.persist(s.cfg); err != nil {
-			return nil, err
-		}
-		return s, nil
-	case err != nil:
+	return FileOptions{DataDir: dataDir}.Open(path)
+}
+
+func (opts FileOptions) Open(path string) (*Store, error) {
+	path, err := opts.resolvePath(path)
+	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(data, &s.cfg); err != nil {
-		return nil, fmt.Errorf("config: parse %s: %w", path, err)
+	s := &Store{path: path, options: opts}
+	data, err := os.ReadFile(path)
+	create := errors.Is(err, os.ErrNotExist) && !opts.ExplicitPlatform
+	if create {
+		data = []byte("{}")
+	} else if err != nil {
+		return nil, err
 	}
-	fillZeroDefaultsWithDataDir(&s.cfg, dataDir)
+	s.cfg, err = opts.decode(path, data)
+	if err != nil {
+		return nil, err
+	}
 	changed, err := s.cfg.EnsureSecrets()
 	if err != nil {
 		return nil, err
@@ -1148,7 +1207,7 @@ func OpenWithDataDir(path, dataDir string) (*Store, error) {
 	if err := s.cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if changed {
+	if create || changed {
 		if err := s.persist(s.cfg); err != nil {
 			return nil, err
 		}
@@ -1158,6 +1217,10 @@ func OpenWithDataDir(path, dataDir string) (*Store, error) {
 
 // Path returns the config file path.
 func (s *Store) Path() string { return s.path }
+
+func (s *Store) ValidateFile() (Config, error) {
+	return s.options.ValidateFile(s.path)
+}
 
 // Get returns a deep copy of the current config.
 func (s *Store) Get() Config {
@@ -1191,6 +1254,9 @@ func (s *Store) update(fn func(*Config) error, markRestartOnRestore bool) error 
 		if err := fn(&next); err != nil {
 			return err
 		}
+	}
+	if err := s.options.validatePlatform(&next); err != nil {
+		return err
 	}
 	if _, err := next.EnsureSecrets(); err != nil {
 		return err
