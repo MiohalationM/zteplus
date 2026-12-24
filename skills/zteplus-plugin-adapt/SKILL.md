@@ -80,7 +80,36 @@ python3 -I tools/verify_rpkg.py --in "$out/plugin-v2.rpkg" --pub "$out/dev.pub" 
 
 ---
 
-## 4. 交付自检清单
+## 4. 上架社区插件市场（去中心化 · 免审核）
+
+ZTEPlus 面板「插件 → 探索市场」直接通过 GitHub 搜索 `topic:zteplus-plugin archived:false` 发现公开仓库并读取 `/releases/latest`，无需官方审核或入库主仓库（本地私有包也可不打 Topic、不签名直接上传 `.rpkg` 导入）。
+
+1. **独立公开仓库**：每个插件使用**单独一个公开且未归档的 GitHub 仓库**（单仓混放多个插件会触发自动分发歧义保护），填写简短清晰的仓库 `Description`（市场卡片直接展示），并添加 **`zteplus-plugin`** Topic。
+2. **正式 Release 与附件命名**：
+   - 必须发布**正式 Release**（切勿勾选 `Draft` 或 `Pre-release`，市场只读取 `/releases/latest`）；
+   - 按目标平台命名 `.rpkg` 附件（同仓多变体必须保持同一 `manifest.id`，供 ZTEPlus 按本机架构与 `/Plugin` 剩余空间自动匹配）：
+     - `<id>-arm64.rpkg`（ARM64 完整版）
+     - `<id>-arm64-slim.rpkg`（ARM64 精简版，紧凑闪存机型自动优先选用）
+     - `<id>-armv5.rpkg`（Lite ARMv5 单槽版）
+     - `<id>-any.rpkg`（纯脚本或静态页，`arch: "any"`）
+   - 签名发布时在 Release 中附带 **1 个** `.pub` 公钥文件（≤ `256 B`，仅有 1 个 `.pub` 时面板会自动选中验签），并建议附带 `SHA256SUMS.txt`；未签名包可省略 `.pub`。**切勿把 `.key` 私钥提交到仓库。**
+3. **一键上架与后续发版更新**：
+   - 首次上架：
+     ```sh
+     # 1. 设置仓库简介并打上社区市场 Topic（仅需一次）
+     gh repo edit <owner>/<repo> --description "一句话说明插件功能" --add-topic zteplus-plugin
+
+     # 2. 打 tag 并发布正式 Latest Release
+     git tag -a v1.0.0 -m "v1.0.0" && git push origin v1.0.0
+     shasum -a 256 <id>-arm64.rpkg publisher.pub > SHA256SUMS.txt
+     gh release create v1.0.0 --title "v1.0.0" --notes "首个可用版本" \
+       <id>-arm64.rpkg publisher.pub SHA256SUMS.txt
+     ```
+   - 后续升级：修改 `manifest.json` 中的 `version` 并**严格递增 `revision`**（如 `1 → 2`），用同一把发布私钥签名后发布新的正式 Release，已通过市场安装的路由器会自动收到更新提示并一键热升级。
+
+---
+
+## 5. 交付自检清单
 
 - [ ] `manifest.json` 的 `id`、`arch`、`kind`、`entry`、`memory_mb` 与目标二进制 ELF 架构一致；
 - [ ] `rpkg verify` 与 `tools/verify_rpkg.py` 均通过；
@@ -89,4 +118,4 @@ python3 -I tools/verify_rpkg.py --in "$out/plugin-v2.rpkg" --pub "$out/dev.pub" 
 - [ ] 如使用网络钩子，已验证停用/卸载后无残留规则且豁免设备保持直连；
 - [ ] 如接入宿主通知（`RPKG_NOTIFY_URL` / `RPKG_NOTIFY_TOKEN`），仅在真实状态跃迁时触发防刷屏，请求直连回环（禁代理、短超时、不持锁），且未设置环境变量时静默降级；
 - [ ] 如提供 Web 界面，已接入 `/api/v1/rpkg-sdk/theme.css` 与 `bridge.js`（或独立兼容 `SAMEORIGIN` + `script-src 'self'` CSP），且仅在端口监听局域网时于 `network.lan_ports` 声明 `web_ui.port`；
-- [ ] 若发布至 GitHub 社区市场，每个独立插件应使用**独立的 GitHub 仓库**（市场按 `topic:zteplus-plugin` 检索仓库并读取 `releases/latest`，单仓混放多插件会触发自动分发歧义保护），仓库打 `zteplus-plugin` Topic 并在 Release 上传 `.rpkg`（及可选 `.pub`）；如同时发布大闪存完整版与紧凑闪存精简版，请按 `<id>-arm64.rpkg` 与 `<id>-arm64-slim.rpkg` 命名并保持同一 `manifest.id`，供 ZTEPlus 按本机架构与 `/Plugin` 余量自动分发。
+- [ ] 如上架 GitHub 社区市场，已按第 4 节使用独立公开仓库、填好 `Description`、打上 `zteplus-plugin` Topic、发布非 Draft/Pre-release 的正式 Release（仅附 1 个 `.pub` 公钥），升级版本已递增 `revision` 且未提交 `.key` 私钥。

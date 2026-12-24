@@ -42,11 +42,12 @@ ZTEPlus 2.0 的 `.rpkg`（Router Package）坚持**“宿主提供通用能力�
 
 ZTEPlus 控制台「插件 → 社区插件市场」直接通过 GitHub Topics（`topic:zteplus-plugin`）检索公开仓库，并读取该仓库的 **Latest Release** 附件：
 
-1. **单插件单仓库**：每个需要被社区市场独立搜索、排序与自动更新的插件，应发布至**独立的 GitHub 仓库**（例如 `your-name/zteplus-plugin-foo`），添加 `zteplus-plugin` Topic 并在 Release 中上传 `.rpkg` 与可选 `.pub` 公钥。
-2. **多变体按机型自动分发**：同一插件若面向不同架构或闪存容量提供多个构建，直接上传至同一个 Release 并保持相同 `manifest.id`：
+1. **单插件单仓库（免审核）**：每个需要被社区市场独立搜索、排序与自动更新的插件，应发布至**独立的公开、未归档 GitHub 仓库**（例如 `your-name/zteplus-plugin-foo`），写好仓库 `Description`、添加 **`zteplus-plugin`** Topic，并发布**正式 Release**（非 Draft、非 Pre-release）上传 `.rpkg`（以及可选的单个 `.pub` 公钥，≤ `256 B` 时面板自动选中验签；不签名或仅本地使用的包也可直接本地导入）。
+2. **多变体按机型自动分发与升级**：同一插件若面向不同架构或闪存容量提供多个构建，直接上传至同一个 Release 并保持相同 `manifest.id`（后续发版升级时严格递增 `manifest.revision` 即可触发自动更新提示）：
    - `<id>-arm64.rpkg`：ARM64 完整版（空间充裕机型如 BE7200 Pro+ 自动优先匹配）；
    - `<id>-arm64-slim.rpkg`：ARM64 精简版（紧凑闪存机型如 BE5100 空间不足时自动匹配）；
-   - `<id>-armv5.rpkg`：Lite ARMv5 单槽版本。
+   - `<id>-armv5.rpkg`：Lite ARMv5 单槽版本；
+   - `<id>-any.rpkg`：纯脚本 / 静态页（`arch: "any"`）。
 
 ---
 
