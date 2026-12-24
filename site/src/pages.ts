@@ -374,19 +374,21 @@ const platforms: [string, string, string, string, [string, string][]][] = [
 
 export function downloadPage() {
   const releases = github + '/releases'
+  const dlBase = 'https://dl.zteplus.org/v2.0.1/'
+  const ghBase = releases + '/download/v2.0.1/'
   return `<div class="wrap subpage download"><div class="intro"><div class="eyebrow">${icon('download')}下载中心</div>
-    <h1>获取 ZTEPlus 工具箱</h1><p>用手机或电脑冷备原厂配置、开启永久 SSH，或直接安装整套控制台。</p></div>
-    <div class="row release-status"><span id="version" role="status">v2.0.1 · GitHub Releases</span>${textLink(releases, '所有版本')}</div>
+    <h1>获取 ZTEPlus 工具箱</h1><p>用手机或电脑冷备原厂配置、开启永久 SSH，或直接安装整套控制台。默认走官方 Cloudflare 边缘加速分流，免直连 GitHub。</p></div>
+    <div class="row release-status"><span id="version" role="status">v2.0.1 · 官方加速分流（dl.zteplus.org）</span>${textLink(releases, 'GitHub 源站与历史版本')}</div>
     <div class="platforms">${platforms
       .map(
         ([glyph, os, info, hint, assets]) => `<section data-os="${os.toLowerCase()}"><div class="platform-top"><div class="glyph">${icon(glyph)}</div><span class="os-badge" hidden>推荐 · 当前系统</span></div>
       <h2>${os}</h2><small>${info}</small>
-      <div class="asset-list">${assets.map(([label, file]) => `<a class="btn primary" data-asset="ZTEPlus-Tool-${file}" title="ZTEPlus-Tool-${file}" href="${releases}/download/v2.0.1/ZTEPlus-Tool-${file}">${icon('download')}${label}</a>`).join('')}</div>
+      <div class="asset-list">${assets.map(([label, file]) => `<a class="btn primary" data-asset="ZTEPlus-Tool-${file}" title="ZTEPlus-Tool-${file}" href="${dlBase}ZTEPlus-Tool-${file}">${icon('download')}${label}</a>`).join('')}</div>
       <p class="os-hint">${hint}</p>
-      <details><summary>查看文件名</summary>${assets.map(([, file]) => `<code>ZTEPlus-Tool-${file}</code>`).join('')}</details></section>`,
+      <details><summary>查看文件名与 GitHub 源站</summary>${assets.map(([, file]) => `<code>ZTEPlus-Tool-${file}</code> <a href="${ghBase}ZTEPlus-Tool-${file}" data-github-asset="ZTEPlus-Tool-${file}">GitHub 源站</a>`).join('<br>')}</details></section>`,
       )
       .join('')}</div>
-    <details class="verify"><summary>${icon('shield-check')}如何校验下载文件？</summary><p>打开同一版本的 <a href="${releases}/download/v2.0.1/SHA256SUMS.txt" data-asset="SHA256SUMS.txt">SHA256SUMS.txt</a>，按文件名找到对应的 SHA256 值。用下方命令计算本地文件摘要，将「文件名」替换为下载文件的实际名称。Android 可使用本地文件校验工具。逐位核对，一致后再打开。</p>
+    <details class="verify"><summary>${icon('shield-check')}如何校验下载文件？</summary><p>打开同一版本的 <a href="${dlBase}SHA256SUMS.txt" data-asset="SHA256SUMS.txt">SHA256SUMS.txt</a>（或直接核对 <a href="${ghBase}SHA256SUMS.txt" data-github-asset="SHA256SUMS.txt">GitHub 源站校验文件</a>），按文件名找到对应的 SHA256 值。用下方命令计算本地文件摘要，将「文件名」替换为下载文件的实际名称。Android 可使用本地文件校验工具。逐位核对，一致后再打开。</p>
     <dl><dt>Windows PowerShell</dt><dd><code>Get-FileHash -Algorithm SHA256 "文件名"</code></dd><dt>macOS</dt><dd><code>shasum -a 256 "文件名"</code></dd><dt>Linux</dt><dd><code>sha256sum "文件名"</code></dd></dl></details>
     <section class="quick"><h2>首次安装 · 约 3–5 分钟</h2>${steps()}
     <aside class="notice">${icon('hard-drive')}<div><strong>请单独保存备份。</strong> Android 冷备后点「导出」另存，桌面端备份与 SSH 私钥位于用户目录的 <code>Documents/ZTEPlus</code>。请勿公开这些文件。</div></aside>

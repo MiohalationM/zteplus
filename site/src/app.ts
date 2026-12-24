@@ -181,25 +181,29 @@ if (osCards.length) {
 
 const version = one('#version')
 if (version) {
-  // Only upgrade the static release links when the complete matching set is available.
+  // Prefer dl.zteplus.org (China-friendly Cloudflare edge cache), falling back to GitHub API.
   const repo = 'MiohalationM/zteplus'
-  fetch(`https://api.github.com/repos/${repo}/releases/latest`, { signal: AbortSignal.timeout?.(5000) })
-    .then((r) => (r.ok ? r.json() : null))
-    .then((data) => {
-      if (!data || !/^v\d+\.\d+\.\d+$/.test(data.tag_name)) return
-      const assets = all('[data-asset]')
-      const base = `https://github.com/${repo}/releases/download/${data.tag_name}/`
-      if (
-        !assets.every((el) =>
-          data.assets.some(
-            (asset: { browser_download_url: string }) =>
-              asset.browser_download_url === base + el.dataset.asset,
-          ),
-        )
+  const dlOrigin = 'https://dl.zteplus.org'
+  const fetchLatest = () =>
+    fetch(`${dlOrigin}/latest.json`, { signal: AbortSignal.timeout?.(5000) })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('mirror_status'))))
+      .catch(() =>
+        fetch(`https://api.github.com/repos/${repo}/releases/latest`, { signal: AbortSignal.timeout?.(5000) }).then(
+          (r) => (r.ok ? r.json() : null),
+        ),
       )
-        return
-      for (const el of assets) el.setAttribute('href', base + el.dataset.asset)
-      version.textContent = `${data.tag_name} · GitHub 最新发布`
+
+  fetchLatest()
+    .then((data) => {
+      if (!data || !/^v\d+\.\d+\.\d+$/.test(data.tag_name) || !Array.isArray(data.assets)) return
+      const assets = all('[data-asset]')
+      const names = new Set(data.assets.map((a: { name?: string }) => a.name).filter(Boolean))
+      if (!assets.every((el) => names.has(el.dataset.asset))) return
+      const dlBase = `${dlOrigin}/${data.tag_name}/`
+      const ghBase = `https://github.com/${repo}/releases/download/${data.tag_name}/`
+      for (const el of assets) el.setAttribute('href', dlBase + el.dataset.asset)
+      for (const el of all('[data-github-asset]')) el.setAttribute('href', ghBase + el.dataset.githubAsset)
+      version.textContent = `${data.tag_name} · 官方加速分流（dl.zteplus.org）`
     })
     .catch(() => {
       /* Keep links to the pinned release when offline or rate limited. */
