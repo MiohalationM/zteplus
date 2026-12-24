@@ -378,7 +378,15 @@ func runOneShotWithExec(ctx context.Context, m rpkg.Manifest, relCmd string, arg
 		}
 		cmdPath = resolved
 	}
+	return runOneShotAt(runCtx, m, cmdPath, args, vars, timeout)
+}
 
+func runOneShotAt(ctx context.Context, m rpkg.Manifest, cmdPath string, args []string, vars map[string]string, timeout time.Duration) ActionResult {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	cmd := exec.CommandContext(runCtx, cmdPath, expandPluginArgs(args, vars)...)
 	cmd.Dir = vars["RPKG_DATA_DIR"]
 	cmd.Env = buildPluginEnv(m, vars)
@@ -407,7 +415,11 @@ func runOneShotWithExec(ctx context.Context, m rpkg.Manifest, relCmd string, arg
 	return ActionResult{started: cmd.Process != nil, OK: false, ExitCode: code, Output: output}
 }
 
-type pluginListener struct{ network, address string }
+type pluginListener struct {
+	network  string
+	address  string
+	bindOnly bool
+}
 
 func pluginListeners(m rpkg.Manifest, lan string, ap activePorts) []pluginListener {
 	if m.Kind != rpkg.KindService {
@@ -417,9 +429,9 @@ func pluginListeners(m rpkg.Manifest, lan string, ap activePorts) []pluginListen
 		lan = "127.0.0.1"
 	}
 	var targets []pluginListener
-	add := func(network, host string, port int) {
+	add := func(network, host string, port int, bindOnly bool) {
 		if port != 0 {
-			targets = append(targets, pluginListener{network, net.JoinHostPort(host, strconv.Itoa(port))})
+			targets = append(targets, pluginListener{network: network, address: net.JoinHostPort(host, strconv.Itoa(port)), bindOnly: bindOnly})
 		}
 	}
 	redirTCP := ap.redirectTCP
@@ -427,7 +439,14 @@ func pluginListeners(m rpkg.Manifest, lan string, ap activePorts) []pluginListen
 		redirTCP = m.Network.RedirectTCPPort
 	}
 	if redirTCP > 0 {
-		add("tcp", lan, redirTCP)
+		add("tcp", lan, redirTCP, false)
+	}
+	redirUDP := ap.redirectUDP
+	if redirUDP == 0 && m.Network != nil {
+		redirUDP = m.Network.RedirectUDPPort
+	}
+	if redirUDP > 0 {
+		add("udp", lan, redirUDP, true)
 	}
 	if ap.adminSocket != "" {
 		targets = append(targets, pluginListener{network: "unix", address: ap.adminSocket})
@@ -437,7 +456,7 @@ func pluginListeners(m rpkg.Manifest, lan string, ap activePorts) []pluginListen
 			adminPort = m.WebUI.Port
 		}
 		if adminPort > 0 {
-			add("tcp", "127.0.0.1", adminPort)
+			add("tcp", "127.0.0.1", adminPort, false)
 		}
 	}
 	dnsPort := ap.dnsPort
@@ -445,7 +464,7 @@ func pluginListeners(m rpkg.Manifest, lan string, ap activePorts) []pluginListen
 		dnsPort = m.Network.DNSPort
 	}
 	if dnsPort > 0 {
-		add("udp", "127.0.0.1", dnsPort)
+		add("udp", "127.0.0.1", dnsPort, false)
 	}
 	return targets
 }
@@ -490,7 +509,11 @@ func (p *runningProc) waitReady(ctx context.Context, kind string, targets []plug
 		case <-timer.C:
 		}
 		for _, target := range targets {
-			last = probeListener(ctx, target.network, target.address)
+			if target.bindOnly && target.network == "udp" {
+				last = probeUDPBound(target.address)
+			} else {
+				last = probeListener(ctx, target.network, target.address)
+			}
 			if last != nil {
 				break
 			}
@@ -500,6 +523,18 @@ func (p *runningProc) waitReady(ctx context.Context, kind string, targets []plug
 		}
 		timer.Reset(100 * time.Millisecond)
 	}
+}
+
+func probeUDPBound(addr string) error {
+	pc, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return nil
+		}
+		return err
+	}
+	_ = pc.Close()
+	return fmt.Errorf("UDP 端口尚未监听: %s", addr)
 }
 
 func probeListener(ctx context.Context, network, addr string) error {

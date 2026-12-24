@@ -34,6 +34,7 @@ const (
 type notifyPrincipal struct {
 	pluginID   string
 	pluginName string
+	token      string
 	scopes     map[string]bool
 	cancel     context.CancelFunc
 	ctx        context.Context
@@ -49,7 +50,7 @@ type hostBridgeConfig struct {
 	deliver         func(ctx context.Context, msg PluginNotifyMessage) error
 	devicesSnapshot func() any
 	networkSnapshot func() any
-	onSummary       func(pluginID string, sum RuntimeSummary)
+	onSummary       func(pluginID, token string, sum RuntimeSummary)
 	now             func() time.Time
 }
 
@@ -138,6 +139,7 @@ func (b *notifyBridge) issue(pluginID, pluginName string, scopes []string) strin
 		b.tokens[tok] = notifyPrincipal{
 			pluginID:   pluginID,
 			pluginName: pluginName,
+			token:      tok,
 			scopes:     scopeSet,
 			ctx:        ctx,
 			cancel:     cancel,
@@ -438,7 +440,7 @@ func (b *notifyBridge) handleSummary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if b.cfg.onSummary != nil {
-		b.cfg.onSummary(principal.pluginID, sum)
+		b.cfg.onSummary(principal.pluginID, principal.token, sum)
 	}
 	writeNotifyJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

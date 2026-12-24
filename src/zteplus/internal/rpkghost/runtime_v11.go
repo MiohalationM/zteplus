@@ -15,15 +15,25 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"zteplus/internal/rpkg"
+	"zteplus/internal/util"
 )
 
 const (
 	dynamicPortMin = 18000
 	dynamicPortMax = 19999
+
+	defaultMaxExecCacheBytes = int64(48 << 20)
+	execCacheHeadroomBytes   = int64(8 << 20)
 )
+
+type portKey struct {
+	proto string
+	port  int
+}
 
 type activePorts struct {
 	adminPort   int
@@ -37,6 +47,23 @@ func (m *Manager) execCacheRoot() string {
 	return filepath.Join(m.o.Runtime, ".exec-cache")
 }
 
+func (m *Manager) execCacheBudget() int64 {
+	if m.o.MaxExecCacheBytes > 0 {
+		return m.o.MaxExecCacheBytes
+	}
+	return defaultMaxExecCacheBytes
+}
+
+func (m *Manager) resolveExecPathLocked(ctx context.Context, pkgDir, entry, entryMode string, execCapable bool) (path, digest string, err error) {
+	path, digest, err = resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, m.execCacheBudget(), m.o.Free)
+	if errors.Is(err, ErrSpace) {
+		if m.pruneExecCacheLocked() > 0 {
+			path, digest, err = resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, m.execCacheBudget(), m.o.Free)
+		}
+	}
+	return path, digest, err
+}
+
 // resolveEntryExecPath returns the runnable path for a plugin or runtime entry.
 // Under entry_mode == "xz_runtime", <entry>.xz stays compressed on flash and is
 // unpacked once by SHA-256 into tmpfs (.exec-cache) for zero-copy sharing.
@@ -48,27 +75,59 @@ func resolveEntryExecPath(ctx context.Context, pkgDir, entry, entryMode, cacheRo
 // filesystems (e.g. exFAT/NTFS/vfat or noexec mounts) by staging a
 // content-addressed executable copy into tmpfs (.exec-cache/<sha256>/).
 func resolveEntryExecPathWithExec(ctx context.Context, pkgDir, entry, entryMode, cacheRoot string, execCapable bool) (string, error) {
+	p, _, err := resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, cacheRoot, execCapable, 0, nil)
+	return p, err
+}
+
+func execCacheCopyLimit(cacheRoot string, needBytes, maxBudget, maxCap int64, freeFn func(string) (int64, error)) (int64, error) {
+	allowed := maxCap
+	if maxBudget > 0 {
+		used := util.DirSizeBytes(cacheRoot)
+		rem := maxBudget - used
+		if rem <= 0 || (needBytes > 0 && needBytes > rem) {
+			return 0, fmt.Errorf("%w: 运行时执行缓存超出预算 (已用 %.1f MiB / 上限 %.1f MiB)", ErrSpace, float64(used)/(1024*1024), float64(maxBudget)/(1024*1024))
+		}
+		if rem < allowed {
+			allowed = rem
+		}
+	}
+	if freeFn != nil {
+		parent := filepath.Dir(cacheRoot)
+		if free, err := freeFn(parent); err == nil {
+			remFree := free - execCacheHeadroomBytes
+			if remFree <= 0 || (needBytes > 0 && needBytes > remFree) {
+				return 0, fmt.Errorf("%w: 内存执行缓存剩余空间不足（可用 %.1f MiB，需预留 8.0 MiB 安全余量）", ErrSpace, float64(max(free, 0))/(1024*1024))
+			}
+			if remFree < allowed {
+				allowed = remFree
+			}
+		}
+	}
+	return allowed, nil
+}
+
+func resolveEntryExecPathBudget(ctx context.Context, pkgDir, entry, entryMode, cacheRoot string, execCapable bool, maxBudget int64, freeFn func(string) (int64, error)) (string, string, error) {
 	if entry == "" {
-		return "", nil
+		return "", "", nil
 	}
 	if entryMode != rpkg.EntryModeXZRuntime {
 		p := filepath.Join(pkgDir, filepath.FromSlash(entry))
 		fi, err := os.Stat(p)
 		if err != nil {
-			return "", fmt.Errorf("入口程序不存在: %w", err)
+			return "", "", fmt.Errorf("入口程序不存在: %w", err)
 		}
 		if execCapable {
-			return p, nil
+			return p, "", nil
 		}
 		if !fi.Mode().IsRegular() {
-			return "", fmt.Errorf("入口程序不是普通文件: %s", entry)
+			return "", "", fmt.Errorf("入口程序不是普通文件: %s", entry)
 		}
 		if fi.Size() > USBMaxExpanded {
-			return "", fmt.Errorf("入口程序超过执行缓存大小上限: %d", fi.Size())
+			return "", "", fmt.Errorf("入口程序超过执行缓存大小上限: %d", fi.Size())
 		}
 		sum, err := fileSHA256(p)
 		if err != nil {
-			return "", fmt.Errorf("读取入口程序失败: %w", err)
+			return "", "", fmt.Errorf("读取入口程序失败: %w", err)
 		}
 		dir := filepath.Join(cacheRoot, sum)
 		target := filepath.Join(dir, filepath.Base(entry))
@@ -76,33 +135,40 @@ func resolveEntryExecPathWithExec(ctx context.Context, pkgDir, entry, entryMode,
 			if cfi.Mode().Perm()&0o111 == 0 {
 				_ = os.Chmod(target, 0o755)
 			}
-			return target, nil
+			return target, sum, nil
+		}
+		allowed, err := execCacheCopyLimit(cacheRoot, fi.Size(), maxBudget, USBMaxExpanded, freeFn)
+		if err != nil {
+			return "", "", err
 		}
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return "", fmt.Errorf("创建执行缓存目录失败: %w", err)
+			return "", "", fmt.Errorf("创建执行缓存目录失败: %w", err)
 		}
 		tmpPath := target + ".tmp-" + newNonce()[:8]
-		if err := copyExecFile(p, tmpPath, USBMaxExpanded); err != nil {
+		if err := copyExecFile(p, tmpPath, allowed); err != nil {
 			_ = os.Remove(tmpPath)
-			return "", fmt.Errorf("复制入口至执行缓存失败: %w", err)
+			if errors.Is(err, rpkg.ErrTooLarge) && allowed < USBMaxExpanded {
+				return "", "", fmt.Errorf("%w: 复制入口超出执行缓存预算", ErrSpace)
+			}
+			return "", "", fmt.Errorf("复制入口至执行缓存失败: %w", err)
 		}
 		if err := os.Chmod(tmpPath, 0o755); err != nil {
 			_ = os.Remove(tmpPath)
-			return "", err
+			return "", "", err
 		}
 		if err := os.Rename(tmpPath, target); err != nil {
 			_ = os.Remove(tmpPath)
 			if cfi, statErr := os.Stat(target); statErr == nil && cfi.Mode().IsRegular() {
-				return target, nil
+				return target, sum, nil
 			}
-			return "", err
+			return "", "", err
 		}
-		return target, nil
+		return target, sum, nil
 	}
 	xzPath := filepath.Join(pkgDir, filepath.FromSlash(entry+".xz"))
 	sum, err := fileSHA256(xzPath)
 	if err != nil {
-		return "", fmt.Errorf("读取压缩入口失败: %w", err)
+		return "", "", fmt.Errorf("读取压缩入口失败: %w", err)
 	}
 	dir := filepath.Join(cacheRoot, sum)
 	target := filepath.Join(dir, filepath.Base(entry))
@@ -110,29 +176,113 @@ func resolveEntryExecPathWithExec(ctx context.Context, pkgDir, entry, entryMode,
 		if fi.Mode().Perm()&0o111 == 0 {
 			_ = os.Chmod(target, 0o755)
 		}
-		return target, nil
+		return target, sum, nil
+	}
+	var xzSize int64
+	if xfi, xerr := os.Stat(xzPath); xerr == nil {
+		xzSize = xfi.Size()
+	}
+	allowed, err := execCacheCopyLimit(cacheRoot, xzSize, maxBudget, rpkg.MaxExpanded, freeFn)
+	if err != nil {
+		return "", "", err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", fmt.Errorf("创建运行时缓存目录失败: %w", err)
+		return "", "", fmt.Errorf("创建运行时缓存目录失败: %w", err)
 	}
 	tmpPath := target + ".tmp-" + newNonce()[:8]
-	if err := rpkg.DecompressXZFile(ctx, xzPath, tmpPath, rpkg.MaxExpanded); err != nil {
+	if err := rpkg.DecompressXZFile(ctx, xzPath, tmpPath, allowed); err != nil {
 		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("运行时解压入口失败: %w", err)
+		if errors.Is(err, rpkg.ErrTooLarge) && allowed < rpkg.MaxExpanded {
+			return "", "", fmt.Errorf("%w: 解压运行时入口超出执行缓存预算", ErrSpace)
+		}
+		return "", "", fmt.Errorf("运行时解压入口失败: %w", err)
 	}
 	if err := os.Chmod(tmpPath, 0o755); err != nil {
 		_ = os.Remove(tmpPath)
-		return "", err
+		return "", "", err
 	}
 	if err := os.Rename(tmpPath, target); err != nil {
 		_ = os.Remove(tmpPath)
 		// Another goroutine/plugin may have completed the identical content-addressed file.
 		if fi, statErr := os.Stat(target); statErr == nil && fi.Mode().IsRegular() {
-			return target, nil
+			return target, sum, nil
 		}
-		return "", err
+		return "", "", err
 	}
-	return target, nil
+	return target, sum, nil
+}
+
+func isHexSHA256(name string) bool {
+	if len(name) != 64 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) referencedExecCacheDigestsLocked() map[string]bool {
+	refs := map[string]bool{}
+	for digest, count := range m.activeCacheDigests {
+		if count > 0 && digest != "" {
+			refs[digest] = true
+		}
+	}
+	for _, p := range m.plugins {
+		if p == nil || p.rec == nil {
+			continue
+		}
+		if p.rec.EntrySHA256 != "" {
+			refs[p.rec.EntrySHA256] = true
+		}
+		if p.rec.PrevEntrySHA256 != "" {
+			refs[p.rec.PrevEntrySHA256] = true
+		}
+		dirs := m.pluginDirsLocked(p.rec)
+		if !dirs.usbOK {
+			continue
+		}
+		if p.rec.EntrySHA256 == "" && p.rec.Manifest.Entry != "" && (p.rec.Manifest.EntryMode == rpkg.EntryModeXZRuntime || !dirs.execCapable) {
+			if sum, err := computeEntrySHA256(dirs.pkgDir, p.rec.Manifest); err == nil && sum != "" {
+				refs[sum] = true
+			}
+		}
+		if !dirs.execCapable {
+			for _, a := range p.rec.Manifest.Actions {
+				if sum, err := fileSHA256(filepath.Join(dirs.pkgDir, filepath.FromSlash(a.Command))); err == nil && sum != "" {
+					refs[sum] = true
+				}
+			}
+		}
+	}
+	return refs
+}
+
+func (m *Manager) pruneExecCacheLocked() int64 {
+	cacheRoot := m.execCacheRoot()
+	entries, err := os.ReadDir(cacheRoot)
+	if err != nil {
+		return 0
+	}
+	refs := m.referencedExecCacheDigestsLocked()
+	var reclaimed int64
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !isHexSHA256(name) || refs[name] {
+			continue
+		}
+		dir := filepath.Join(cacheRoot, name)
+		reclaimed += util.DirSizeBytes(dir)
+		_ = os.RemoveAll(dir)
+	}
+	return reclaimed
 }
 
 func copyExecFile(srcPath, dstPath string, limit int64) error {
@@ -215,8 +365,65 @@ func (m *Manager) checkDependencyLocked(manifest rpkg.Manifest) (dep *managedPlu
 		if _, _, _, ok := m.usbActiveForLocked(cand.rec); !ok {
 			return miss(fmt.Sprintf("%s (USB 存储未挂载)", req.ID))
 		}
+		if cand.usbQuarantined {
+			return miss(fmt.Sprintf("%s (USB 插件内容校验失败)", req.ID))
+		}
 	}
 	return cand, ""
+}
+
+func (m *Manager) checkRuntimeDependentsForChangeLocked(id string, nextManifest rpkg.Manifest) error {
+	users := m.dependedByLocked(id)
+	if len(users) == 0 {
+		return nil
+	}
+	if nextManifest.Kind != rpkg.KindRuntime {
+		return fmt.Errorf("%w: 仍有插件依赖 %s (%s)，目标版本必须保持 kind=runtime", ErrDependencyInUse, id, strings.Join(users, ", "))
+	}
+	for _, uid := range users {
+		u := m.plugins[uid]
+		if u == nil || u.rec == nil || u.rec.Manifest.RequiresPkg == nil {
+			continue
+		}
+		req := u.rec.Manifest.RequiresPkg
+		if req.MinVersion == "" {
+			continue
+		}
+		if cmp, ok := rpkg.CompareSemver(nextManifest.Version, req.MinVersion); ok {
+			if cmp < 0 {
+				return fmt.Errorf("%w: 插件 %s 要求 %s >= %s（目标版本 %s）", ErrDependencyInUse, uid, id, req.MinVersion, nextManifest.Version)
+			}
+		} else if nextManifest.Version != req.MinVersion {
+			return fmt.Errorf("%w: 插件 %s 要求 %s %s（目标版本 %s）", ErrDependencyInUse, uid, id, req.MinVersion, nextManifest.Version)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) checkRequirementsLocked(req *rpkg.Requirements) error {
+	if req == nil {
+		return nil
+	}
+	if m.o.HostRAMMB > 0 && req.MinRAMMB > 0 && m.o.HostRAMMB < req.MinRAMMB {
+		return fmt.Errorf("设备内存不足以满足插件要求（需要 >= %d MiB，当前 %d MiB）", req.MinRAMMB, m.o.HostRAMMB)
+	}
+	if m.o.HostCapabilitiesSet && len(req.Capabilities) > 0 {
+		have := make(map[string]bool, len(m.o.HostCapabilities))
+		for _, c := range m.o.HostCapabilities {
+			have[strings.ToLower(strings.TrimSpace(c))] = true
+		}
+		var missing []string
+		for _, need := range req.Capabilities {
+			c := strings.ToLower(strings.TrimSpace(need))
+			if c != "" && !have[c] {
+				missing = append(missing, need)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("当前设备缺少插件所需能力: %s", strings.Join(missing, ", "))
+		}
+	}
+	return nil
 }
 
 func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg.Manifest) (depDir, depBin string, err error) {
@@ -237,9 +444,22 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 		}
 		return "", "", fmt.Errorf("%w: %s (USB 存储未挂载)", ErrDependencyMissing, dep.rec.ID)
 	}
+	if isUSBRecord(dep.rec) {
+		if _, verr := m.verifyUSBSlotLocked(dep.rec, "pkg", dep.rec.Manifest.Version, dep.rec.EntrySHA256); verr != nil {
+			dep.usbQuarantined = true
+			dep.state = "failed"
+			dep.lastErr = ErrUSBIntegrity.Error()
+			dep.etag = newNonce()
+			if manifest.RequiresPkg.Optional {
+				return "", "", nil
+			}
+			return "", "", fmt.Errorf("准备共享运行时 %s 失败: %w", dep.rec.ID, ErrUSBIntegrity)
+		}
+		dep.usbQuarantined = false
+	}
 	depDir = depDirs.pkgDir
 	if dep.rec.Manifest.Entry != "" {
-		depBin, err = resolveEntryExecPathWithExec(ctx, depDir, dep.rec.Manifest.Entry, dep.rec.Manifest.EntryMode, m.execCacheRoot(), depDirs.execCapable)
+		depBin, _, err = m.resolveExecPathLocked(ctx, depDir, dep.rec.Manifest.Entry, dep.rec.Manifest.EntryMode, depDirs.execCapable)
 		if err != nil {
 			if manifest.RequiresPkg.Optional {
 				return "", "", nil
@@ -250,8 +470,16 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 	return depDir, depBin, nil
 }
 
-func (m *Manager) usedPortsLocked(excludeID string) map[int]string {
-	used := map[int]string{}
+func declaresDNSHook(ns *rpkg.NetworkSpec) bool {
+	return ns != nil && (ns.DNSPort > 0 || ns.AutoDNSPort)
+}
+
+func declaresRedirectHook(ns *rpkg.NetworkSpec) bool {
+	return ns != nil && (ns.RedirectTCPPort > 0 || ns.AutoRedirectTCP || ns.RedirectUDPPort > 0 || ns.AutoRedirectUDP)
+}
+
+func (m *Manager) usedPortsLocked(excludeID string) map[portKey]string {
+	used := map[portKey]string{}
 	for id, p := range m.plugins {
 		if id == excludeID || p == nil {
 			continue
@@ -259,16 +487,24 @@ func (m *Manager) usedPortsLocked(excludeID string) map[int]string {
 		if p.proc == nil && p.startDone == nil {
 			continue
 		}
-		for _, port := range []int{p.ports.adminPort, p.ports.dnsPort, p.ports.redirectTCP, p.ports.redirectUDP} {
-			if port > 0 {
-				used[port] = id
-			}
+		if p.ports.adminPort > 0 {
+			used[portKey{"tcp", p.ports.adminPort}] = id
+		}
+		if p.ports.dnsPort > 0 {
+			used[portKey{"udp", p.ports.dnsPort}] = id
+			used[portKey{"tcp", p.ports.dnsPort}] = id
+		}
+		if p.ports.redirectTCP > 0 {
+			used[portKey{"tcp", p.ports.redirectTCP}] = id
+		}
+		if p.ports.redirectUDP > 0 {
+			used[portKey{"udp", p.ports.redirectUDP}] = id
 		}
 	}
 	return used
 }
 
-func allocateFreePort(network, host string, reserved map[int]string) (int, error) {
+func allocateFreePort(network, host string, reserved map[portKey]string) (int, error) {
 	if host == "" {
 		host = "127.0.0.1"
 	}
@@ -278,7 +514,7 @@ func allocateFreePort(network, host string, reserved map[int]string) (int, error
 	start := int(binary.LittleEndian.Uint16(b[:])) % span
 	for i := 0; i < span; i++ {
 		port := dynamicPortMin + (start+i)%span
-		if _, taken := reserved[port]; taken {
+		if _, taken := reserved[portKey{network, port}]; taken {
 			continue
 		}
 		addr := net.JoinHostPort(host, strconv.Itoa(port))
@@ -303,48 +539,75 @@ func allocateFreePort(network, host string, reserved map[int]string) (int, error
 func (m *Manager) allocatePluginPortsLocked(p *managedPlugin, lanIP string) (activePorts, error) {
 	var ap activePorts
 	used := m.usedPortsLocked(p.rec.ID)
-	claimStatic := func(label string, port int) error {
+	claimStatic := func(proto, label string, port int) error {
 		if port <= 0 {
 			return nil
 		}
-		if owner, busy := used[port]; busy {
-			return fmt.Errorf("%w: %s端口 %d 已被插件 %s 占用", ErrPortConflict, label, port, owner)
+		pk := portKey{proto: proto, port: port}
+		if owner, busy := used[pk]; busy {
+			return fmt.Errorf("%w: %s端口 %s/%d 已被插件 %s 占用", ErrPortConflict, label, proto, port, owner)
 		}
-		used[port] = p.rec.ID
+		used[pk] = p.rec.ID
 		return nil
 	}
+	// Phase 1: reserve ALL static ports before allocating any dynamic port.
 	if ui := p.rec.Manifest.WebUI; ui != nil {
-		switch {
-		case ui.UnixSocket:
+		if ui.UnixSocket {
 			ap.adminSocket = filepath.Join(m.runtimeDir(p.rec.ID), "ui.sock")
 			_ = os.Remove(ap.adminSocket)
-		case ui.AutoPort:
-			port, err := allocateFreePort("tcp", "127.0.0.1", used)
-			if err != nil {
-				return activePorts{}, err
-			}
-			used[port] = p.rec.ID
-			ap.adminPort = port
-		case ui.Port > 0:
-			if err := claimStatic("Web 界面", ui.Port); err != nil {
+		} else if !ui.AutoPort && ui.Port > 0 {
+			if err := claimStatic("tcp", "Web 界面", ui.Port); err != nil {
 				return activePorts{}, err
 			}
 			ap.adminPort = ui.Port
 		}
 	}
 	if netSpec := p.rec.Manifest.Network; netSpec != nil {
-		if netSpec.AutoDNSPort {
-			port, err := allocateFreePort("udp", "127.0.0.1", used)
-			if err != nil {
+		if !netSpec.AutoDNSPort && netSpec.DNSPort > 0 {
+			if err := claimStatic("udp", "DNS ", netSpec.DNSPort); err != nil {
 				return activePorts{}, err
 			}
-			used[port] = p.rec.ID
-			ap.dnsPort = port
-		} else if netSpec.DNSPort > 0 {
-			if err := claimStatic("DNS ", netSpec.DNSPort); err != nil {
+			if err := claimStatic("tcp", "DNS ", netSpec.DNSPort); err != nil {
 				return activePorts{}, err
 			}
 			ap.dnsPort = netSpec.DNSPort
+		}
+		if !netSpec.AutoRedirectTCP && netSpec.RedirectTCPPort > 0 {
+			if err := claimStatic("tcp", "TCP 转发", netSpec.RedirectTCPPort); err != nil {
+				return activePorts{}, err
+			}
+			ap.redirectTCP = netSpec.RedirectTCPPort
+		}
+		if !netSpec.AutoRedirectUDP && netSpec.RedirectUDPPort > 0 {
+			if err := claimStatic("udp", "UDP 转发", netSpec.RedirectUDPPort); err != nil {
+				return activePorts{}, err
+			}
+			ap.redirectUDP = netSpec.RedirectUDPPort
+		}
+	}
+	// Phase 2: allocate dynamic ports avoiding all static & active allocations.
+	if ui := p.rec.Manifest.WebUI; ui != nil && ui.AutoPort {
+		port, err := allocateFreePort("tcp", "127.0.0.1", used)
+		if err != nil {
+			return activePorts{}, err
+		}
+		used[portKey{"tcp", port}] = p.rec.ID
+		ap.adminPort = port
+	}
+	if netSpec := p.rec.Manifest.Network; netSpec != nil {
+		if netSpec.AutoDNSPort {
+			dnsReserved := make(map[portKey]string, len(used)*2)
+			for k, v := range used {
+				dnsReserved[k] = v
+				dnsReserved[portKey{"udp", k.port}] = v
+			}
+			port, err := allocateFreePort("udp", "127.0.0.1", dnsReserved)
+			if err != nil {
+				return activePorts{}, err
+			}
+			used[portKey{"udp", port}] = p.rec.ID
+			used[portKey{"tcp", port}] = p.rec.ID
+			ap.dnsPort = port
 		}
 		bindHost := lanIP
 		if bindHost == "" {
@@ -355,40 +618,32 @@ func (m *Manager) allocatePluginPortsLocked(p *managedPlugin, lanIP string) (act
 			if err != nil {
 				return activePorts{}, err
 			}
-			used[port] = p.rec.ID
+			used[portKey{"tcp", port}] = p.rec.ID
 			ap.redirectTCP = port
-		} else if netSpec.RedirectTCPPort > 0 {
-			if err := claimStatic("TCP 转发", netSpec.RedirectTCPPort); err != nil {
-				return activePorts{}, err
-			}
-			ap.redirectTCP = netSpec.RedirectTCPPort
 		}
 		if netSpec.AutoRedirectUDP {
 			port, err := allocateFreePort("udp", bindHost, used)
 			if err != nil {
 				return activePorts{}, err
 			}
-			used[port] = p.rec.ID
+			used[portKey{"udp", port}] = p.rec.ID
 			ap.redirectUDP = port
-		} else if netSpec.RedirectUDPPort > 0 {
-			if err := claimStatic("UDP 转发", netSpec.RedirectUDPPort); err != nil {
-				return activePorts{}, err
-			}
-			ap.redirectUDP = netSpec.RedirectUDPPort
 		}
 	}
 	return ap, nil
 }
 
 func (m *Manager) checkNetworkScopeConflictsLocked(p *managedPlugin) error {
+	return m.checkNetworkScopeConflictsForLocked(p, p.rec.Network)
+}
+
+func (m *Manager) checkNetworkScopeConflictsForLocked(p *managedPlugin, nc NetworkConfig) error {
 	netSpec := p.rec.Manifest.Network
 	if netSpec == nil {
 		return nil
 	}
-	nc := p.rec.Network
-	wantsFullDNS := (netSpec.DNSPort > 0 || netSpec.AutoDNSPort) && nc.DNSScope == "lan"
-	wantsFullRedir := (netSpec.RedirectTCPPort > 0 || netSpec.AutoRedirectTCP || netSpec.RedirectUDPPort > 0 || netSpec.AutoRedirectUDP) &&
-		nc.RedirectScope == "lan" && len(netSpec.RedirectCIDRs) == 0
+	wantsFullDNS := declaresDNSHook(netSpec) && nc.DNSScope == "lan"
+	wantsFullRedir := declaresRedirectHook(netSpec) && nc.RedirectScope == "lan" && len(netSpec.RedirectCIDRs) == 0
 	if !wantsFullDNS && !wantsFullRedir {
 		return nil
 	}
@@ -400,11 +655,10 @@ func (m *Manager) checkNetworkScopeConflictsLocked(p *managedPlugin) error {
 		if ospec == nil {
 			continue
 		}
-		if wantsFullDNS && (ospec.DNSPort > 0 || ospec.AutoDNSPort) && other.rec.Network.DNSScope == "lan" {
+		if wantsFullDNS && declaresDNSHook(ospec) && other.rec.Network.DNSScope == "lan" {
 			return fmt.Errorf("%w: 全屋 DNS 作用域已被运行中的插件 %s 占用，请改为按设备生效或先关闭前者", ErrNetworkConflict, id)
 		}
-		if wantsFullRedir && (ospec.RedirectTCPPort > 0 || ospec.AutoRedirectTCP || ospec.RedirectUDPPort > 0 || ospec.AutoRedirectUDP) &&
-			other.rec.Network.RedirectScope == "lan" && len(ospec.RedirectCIDRs) == 0 {
+		if wantsFullRedir && declaresRedirectHook(ospec) && other.rec.Network.RedirectScope == "lan" && len(ospec.RedirectCIDRs) == 0 {
 			return fmt.Errorf("%w: 全屋透明转发已被运行中的插件 %s 占用，请改用按设备作用域或声明 redirect_cidrs", ErrNetworkConflict, id)
 		}
 	}
@@ -412,6 +666,13 @@ func (m *Manager) checkNetworkScopeConflictsLocked(p *managedPlugin) error {
 }
 
 func probeHealthcheck(ctx context.Context, hc *rpkg.HealthcheckSpec, ap activePorts) error {
+	return probeHealthcheckTarget(ctx, hc, ap, "", true)
+}
+
+func probeHealthcheckTarget(ctx context.Context, hc *rpkg.HealthcheckSpec, ap activePorts, lanIP string, procAlive bool) error {
+	if !procAlive {
+		return errors.New("进程已退出")
+	}
 	if hc == nil {
 		return nil
 	}
@@ -429,6 +690,7 @@ func probeHealthcheck(ctx context.Context, hc *rpkg.HealthcheckSpec, ap activePo
 		case ap.adminSocket != "":
 			sock := ap.adminSocket
 			transport = &http.Transport{
+				DisableKeepAlives: true,
 				DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
 					var d net.Dialer
 					return d.DialContext(dctx, "unix", sock)
@@ -436,7 +698,7 @@ func probeHealthcheck(ctx context.Context, hc *rpkg.HealthcheckSpec, ap activePo
 			}
 			targetURL = "http://unix" + hc.HTTPPath
 		case ap.adminPort > 0:
-			transport = &http.Transport{}
+			transport = &http.Transport{DisableKeepAlives: true}
 			targetURL = fmt.Sprintf("http://127.0.0.1:%d%s", ap.adminPort, hc.HTTPPath)
 		default:
 			return errors.New("healthcheck requires active web_ui listener")
@@ -459,15 +721,44 @@ func probeHealthcheck(ctx context.Context, hc *rpkg.HealthcheckSpec, ap activePo
 		return nil
 	}
 
-	// Fallback: probe whichever primary listener is active.
-	switch {
-	case ap.adminSocket != "":
-		return probeListener(probeCtx, "unix", ap.adminSocket)
-	case ap.adminPort > 0:
-		return probeListener(probeCtx, "tcp", fmt.Sprintf("127.0.0.1:%d", ap.adminPort))
-	case ap.dnsPort > 0:
-		return probeListener(probeCtx, "udp", fmt.Sprintf("127.0.0.1:%d", ap.dnsPort))
-	default:
-		return nil
+	// Probe all active declared listeners (admin, DNS, and redirect TCP/UDP).
+	host := lanIP
+	if host == "" {
+		host = "127.0.0.1"
 	}
+	probed := false
+	if ap.adminSocket != "" {
+		probed = true
+		if err := probeListener(probeCtx, "unix", ap.adminSocket); err != nil {
+			return err
+		}
+	}
+	if ap.adminPort > 0 {
+		probed = true
+		if err := probeListener(probeCtx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ap.adminPort))); err != nil {
+			return err
+		}
+	}
+	if ap.dnsPort > 0 {
+		probed = true
+		if err := probeListener(probeCtx, "udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ap.dnsPort))); err != nil {
+			return err
+		}
+	}
+	if ap.redirectTCP > 0 {
+		probed = true
+		if err := probeListener(probeCtx, "tcp", net.JoinHostPort(host, strconv.Itoa(ap.redirectTCP))); err != nil {
+			return err
+		}
+	}
+	if ap.redirectUDP > 0 {
+		probed = true
+		if err := probeUDPBound(net.JoinHostPort(host, strconv.Itoa(ap.redirectUDP))); err != nil {
+			return err
+		}
+	}
+	if !probed && !procAlive {
+		return errors.New("进程已退出")
+	}
+	return nil
 }

@@ -76,12 +76,24 @@ func findItem(t *testing.T, m *Manager, id string) (Item, bool) {
 	return Item{}, false
 }
 
+func writeTestVolumeMarker(t *testing.T, mountPoint, volID string) {
+	t.Helper()
+	metaDir := filepath.Join(mountPoint, ".zteplus")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(metaDir, "volume-id"), []byte(volID+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestUSBInstallGateFloorNonExecCacheAndEnv(t *testing.T) {
 	internalRoot := t.TempDir()
 	runtimeRoot := t.TempDir()
 	usbMount := t.TempDir()
 	builtinBox := filepath.Join(t.TempDir(), "zteplus-box")
 	const volID = "11223344556677889900aabbccddeeff"
+	writeTestVolumeMarker(t, usbMount, volID)
 
 	usb := &mockUSBState{
 		mountPoint:  usbMount,
@@ -323,6 +335,7 @@ func TestUSBColdBootWaitingHotplugAndEject(t *testing.T) {
 	runtimeRoot := t.TempDir()
 	usbMount := t.TempDir()
 	const volID = "aabbccddeeff00112233445566778899"
+	writeTestVolumeMarker(t, usbMount, volID)
 
 	usb := &mockUSBState{
 		mountPoint:  usbMount,

@@ -34,11 +34,13 @@ var (
 	ErrNetworkConflict   = errors.New("插件网络作用域与已运行插件冲突")
 	ErrUSBUnavailable    = errors.New("未检测到已挂载且已绑定的 USB 扩展存储卷")
 	ErrUSBRequired       = errors.New("该插件要求安装到外接 USB 扩展存储")
+	ErrUSBIntegrity      = errors.New("USB 插件内容校验失败，已隔离")
 )
 
 // InstallOptions configures optional placement settings for InstallWithOptions.
 type InstallOptions struct {
-	Storage string // "" | "internal" | "usb"
+	Storage   string // "" | "internal" | "usb"
+	CheckDeps bool
 }
 
 // RuntimeSummary holds optional bounded status text and metrics pushed by a
@@ -73,30 +75,34 @@ type NetworkHook interface {
 
 // Options configures a Manager.
 type Options struct {
-	Root             string
-	Runtime          string
-	Floor            int64
-	MemoryCapMB      int
-	HostVersion      string
-	HostVendor       string
-	HWTier           string
-	LANIP            netip.Addr
-	LANBridge        string
-	DNSPort          int
-	UpstreamDNS      func() string
-	DevicesSnapshot  func() any
-	NetworkSnapshot  func() any
-	EnableHostBridge bool
-	Free             func(string) (int64, error)
-	USBFree          func(string) (int64, error)
-	USBActiveVolume  func() (mountPoint, volumeID string, execCapable bool)
-	BuiltinBoxPath   string
-	Guard            func() error
-	Now              func() time.Time
-	Network          NetworkHook
-	Notify           func(ctx context.Context, msg PluginNotifyMessage) error
-	Event            func(kind, result string)
-	DisableCgroup    bool
+	Root                string
+	Runtime             string
+	Floor               int64
+	MemoryCapMB         int
+	HostVersion         string
+	HostVendor          string
+	HWTier              string
+	LANIP               netip.Addr
+	LANBridge           string
+	DNSPort             int
+	UpstreamDNS         func() string
+	DevicesSnapshot     func() any
+	NetworkSnapshot     func() any
+	EnableHostBridge    bool
+	Free                func(string) (int64, error)
+	USBFree             func(string) (int64, error)
+	USBActiveVolume     func() (mountPoint, volumeID string, execCapable bool)
+	BuiltinBoxPath      string
+	HostRAMMB           int
+	HostCapabilities    []string
+	HostCapabilitiesSet bool
+	MaxExecCacheBytes   int64
+	Guard               func() error
+	Now                 func() time.Time
+	Network             NetworkHook
+	Notify              func(ctx context.Context, msg PluginNotifyMessage) error
+	Event               func(kind, result string)
+	DisableCgroup       bool
 }
 
 // NetworkConfig is the persisted per-plugin network integration config.
@@ -267,12 +273,14 @@ type MCPStatus struct {
 
 // UpdateTarget identifies a marketplace-installed plugin eligible for update checks.
 type UpdateTarget struct {
-	ID        string
-	Repo      string
-	AssetID   int64
-	Auto      bool
-	Verified  bool
-	DiskBytes int64
+	ID                    string
+	Repo                  string
+	AssetID               int64
+	Auto                  bool
+	Verified              bool
+	DiskBytes             int64
+	StorageLocation       string
+	RequiresSharedRuntime bool
 }
 
 // EventTarget identifies a running plugin for automation summaries.

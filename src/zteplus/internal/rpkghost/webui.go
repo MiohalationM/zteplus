@@ -27,6 +27,14 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 	ui := *p.rec.Manifest.WebUI
 	ports := p.ports
 	running := p.rec.Manifest.Kind == "page" || (p.proc != nil && p.proc.alive())
+	isUSB := isUSBRecord(p.rec)
+	quarantined := p.usbQuarantined
+	var usbMount, usbVolID string
+	if isUSB {
+		if mnt, vid, _, ok := m.usbActiveForLocked(p.rec); ok {
+			usbMount, usbVolID = mnt, vid
+		}
+	}
 	pkgDir, pkgOK := m.pkgDirForLocked(p.rec)
 	m.mu.Unlock()
 
@@ -47,12 +55,15 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 				return
 			}
 			target, err = url.Parse("http://unix")
-			transport = &http.Transport{
+			ut := &http.Transport{
+				DisableKeepAlives: true,
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					var d net.Dialer
 					return d.DialContext(ctx, "unix", sock)
 				},
 			}
+			defer ut.CloseIdleConnections()
+			transport = ut
 		} else {
 			port := ports.adminPort
 			if port == 0 {
@@ -121,12 +132,56 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 		http.Error(w, "USB 存储卷未挂载，暂无法访问插件静态界面", http.StatusServiceUnavailable)
 		return
 	}
-	rootDir := filepath.Join(pkgDir, filepath.FromSlash(ui.StaticDir))
+	if isUSB && quarantined {
+		http.Error(w, ErrUSBIntegrity.Error(), http.StatusForbidden)
+		return
+	}
 	cleanRest := path.Clean("/" + restPath)
 	if cleanRest == "/" {
 		cleanRest = "/index.html"
 	}
 	rel := strings.TrimPrefix(cleanRest, "/")
+	if isUSB {
+		if usbMount == "" || usbVolID == "" {
+			http.Error(w, "USB 存储卷未挂载，暂无法访问插件静态界面", http.StatusServiceUnavailable)
+			return
+		}
+		metaRoot, pluginsRoot, pluginRoot, err := openUSBPluginRoot(usbMount, usbVolID, id, false)
+		if err != nil {
+			http.Error(w, ErrUSBIntegrity.Error(), http.StatusForbidden)
+			return
+		}
+		defer metaRoot.Close()
+		defer pluginsRoot.Close()
+		defer pluginRoot.Close()
+		pkgRoot, err := openSubdirNoSymlink(pluginRoot, "pkg", false)
+		if err != nil {
+			http.Error(w, ErrUSBIntegrity.Error(), http.StatusForbidden)
+			return
+		}
+		defer pkgRoot.Close()
+		staticRoot, err := openSubdirNoSymlink(pkgRoot, filepath.ToSlash(ui.StaticDir), false)
+		if err != nil {
+			http.Error(w, "plugin web ui unavailable", http.StatusNotFound)
+			return
+		}
+		defer staticRoot.Close()
+		info, err := staticRoot.Lstat(rel)
+		if err != nil || !info.Mode().IsRegular() {
+			http.Error(w, "plugin web ui file not found", http.StatusNotFound)
+			return
+		}
+		f, err := staticRoot.Open(rel)
+		if err != nil {
+			http.Error(w, "plugin web ui file not found", http.StatusNotFound)
+			return
+		}
+		defer f.Close()
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.ServeContent(w, r, path.Base(rel), info.ModTime(), f)
+		return
+	}
+	rootDir := filepath.Join(pkgDir, filepath.FromSlash(ui.StaticDir))
 	full := filepath.Join(rootDir, filepath.FromSlash(rel))
 	if !strings.HasPrefix(full, rootDir+string(filepath.Separator)) && full != rootDir {
 		http.Error(w, "invalid path", http.StatusBadRequest)

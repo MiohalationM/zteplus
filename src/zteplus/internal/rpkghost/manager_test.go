@@ -2128,6 +2128,13 @@ func TestTightFlashStageFailureRecovery(t *testing.T) {
 	const id = "stage-demo"
 	v1, _ := buildSizedShellPluginPkg(t, id, "1.0.0", 512<<10)
 	v2, expanded := buildSizedShellPluginPkg(t, id, "2.0.0", 520<<10)
+	v2Rep, err := rpkg.Inspect(t.Context(), bytes.NewReader(v2), int64(len(v2)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v2Rep.EstimatedDiskBytes > expanded {
+		expanded = v2Rep.EstimatedDiskBytes
+	}
 	for _, tc := range []struct {
 		name    string
 		noSpace bool
