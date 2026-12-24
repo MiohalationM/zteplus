@@ -1,4 +1,4 @@
-// Command rpkg packs, inspects, verifies, lints, and signs Router Package (.rpkg) v1 archives.
+// Command rpkg packs, inspects, verifies, lints, signs, scaffolds, and previews Router Package (.rpkg) v1 archives.
 package main
 
 import (
@@ -29,7 +29,7 @@ func main() {
 
 func run(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: rpkg keygen|pack|verify|lint [flags]")
+		return errors.New("usage: rpkg keygen|pack|verify|lint|init|dev [flags]")
 	}
 	switch args[0] {
 	case "keygen":
@@ -40,8 +40,12 @@ func run(args []string, stdout io.Writer) error {
 		return cmdVerify(args[1:], stdout)
 	case "lint":
 		return cmdLint(args[1:], stdout)
+	case "init":
+		return cmdInit(args[1:], stdout)
+	case "dev":
+		return cmdDev(args[1:], stdout)
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected keygen, pack, verify, or lint)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected keygen, pack, verify, lint, init, or dev)", args[0])
 	}
 }
 
