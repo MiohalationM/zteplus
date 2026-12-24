@@ -19,7 +19,7 @@
 </p>
 
 <p>
-  <b>简体中文</b> · <a href="README_EN.md">English</a>
+  <b>简体中文</b> · <a href="README_EN.md">English</a> · <a href="https://zteplus.org">官网与文档</a> · <a href="https://zteplus.org/demo/">在线体验</a>
 </p>
 
 <p>

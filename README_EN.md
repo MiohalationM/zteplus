@@ -19,7 +19,7 @@ An open-source router control suite, standalone SSH toolbox, hot-reloadable plug
 </p>
 
 <p>
-  <a href="README.md">简体中文</a> · <b>English</b>
+  <a href="README.md">简体中文</a> · <b>English</b> · <a href="https://zteplus.org">Website & Docs</a> · <a href="https://zteplus.org/demo/">Live Demo</a>
 </p>
 
 <p>
