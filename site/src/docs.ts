@@ -65,7 +65,7 @@ const groups: DocGroup[] = [
       { file: 'docs/PLUGIN-BETA.md', title: '插件安装与救援', summary: '通过市场或本地包安装插件，以及异常一键救援' },
       { file: 'skills/zteplus-router/SKILL.md', title: 'AI 运维与 MCP 接入', summary: '3 步接入 AI 客户端，只读诊断与授权调优路由器' },
       { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '5 款 MIT 官方插件源码与社区市场发布指南' },
-      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
+      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
     ],
   },
   {
@@ -111,6 +111,7 @@ const groups: DocGroup[] = [
       { file: 'docs/design/COMPANION-ARCHITECTURE.md', title: '工具箱架构', summary: '四端统一核心、冷备校验与离线恢复流程' },
       { file: 'web/README.md', title: 'Web 控制台', summary: 'Preact + Vite 离线构建与体积预算规范' },
       { file: 'tools/README.md', title: '离线核验与只读巡检', summary: '零 pip 依赖 Python 校验脚本与静态 Dropbear 构建' },
+      { file: 'docs/versions/v2.0.3.md', title: 'v2.0.3 发行说明', summary: '工具箱脱敏排障报告升级、OTA tmpfs 自动回收与多机指南' },
       { file: 'docs/versions/v2.0.2.md', title: 'v2.0.2 发行说明', summary: '插件复用宿主通知中心桥接与国内下载加速分流' },
       { file: 'docs/versions/v2.0.1.md', title: 'v2.0.1 发行说明', summary: 'SR7420 适配、宿主 DNS 桥与按网段接管' },
       { file: 'docs/versions/v2.0.0.md', title: 'v2.0.0 发行说明', summary: '完整套件、插件 Beta、AI MCP 与多机型基线' },

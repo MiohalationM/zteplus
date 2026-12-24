@@ -242,6 +242,11 @@ type server struct {
 	events []workflow.Event
 	// lastInspect caches the latest InspectResult for diagnostics & update checks.
 	lastInspect *workflow.InspectResult
+	// lastOp and lastFailure keep strictly redacted in-memory workflow summaries
+	// for GET /api/diagnostics. lastFailure survives subsequent inspect probes so
+	// users who re-check status before copying the report never lose the failure.
+	lastOp      *DiagnosticOperationSummary
+	lastFailure *DiagnosticOperationSummary
 	// In-memory only when no profile directory exists (embedded tests).
 	volatileChange []byte
 	// gatewayProbe optionally detects the local router gateway (nil in offline unit tests).
@@ -1000,11 +1005,12 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		autoBackup = *body.AutoBackup
 	}
 
-	emit, done, ok := s.startWorkflow(w, "正在连接并检测路由器")
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "connect", "正在连接并检测路由器")
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 
 	if body.ResetHostKey || body.TrustNewHostKey {
 		s.resetSSHHostKey(host)
@@ -1024,6 +1030,7 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := workflow.Inspect(r.Context(), req, s.deps, emit)
 	if err != nil {
+		opErr = err
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -1031,7 +1038,8 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// selection. Reject a known mismatch even when auto-backup is disabled.
 	if res.WebOK && pinned {
 		if live, ok := ztecfg.ProfileByBoardOrModel(res.Model, boardTypeFromInspect(res)); ok && live.ID != inspectProfileID {
-			writeError(w, http.StatusConflict, fmt.Errorf("选择的机型档案 %s 与检测到的 %s（%s）不符，请改用自动识别", inspectProfileID, live.DisplayName, live.ID))
+			opErr = fmt.Errorf("选择的机型档案 %s 与检测到的 %s（%s）不符，请改用自动识别", inspectProfileID, live.DisplayName, live.ID)
+			writeError(w, http.StatusConflict, opErr)
 			return
 		}
 	}
@@ -1046,6 +1054,7 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		} else if detail := webLoginErrorDetail(res); detail != "" && !strings.Contains(msg, detail) {
 			msg = msg + "：" + detail
 		}
+		opErr = errors.New(msg)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"ok":            false,
 			"error":         msg,
@@ -1143,6 +1152,9 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	s.setConfig(nextCfg)
 
 	s.mu.Lock()
+	if curCfg.Host != "" && !strings.EqualFold(curCfg.Host, host) {
+		s.lastFailure = nil
+	}
 	nextProfile := s.profile
 	nextProfile.Host = host
 	if pinned {
@@ -1218,11 +1230,12 @@ func (s *server) handlePluginRescue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("未知的插件维护操作"))
 		return
 	}
-	emit, done, ok := s.startWorkflow(w, "正在检查插件和维护通道")
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "plugin-rescue", "正在检查插件和维护通道")
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 	// Project only SSH settings. No Web authentication or backup lookup.
 	s.mu.Lock()
 	req := workflow.Request{
@@ -1234,11 +1247,13 @@ func (s *server) handlePluginRescue(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	targetHost := strings.TrimSpace(body.Host)
 	if targetHost == "" {
-		writeError(w, http.StatusConflict, errors.New("目标路由器已改变，请核对后重试"))
+		opErr = errors.New("目标路由器已改变，请核对后重试")
+		writeError(w, http.StatusConflict, opErr)
 		return
 	}
 	if !isHostLike(targetHost) {
-		writeError(w, http.StatusBadRequest, errors.New("路由器地址格式不正确"))
+		opErr = errors.New("路由器地址格式不正确")
+		writeError(w, http.StatusBadRequest, opErr)
 		return
 	}
 	if targetHost != req.Host {
@@ -1247,7 +1262,8 @@ func (s *server) handlePluginRescue(w http.ResponseWriter, r *http.Request) {
 		allowConnectGateOverride := (last == nil || (!last.WebOK && !last.SSH.Authenticated)) &&
 			ip != nil && (ip.IsPrivate() || ip.IsLinkLocalUnicast())
 		if !allowConnectGateOverride {
-			writeError(w, http.StatusConflict, errors.New("目标路由器已改变，请核对后重试"))
+			opErr = errors.New("目标路由器已改变，请核对后重试")
+			writeError(w, http.StatusConflict, opErr)
 			return
 		}
 		req.Host = targetHost
@@ -1260,13 +1276,15 @@ func (s *server) handlePluginRescue(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Profile != "" && body.Profile != "auto" {
 		if pinned && req.ProfileID != "" && body.Profile != req.ProfileID {
-			writeError(w, http.StatusConflict, errors.New("机型已改变，请核对后重试"))
+			opErr = errors.New("机型已改变，请核对后重试")
+			writeError(w, http.StatusConflict, opErr)
 			return
 		}
 		req.ProfileID = body.Profile
 	}
 	res, err := workflow.RescueSelection(r.Context(), req, s.deps, body.Action, body.ID, body.ETag, emit)
 	if err != nil {
+		opErr = err
 		writeError(w, workflowErrorStatus(err), err)
 		return
 	}
@@ -1286,16 +1304,18 @@ func (s *server) handlePanelPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("面板新密码至少需要 8 个字符"))
 		return
 	}
-	emit, done, ok := s.startWorkflow(w, "正在重置面板密码")
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "panel-password", "正在重置面板密码")
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 	res, err := workflow.ResetPanelPassword(r.Context(), s.requestFromConfig(), s.deps, workflow.ResetPanelPasswordOptions{
 		NewPassword: body.NewPassword,
 		Clear:       body.Clear,
 	}, emit)
 	if err != nil {
+		opErr = err
 		writeError(w, workflowErrorStatus(err), err)
 		return
 	}
@@ -1613,16 +1633,67 @@ func (s *server) rememberSSHKey(keyPath string) {
 	}
 }
 
-// startWorkflow guards concurrency, notifies HostHooks.OnActivityChange on
+// startWorkflow guards concurrency, records a strictly redacted operational
+// summary for diagnostics, notifies HostHooks.OnActivityChange on
 // start/stage/completion, and returns the emit and teardown functions.
-func (s *server) startWorkflow(w http.ResponseWriter, initialSummary string) (workflow.ProgressFunc, func(), bool) {
+func (s *server) startWorkflow(w http.ResponseWriter, action, initialSummary string) (workflow.ProgressFunc, func(error), bool) {
 	if !s.setRunning(true) {
 		writeError(w, http.StatusConflict, errors.New("已有任务在运行，请等待完成"))
 		return nil, nil, false
 	}
+	started := time.Now().UTC()
+	op := &DiagnosticOperationSummary{
+		Action:    normalizeDiagnosticAction(action),
+		Outcome:   "running",
+		StartedAt: started.Format(time.RFC3339),
+		LastStep:  truncateRunes(sanitizeDiagnosticText(initialSummary), maxDiagnosticTrailRunes),
+	}
+	s.mu.Lock()
+	s.lastOp = cloneDiagnosticOp(op)
+	s.mu.Unlock()
+
 	s.notifyActivity(true, initialSummary)
+	var opMu sync.Mutex
 	emit := func(e workflow.Event) {
 		s.emit(e)
+		cleanTitle := sanitizeDiagnosticText(e.Title)
+		if cleanTitle != "" {
+			stepLine := cleanTitle
+			if e.Step > 0 && e.Total > 0 {
+				stepLine = fmt.Sprintf("[%d/%d] %s", e.Step, e.Total, cleanTitle)
+			}
+			if e.Percent > 0 && e.Percent <= 100 {
+				stepLine = fmt.Sprintf("%s (%d%%)", stepLine, e.Percent)
+			}
+			trailLine := stepLine
+			if e.Level == workflow.LevelWarn || e.Level == workflow.LevelError {
+				tag := "WARN"
+				if e.Level == workflow.LevelError {
+					tag = "ERROR"
+				}
+				if detail := truncateRunes(sanitizeDiagnosticText(e.Detail), 90); detail != "" {
+					trailLine = fmt.Sprintf("%s [%s] %s", stepLine, tag, detail)
+				} else {
+					trailLine = fmt.Sprintf("%s [%s]", stepLine, tag)
+				}
+			}
+			trailLine = truncateRunes(trailLine, maxDiagnosticTrailRunes)
+
+			opMu.Lock()
+			op.LastStep = truncateRunes(stepLine, maxDiagnosticTrailRunes)
+			if len(op.Trail) == 0 || op.Trail[len(op.Trail)-1] != trailLine {
+				op.Trail = append(op.Trail, trailLine)
+				if len(op.Trail) > maxDiagnosticTrailItems {
+					op.Trail = append([]string(nil), op.Trail[len(op.Trail)-maxDiagnosticTrailItems:]...)
+				}
+			}
+			snap := cloneDiagnosticOp(op)
+			opMu.Unlock()
+
+			s.mu.Lock()
+			s.lastOp = snap
+			s.mu.Unlock()
+		}
 		if title := strings.TrimSpace(e.Title); title != "" {
 			summary := title
 			if e.Percent > 0 && e.Percent <= 100 {
@@ -1631,7 +1702,30 @@ func (s *server) startWorkflow(w http.ResponseWriter, initialSummary string) (wo
 			s.notifyActivity(true, summary)
 		}
 	}
-	done := func() {
+	done := func(err error) {
+		finished := time.Now().UTC()
+		opMu.Lock()
+		op.FinishedAt = finished.Format(time.RFC3339)
+		op.DurationMS = max(0, finished.Sub(started).Milliseconds())
+		if err != nil {
+			op.Outcome = "error"
+			op.ErrorCode = classifyDiagnosticError(err)
+			op.ErrorSummary = sanitizeDiagnosticText(err.Error())
+		} else {
+			op.Outcome = "ok"
+		}
+		snap := cloneDiagnosticOp(op)
+		opMu.Unlock()
+
+		s.mu.Lock()
+		s.lastOp = snap
+		if err != nil {
+			s.lastFailure = cloneDiagnosticOp(snap)
+		} else if s.lastFailure != nil && s.lastFailure.Action == snap.Action {
+			s.lastFailure = nil
+		}
+		s.mu.Unlock()
+
 		s.setRunning(false)
 		s.notifyActivity(false, "")
 	}
@@ -1639,11 +1733,12 @@ func (s *server) startWorkflow(w http.ResponseWriter, initialSummary string) (wo
 }
 
 func (s *server) handleInspect(w http.ResponseWriter, r *http.Request) {
-	emit, done, ok := s.startWorkflow(w, "正在检测路由器状态")
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "inspect", "正在检测路由器状态")
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 	cfg := s.config()
 	req := s.requestFromConfig()
 	if !cfg.ProfilePinned {
@@ -1651,6 +1746,7 @@ func (s *server) handleInspect(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := workflow.Inspect(r.Context(), req, s.deps, emit)
 	if err != nil {
+		opErr = err
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -1691,15 +1787,17 @@ func (s *server) handleInspect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleBackup(w http.ResponseWriter, r *http.Request) {
-	emit, done, ok := s.startWorkflow(w, "正在备份原厂配置")
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "backup", "正在备份原厂配置")
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
 	EnsureDataDirNotice(req.WorkDir)
 	res, err := workflow.BackupStock(r.Context(), req, s.deps, emit)
 	if err != nil {
+		opErr = err
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -1727,19 +1825,18 @@ func (s *server) handleTelnet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	summary := "正在关闭 Telnet"
+	action := "telnet-off"
 	if body.Enable {
 		summary = "正在开启 LAN Telnet"
+		action = "telnet-on"
 	}
-	emit, done, ok := s.startWorkflow(w, summary)
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, action, summary)
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
-	action := "telnet-off"
-	if body.Enable {
-		action = "telnet-on"
-	}
 	receipt, ok := s.beginChange(w, req, action)
 	if !ok {
 		return
@@ -1747,6 +1844,7 @@ func (s *server) handleTelnet(w http.ResponseWriter, r *http.Request) {
 	EnsureDataDirNotice(req.WorkDir)
 	res, err := workflow.SetTelnet(r.Context(), req, s.deps, body.Enable, emit)
 	if err != nil {
+		opErr = err
 		writeError(w, workflowErrorStatus(err), err)
 		return
 	}
@@ -1779,11 +1877,12 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 		opts.LockUpgrade = *body.LockUpgrade
 	}
 	opts.DropbearPath = firstNonEmpty(body.DropbearPath, s.config().Dropbear)
-	emit, done, ok := s.startWorkflow(w, "正在固化 SSH 服务")
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "ssh", "正在固化 SSH 服务")
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, "ssh")
 	if !ok {
@@ -1796,6 +1895,7 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 	EnsureDataDirNotice(req.WorkDir)
 	res, err := workflow.SetupSSH(r.Context(), req, s.deps, opts, emit)
 	if err != nil {
+		opErr = err
 		if errors.Is(err, sshclient.ErrHostKeyChanged) {
 			_ = s.clearChange(receipt)
 			writeJSON(w, workflowErrorStatus(err), map[string]any{
@@ -1821,11 +1921,12 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleLockUpgrade(w http.ResponseWriter, r *http.Request) {
-	emit, done, ok := s.startWorkflow(w, "正在关闭原厂自动升级")
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "upgrade-lock", "正在关闭原厂自动升级")
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, "upgrade-lock")
 	if !ok {
@@ -1833,6 +1934,7 @@ func (s *server) handleLockUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := workflow.LockUpgradeSwitches(r.Context(), req, s.deps, emit)
 	if err != nil {
+		opErr = err
 		writeError(w, workflowErrorStatus(err), err)
 		return
 	}
@@ -1850,17 +1952,19 @@ func (s *server) handleStockTuningAuthorize(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
-	emit, done, ok := s.startWorkflow(w, "正在检查原厂备份并授权 AI 原厂设置")
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "stock-authorize", "正在检查原厂备份并授权 AI 原厂设置")
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 	extExported := s.platform != "android"
 	if body.ExternalExported != nil {
 		extExported = *body.ExternalExported
 	}
 	if strings.EqualFold(strings.TrimSpace(s.platform), "android") && !extExported {
-		writeError(w, http.StatusInternalServerError, errors.New("请先将原厂冷备导出到应用外部并确认，再核验原厂设置授权"))
+		opErr = errors.New("请先将原厂冷备导出到应用外部并确认，再核验原厂设置授权")
+		writeError(w, http.StatusInternalServerError, opErr)
 		return
 	}
 	allowFresh := true
@@ -1879,6 +1983,7 @@ func (s *server) handleStockTuningAuthorize(w http.ResponseWriter, r *http.Reque
 		AllowFreshBackup: allowFresh,
 	}, emit)
 	if err != nil {
+		opErr = err
 		writeError(w, workflowErrorStatus(err), err)
 		return
 	}
@@ -1905,11 +2010,12 @@ func (s *server) handleStockTuningRollback(w http.ResponseWriter, r *http.Reques
 	if !dryRun {
 		summary = "正在通过 SSH 撤销 AI 做过的原厂修改"
 	}
-	emit, done, ok := s.startWorkflow(w, summary)
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "stock-rollback", summary)
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
 	var receipt string
 	if !dryRun {
@@ -1922,6 +2028,7 @@ func (s *server) handleStockTuningRollback(w http.ResponseWriter, r *http.Reques
 		DryRun: dryRun,
 	}, emit)
 	if err != nil {
+		opErr = err
 		writeError(w, workflowErrorStatus(err), err)
 		return
 	}
@@ -1983,11 +2090,12 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	if body.AutoSSH != nil {
 		opts.SetupSSHIfNeeded = *body.AutoSSH
 	}
-	emit, done, ok := s.startWorkflow(w, "正在安装 ZTEPlus")
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "install", "正在安装 ZTEPlus")
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, "install")
 	if !ok {
@@ -2000,6 +2108,7 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	EnsureDataDirNotice(req.WorkDir)
 	res, err := workflow.InstallZTEPlus(r.Context(), req, s.deps, opts, emit)
 	if err != nil {
+		opErr = err
 		if errors.Is(err, sshclient.ErrHostKeyChanged) {
 			_ = s.clearChange(receipt)
 			writeJSON(w, workflowErrorStatus(err), map[string]any{
@@ -2060,14 +2169,16 @@ func (s *server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		AllowTelnetFallback:  allowTelnetFallback,
 		RebootAfter:          body.RebootAfter,
 	}
-	emit, done, ok := s.startWorkflow(w, "正在恢复原厂配置")
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "restore-"+string(opts.Tier), "正在恢复原厂配置")
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 	req := s.requestFromConfig()
 	if (opts.Tier != workflow.RestoreStandard && opts.Tier != workflow.RestoreFull) || (opts.Tier == workflow.RestoreFull && !opts.ConfirmFull) {
-		writeError(w, http.StatusBadRequest, errors.New("请重新核对恢复级别并确认操作"))
+		opErr = errors.New("请重新核对恢复级别并确认操作")
+		writeError(w, http.StatusBadRequest, opErr)
 		return
 	}
 	receipt, ok := s.beginChange(w, req, "restore-"+string(opts.Tier))
@@ -2076,6 +2187,7 @@ func (s *server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := workflow.RestoreStock(r.Context(), req, s.deps, opts, emit)
 	if err != nil {
+		opErr = err
 		status := workflowErrorStatus(err)
 		if res != nil {
 			if opts.Tier == workflow.RestoreFull && !res.SSHKept {

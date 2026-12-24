@@ -276,7 +276,20 @@ func (s *server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	// Project directly from cached fields under the lock. Avoid copying any
 	// raw inspect, events, gateway information or backup manifests.
 	s.mu.Lock()
-	rep := buildDiagnosticReport(diagnosticBuildInput{ToolVersion: s.version, Platform: s.platform, LastInspect: s.lastInspect})
+	diagCfg := &DiagnosticConfigSummary{
+		MirrorMode:     firstNonEmpty(s.cfg.MirrorMode, "auto"),
+		ProfilePinned:  s.cfg.ProfilePinned,
+		BackupRecorded: strings.TrimSpace(s.profile.LastBackupDir) != "",
+		SSHKeyReady:    strings.TrimSpace(s.cfg.SSHKeyPath) != "",
+	}
+	rep := buildDiagnosticReport(diagnosticBuildInput{
+		ToolVersion:   s.version,
+		Platform:      s.platform,
+		Config:        diagCfg,
+		LastInspect:   s.lastInspect,
+		LastOperation: cloneDiagnosticOp(s.lastOp),
+		LastFailure:   cloneDiagnosticOp(s.lastFailure),
+	})
 	s.mu.Unlock()
 	if r.URL.Query().Get("download") == "1" {
 		fileName := fmt.Sprintf("zteplus-diagnostics-%s.md", time.Now().Format("20060102-150405"))
@@ -439,11 +452,12 @@ func (s *server) handleToolSelfUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	emit, done, ok := s.startWorkflow(w, "正在更新 ZTEPlus 工具箱")
+	var opErr error
+	emit, done, ok := s.startWorkflow(w, "tool-update", "正在更新 ZTEPlus 工具箱")
 	if !ok {
 		return
 	}
-	defer done()
+	defer func() { done(opErr) }()
 
 	cfg := s.config()
 	manifestURL := firstNonEmpty(strings.TrimSpace(body.ManifestURL), cfg.ManifestURL)
@@ -460,6 +474,7 @@ func (s *server) handleToolSelfUpdate(w http.ResponseWriter, r *http.Request) {
 		ReleasePublicKeys:  s.releasePublicKeys,
 	}, emit)
 	if err != nil {
+		opErr = err
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
@@ -468,11 +483,13 @@ func (s *server) handleToolSelfUpdate(w http.ResponseWriter, r *http.Request) {
 		workflow.Emit(emit, workflow.StepVerify, workflow.TotalSteps, "正在校验并准备 Android 安装包", dl.AssetName, workflow.LevelInfo, 90)
 		apkPath, err := StageAndroidAPKUpdate(s.effectiveWorkDir(cfg.WorkDir), dl.Data, dl.AssetName)
 		if err != nil {
+			opErr = err
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 		if err := s.hooks.InstallAPK(apkPath); err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Errorf("安装包已校验通过，但无法唤起系统安装器: %w", err))
+			opErr = fmt.Errorf("安装包已校验通过，但无法唤起系统安装器: %w", err)
+			writeError(w, http.StatusInternalServerError, opErr)
 			return
 		}
 		res := ToolSelfUpdateResult{
@@ -495,13 +512,15 @@ func (s *server) handleToolSelfUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	currentExe, err := exeFn()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Errorf("无法定位当前程序路径: %w", err))
+		opErr = fmt.Errorf("无法定位当前程序路径: %w", err)
+		writeError(w, http.StatusInternalServerError, opErr)
 		return
 	}
 
 	workflow.Emit(emit, workflow.StepVerify, workflow.TotalSteps, "正在原地替换新版程序", dl.AssetName, workflow.LevelInfo, 90)
 	appliedPath, err := ApplyToolSelfUpdate(currentExe, dl.Data, dl.AssetName, targetOS)
 	if err != nil {
+		opErr = err
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}

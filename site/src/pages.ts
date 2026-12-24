@@ -256,7 +256,7 @@ function steps() {
 export function home() {
   const verifiedCount = devices.filter((d) => d.verified).length
   return `<div class="hero-bg"><section class="wrap hero">
-    <div class="hero-copy"><a class="release" href="/docs/versions/v2.0.2/"><i></i>ZTEPlus v2.0.2<span></span>版本说明 ${icon('chevron-right')}</a>
+    <div class="hero-copy"><a class="release" href="/docs/versions/v2.0.3/"><i></i>ZTEPlus v2.0.3<span></span>版本说明 ${icon('chevron-right')}</a>
       <h1>原厂固件，<br><em>无损增强。</em></h1>
       <p>为中兴原厂路由器打造的开源增强套件。<br>一部手机，搞定安装、管理与还原。</p>
       <div class="actions">${cta}<a class="btn" href="/demo/">${icon('circle-play')}在线体验</a></div>
@@ -374,11 +374,11 @@ const platforms: [string, string, string, string, [string, string][]][] = [
 
 export function downloadPage() {
   const releases = github + '/releases'
-  const dlBase = 'https://dl.zteplus.org/v2.0.2/'
-  const ghBase = releases + '/download/v2.0.2/'
+  const dlBase = 'https://dl.zteplus.org/v2.0.3/'
+  const ghBase = releases + '/download/v2.0.3/'
   return `<div class="wrap subpage download"><div class="intro"><div class="eyebrow">${icon('download')}下载中心</div>
     <h1>获取 ZTEPlus 工具箱</h1><p>用手机或电脑冷备原厂配置、开启永久 SSH，或直接安装整套控制台。默认走官方 Cloudflare 边缘加速分流，免直连 GitHub。</p></div>
-    <div class="row release-status"><span id="version" role="status">v2.0.2 · 官方加速分流（dl.zteplus.org）</span>${textLink(releases, 'GitHub 源站与历史版本')}</div>
+    <div class="row release-status"><span id="version" role="status">v2.0.3 · 官方加速分流（dl.zteplus.org）</span>${textLink(releases, 'GitHub 源站与历史版本')}</div>
     <div class="platforms">${platforms
       .map(
         ([glyph, os, info, hint, assets]) => `<section data-os="${os.toLowerCase()}"><div class="platform-top"><div class="glyph">${icon(glyph)}</div><span class="os-badge" hidden>推荐 · 当前系统</span></div>
