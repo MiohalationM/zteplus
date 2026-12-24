@@ -1902,6 +1902,7 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 		ForceKey        bool   `json:"force_key"`
 		ForceReinstall  bool   `json:"force_reinstall"`
 		ReplaceAllKeys  bool   `json:"replace_all_keys"`
+		ChainStockUU    bool   `json:"chain_stock_uu"`
 		ResetHostKey    bool   `json:"reset_host_key"`
 		TrustNewHostKey bool   `json:"trust_new_host_key"`
 		DropbearPath    string `json:"dropbear_path"`
@@ -1916,6 +1917,7 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 		ForceKey:       body.ForceKey,
 		ForceReinstall: body.ForceReinstall,
 		ReplaceAllKeys: body.ReplaceAllKeys,
+		ChainStockUU:   body.ChainStockUU,
 	}
 	if body.LockUpgrade != nil {
 		opts.LockUpgrade = *body.LockUpgrade
@@ -1947,6 +1949,15 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 				"ok":         false,
 				"error":      workflow.Redact(err.Error()),
 				"error_code": "host_key_changed",
+			})
+			return
+		}
+		if errors.Is(err, workflow.ErrStockUUConflict) {
+			_ = s.clearChange(receipt)
+			writeJSON(w, workflowErrorStatus(err), map[string]any{
+				"ok":         false,
+				"error":      workflow.Redact(err.Error()),
+				"error_code": "stock_uu_conflict",
 			})
 			return
 		}
@@ -2096,6 +2107,7 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		LockUpgrade         *bool  `json:"lock_upgrade"`
 		KeepTelnet          bool   `json:"keep_telnet"`
 		ForceKey            bool   `json:"force_key"`
+		ChainStockUU        bool   `json:"chain_stock_uu"`
 		ResetHostKey        bool   `json:"reset_host_key"`
 		TrustNewHostKey     bool   `json:"trust_new_host_key"`
 		DropbearPath        string `json:"dropbear_path"`
@@ -2128,10 +2140,12 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		MirrorMode:       mirrorMode,
 		MirrorPrefix:     mirrorPrefix,
 		SetupSSHIfNeeded: true,
+		ChainStockUU:     body.ChainStockUU,
 		SSHOptions: workflow.SetupSSHOptions{
 			LockUpgrade:  lockUpgrade,
 			KeepTelnet:   body.KeepTelnet,
 			ForceKey:     body.ForceKey,
+			ChainStockUU: body.ChainStockUU,
 			DropbearPath: firstNonEmpty(body.DropbearPath, s.config().Dropbear),
 		},
 	}
@@ -2164,6 +2178,15 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 				"ok":         false,
 				"error":      workflow.Redact(err.Error()),
 				"error_code": "host_key_changed",
+			})
+			return
+		}
+		if errors.Is(err, workflow.ErrStockUUConflict) {
+			_ = s.clearChange(receipt)
+			writeJSON(w, workflowErrorStatus(err), map[string]any{
+				"ok":         false,
+				"error":      workflow.Redact(err.Error()),
+				"error_code": "stock_uu_conflict",
 			})
 			return
 		}

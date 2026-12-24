@@ -2,7 +2,7 @@
 
 **`v2.0.0` 为正式版，插件功能同发标注 Beta。** 7 款官方实用插件维护在各自独立开源仓库（索引见 [`plugins/`](../plugins/README.md)），可在面板「插件 → 探索市场」一键安装更新。插件支持热加载，安装、配置、启停与卸载无需重启路由器或面板。
 
-完整版与 Lite 单槽宿主均已通过离线回归。BE5100 已真机验收 `lan-speed`、`ddns`、`wireguard`、`tailscale` 精简版（slim）和 `home-dns`。`tailscale` 完整版（full）待在大闪存机型上验证，`ZTEPlus-Lite` 单槽待在 E2631 上[真机验收](versions/v2.0.0-validation.md)。
+完整版与 Lite 单槽宿主均已通过离线回归。BE5100 已真机验收 `lan-speed`、`ddns`、`wireguard`、`tailscale` 精简版（slim）、`home-dns` 与 `net-capture`。`tailscale` 完整版（full）与 `smart-qos` 待补验，`ZTEPlus-Lite` 单槽待在 E2631 上[真机验收](versions/v2.0.0-validation.md)。
 
 ---
 
@@ -12,7 +12,7 @@
    - 官方 7 款插件可直接从面板 **「插件 → 探索市场」** 一键拉取，或按[插件目录](../plugins/README.md)前往各独立仓库下载/构建。
    - 使用 `cd src/zteplus && go run ./cmd/rpkg pack ...` 打包；本地自制包无需签名即可直接安装（面板展示签名状态与提示），公开发布建议附带 `.pub` 公钥。
 2. **安装或从社区市场拉取插件**：
-   - 打开 Web 控制台「插件」页，点击右上角 **「导入 .rpkg」** 拖入本地 `.rpkg` 包（同 ID 再次导入即为平滑升级），或进入 **「社区插件市场」** 按近期热度 / 星标 / 最近更新 / 综合排序与分类检索 GitHub `topic:zteplus-plugin` 仓库（亦支持直接粘贴 GitHub 仓库链接打开其 Latest Release），内置弱网空闲停滞检测与自动断点续传一键安装；
+   - 打开 Web 控制台「插件」页，点击右上角 **「导入 .rpkg」** 拖入本地 `.rpkg` 包（同 ID 再次导入即为平滑升级），或进入 **「社区插件市场」** 按近期热度 / 星标 / 最近更新 / 综合排序与 7 大固定分类检索 GitHub `topic:zteplus-plugin` 仓库（亦支持直接粘贴任意 GitHub 仓库链接打开其 Latest Release），全部公开社区仓库均走 **SHA-256 验签镜像加速**，内置弱网空闲停滞检测、自动断点续传与一键安全取消安装；
    - 若某仓库 Release 同时提供完整版与精简版（如 `<id>-arm64.rpkg` 与 `<id>-arm64-slim.rpkg`）或多架构包，市场弹窗与自动更新会结合路由器本机架构和 `/Plugin` 剩余空间自动匹配最优版本。
 3. **配置、自启与查看日志**：
    - 采用类 Docker `unless-stopped` 语义：启动插件自动开启开机自启，手动停止自动取消自启；首次安装网络插件且无冲突时自动接入全屋局域网，声明 `mcp.expose_status: true` 的插件首次安装默认开启只读 MCP（仍受全局 AI 开关控制，升级保留用户设定）；可在 **「配置」** 弹窗调整自定义图标、`ui-schema.json` 表单、原始 `config_files`、DNS / 原生 `REDIRECT` 范围与只读 MCP 开关（点击 **「保存并启动」** 保留显式关闭的自启开关）；

@@ -95,7 +95,7 @@ func evaluateRestoreState(ins *InspectResult, tier RestoreTier, opts RestoreOpti
 		}
 	case isQDUU:
 		if val, ok := factValueByName(ins, "UU 自启钩子"); ok {
-			if val == "zteplus" {
+			if strings.HasPrefix(val, "zteplus") {
 				ev.hookPresent = true
 			} else if val == "读取失败" {
 				ev.insufficientInfo = true
@@ -408,9 +408,16 @@ func PlanRestore(ins *InspectResult, opts RestoreOptions, hasWebPassword bool) R
 	default:
 		detail := "移除由本工具安装的 /Plugin/ssh32 并停止 dropbear（安装前已有的 SSH 将保守保留）"
 		if isQDUUInspect(ins) {
-			detail = "清理 ZTEPlus /Plugin/uuplugin 与 /Plugin/uu.conf、恢复 QDCfg.QdUUplugindEnable，移除 /Plugin/ssh32 并停止 dropbear（不触碰 /Plugin/ybb）"
-			if opts.DeletePreExistingSSH {
-				detail = "清理 ZTEPlus /Plugin/uuplugin 与 /Plugin/uu.conf、恢复 QDCfg.QdUUplugindEnable，移除 /Plugin/ssh32 并停止 dropbear（含安装前已有的 SSH；不触碰 /Plugin/ybb）"
+			if ins != nil && ins.StockUUChained {
+				detail = "移除 ZTEPlus 钩子与 /Plugin/ssh32、停止 dropbear，并原样恢复已备份的原厂 /Plugin/uuplugin（及 uu.conf）与 QDCfg.QdUUplugindEnable（不触碰 /Plugin/ybb）"
+				if opts.DeletePreExistingSSH {
+					detail = "移除 ZTEPlus 钩子与 /Plugin/ssh32、停止 dropbear，并原样恢复已备份的原厂 /Plugin/uuplugin（及 uu.conf）与 QDCfg.QdUUplugindEnable（含安装前已有的 SSH；不触碰 /Plugin/ybb）"
+				}
+			} else {
+				detail = "清理 ZTEPlus /Plugin/uuplugin 与 /Plugin/uu.conf、恢复 QDCfg.QdUUplugindEnable，移除 /Plugin/ssh32 并停止 dropbear（不触碰 /Plugin/ybb）"
+				if opts.DeletePreExistingSSH {
+					detail = "清理 ZTEPlus /Plugin/uuplugin 与 /Plugin/uu.conf、恢复 QDCfg.QdUUplugindEnable，移除 /Plugin/ssh32 并停止 dropbear（含安装前已有的 SSH；不触碰 /Plugin/ybb）"
+				}
 			}
 		} else if opts.DeletePreExistingSSH {
 			detail = "移除 /Plugin/ssh32、PluginInfo 行并停止 dropbear（含安装前已有的 SSH）"

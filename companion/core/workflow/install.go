@@ -45,6 +45,9 @@ type InstallOptions struct {
 	SetupSSHIfNeeded bool `json:"setup_ssh_if_needed,omitempty"`
 	// SSHOptions are forwarded to SetupSSH.
 	SSHOptions SetupSSHOptions `json:"ssh_options,omitempty"`
+	// ChainStockUU opts in to Beta lossless backup & chain-load coexistence
+	// with a pre-existing stock NetEase UU Accelerator on QDUU models (SR7011).
+	ChainStockUU bool `json:"chain_stock_uu,omitempty"`
 	// ManifestURL is a GitHub Releases manifest.json for online installs.
 	ManifestURL string `json:"manifest_url,omitempty"`
 	// MirrorMode controls GitHub Releases download acceleration:
@@ -326,7 +329,7 @@ func runInstallPreflight(
 	// 3) PluginInfo ownership gate (S2), or QDCfg + /Plugin/uuplugin safety
 	// gate for QDUU autostart models (such as ZXSLC SR7011).
 	if profile.UsesQDUUAutostart() {
-		if _, _, err := inspectQDUUHook(ctx, tr); err != nil {
+		if _, _, err := inspectQDUUHookWithOptions(ctx, tr, opts.ChainStockUU); err != nil {
 			return nil, err
 		}
 		origQDUU, err := readQDUUEnable(ctx, tr)
@@ -537,6 +540,9 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 	if opts.Mode == "" {
 		opts.Mode = "bypass"
 	}
+	chainStockUU := opts.ChainStockUU || opts.SSHOptions.ChainStockUU
+	opts.ChainStockUU = chainStockUU
+	opts.SSHOptions.ChainStockUU = chainStockUU
 
 	// 1) Cold backup.
 	backup, err := BackupStock(ctx, req, deps, emit)
@@ -960,7 +966,7 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 	// QDCfg.QdUUplugindEnable + /Plugin/uuplugin + /Plugin/uu.conf on QDUU models.
 	origQDUU := firstNonEmpty(priorQDUU, pf.origQDUUEnable)
 	if pf.profile.UsesQDUUAutostart() {
-		if err := tx.qduu.enable(ctx, tr, host); err != nil {
+		if err := tx.qduu.enableWithOptions(ctx, tr, host, opts.ChainStockUU); err != nil {
 			return nil, err
 		}
 		res.PluginInfoRow = -1

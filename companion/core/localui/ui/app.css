@@ -682,6 +682,10 @@ body, header, h1, h2, h3, button, label > span, .hint, .badge, .timeline, .tag, 
   margin-bottom: 0;
 }
 
+.qduu-chain-check {
+  margin-top: 8px;
+}
+
 #network-change {
   display: flex;
   align-items: center;

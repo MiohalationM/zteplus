@@ -8,11 +8,11 @@
 
 An open-source SSH toolbox, zero-flash router dashboard, hot-reloadable plugin market, and native AI (MCP) integration for stock ZTE routers — **installable entirely from an Android phone**, keeping stock Wi-Fi 7 & hardware offload intact and fully reversible.
 
-<sub>Phone-Only Setup · Standalone SSH Toolbox · Hot-Reload Plugins · Native AI (MCP) · <code>v2.0.2</code></sub>
+<sub>Phone-Only Setup · Standalone SSH Toolbox · Hot-Reload Plugins · Native AI (MCP)</sub>
 
 <p>
   <a href="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml"><img src="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/MiohalationM/zteplus/releases"><img src="https://img.shields.io/badge/release-v2.0.2-0c8f6c" alt="v2.0.2" /></a>
+  <a href="https://github.com/MiohalationM/zteplus/releases"><img src="https://img.shields.io/github/v/release/MiohalationM/zteplus?label=release&color=0c8f6c" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Core-GPL--3.0-2563eb" alt="Core GPL-3.0" /></a>
   <a href="#official-plugin-ecosystem"><img src="https://img.shields.io/badge/Plugins-MIT-10b981" alt="Official Plugins MIT" /></a>
   <img src="https://img.shields.io/badge/Go-Zero_Deps-00ADD8?logo=go&logoColor=white" alt="Go Pure Stdlib" />
@@ -51,7 +51,7 @@ An open-source SSH toolbox, zero-flash router dashboard, hot-reloadable plugin m
 - **🧰 Standalone Cross-Platform Toolbox**: `ZTEPlus-Tool` works completely independently from the dashboard. Even without installing ZTEPlus, you can use it on phone or desktop to backup/verify `config.bin`, toggle Telnet, persist key-based SSH, disable silent firmware updates, and restore stock.
 - **🤖 Native AI (MCP & Skills)**: Manage the dashboard, diagnose issues, and tune stock Wi-Fi or hardware offload directly with AI; installed plugins plug into router MCP automatically, and bundled AI Skills help build new plugins or adapt new ZTE models.
 - **⚡ Zero-Flash, Multi-Core Scheduling & Full Hardware Offload**: Never touches read-only stock firmware partitions. Stock Wi-Fi 7 drivers, FFE/NPU hardware offload, stock admin panel, and official app remain intact. Automatically lifts the stock launcher's CPU0-only affinity pin so the console, DNS engine, and plugins use all online cores (avoiding contention with CPU0 network IRQs). Caches and logs live strictly in RAM (`tmpfs`), with automatic direct fallback on faults.
-- **🧩 Hot-Reload Plugins & Smart Market**: Install, configure, upload custom icons, start/stop, and uninstall `.rpkg` plugins without rebooting. The built-in market auto-dispatches variants by CPU architecture and flash headroom with Ed25519 signature verification.
+- **🧩 Hot-Reload Plugins & Smart Market**: Install, configure, upload custom icons, start/stop, and uninstall `.rpkg` plugins without rebooting. The built-in market offers 7 fixed categories with recent-hot sorting, direct GitHub repo URL paste, SHA-256 verified mirror acceleration across all public community repos, auto-dispatch by CPU architecture and flash headroom, weak-network auto-resume, and one-click cancel.
 - **🛡️ Ready-to-Use Home Network Suite**: Built-in encrypted DNS (DoT/DoH), local privacy/ad/tracker domain filtering, per-device QoS & game-console direct bypass, Wake-on-LAN, IPv6 suffix firewalling, and Home Assistant integration.
 
 ---
@@ -173,6 +173,8 @@ See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and [`docs/devices/README.m
 | **ZTE AX3000** | `E2631` | `V1.0.0.7B6.8000+` | ✅ Verified | 🧪 Lite (Beta) |
 | **Other ZTE / ZXHN Models** | Retail & Carrier `ZXHN` | — | 🤝 PRs Welcome | 🤝 AI-Assisted |
 
+> <sub>**ZTE BE3600 Pro (`SR7011`) note**: Uses stock `uuplugind` autostart (routed mode only; not supported in AP/bridge mode). If stock NetEase UU Accelerator is installed on `/Plugin/uuplugin`, `ZTEPlus-Tool` protects it read-only by default and provides an opt-in **Beta safe backup + chain-load coexistence** toggle (original stock UU files are automatically restored on full restore). See [`docs/devices/SR7011.md`](docs/devices/SR7011.md).</sub>
+>
 > <sub>Own another ZTE / `ZXHN` router (domestic or international ISP model)? Open a [Device Adaptation Request](https://github.com/MiohalationM/zteplus/issues/new?template=device_adaptation.yml) or follow [`AGENTS.md`](AGENTS.md) & [`docs/DEVICE-ADAPTATION.md`](docs/DEVICE-ADAPTATION.md) to submit a sanitized adaptation PR.</sub>
 
 <details>
@@ -195,7 +197,7 @@ ZTE's stock plugin launcher pins child processes to CPU0 — the same core handl
 ## Restore & Maintenance
 
 - **Forgot console password**: Click **Reset Console Password** inside `ZTEPlus-Tool`.
-- **Upgrade ZTEPlus**: Drop a signed release package into **System & Maintenance** in the web console, or run an in-place config-preserving upgrade via `ZTEPlus-Tool`.
+- **Upgrade ZTEPlus**: Run a **one-click online update** inside **System & Maintenance** (via official acceleration `dl.zteplus.org`, with live progress and a built-in changelog viewer), drag-and-drop a signed local `.xz` package, or perform an in-place config-preserving upgrade via `ZTEPlus-Tool`.
 - **Upgrade stock ZTE firmware**: Run **Standard Uninstall (Keep SSH)** first → upgrade in stock admin UI → save a fresh `config.bin` backup → reinstall ZTEPlus.
 - **Multiple ZTE routers & EasyMesh**: For standard EasyMesh setups, **installing on the primary router alone covers the whole home**. Power users can also run ZTEPlus on a secondary router as an extra ARM64 plugin host by installing before Mesh pairing and turning off AdBlock + custom DNS upstreams on the secondary node (auto-switches to stock DNS passthrough with zero conflict; note `BE3600 Pro` stock `uuplugind` skips autostart in AP/bridge/Slave mode).
 - **Two-tier rollback**: Choose **Standard Uninstall** (keeps SSH, instant return to stock forwarding) or **Full Factory Restore** (removes SSH while preserving WAN & Wi-Fi settings).

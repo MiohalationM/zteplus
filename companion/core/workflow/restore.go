@@ -329,7 +329,24 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			return nil, fmt.Errorf("workflow: %s 包含 ssh32 插件行（非纯净原厂备份），已取消导入配置备份；如需移除全部 SSH 请留空不选文件直接彻底恢复原厂", opts.ConfigBinPath)
 		}
 		if !opts.KeepSSH {
-			if qdErr := checkConfigBinQDCfgClean(container.XML, backupProfile, opts.ConfigBinPath); qdErr != nil {
+			if backupProfile.UsesQDUUAutostart() {
+				// On QDUU models, allow QdUUplugindEnable=1 in a factory backup
+				// when SSH confirms a ZTEPlus hook + backed-up stock UU binary
+				// already exist on flash (so RestoreFull will restore stock UU).
+				if probeTr, probeErr := deps.openSSH(ctx, req); probeErr == nil && probeTr != nil {
+					st, stErr := probeQDUUHookStatus(ctx, probeTr)
+					_ = probeTr.Close()
+					if stErr != nil || st.pluginState != "zteplus" || !st.stockBinExists {
+						if qdErr := checkConfigBinQDCfgClean(container.XML, backupProfile, opts.ConfigBinPath); qdErr != nil {
+							return nil, qdErr
+						}
+					}
+				} else if !opts.AllowTelnetFallback {
+					if qdErr := checkConfigBinQDCfgClean(container.XML, backupProfile, opts.ConfigBinPath); qdErr != nil {
+						return nil, qdErr
+					}
+				}
+			} else if qdErr := checkConfigBinQDCfgClean(container.XML, backupProfile, opts.ConfigBinPath); qdErr != nil {
 				return nil, qdErr
 			}
 		}
@@ -621,30 +638,24 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 	localRec, ownership, originalSwitches := resolveRestoreRecords(ctx, tr, req, profile.ID, telnetBootstrapped, remoteRec, sshMeta)
 	keepSSH, keepTitle, keepWarn := shouldKeepSSH(opts, ownership)
 
-	// Reject config.bin containing ssh32 or active QDCfg SSH autostart when we
-	// are not keeping SSH, BEFORE executing any stop/flush/delete commands.
-	if opts.Tier == RestoreFull && opts.RestoreConfigBin && !keepSSH {
-		if configHasSSH32Row {
-			return nil, fmt.Errorf("workflow: %s 包含 ssh32 插件行（非纯净原厂备份），已取消导入配置备份；如需彻底恢复原厂请留空不选文件直接执行", opts.ConfigBinPath)
-		}
-		if len(configXML) > 0 {
-			if qdErr := checkConfigBinQDCfgClean(configXML, profile, opts.ConfigBinPath); qdErr != nil {
-				return nil, qdErr
-			}
-		}
-	}
-
 	// Pre-check PluginInfo StartCMD ownership (or /Plugin/uuplugin ownership on
-	// QDUU autostart models) BEFORE stopping daemons, purging firewall chains,
-	// or deleting directories (S2).
+	// QDUU autostart models) BEFORE QDCfg config.bin check, stopping daemons,
+	// purging firewall chains, or deleting directories (S2).
 	qduuHookState := ""
+	qduuHasStockBackup := false
+	qduuHasStockConfBackup := false
 	if profile.UsesQDUUAutostart() {
 		if opts.Tier == RestoreFull && !keepSSH {
-			state, _, err := inspectQDUUHook(ctx, tr)
+			st, err := probeQDUUHookStatus(ctx, tr)
 			if err != nil {
 				return nil, err
 			}
-			qduuHookState = state
+			if err := validateQDUUStatusForRestore(st); err != nil {
+				return nil, err
+			}
+			qduuHookState = st.pluginState
+			qduuHasStockBackup = st.stockBinExists
+			qduuHasStockConfBackup = st.stockConfExists
 		}
 	} else {
 		rowsBefore, err := readPluginInfoRows(ctx, tr)
@@ -657,6 +668,32 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 		if opts.Tier == RestoreFull && !opts.RestoreConfigBin && !keepSSH {
 			if _, err := resolvePluginRow(rowsBefore, "ssh32"); err != nil {
 				return nil, err
+			}
+		}
+	}
+
+	// Reject config.bin containing ssh32 or active QDCfg SSH autostart when we
+	// are not keeping SSH, BEFORE executing any stop/flush/delete commands.
+	// On QDUU models with a verified ZTEPlus hook + backed-up stock UU binary,
+	// allow QdUUplugindEnable=1 in the factory backup because we will restore
+	// the exact stock UU binary alongside removing /Plugin/ssh32.
+	if opts.Tier == RestoreFull && opts.RestoreConfigBin && !keepSSH {
+		if configHasSSH32Row {
+			return nil, fmt.Errorf("workflow: %s 包含 ssh32 插件行（非纯净原厂备份），已取消导入配置备份；如需彻底恢复原厂请留空不选文件直接执行", opts.ConfigBinPath)
+		}
+		if len(configXML) > 0 {
+			if profile.UsesQDUUAutostart() && qduuHookState == "zteplus" && qduuHasStockBackup {
+				_, flags := InspectConfigBinState(configXML, profile)
+				for _, fl := range flags {
+					if fl == "qduu_ssh" {
+						Emit(emit, StepPreflight, TotalSteps, "允许原样恢复原厂 UU 配置",
+							"检测到已备份的原厂 UU 二进制（/Plugin/uuplugin.zteplus-stock），将允许导入含 QdUUplugindEnable=1 的原厂 config.bin 并在重启前恢复原厂 UU",
+							LevelInfo, 22)
+						break
+					}
+				}
+			} else if qdErr := checkConfigBinQDCfgClean(configXML, profile, opts.ConfigBinPath); qdErr != nil {
+				return nil, qdErr
 			}
 		}
 	}
@@ -811,18 +848,26 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 				Emit(emit, StepSSH, TotalSteps, keepTitle, keepWarn, LevelWarn, 88)
 			} else {
 				// Clean up ssh32 directories (and ZTEPlus QDUU hook + uu.conf on
-				// QDUU models) on flash now that config.bin has been accepted;
-				// surface any failure as a partial warning (SSH may drop as reboot begins).
+				// QDUU models, or restore backed-up stock UU binaries when present)
+				// on flash now that config.bin has been accepted; surface any
+				// failure as a partial warning (SSH may drop as reboot begins).
 				rmCmd := "rm -rf " + SSH32Dir + " " + SSH32AppDir
 				if profile.UsesQDUUAutostart() {
-					switch qduuHookState {
-					case "zteplus":
+					if qduuHookState == "zteplus" && !qduuHasStockBackup && !qduuHasStockConfBackup {
 						rmCmd += " " + shellQuote(QDUUPluginPath) + " " + shellQuote(QDUUConfPath)
 					}
 					rmCmd += " && (rmdir /Plugin/apps 2>/dev/null || true)"
 				}
 				rmCmd += " && sync"
-				if rmSSHErr := run("删除 ssh32 目录", rmCmd); rmSSHErr != nil {
+				var rmSSHErr error
+				if rmSSHErr = run("删除 ssh32 目录", rmCmd); rmSSHErr == nil && profile.UsesQDUUAutostart() && qduuHookState == "zteplus" && (qduuHasStockBackup || qduuHasStockConfBackup) {
+					restoreUULabel := "恢复原厂 UU 加速器"
+					if !qduuHasStockBackup {
+						restoreUULabel = "恢复原厂 uu.conf 并清理 ZTEPlus 钩子"
+					}
+					rmSSHErr = run(restoreUULabel, qduuCleanupOrRestoreCmd(qduuHasStockBackup, qduuHasStockConfBackup))
+				}
+				if rmSSHErr != nil {
 					res.Partial = true
 					warn := "导入配置后清理 ssh32 目录失败（路由器可能已开始重启，若重启后仍有残留请按需复查）：" + safeErr(rmSSHErr)
 					res.Warnings = append(res.Warnings, warn)

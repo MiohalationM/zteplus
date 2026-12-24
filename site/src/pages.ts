@@ -1,5 +1,5 @@
 import { router } from './router.ts'
-import { cta, devices, github, githubIcon, icon, shot, textLink } from './shared.ts'
+import { cta, devices, github, githubIcon, icon, latestRelease, shot, textLink } from './shared.ts'
 
 const features = [
   [
@@ -270,7 +270,7 @@ function steps() {
 export function home() {
   const verifiedCount = devices.filter((d) => d.verified).length
   return `<div class="hero-bg"><section class="wrap hero">
-    <div class="hero-copy"><a class="release" href="/docs/versions/v2.0.5/"><i></i>ZTEPlus v2.0.5<span></span>版本说明 ${icon('chevron-right')}</a>
+    <div class="hero-copy"><a class="release" href="/docs/versions/${latestRelease}/"><i></i>ZTEPlus ${latestRelease}<span></span>版本说明 ${icon('chevron-right')}</a>
       <h1>原厂固件，<br><em>无损增强。</em></h1>
       <p>为中兴原厂路由器打造的开源增强套件。<br>一部手机，搞定安装、管理与还原。</p>
       <div class="actions">${cta}<a class="btn" href="/demo/">${icon('circle-play')}在线体验</a></div>
@@ -325,16 +325,16 @@ export function devicePage() {
     .join('')}</div>
   <div id="empty" hidden>没有找到匹配的机型。<button type="button">清除筛选</button></div>
   ${benchmarkSection(false)}
-  <aside class="notice">${icon('info')}<div>紧凑完整版适配 256 MiB 内存。Lite (Beta) 提供轻量控制台和加密 DoT，不含 AI MCP 或原厂无线调优。插件 Beta 的实测范围请查看<a href="/docs/versions/v2.0.0-validation/">版本验证记录</a>。</div></aside>
+  <aside class="notice">${icon('info')}<div>紧凑完整版适配 256 MiB 内存；其中 <strong>BE3600 Pro（SR7011）</strong>采用原厂 <code>uuplugind</code> 自启（仅路由模式生效），若已安装原厂网易 UU 加速器，工具箱默认只读保护并提供 Beta 链式共存开关，详见<a href="/docs/devices/sr7011/">SR7011 硬件档案</a>。Lite (Beta) 提供轻量控制台和加密 DoT，不含 AI MCP 或原厂无线调优。插件 Beta 的实测范围请查看<a href="/docs/versions/v2.0.0-validation/">版本验证记录</a>。</div></aside>
   <div class="actions">${textLink(github + '/issues/new?template=device_adaptation.yml', '申请适配机型')}${textLink('/docs/device-adaptation/', '参与机型适配')}</div></div>`
 }
 
 export function pluginPage() {
   return `<div class="wrap subpage"><div class="intro"><div class="eyebrow">${icon('blocks')}插件中心 · Beta</div><h1>插件生态</h1>
-    <p>在控制台打开「插件 → 探索市场」，按分类与近期热度浏览或直接粘贴 GitHub 仓库链接安装。市场会核对设备架构与 /Plugin 剩余空间自动匹配版本，并支持弱网自动断点续传。</p></div>
+    <p>在控制台打开「插件 → 探索市场」，按 7 大固定分类与近期热度浏览或直接粘贴任意 GitHub 仓库链接安装。全部公开社区仓库均走 SHA-256 验签镜像加速，市场会核对设备架构与 /Plugin 剩余空间自动匹配版本，并支持弱网自动断点续传与一键取消。</p></div>
     <div class="row"><h2>官方插件 <small>MIT</small></h2>${textLink('/docs/plugin-beta/', '安装与救援手册')}</div>
     ${pluginCards(true)}
-    <aside class="notice">${icon('info')}<div>这七款插件面向 <a href="/devices/">ARM64 完整版机型</a>，不适用于 Lite。BE5100 已实测其中五款及 Tailscale 精简版，Tailscale 完整版与智能流控（smart-qos）持续补测中。安装社区插件前请核对来源、签名和权限。</div></aside>
+    <aside class="notice">${icon('info')}<div>这七款插件面向 <a href="/devices/">ARM64 完整版机型</a>，不适用于 Lite。BE5100 已实测其中 5 款完整插件（lan-speed、ddns、wireguard、home-dns、net-capture）及 Tailscale 精简版（共 6 款），仅 Tailscale 完整版与智能流控（smart-qos）持续补测中。安装社区插件前请核对来源、签名和权限。</div></aside>
     <section class="split developer"><div>
       <div class="eyebrow">${icon('code-xml')}低门槛开发 · 欢迎用 AI 辅助</div>
       <h2>自己做插件其实很简单</h2>
@@ -388,11 +388,11 @@ const platforms: [string, string, string, string, [string, string][]][] = [
 
 export function downloadPage() {
   const releases = github + '/releases'
-  const dlBase = 'https://dl.zteplus.org/v2.0.5/'
-  const ghBase = releases + '/download/v2.0.5/'
+  const dlBase = `https://dl.zteplus.org/${latestRelease}/`
+  const ghBase = `${releases}/download/${latestRelease}/`
   return `<div class="wrap subpage download"><div class="intro"><div class="eyebrow">${icon('download')}下载中心</div>
     <h1>获取 ZTEPlus 工具箱</h1><p>用手机或电脑冷备原厂配置、开启永久 SSH，或直接安装整套控制台。默认走官方 Cloudflare 边缘加速分流，免直连 GitHub。</p></div>
-    <div class="row release-status"><span id="version" role="status">v2.0.5 · 官方加速分流（dl.zteplus.org）</span>${textLink(releases, 'GitHub 源站与历史版本')}</div>
+    <div class="row release-status"><span id="version" role="status">${latestRelease} · 官方加速分流（dl.zteplus.org）</span>${textLink(releases, 'GitHub 源站与历史版本')}</div>
     <div class="platforms">${platforms
       .map(
         ([glyph, os, info, hint, assets]) => `<section data-os="${os.toLowerCase()}"><div class="platform-top"><div class="glyph">${icon(glyph)}</div><span class="os-badge" hidden>推荐 · 当前系统</span></div>

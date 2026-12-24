@@ -284,6 +284,17 @@
           </div>
         </div>
 
+        <div id="qduu-chain-banner" class="inline-banner warn" role="alert" hidden>
+          <div class="inline-banner-body">
+            <strong>检测到原厂网易 UU 加速器占用自启入口（BE3600 Pro）</strong>
+            <p class="muted">BE3600 Pro 依赖 <code>uuplugind</code> 在开机时启动 SSH 与 ZTEPlus。你可以先在路由器原厂后台关闭/卸载网易 UU 加速器，或勾选下方实验选项无损备份并链式共存：</p>
+            <label class="check qduu-chain-check">
+              <input id="quickChainStockUU" type="checkbox">
+              <span>与原厂网易 UU 加速器无损备份并链式共存（Beta · 彻底还原时自动原样恢复）</span>
+            </label>
+          </div>
+        </div>
+
         <div class="preset-grid">
           <article class="preset" id="preset-full">
             <div class="preset-head">
@@ -362,6 +373,10 @@
                 <label class="check"><input id="lockUpgrade" type="checkbox" checked> <span>同时关闭原厂自动升级</span> <span id="ssh-upgrade-pill" class="tag neutral">未检测</span></label>
                 <label class="check"><input id="keepTelnet" type="checkbox"> 保留 Telnet（仅调试）</label>
                 <label class="check"><input id="forceKey" type="checkbox"> 重新生成新私钥（旧密钥自动备份）</label>
+                <label id="qduu-chain-adv-wrap" class="check" hidden>
+                  <input id="chainStockUU" type="checkbox">
+                  <span>与原厂网易 UU 加速器无损备份并链式共存（Beta）</span>
+                </label>
               </div>
               <details class="adv">
                 <summary>SSH 私钥</summary>

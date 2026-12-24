@@ -35,6 +35,7 @@
     timeline: Object.create(null),
     discovered: null,
     lastInspect: null,
+    stockUUConflict: false,
     reconnect: null,
     lastPackageProduct: "",
     lastKeyCount: 0,
@@ -93,6 +94,49 @@
   function hideCloudFallback() {
     var banner = $("cloud-fallback-banner");
     if (banner) { banner.hidden = true; }
+  }
+
+  function isChainStockUUEnabled() {
+    var quick = $("quickChainStockUU");
+    var adv = $("chainStockUU");
+    return !!((quick && quick.checked) || (adv && adv.checked));
+  }
+
+  function setChainStockUUChecked(checked) {
+    var val = !!checked;
+    var quick = $("quickChainStockUU");
+    var adv = $("chainStockUU");
+    if (quick) { quick.checked = val; }
+    if (adv) { adv.checked = val; }
+  }
+
+  function isSR7011Profile(data) {
+    var id = (data && data.profile_id) || "";
+    if (!id) {
+      id = selectedDropdownProfileID() || ((state.profile && state.profile.active_profile_id) || "");
+    }
+    if (String(id).toLowerCase() === "sr7011") { return true; }
+    var meta = findProfileMeta(id);
+    return !!(meta && meta.autostart_mode === "qduu");
+  }
+
+  function syncChainStockUUVisibility(data) {
+    var d = data !== undefined ? data : state.lastInspect;
+    var detected = !!(d && d.stock_uu_detected);
+    var chained = !!(d && d.stock_uu_chained);
+    var conflict = !!state.stockUUConflict;
+    var banner = $("qduu-chain-banner");
+    if (banner) {
+      banner.hidden = !(detected || conflict);
+    }
+    var advWrap = $("qduu-chain-adv-wrap");
+    if (advWrap) {
+      advWrap.hidden = !(isSR7011Profile(d) || detected || chained || conflict);
+    }
+  }
+
+  function chainStockUUConfirmNote() {
+    return "\n已启用原厂网易 UU 加速器链式共存（Beta）：将原厂 /Plugin/uuplugin（及 uu.conf）无损备份为 .zteplus-stock 并在启动后链式拉起，彻底还原时自动原样恢复。";
   }
 
   function syncForgetTopButton() {
@@ -682,6 +726,11 @@
     stopAutoRecheck();
     closeMobileMenu();
     moveRescue("rescue-gate");
+    if (!errorMsg) {
+      state.stockUUConflict = false;
+      setChainStockUUChecked(false);
+      syncChainStockUUVisibility(null);
+    }
     state.connected = false;
     $("workbench").hidden = true;
     $("connect-gate").hidden = false;
@@ -850,6 +899,8 @@
     { sel: '[data-action="ssh"]', cap: "can_ssh" },
     { sel: "#keepTelnet", cap: "can_ssh" },
     { sel: "#forceKey", cap: "can_ssh" },
+    { sel: "#quickChainStockUU", cap: "can_ssh" },
+    { sel: "#chainStockUU", cap: "can_ssh" },
     { sel: "#btn-append-key-banner", cap: "can_ssh" },
     { sel: "#btn-panel-pw-fix-ssh", cap: "can_ssh" },
     { sel: "#btn-refresh-authkeys", cap: "can_manage_ssh_keys" },
@@ -1904,6 +1955,10 @@
     if (data.warnings && data.warnings.length) {
       data.warnings.forEach(function (w) { appendLog("提示: " + w); });
     }
+    if (loggedIn && !data.stock_uu_detected) {
+      state.stockUUConflict = false;
+    }
+    syncChainStockUUVisibility(data);
     updateGuide(data);
     updatePresetHints();
     renderReconnect(review);
@@ -2476,15 +2531,26 @@
         "telnet-on": "将自动备份原厂配置并开启临时 Telnet（23 端口）。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
         "telnet-off": "将写入关闭 Telnet 配置并重启路由器。\n期间断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
       };
+      var summary = summaryMap[actionKind];
+      if (isChainStockUUEnabled() &&
+        (actionKind === "quick-full" || actionKind === "install" || actionKind === "upgrade-router" ||
+          actionKind === "quick-ssh" || actionKind === "ssh")) {
+        summary += chainStockUUConfirmNote();
+      }
       return {
         title: title,
-        summary: summaryMap[actionKind],
+        summary: summary,
         plan: null,
       };
     }
 
     function confirmRebootIfNeeded(actionKind) {
       if (!needsRebootConfirm(actionKind)) {
+        if (isChainStockUUEnabled() &&
+          (actionKind === "quick-ssh" || actionKind === "ssh")) {
+          var noRebootTitle = actionKind === "quick-ssh" ? "仅开启 SSH（Beta UU 共存）" : "固化 / 修复 SSH（Beta UU 共存）";
+          return confirmDialog(noRebootTitle, "将固化局域网公钥 SSH。" + chainStockUUConfirmNote(), false, null, false, "确认执行");
+        }
         return Promise.resolve(true);
       }
       var spec = rebootConfirmSpec(actionKind);
@@ -2496,10 +2562,13 @@
 
     function installWithConfirm(actionKind, payload, cancelLabel, startLabel) {
       var rebootSpec = needsRebootConfirm(actionKind) ? rebootConfirmSpec(actionKind) : null;
+      var chainNote = isChainStockUUEnabled() ? chainStockUUConfirmNote() : "";
       if (!payload.zteplus_xz) {
         var gate = rebootSpec
           ? confirmDialog(rebootSpec.title, rebootSpec.summary, false, null, false, "确认开始（会重启）")
-          : Promise.resolve(true);
+          : (chainNote
+            ? confirmDialog("安装 ZTEPlus（Beta UU 共存）", "确认后将立即安装，无需重启路由器。" + chainNote, false, null, false, "确认安装")
+            : Promise.resolve(true));
         return gate.then(function (ok) {
           if (!ok) { appendLog(cancelLabel); return null; }
           appendLog(startLabel);
@@ -2518,9 +2587,9 @@
         var title, message, plan = null, okLabel;
         if (info.official) {
           title = rebootSpec ? rebootSpec.title : "确认安装本地安装包";
-          message = rebootSpec
+          message = (rebootSpec
             ? ("已通过官方数字签名校验（" + info.version + "）。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。")
-            : ("已通过官方数字签名校验（" + info.version + "）。\n确认后将立即安装，无需重启路由器。");
+            : ("已通过官方数字签名校验（" + info.version + "）。\n确认后将立即安装，无需重启路由器。")) + chainNote;
           plan = {
             kind: "list",
             tone: "ok",
@@ -2533,9 +2602,9 @@
           okLabel = rebootSpec ? "确认开始（会重启）" : "确认安装";
         } else {
           title = rebootSpec ? (rebootSpec.title + "（未签名包）") : "安装未签名的本地包";
-          message = rebootSpec
+          message = (rebootSpec
             ? "未检测到官方数字签名，仍允许安装；请仅在确认来源可信时继续。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。"
-            : "未检测到官方数字签名，仍允许安装；请仅在确认来源可信时继续。\n确认后将立即安装，无需重启路由器。";
+            : "未检测到官方数字签名，仍允许安装；请仅在确认来源可信时继续。\n确认后将立即安装，无需重启路由器。") + chainNote;
           plan = {
             kind: "list",
             tone: "warn",
@@ -2578,6 +2647,7 @@
           lock_upgrade: true,
           keep_telnet: false,
           force_key: false,
+          chain_stock_uu: isChainStockUUEnabled(),
         },
       };
     }
@@ -2616,6 +2686,7 @@
               lock_upgrade: true,
               keep_telnet: false,
               force_key: false,
+              chain_stock_uu: isChainStockUUEnabled(),
             });
           });
         case "telnet-on":
@@ -2641,6 +2712,7 @@
               lock_upgrade: $("lockUpgrade").checked,
               keep_telnet: $("keepTelnet").checked,
               force_key: $("forceKey").checked,
+              chain_stock_uu: isChainStockUUEnabled(),
             });
           });
         case "install": {
@@ -2771,6 +2843,9 @@
         if (kind === "quick-full" || kind === "install" || kind === "upgrade-router") {
           hideCloudFallback();
         }
+        if (kind === "quick-full" || kind === "install" || kind === "upgrade-router" || kind === "quick-ssh" || kind === "ssh") {
+          state.stockUUConflict = false;
+        }
         if (res.data && res.data.key_path) {
           $("sshKey").value = res.data.key_path;
           $("gateSshKey").value = res.data.key_path;
@@ -2896,6 +2971,22 @@
           }
           if (fbBanner) { fbBanner.hidden = false; }
           showToast("云端拉取失败，可点此选择本地安装包离线安装", "warn");
+          return;
+        }
+        if (err && err.errorCode === "stock_uu_conflict") {
+          state.stockUUConflict = true;
+          syncChainStockUUVisibility(state.lastInspect);
+          setRunBadge("检测到原厂 UU 冲突", "warn");
+          showFailureStage("检测到原厂 UU 冲突", errMsg, "可在原厂后台关闭/卸载 UU，或勾选链式共存（Beta）后重试");
+          appendLog("错误: " + errMsg);
+          showToast("检测到原厂 UU 加速器冲突，可关闭/卸载或勾选 Beta 链式共存后重试", "warn");
+          var uuScrollTarget = $("qduu-chain-banner");
+          if ($("panel-advanced") && !$("panel-advanced").hidden && $("qduu-chain-adv-wrap")) {
+            uuScrollTarget = $("qduu-chain-adv-wrap");
+          }
+          if (uuScrollTarget && typeof uuScrollTarget.scrollIntoView === "function") {
+            uuScrollTarget.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+          }
           return;
         }
         if (err && (err.preflight || err.errorCode === "host_key_changed")) {
@@ -4417,7 +4508,19 @@
     if ($("gateProfile")) {
       $("gateProfile").addEventListener("change", function () {
         var sel = $("gateProfile").value || "auto";
-        applyTier1ControlState(sel === "auto" ? state.lastInspect : null);
+        var targetData = sel === "auto" ? state.lastInspect : null;
+        applyTier1ControlState(targetData);
+        syncChainStockUUVisibility(targetData);
+      });
+    }
+    if ($("quickChainStockUU")) {
+      $("quickChainStockUU").addEventListener("change", function () {
+        setChainStockUUChecked($("quickChainStockUU").checked);
+      });
+    }
+    if ($("chainStockUU")) {
+      $("chainStockUU").addEventListener("change", function () {
+        setChainStockUUChecked($("chainStockUU").checked);
       });
     }
     if ($("btn-refresh-vault")) {

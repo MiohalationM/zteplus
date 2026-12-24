@@ -207,6 +207,9 @@ func classifyDiagnosticError(err error) string {
 	if errors.Is(err, sshclient.ErrHostKeyChanged) {
 		return "host_key_changed"
 	}
+	if errors.Is(err, workflow.ErrStockUUConflict) {
+		return "stock_uu_conflict"
+	}
 	if errors.Is(err, workflow.ErrBackupRequired) {
 		return "backup_required"
 	}

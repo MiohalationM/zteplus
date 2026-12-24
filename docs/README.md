@@ -56,7 +56,7 @@ docs/
 │   ├── RPKG-V1.md                     # 插件包、签名、配置与开发工具设计
 │   └── CONSOLE-AND-TIMELINE.md        # 通用控制台、只追加时间线与 AI 运维设计
 │
-├── versions/                          # 发行说明（面向 v2.0.0 公开发版基线）
+├── versions/                          # 各公开发行版本说明与验证记录
 │   └── README.md                      # 版本索引
 │
 ├── assets/                            # Web 控制台与工具箱文档截图素材
@@ -77,7 +77,7 @@ docs/
 | [`companion/README.md`](../companion/README.md) | 四端工具箱 `ZTEPlus-Tool`（Win / macOS / Linux / Android）使用与构建说明 |
 | [`web/README.md`](../web/README.md) | 离线 Preact + Vite Web 控制台设计、交互规范与本地开发指南 |
 | [`tools/README.md`](../tools/README.md) | 零 pip 依赖 Python 3.10+ 离线核验/只读巡检脚本与静态 Dropbear 可复现构建脚本 |
-| [`plugins/README.md`](../plugins/README.md) | 5 款官方正式插件（`lan-speed`/`ddns`/`wireguard`/`tailscale`/`home-dns`）、开发模板与单插件单仓库上架指南 |
+| [`plugins/README.md`](../plugins/README.md) | 7 款官方独立开源插件（`lan-speed`/`ddns`/`wireguard`/`tailscale`/`home-dns`/`net-capture`/`smart-qos`）、开发模板与单插件单仓库上架指南 |
 | [`skills/zteplus-router/SKILL.md`](../skills/zteplus-router/SKILL.md) | AI 路由日常排障、加密 DNS / 通用域名过滤、设备管控与原厂硬件调优运维手册 |
 | [`skills/zteplus-device-adapt/SKILL.md`](../skills/zteplus-device-adapt/SKILL.md) | AI 辅助新机型三层分诊与全流程适配工作流 |
 | [`skills/zteplus-plugin-adapt/SKILL.md`](../skills/zteplus-plugin-adapt/SKILL.md) | 为现有服务选择插件实现方式，检查程序、权限、页面和升级，离线预演双端安装 |

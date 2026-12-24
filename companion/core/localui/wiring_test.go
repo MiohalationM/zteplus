@@ -15,6 +15,7 @@ import (
 
 	"zteplus-companion/core/sshclient"
 	"zteplus-companion/core/workflow"
+	"zteplus-companion/core/ztecfg"
 )
 
 func TestHandlersUseServerDeps(t *testing.T) {
@@ -685,4 +686,210 @@ func TestArtifactsBackupsSortedNewestFirst(t *testing.T) {
 	if resp.Data[0].Name != "20261216-103000-stock" || resp.Data[1].Name != "20261215-080000-stock" {
 		t.Fatalf("backups not sorted newest-first: %+v", resp.Data)
 	}
+}
+
+type stockUUConflictFakeShell struct {
+	fakeInstallShell
+	files map[string][]byte
+	cmds  []string
+}
+
+func (s *stockUUConflictFakeShell) Run(_ context.Context, cmd string) (string, string, int, error) {
+	s.cmds = append(s.cmds, cmd)
+	switch {
+	case strings.Contains(cmd, "softVersion"):
+		return "V1.0.0.2B4.8000\n", "", 0, nil
+	case strings.Contains(cmd, "boardtype"):
+		return "type : SR7011\n", "", 0, nil
+	case strings.Contains(cmd, "bad_blocks"):
+		return "0 11\n", "", 0, nil
+	case strings.HasPrefix(cmd, "df -k "):
+		return "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/mtdblock10 30720 4160 26560 14% /Plugin\n", "", 0, nil
+	case strings.HasPrefix(cmd, "sendcmd 1 DB p QDCfg"):
+		return `<Tbl name="QDCfg" RowCount="1"><Row No="0"><DM name="QdUUplugindEnable" val="1"/></Row></Tbl>` + "\n", "", 0, nil
+	case strings.Contains(cmd, "echo zteplus; else echo foreign"):
+		data, ok := s.files[workflow.QDUUPluginPath]
+		if !ok {
+			return "absent\n", "", 0, nil
+		}
+		if strings.Contains(string(data), workflow.QDUUHookMarker) {
+			return "zteplus\n", "", 0, nil
+		}
+		return "foreign\n", "", 0, nil
+	case strings.HasPrefix(cmd, "if [ -s ") && strings.Contains(cmd, "then echo exists; elif [ -e "):
+		idx := strings.IndexByte(cmd, '\'')
+		if idx >= 0 {
+			rest := cmd[idx+1:]
+			if end := strings.IndexByte(rest, '\''); end >= 0 {
+				p := rest[:end]
+				if d, ok := s.files[p]; ok {
+					if len(d) > 0 {
+						return "exists\n", "", 0, nil
+					}
+					return "empty\n", "", 0, nil
+				}
+			}
+		}
+		return "absent\n", "", 0, nil
+	case strings.HasPrefix(cmd, "mv '") && strings.Contains(cmd, "' '"):
+		parts := strings.Split(cmd, "'")
+		if len(parts) >= 4 {
+			src, dst := parts[1], parts[3]
+			if d, ok := s.files[src]; ok {
+				s.files[dst] = append([]byte(nil), d...)
+				delete(s.files, src)
+				return "", "", 0, nil
+			}
+		}
+		return "", "no such file", 1, nil
+	case strings.HasPrefix(cmd, "test -d "):
+		return "no\n", "", 0, nil
+	default:
+		return "", "", 0, nil
+	}
+}
+
+func (s *stockUUConflictFakeShell) UploadBytes(_ context.Context, p string, data []byte, _ uint32) error {
+	s.files[p] = append([]byte(nil), data...)
+	return nil
+}
+
+func (s *stockUUConflictFakeShell) DownloadBytes(_ context.Context, p string) ([]byte, error) {
+	if d, ok := s.files[p]; ok {
+		return append([]byte(nil), d...), nil
+	}
+	return nil, os.ErrNotExist
+}
+
+type sr7011FakeWeb struct {
+	fakeConnectWeb
+}
+
+func (sr7011FakeWeb) DeviceInfo(context.Context) (workflow.WebDeviceInfo, error) {
+	return workflow.WebDeviceInfo{Model: "BE3600 Pro", Firmware: "V1.0.0.2B4.8000"}, nil
+}
+
+func TestHandleSSHAndInstallStockUUConflictAndChainWiring(t *testing.T) {
+	sr, ok := ztecfg.ProfileByID("sr7011")
+	if !ok {
+		t.Fatal("sr7011 profile missing")
+	}
+	srXML := []byte(`<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="BE3600 Pro"/></Row></Tbl><Tbl name="QDCfg" RowCount="1"><Row No="0"><DM name="QdUUplugindEnable" val="1"/></Row></Tbl><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/><DM name="Lan_Enable" val="0"/><DM name="Wan_Enable" val="0"/></Row></Tbl></DB>`)
+	srBlob, err := ztecfg.Encode(srXML, sr.Keys[0], sr.DefaultChunkSize())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stockBin := []byte("\x7fELF-stock-uu")
+
+	for _, ep := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{"ssh_conflict", "/api/ssh", `{}`},
+		{"install_conflict", "/api/install", `{}`},
+	} {
+		t.Run(ep.name, func(t *testing.T) {
+			srv := newTestServer(t)
+			srv.enableProfileStore(t.TempDir())
+			srv.setConfig(serverConfig{Host: "192.168.5.1", WebPassword: "pw", WorkDir: t.TempDir(), ProfileID: "sr7011", ProfilePinned: true})
+			sh := &stockUUConflictFakeShell{files: map[string][]byte{workflow.QDUUPluginPath: stockBin}}
+			deps := offlineDeps()
+			deps.NewWeb = func(workflow.Request) workflow.WebAPI {
+				return &sr7011FakeWeb{fakeConnectWeb: fakeConnectWeb{wantPassword: "pw", configBlob: srBlob}}
+			}
+			deps.OpenSSH = func(context.Context, workflow.Request) (workflow.Transport, error) { return sh, nil }
+			srv.deps = deps
+
+			rec := do(t, srv.routes(), http.MethodPost, ep.path, strings.NewReader(ep.body), map[string]string{
+				"X-ZTEPlus-Token": srv.token,
+			})
+			var resp map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp["ok"] != false || resp["error_code"] != "stock_uu_conflict" {
+				t.Fatalf("%s response = %d %s, want stock_uu_conflict", ep.path, rec.Code, rec.Body.String())
+			}
+			if _, receipt, err := srv.pendingChange(); err != nil || receipt != "" {
+				t.Fatalf("pending-change was not cleared on stock_uu_conflict: receipt=%q err=%v", receipt, err)
+			}
+		})
+	}
+
+	// Verify chain_stock_uu=true passes past the stock_uu_conflict gate on both /api/ssh and /api/install.
+	t.Run("ssh_chain_stock_uu_forwards_option", func(t *testing.T) {
+		srv := newTestServer(t)
+		srv.enableProfileStore(t.TempDir())
+		srv.setConfig(serverConfig{Host: "192.168.5.1", WebPassword: "pw", WorkDir: t.TempDir(), ProfileID: "sr7011", ProfilePinned: true})
+		sh := &stockUUConflictFakeShell{files: map[string][]byte{workflow.QDUUPluginPath: stockBin}}
+		deps := offlineDeps()
+		deps.NewWeb = func(workflow.Request) workflow.WebAPI {
+			return &sr7011FakeWeb{fakeConnectWeb: fakeConnectWeb{wantPassword: "pw", configBlob: srBlob}}
+		}
+		deps.OpenSSH = func(context.Context, workflow.Request) (workflow.Transport, error) { return sh, nil }
+		srv.deps = deps
+
+		rec := do(t, srv.routes(), http.MethodPost, "/api/ssh", strings.NewReader(`{"chain_stock_uu":true}`), map[string]string{
+			"X-ZTEPlus-Token": srv.token,
+		})
+		if strings.Contains(rec.Body.String(), `"stock_uu_conflict"`) {
+			t.Fatalf("/api/ssh with chain_stock_uu=true still returned stock_uu_conflict: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("install_chain_stock_uu_forwards_option", func(t *testing.T) {
+		srv := newTestServer(t)
+		srv.enableProfileStore(t.TempDir())
+		srv.setConfig(serverConfig{Host: "192.168.5.1", WebPassword: "pw", WorkDir: t.TempDir(), ProfileID: "sr7011", ProfilePinned: true})
+		sh := &stockUUConflictFakeShell{files: map[string][]byte{workflow.QDUUPluginPath: stockBin}}
+		deps := offlineDeps()
+		deps.NewWeb = func(workflow.Request) workflow.WebAPI {
+			return &sr7011FakeWeb{fakeConnectWeb: fakeConnectWeb{wantPassword: "pw", configBlob: srBlob}}
+		}
+		deps.OpenSSH = func(context.Context, workflow.Request) (workflow.Transport, error) { return sh, nil }
+		deps.DownloadArtifact = func(context.Context, string, string) ([]byte, error) {
+			return nil, errors.New("network timeout")
+		}
+		srv.deps = deps
+
+		rec := do(t, srv.routes(), http.MethodPost, "/api/install", strings.NewReader(`{"chain_stock_uu":true}`), map[string]string{
+			"X-ZTEPlus-Token": srv.token,
+		})
+		// Preflight passes foreign UU check and reaches manifest download (confirming chain_stock_uu was forwarded).
+		if !strings.Contains(rec.Body.String(), `"cloud_download_failed"`) {
+			t.Fatalf("/api/install with chain_stock_uu=true did not pass UU check to manifest download: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("diagnostics_classifies_stock_uu_conflict", func(t *testing.T) {
+		if got := classifyDiagnosticError(workflow.ErrStockUUConflict); got != "stock_uu_conflict" {
+			t.Fatalf("classifyDiagnosticError(ErrStockUUConflict) = %q, want stock_uu_conflict", got)
+		}
+	})
+
+	t.Run("ui_contains_opt_in_chain_stock_uu_controls_without_innerhtml", func(t *testing.T) {
+		htmlBytes, err := uiFiles.ReadFile("ui/index.html")
+		if err != nil {
+			t.Fatal(err)
+		}
+		jsBytes, err := uiFiles.ReadFile("ui/app.js")
+		if err != nil {
+			t.Fatal(err)
+		}
+		html, js := string(htmlBytes), string(jsBytes)
+		for _, want := range []string{`id="qduu-chain-banner"`, `id="quickChainStockUU"`, `id="qduu-chain-adv-wrap"`, `id="chainStockUU"`} {
+			if !strings.Contains(html, want) {
+				t.Fatalf("ui/index.html missing %s", want)
+			}
+		}
+		for _, want := range []string{`stock_uu_detected`, `stock_uu_conflict`, `chain_stock_uu`, `isChainStockUUEnabled`} {
+			if !strings.Contains(js, want) {
+				t.Fatalf("ui/app.js missing %s", want)
+			}
+		}
+		if strings.Contains(js, "innerHTML") {
+			t.Fatal("ui/app.js must never use innerHTML")
+		}
+	})
 }

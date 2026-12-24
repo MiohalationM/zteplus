@@ -4,7 +4,7 @@
 
 | 新增功能 | 首发目标 | 当前证据与后续验证 |
 |---|---|---|
-| 完整版插件 Beta | ARM64 多插件、热加载、原生 DNS/`REDIRECT`/TUN、市场按机型自动分发与工具箱救援 | 离线单测与 BE5100 真机已验（5 款官方插件、`cgroup v1`、紧闪存原地升级、TUN/DNS 接管与零残留回落、FFE 完好）；SR7011 紧凑档与 24h 长时冷启待补测 |
+| 完整版插件 Beta | ARM64 多插件、热加载、原生 DNS/`REDIRECT`/TUN、市场按机型自动分发与工具箱救援 | 离线单测与 BE5100 真机已验（`lan-speed`/`ddns`/`wireguard`/`home-dns`/`net-capture` 与 `tailscale` 精简版、`cgroup v1`、紧闪存原地升级、TUN/DNS 接管与零残留回落、FFE 完好）；`tailscale` 完整版、`smart-qos`、SR7011 紧凑档与 24h 长时冷启待补测 |
 | Lite 插件 Beta | E2631 单槽，ARMv5 软浮点，无 MCP 或硬内存隔离 | 已通过合成安装、升级中断恢复、替换与撤权测试。实际空间、带载和断电恢复待验 |
 | Android 纯 Wi-Fi 全流程 | 安装、中断重连、冷备另存、撤权和恢复 | 已通过构建/核心单测及真机还原与全套安装实测；多品牌机型长时后台切屏与撤权待社区补验 |
 
@@ -44,7 +44,7 @@
 * 4B8 `/Plugin` 部署独立 SSH 后实测约 **22.0 MiB** 可用；Phase 1 配合 ROM `BusyBox 1.35.0` 的 `xz (dict=4 MiB)` 压缩后空间充裕，但仍强守 `≥2.5 MiB` JFFS2 GC 红线。
 * 配置容器 Type-4 在 4B8 仍 100% 兼容（`tools/zte_cfg.py` 无需调整）；密钥派生随平台/型号变化。
 * BE7200 Pro+ 实测 `V1.0.0.7B4.8000 → V1.0.0.8B4.8000` 官方 OTA 切槽（Slot 1 `mtdblock8` → Slot 2 `mtdblock9`）完整保留独立 `/Plugin`（42 MiB，分区编号因精简 6 个未挂载旧插件 MTD 从 `mtd18` 变为 `mtd12`）与 `PluginInfo` 自启，SSH、ZTEPlus 与 4 项静默升级闭锁无缝续存，且 `8B4` 沿用 `SR7410Key80748010` 密钥、纯原厂 Web 开 Telnet 与 `full` 彻底还原均已真机验证通过。
-* BE3600 Pro（`ZXSLC SR7011`，`V1.0.0.2B4.8000`）无 `PluginInfo`/`LXCInfo`，采用 `QDCfg.QdUUplugindEnable=1` + `/Plugin/uu.conf (v99.0.0)` + `/Plugin/uuplugin` 离线自启与 Layout 2 Direct-ELF 紧凑档（`256 MiB` RAM）；反汇编 `libcfapi.so:IsBridgeMode()` 证实原厂 `uuplugind` 仅在 `WANCIP`/`WANCPPP` 存在 `Bridge` 行时跳过自启（默认路由模式下 `MultiAPCfg.Mode=2, Enable=0` 属于正常路由模式），部署前不会触碰或覆盖原厂 `/Plugin/ybb/` 或非 ZTEPlus `/Plugin/uuplugin`。
+* BE3600 Pro（`ZXSLC SR7011`，`V1.0.0.2B4.8000`）无 `PluginInfo`/`LXCInfo`，采用 `QDCfg.QdUUplugindEnable=1` + `/Plugin/uu.conf (v99.0.0)` + `/Plugin/uuplugin` 离线自启与 Layout 2 Direct-ELF 紧凑档（`256 MiB` RAM）；反汇编 `libcfapi.so:IsBridgeMode()` 证实原厂 `uuplugind` 仅在 `WANCIP`/`WANCPPP` 存在 `Bridge` 行时跳过自启（默认路由模式下 `MultiAPCfg.Mode=2, Enable=0` 属于正常路由模式），部署前严禁触碰原厂 `/Plugin/ybb/`；若已存在原厂网易 UU 加速器 `/Plugin/uuplugin`，默认只读保护并拒绝覆盖，也支持在 `ZTEPlus-Tool` 显式勾选 **「与原厂 UU 加速器链式共存（Beta）」**（CLI `--chain-stock-uu`）安全备份原厂文件、链式拉起并在彻底还原时自动恢复原厂 UU，详见 [`docs/devices/SR7011.md`](devices/SR7011.md)。
 * 如未部署独立 `/Plugin/apps/ssh32/` 自启，重启后不会自动恢复 22；Telnet 23 仍保持开启作为兜底入口。
 
 ## 跨平台工具箱（`ZTEPlus-Tool`）与 CLI 宿主机兼容性

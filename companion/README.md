@@ -41,7 +41,7 @@
 | **一键固化 SSH 与多设备公钥** | ✅ | 沿用或生成本机专属 Ed25519 密钥，内置 MIT **Dropbear 2026.94** 运行时；多设备接入已装路由器自动走极速通道追加公钥，支持查看/撤销路由器已授权公钥，一键复制 `ssh -i ...` 命令与写入 `~/.ssh/config` |
 | **原厂自动升级** | ✅ | 可在 SSH 固化时自动关闭，也可随时单独关闭 4 项原厂后台静默升级开关 |
 | **两档恢复原厂（含智能预检）** | ✅ | 执行前自动根据路由器实时状态生成执行计划（列出通道、是否需前置重启、跳过的步骤与预计耗时，已纯净原厂时直接跳过）；`standard` 卸载 ZTEPlus 并保留 SSH，`full` 额外移除 `ssh32`、关闭 Telnet（默认保留宽带与 Wi-Fi，可选导入纯净原厂 `config.bin` 覆盖网络设置） |
-| **可选安装 ZTEPlus、关于页与多端验签自更新** | 可选 | 固件 / 坏块 / 闪存预算三重门禁，支持国内 GitHub Releases 加速镜像自动回退（强制校验 Ed25519 签名与 SHA-256）；对 `lite_beta` 机型自动切换至隔离的 **`ZTEPlus-Lite (Beta)`** 安装流程；顶栏内置「关于」页（GitHub 主页 / 作者主页 / 项目主页 / 自动更新开关与检查）；桌面端支持**一键原地验签更新并重启**（绕开 macOS/Windows 二次下载授权弹窗），Android 端支持 **App 内验签下载并唤起系统安装器一键覆盖更新** |
+| **可选安装 ZTEPlus、关于页与多端验签自更新** | 可选 | 固件 / 坏块 / 闪存预算三重门禁，支持国内 GitHub Releases 加速镜像自动回退（强制校验 Ed25519 签名与 SHA-256）；对 `lite_beta` 机型自动切换至隔离的 **`ZTEPlus-Lite (Beta)`** 安装流程；顶栏内置「关于」页（GitHub 主页 / 作者主页 / 项目主页 / 自动更新开关与检查）；桌面端支持**一键原地验签更新并重启**（绕开 macOS/Windows 二次下载授权弹窗），Android 端支持 **App 内验签下载并唤起系统安装器一键覆盖更新**，均带实时下载进度条与弹窗内更新日志预览 |
 | **脱敏排障报告与网关探测** | ✅ | 启动时自动探测默认网关并排查 VPN/代理/网段冲突；反馈摘要包含版本、通道状态、环境标记及最近一次失败任务的脱敏步骤轨迹与错误分类（自动抹除 IP、MAC、密码、密钥与本机路径，不读取备份文件），预览后自行复制 |
 | **重置面板密码** | 可选 | 忘记 `:9099` 控制台密码或登录被锁定时，通过 SSH 重设或清空密码并清除现有会话 |
 | **网络与插件救援** | 完整版与 Lite 2.0 | 通过已有 SSH 恢复直连、查询、停用、撤权、回退或删除插件。单项管理需要主程序响应 |
@@ -168,6 +168,9 @@ ZTEPlus-Tool --cli telnet --enable=false
 
 # 一键固化 SSH（已内置 Dropbear 2026.94，无需指定 --dropbear；--force-key 可重新生成新密钥）
 ZTEPlus-Tool --cli ssh --password '原厂密码' --keep-telnet=false
+
+# BE3600 Pro（SR7011）若已安装原厂网易 UU 加速器，可显式启用 Beta 链式共存（默认只读保护不覆盖）
+ZTEPlus-Tool --cli ssh --password '原厂密码' --chain-stock-uu
 
 # 单独关闭原厂 4 项静默升级开关
 ZTEPlus-Tool --cli lock-upgrade
@@ -406,7 +409,7 @@ base64 -i zteplus-release.jks | tr -d '\n' > zteplus-release.jks.b64
    - **Lite 持久 SSH**：自动使用内置静态 32 位 ARMv5/v6 软浮点 `core/workflow/assets/dropbear-arm5.xz`（`132.2 KiB`，零 VFP/NEON；亦可通过 `--dropbear` 指定本地 `.xz` 覆盖），在无 `base64` 的旧版 BusyBox `v1.17.2` Telnet 下经临时 HTTP `curl` 拉取 / POSIX 八进制 `printf` 兜底并校验 `md5sum`，部署至 `/status/zteplus-lite/ssh/` 并以 `< 1 KiB` 文本挂钩 `/owdptsplugin/bin/owdpts/`（`bin/.version = 99.0.0` + `QDCfg.OwdptsplugindEnable = 1`）自启，锁定 4 项静默升级开关并关闭明文 Telnet；
    - **`ZTEPlus-Lite (Beta)` 安装**：自动拉取或使用离线 `zteplus-lite-arm5.xz`（纯净版实测 `1.55 MiB`，CI 门禁 `≤ 1.65 MiB` / `1,730,150 B`），经 `/tmp` 内存暂存验证后单次写入 `/status/zteplus-lite/bin/`（严守 `/status ≥ 2.50 MiB` 写前与写后余量底线），提供双核解锁（`online=2, gomaxprocs=2`）、1970 无 RTC 启动时钟护栏、严格无 `'unsafe-inline'` CSP（拆分 `ui.html` / `app.js` / `app.css`）、`:1055` 加密 DoT DNS、旁路 Split-DNS（最长后缀匹配）、≤35,000 条内存态通用域名过滤（支持定时自动刷新）、在线局域网设备列表 + `bypass_macs` 单设备免劫持绕过、自定义 LAN Hosts、WOL、原厂 UU 安全暂停开关（仅切换 `QDCfg.QdUUplugindEnable`）与 `:9099` 离线控制台；**不含 AI MCP、原厂无线/FFE 调优，且无 `cgroups` 硬隔离**；
    - **两档零残留还原**：`standard` 免重启卸载 `ZTEPlus-Lite` 并清除全部受管防火墙链（含兼容清理历史旧版可能残留的链，`partial: false`），保留 Lite SSH；`full` 恢复 4 项静默升级开关与原厂 UU 状态，置 `OwdptsplugindEnable = 0`，移除 `/owdptsplugin/bin/owdpts` 与 `/status/zteplus-lite`，停止 Dropbear 并关闭 Telnet（可选同时导入纯净 `config.bin`）。详见 [`docs/devices/E2631.md`](../docs/devices/E2631.md)。
-3. **精简 `BusyBox v1.17.2` + `QDCfg` 的 `aarch64` 紧凑档机型（已真机验证，如 `ZXSLC SR7011`）**：已内置纯静态 `aarch64-linux-musl` Dropbear 2026.94（`companion/core/workflow/assets/dropbear-arm64.xz`，`150 KiB`，可由 [`tools/build_dropbear_arm64.sh`](../tools/build_dropbear_arm64.sh) 复现；纯 LZMA2 + CRC32 XZ，无 `--arm64` BCJ 滤镜，适配无 `/lib/ld-linux.so.3` 的精简固件），配合 `QDCfg.QdUUplugindEnable` 自启钩子与 Layout 2 Direct-ELF 安装流，已完成全链路安装、离线冷启、高负载压测、云端 OTA 核查与两档零残留还原原厂验收，详见 [`docs/devices/SR7011.md`](../docs/devices/SR7011.md)。
+3. **精简 `BusyBox v1.17.2` + `QDCfg` 的 `aarch64` 紧凑档机型（已真机验证，如 `ZXSLC SR7011`）**：已内置纯静态 `aarch64-linux-musl` Dropbear 2026.94（`companion/core/workflow/assets/dropbear-arm64.xz`，`150 KiB`，可由 [`tools/build_dropbear_arm64.sh`](../tools/build_dropbear_arm64.sh) 复现；纯 LZMA2 + CRC32 XZ，无 `--arm64` BCJ 滤镜，适配无 `/lib/ld-linux.so.3` 的精简固件），配合 `QDCfg.QdUUplugindEnable` 自启钩子与 Layout 2 Direct-ELF 安装流，已完成全链路安装、离线冷启、高负载压测、云端 OTA 核查与两档零残留还原原厂验收。若路由器已安装原厂网易 UU 加速器（`/Plugin/uuplugin`），默认只读保护拒绝覆盖，也可在界面显式开启 **「与原厂 UU 加速器链式共存（Beta）」**（CLI `--chain-stock-uu`），原子备份原厂文件并链式拉起 SSH / ZTEPlus 与原厂 UU（彻底还原时自动恢复），详见 [`docs/devices/SR7011.md`](../docs/devices/SR7011.md)。
 
 ---
 
@@ -466,7 +469,7 @@ CGO_ENABLED=1 go test -race -count=1 ./...
 
 与仓库根目录一致：GNU GPL v3.0。
 
-- 本项目为独立开源社区项目，**非中兴（ZTE）官方软件**，仅聚焦已验证的 6 款中兴原厂固件零售机型（BE5100 / BE5100 Pro+ / BE3600 Pro / BE6800 Pro+ / BE7200 Pro+ / AX3000 E2631，严格零刷机可逆）。
+- 本项目为独立开源社区项目，**非中兴（ZTE）官方软件**，仅聚焦已登记支持的 7 款中兴原厂固件零售机型（BE7200 Max / BE7200 Pro+ / BE6800 Pro+ / BE5100 Pro+ / BE5100 / BE3600 Pro / AX3000 E2631，其中 6 款已完成全链路实机验证、BE7200 Max 已完成装机与重启实测，严格零刷机可逆）。
 - 仅适用于用户合法拥有的自有零售设备；全部配置与维护均由用户在局域网本机提供原厂管理员密码完成，**不做免密未授权利用**。
 - 不分发任何原厂固件镜像、闭源二进制或第三方转发核心，不挂载任何返利链接。
 - 静态官网 `zteplus.org` 仅作文档与下载引导，更新清单与 Ed25519 验签锚定 GitHub Releases。

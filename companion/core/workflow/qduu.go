@@ -22,19 +22,46 @@ import (
 // "version=v99.0.0" skips the OTA wipe of /Plugin/uu*, and setting
 // QDCfg.QdUUplugindEnable=1 invokes /Plugin/uuplugin on every boot.
 const (
-	QDUUPluginPath  = PluginRoot + "/uuplugin"
-	QDUUConfPath    = PluginRoot + "/uu.conf"
-	QDUUConfContent = "version=v99.0.0\n"
-	QDUUHookMarker  = "# ZTEPLUS_QDUU_HOOK"
-	QDUUHookVersion = "# ZTEPLUS_QDUU_HOOK_V1"
-	QDUUTable       = "QDCfg"
-	QDUUEnableField = "QdUUplugindEnable"
-	QDUUStageDir    = "/var/run/zteplus/stage"
-	QDUUSSHPrevDir  = "/var/run/zteplus-ssh32.prev"
-	QDUUZteplusELF  = BinDir + "/zteplus"
-	QDUUZteplusMD5  = QDUUZteplusELF + ".md5"
-	QDUUZteplusSHA  = QDUUZteplusELF + ".sha256"
+	QDUUPluginPath          = PluginRoot + "/uuplugin"
+	QDUUConfPath            = PluginRoot + "/uu.conf"
+	QDUUStockBackupPath     = PluginRoot + "/uuplugin.zteplus-stock"
+	QDUUConfStockBackupPath = PluginRoot + "/uu.conf.zteplus-stock"
+	QDUUConfContent         = "version=v99.0.0\n"
+	QDUUHookMarker          = "# ZTEPLUS_QDUU_HOOK"
+	QDUUHookVersion         = "# ZTEPLUS_QDUU_HOOK_V1"
+	QDUUHookChainVersion    = "# ZTEPLUS_QDUU_HOOK_V2"
+	QDUUTable               = "QDCfg"
+	QDUUEnableField         = "QdUUplugindEnable"
+	QDUUStageDir            = "/var/run/zteplus/stage"
+	QDUUSSHPrevDir          = "/var/run/zteplus-ssh32.prev"
+	QDUUZteplusELF          = BinDir + "/zteplus"
+	QDUUZteplusMD5          = QDUUZteplusELF + ".md5"
+	QDUUZteplusSHA          = QDUUZteplusELF + ".sha256"
 )
+
+// ErrStockUUConflict marks fail-closed refusals caused by a pre-existing
+// stock/third-party /Plugin/uuplugin or /Plugin/uu.conf when chain-load
+// coexistence is not enabled.
+var ErrStockUUConflict = errors.New("workflow: 原厂 UU 加速器冲突")
+
+type stockUUConflictError struct {
+	msg string
+}
+
+func (e *stockUUConflictError) Error() string { return e.msg }
+func (e *stockUUConflictError) Unwrap() error { return ErrStockUUConflict }
+
+func foreignUUBinaryErr() error {
+	return &stockUUConflictError{
+		msg: fmt.Sprintf("workflow: 检测到非 ZTEPlus 的原厂 UU 加速器二进制（%s），拒绝覆盖；请先在路由器原厂后台关闭/卸载网易 UU 加速器，或勾选「与原厂 UU 加速器链式共存（Beta）」后再试", QDUUPluginPath),
+	}
+}
+
+func foreignUUConfErr() error {
+	return &stockUUConflictError{
+		msg: fmt.Sprintf("workflow: 无法确认 %s 归属（可能属于原厂 UU 加速器），拒绝覆盖或删除；请先在路由器原厂后台关闭/卸载网易 UU 加速器，或勾选「与原厂 UU 加速器链式共存（Beta）」后再试", QDUUConfPath),
+	}
+}
 
 const qduuHookScript = `#!/bin/sh
 # ZTEPLUS_QDUU_HOOK_V1
@@ -63,6 +90,42 @@ zteplus_init_running() {
 
 if [ -x /Plugin/apps/zteplus/start.sh ] && ! zteplus_init_running; then
     (/bin/sh /Plugin/apps/zteplus/start.sh </dev/null >/dev/null 2>&1 &)
+fi
+
+exit 0
+`
+
+const qduuChainHookScript = `#!/bin/sh
+# ZTEPLUS_QDUU_HOOK_V2
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+if [ -x /Plugin/ssh32/start.sh ]; then
+    /bin/sh /Plugin/ssh32/start.sh
+fi
+
+zteplus_init_running() {
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        [ "$pid" = "$$" ] || [ "$pid" = "$PPID" ] && continue
+        [ -r "$p/cmdline" ] || continue
+        arg0=$(tr '\000' '\n' < "$p/cmdline" 2>/dev/null | sed -n 1p)
+        arg1=$(tr '\000' '\n' < "$p/cmdline" 2>/dev/null | sed -n 2p)
+        case "$arg0" in
+            /Plugin/zteplus/bin/zteplus|/var/run/zteplus/bin/zteplus) return 0 ;;
+        esac
+        case "$arg1" in
+            /Plugin/apps/zteplus/init.sh) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+if [ -x /Plugin/apps/zteplus/start.sh ] && ! zteplus_init_running; then
+    (/bin/sh /Plugin/apps/zteplus/start.sh </dev/null >/dev/null 2>&1 &)
+fi
+
+if [ -x /Plugin/uuplugin.zteplus-stock ]; then
+    (/Plugin/uuplugin.zteplus-stock "$@" </dev/null >/dev/null 2>&1 &)
 fi
 
 exit 0
@@ -412,8 +475,8 @@ func checkResidueForProfile(ctx context.Context, tr Transport, profile ztecfg.De
 // binary causes an immediate fail-closed error.
 func checkQDUUPluginSafe(ctx context.Context, tr Transport) (string, error) {
 	q := shellQuote(QDUUPluginPath)
-	cmd := fmt.Sprintf("if [ ! -e %s ]; then echo absent; elif grep -F %s %s >/dev/null 2>&1; then echo zteplus; else echo foreign; fi",
-		q, shellQuote(QDUUHookMarker), q)
+	cmd := fmt.Sprintf("if [ ! -e %s ]; then echo absent; elif [ -d %s ]; then echo dir; elif grep -F %s %s >/dev/null 2>&1; then echo zteplus; else echo foreign; fi",
+		q, q, shellQuote(QDUUHookMarker), q)
 	out, _, code, err := tr.Run(ctx, cmd)
 	if err != nil {
 		return "", fmt.Errorf("workflow: 检查 %s 状态失败: %w", QDUUPluginPath, err)
@@ -426,10 +489,108 @@ func checkQDUUPluginSafe(ctx context.Context, tr Transport) (string, error) {
 		return "absent", nil
 	case "zteplus":
 		return "zteplus", nil
+	case "dir":
+		return "foreign", fmt.Errorf("workflow: %s 是目录而非可执行文件，拒绝备份或覆盖", QDUUPluginPath)
 	case "foreign":
-		return "foreign", fmt.Errorf("workflow: 检测到非 ZTEPlus 的原厂 UU 加速器二进制（%s），拒绝覆盖", QDUUPluginPath)
+		return "foreign", foreignUUBinaryErr()
 	default:
 		return "", fmt.Errorf("workflow: 无法确认 %s 归属状态（%q）", QDUUPluginPath, truncate(strings.TrimSpace(out), 80))
+	}
+}
+
+type qduuHookStatus struct {
+	pluginState     string // "absent" | "zteplus" | "foreign"
+	pluginIsDir     bool
+	confState       string // "absent" | "exists" | "empty"
+	confIsOurs      bool
+	stockBinExists  bool
+	stockConfExists bool
+	needsBackupBin  bool
+	needsBackupConf bool
+}
+
+func probeQDUUHookStatus(ctx context.Context, tr Transport) (qduuHookStatus, error) {
+	var st qduuHookStatus
+	q := shellQuote(QDUUPluginPath)
+	cmd := fmt.Sprintf("if [ ! -e %s ]; then echo absent; elif [ -d %s ]; then echo dir; elif grep -F %s %s >/dev/null 2>&1; then echo zteplus; else echo foreign; fi",
+		q, q, shellQuote(QDUUHookMarker), q)
+	out, _, code, err := tr.Run(ctx, cmd)
+	if err != nil {
+		return st, fmt.Errorf("workflow: 检查 %s 状态失败: %w", QDUUPluginPath, err)
+	}
+	if code != 0 {
+		return st, fmt.Errorf("workflow: 检查 %s 状态失败（rc=%d）", QDUUPluginPath, code)
+	}
+	switch strings.TrimSpace(lastNonEmptyLineLite(out)) {
+	case "absent":
+		st.pluginState = "absent"
+	case "zteplus":
+		st.pluginState = "zteplus"
+	case "dir":
+		st.pluginState = "foreign"
+		st.pluginIsDir = true
+	case "foreign":
+		st.pluginState = "foreign"
+	default:
+		return st, fmt.Errorf("workflow: 无法确认 %s 归属状态（%q）", QDUUPluginPath, truncate(strings.TrimSpace(out), 80))
+	}
+
+	conf, err := probeRemoteFileState(ctx, tr, QDUUConfPath)
+	if err != nil {
+		return st, err
+	}
+	st.confState = conf
+	if st.pluginState == "zteplus" && conf == "exists" {
+		data, dlErr := downloadFileLite(ctx, tr, QDUUConfPath)
+		if dlErr == nil && string(data) == QDUUConfContent {
+			st.confIsOurs = true
+		}
+	}
+
+	stockBin, err := probeRemoteFileState(ctx, tr, QDUUStockBackupPath)
+	if err != nil {
+		return st, err
+	}
+	st.stockBinExists = stockBin != "absent"
+
+	stockConf, err := probeRemoteFileState(ctx, tr, QDUUConfStockBackupPath)
+	if err != nil {
+		return st, err
+	}
+	st.stockConfExists = stockConf != "absent"
+	return st, nil
+}
+
+func validateQDUUStatusForRestore(st qduuHookStatus) error {
+	if st.pluginIsDir {
+		return fmt.Errorf("workflow: %s 是目录而非可执行文件，拒绝备份或覆盖", QDUUPluginPath)
+	}
+	if st.pluginState == "foreign" {
+		return foreignUUBinaryErr()
+	}
+	if st.confState != "absent" && !st.confIsOurs {
+		return foreignUUConfErr()
+	}
+	return nil
+}
+
+func qduuCleanupOrRestoreCmd(hasStockBin, hasStockConf bool) string {
+	switch {
+	case hasStockBin && hasStockConf:
+		return fmt.Sprintf("mv -f %s %s && mv -f %s %s && sync",
+			shellQuote(QDUUStockBackupPath), shellQuote(QDUUPluginPath),
+			shellQuote(QDUUConfStockBackupPath), shellQuote(QDUUConfPath))
+	case hasStockBin:
+		return fmt.Sprintf("mv -f %s %s && rm -f %s && sync",
+			shellQuote(QDUUStockBackupPath), shellQuote(QDUUPluginPath),
+			shellQuote(QDUUConfPath))
+	case hasStockConf:
+		return fmt.Sprintf("rm -f %s && mv -f %s %s && sync",
+			shellQuote(QDUUPluginPath),
+			shellQuote(QDUUConfStockBackupPath), shellQuote(QDUUConfPath))
+	default:
+		return fmt.Sprintf("rm -f %s %s && sync",
+			shellQuote(QDUUPluginPath), shellQuote(QDUUConfPath))
 	}
 }
 
@@ -467,41 +628,90 @@ func setQDUUEnable(ctx context.Context, tr Transport, val string) error {
 // An isolated uu.conf may belong to the factory accelerator. Even alongside
 // our hook only the exact companion configuration can be treated as ours.
 func inspectQDUUHook(ctx context.Context, tr Transport) (string, bool, error) {
-	state, err := checkQDUUPluginSafe(ctx, tr)
+	return inspectQDUUHookWithOptions(ctx, tr, false)
+}
+
+func inspectQDUUHookWithOptions(ctx context.Context, tr Transport, chainStockUU bool) (string, bool, error) {
+	st, err := inspectQDUUHookPlan(ctx, tr, chainStockUU)
 	if err != nil {
-		return state, false, err
+		return st.pluginState, false, err
 	}
-	conf, err := probeRemoteFileState(ctx, tr, QDUUConfPath)
+	hasConf := st.confIsOurs || (chainStockUU && st.confState == "exists" && !st.needsBackupConf)
+	return st.pluginState, hasConf, nil
+}
+
+func inspectQDUUHookPlan(ctx context.Context, tr Transport, chainStockUU bool) (qduuHookStatus, error) {
+	st, err := probeQDUUHookStatus(ctx, tr)
 	if err != nil {
-		return "", false, err
+		return st, err
 	}
-	if conf == "absent" {
-		return state, false, nil
+	if st.pluginIsDir {
+		return st, fmt.Errorf("workflow: %s 是目录而非可执行文件，拒绝备份或覆盖", QDUUPluginPath)
 	}
-	if state == "zteplus" && conf == "exists" {
-		data, err := downloadFileLite(ctx, tr, QDUUConfPath)
-		if err == nil && string(data) == QDUUConfContent {
-			return state, true, nil
+	if !chainStockUU {
+		if st.pluginState == "foreign" {
+			return st, foreignUUBinaryErr()
+		}
+		if st.confState != "absent" && !st.confIsOurs {
+			return st, foreignUUConfErr()
+		}
+		return st, nil
+	}
+
+	// Opt-in Beta chain-load coexistence: never overwrite an existing
+	// .zteplus-stock backup, and never clobber our own hook on re-run.
+	if st.pluginState == "foreign" {
+		if st.stockBinExists {
+			return st, fmt.Errorf("workflow: 检测到已有原厂 UU 备份 %s，且 %s 仍为非 ZTEPlus 文件，拒绝覆盖既有备份", QDUUStockBackupPath, QDUUPluginPath)
+		}
+		st.needsBackupBin = true
+	}
+	if st.confState != "absent" && !st.confIsOurs {
+		if st.confState == "exists" {
+			data, dlErr := downloadFileLite(ctx, tr, QDUUConfPath)
+			if dlErr != nil {
+				return st, fmt.Errorf("workflow: 读取 %s 失败，拒绝覆盖或备份: %w", QDUUConfPath, dlErr)
+			}
+			if string(data) != QDUUConfContent {
+				if st.stockConfExists {
+					return st, fmt.Errorf("workflow: 检测到已有原厂 UU 配置备份 %s，且 %s 仍为非 ZTEPlus 内容，拒绝覆盖既有备份", QDUUConfStockBackupPath, QDUUConfPath)
+				}
+				st.needsBackupConf = true
+			}
+		} else {
+			if st.stockConfExists {
+				return st, fmt.Errorf("workflow: 检测到已有原厂 UU 配置备份 %s，且 %s 仍为非 ZTEPlus 内容，拒绝覆盖既有备份", QDUUConfStockBackupPath, QDUUConfPath)
+			}
+			st.needsBackupConf = true
 		}
 	}
-	return "", false, fmt.Errorf("workflow: 无法确认 %s 归属，拒绝覆盖或删除", QDUUConfPath)
+	return st, nil
 }
 
 type qduuChanges struct {
-	createdConf, createdHook bool
-	restoreEnable            string
+	createdConf, createdHook            bool
+	backedUpStockBin, backedUpStockConf bool
+	restoreEnable                       string
 }
 
 func (q *qduuChanges) rollback(ctx context.Context, tr Transport) {
 	if q.restoreEnable != "" {
 		_ = setQDUUEnable(ctx, tr, q.restoreEnable)
 	}
-	if q.createdHook {
+	if q.backedUpStockBin {
+		cmd := fmt.Sprintf("if [ -e %s ]; then mv -f %s %s && sync; fi",
+			shellQuote(QDUUStockBackupPath), shellQuote(QDUUStockBackupPath), shellQuote(QDUUPluginPath))
+		_, _, _, _ = tr.Run(ctx, cmd)
+	} else if q.createdHook {
 		if state, err := checkQDUUPluginSafe(ctx, tr); err == nil && state == "zteplus" {
 			_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(QDUUPluginPath)+" && sync")
 		}
 	}
-	if q.createdConf {
+	if q.backedUpStockConf {
+		cmd := fmt.Sprintf("if [ -e %s ]; then mv -f %s %s && sync; fi",
+			shellQuote(QDUUConfStockBackupPath), shellQuote(QDUUConfStockBackupPath), shellQuote(QDUUConfPath))
+		_, _, _, _ = tr.Run(ctx, cmd)
+	} else if q.createdConf {
 		if data, err := downloadFileLite(ctx, tr, QDUUConfPath); err == nil && string(data) == QDUUConfContent {
 			_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(QDUUConfPath)+" && sync")
 		}
@@ -509,8 +719,12 @@ func (q *qduuChanges) rollback(ctx context.Context, tr Transport) {
 }
 
 func deployQDUUHook(ctx context.Context, tr Transport, host string) error {
+	return deployQDUUHookWithOptions(ctx, tr, host, false)
+}
+
+func deployQDUUHookWithOptions(ctx context.Context, tr Transport, host string, chainStockUU bool) error {
 	var q qduuChanges
-	if err := q.deploy(ctx, tr, host); err != nil {
+	if err := q.deployWithOptions(ctx, tr, host, chainStockUU); err != nil {
 		q.rollback(ctx, tr)
 		return err
 	}
@@ -518,17 +732,45 @@ func deployQDUUHook(ctx context.Context, tr Transport, host string) error {
 }
 
 func (q *qduuChanges) deploy(ctx context.Context, tr Transport, host string) error {
-	state, hasConf, err := inspectQDUUHook(ctx, tr)
+	return q.deployWithOptions(ctx, tr, host, false)
+}
+
+func (q *qduuChanges) deployWithOptions(ctx context.Context, tr Transport, host string, chainStockUU bool) error {
+	st, err := inspectQDUUHookPlan(ctx, tr, chainStockUU)
 	if err != nil {
 		return err
 	}
-	if !hasConf {
+	if st.needsBackupConf {
+		mvConfCmd := fmt.Sprintf("mv %s %s && sync", shellQuote(QDUUConfPath), shellQuote(QDUUConfStockBackupPath))
+		if _, errOut, code, mvErr := tr.Run(ctx, mvConfCmd); mvErr != nil {
+			return fmt.Errorf("workflow: 备份原厂 %s 失败: %w", QDUUConfPath, mvErr)
+		} else if code != 0 {
+			return fmt.Errorf("workflow: 备份原厂 %s 失败（rc=%d）: %s", QDUUConfPath, code, truncate(strings.TrimSpace(errOut), 160))
+		}
+		q.backedUpStockConf = true
+		if err := uploadFileLite(ctx, tr, host, QDUUConfPath, []byte(QDUUConfContent), 0o644); err != nil {
+			return fmt.Errorf("workflow: 写入 %s 失败: %w", QDUUConfPath, err)
+		}
+	} else if st.confState == "absent" {
 		q.createdConf = true
 		if err := uploadFileLite(ctx, tr, host, QDUUConfPath, []byte(QDUUConfContent), 0o644); err != nil {
 			return fmt.Errorf("workflow: 写入 %s 失败: %w", QDUUConfPath, err)
 		}
 	}
-	if state == "absent" {
+
+	if st.needsBackupBin {
+		mvBinCmd := fmt.Sprintf("mv %s %s && (chmod +x %s 2>/dev/null || true) && sync",
+			shellQuote(QDUUPluginPath), shellQuote(QDUUStockBackupPath), shellQuote(QDUUStockBackupPath))
+		if _, errOut, code, mvErr := tr.Run(ctx, mvBinCmd); mvErr != nil {
+			return fmt.Errorf("workflow: 备份原厂 %s 失败: %w", QDUUPluginPath, mvErr)
+		} else if code != 0 {
+			return fmt.Errorf("workflow: 备份原厂 %s 失败（rc=%d）: %s", QDUUPluginPath, code, truncate(strings.TrimSpace(errOut), 160))
+		}
+		q.backedUpStockBin = true
+		if err := uploadFileLite(ctx, tr, host, QDUUPluginPath, []byte(qduuChainHookScript), 0o755); err != nil {
+			return fmt.Errorf("workflow: 写入 %s 失败: %w", QDUUPluginPath, err)
+		}
+	} else if st.pluginState == "absent" {
 		q.createdHook = true
 		if err := uploadFileLite(ctx, tr, host, QDUUPluginPath, []byte(qduuHookScript), 0o755); err != nil {
 			return fmt.Errorf("workflow: 写入 %s 失败: %w", QDUUPluginPath, err)
@@ -538,12 +780,16 @@ func (q *qduuChanges) deploy(ctx context.Context, tr Transport, host string) err
 }
 
 func (q *qduuChanges) enable(ctx context.Context, tr Transport, host string) error {
+	return q.enableWithOptions(ctx, tr, host, false)
+}
+
+func (q *qduuChanges) enableWithOptions(ctx context.Context, tr Transport, host string, chainStockUU bool) error {
 	// Snapshot the live flag after any SSH bootstrap, not the pre-SSH factory value.
 	orig, err := readQDUUEnable(ctx, tr)
 	if err != nil {
 		return err
 	}
-	if err = q.deploy(ctx, tr, host); err != nil {
+	if err = q.deployWithOptions(ctx, tr, host, chainStockUU); err != nil {
 		return err
 	}
 	if orig == "1" {
@@ -554,11 +800,15 @@ func (q *qduuChanges) enable(ctx context.Context, tr Transport, host string) err
 }
 
 // disableQDUUAutostart restores QDCfg.QdUUplugindEnable and removes
-// /Plugin/uuplugin + /Plugin/uu.conf ONLY if /Plugin/uuplugin
-// carries the # ZTEPLUS_QDUU_HOOK ownership marker.
+// /Plugin/uuplugin + /Plugin/uu.conf (or restores backed-up stock UU binaries
+// when .zteplus-stock exists) ONLY if /Plugin/uuplugin carries the
+// # ZTEPLUS_QDUU_HOOK ownership marker.
 func disableQDUUAutostart(ctx context.Context, tr Transport, origVal string) error {
-	state, _, err := inspectQDUUHook(ctx, tr)
+	st, err := probeQDUUHookStatus(ctx, tr)
 	if err != nil {
+		return err
+	}
+	if err := validateQDUUStatusForRestore(st); err != nil {
 		return err
 	}
 	target := strings.TrimSpace(origVal)
@@ -568,11 +818,12 @@ func disableQDUUAutostart(ctx context.Context, tr Transport, origVal string) err
 	if err := setQDUUEnable(ctx, tr, target); err != nil {
 		return err
 	}
-	if state == "zteplus" {
-		if _, errOut, code, rmErr := tr.Run(ctx, fmt.Sprintf("rm -f %s %s && sync", shellQuote(QDUUPluginPath), shellQuote(QDUUConfPath))); rmErr != nil {
+	if st.pluginState == "zteplus" {
+		cmd := qduuCleanupOrRestoreCmd(st.stockBinExists, st.stockConfExists)
+		if _, errOut, code, rmErr := tr.Run(ctx, cmd); rmErr != nil {
 			return rmErr
 		} else if code != 0 {
-			return fmt.Errorf("workflow: 删除 ZTEPlus UU 自启钩子失败（rc=%d）: %s", code, truncate(strings.TrimSpace(errOut), 160))
+			return fmt.Errorf("workflow: 清理/恢复 ZTEPlus UU 自启钩子失败（rc=%d）: %s", code, truncate(strings.TrimSpace(errOut), 160))
 		}
 	}
 	return nil
@@ -789,10 +1040,27 @@ func setupStaticARM64SSH(
 		res.BackupDir = backup.Dir
 	}
 
-	startup, err := inspectSSHStartup(ctx, write, profile, res, emit)
+	startup, err := inspectSSHStartupWithOptions(ctx, write, profile, opts.ChainStockUU, res, emit)
 	if err != nil {
 		return nil, err
 	}
+	rbTransport := write
+	var replacedWrite Transport
+	var verifyToClose Transport
+	sshCommitted := false
+	defer func() {
+		if !sshCommitted {
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			startup.rollback(rbCtx, rbTransport)
+		}
+		if verifyToClose != nil {
+			_ = verifyToClose.Close()
+		}
+		if replacedWrite != nil {
+			_ = replacedWrite.Close()
+		}
+	}()
 	dirOut, _, dirCode, _ := write.Run(ctx, "test -d "+SSH32Dir+" && echo yes || echo no")
 	res.PreExistingDir = dirCode == 0 && strings.TrimSpace(lastNonEmptyLineLite(dirOut)) == "yes"
 	existingMeta, _ := readSSHCompanionMetaLite(ctx, write)
@@ -1024,18 +1292,16 @@ func setupStaticARM64SSH(
 		}
 		Emit(emit, StepUpload, TotalSteps, "已部署静态 ARM64 Dropbear", SSH32Dir, LevelInfo, 55)
 
-		var replacedWrite Transport
-		defer func() {
-			if replacedWrite != nil {
-				_ = replacedWrite.Close()
-			}
-		}()
 		startCmd := "/bin/sh " + SSH32Dir + "/start.sh 2>&1"
 		if telnetBootstrapped {
 			if _, _, _, stopErr := write.Run(ctx, stopDropbearCmdForProfile(profile, false)); stopErr != nil && ctx.Err() == nil {
 				Emit(emit, StepSSH, TotalSteps, "Telnet 连接中断，正在自动重连", safeErr(stopErr), LevelWarn, 56)
 				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+					if replacedWrite != nil {
+						_ = replacedWrite.Close()
+					}
 					write = fresh
+					rbTransport = fresh
 					replacedWrite = fresh
 					_, _, _, _ = write.Run(ctx, stopDropbearCmdForProfile(profile, false))
 				}
@@ -1045,7 +1311,11 @@ func setupStaticARM64SSH(
 		if startErr != nil && telnetBootstrapped && ctx.Err() == nil {
 			Emit(emit, StepSSH, TotalSteps, "启动 SSH 时 Telnet 连接中断，正在自动重连重试", safeErr(startErr), LevelWarn, 57)
 			if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+				if replacedWrite != nil {
+					_ = replacedWrite.Close()
+				}
 				write = fresh
+				rbTransport = fresh
 				replacedWrite = fresh
 				_, _, code, startErr = write.Run(ctx, startCmd)
 			}
@@ -1077,7 +1347,8 @@ func setupStaticARM64SSH(
 			return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v", ErrSSHNotVerified, probeErr)
 		}
 	}
-	defer func() { _ = verify.Close() }()
+	verifyToClose = verify
+	rbTransport = verify
 
 	if pendingKeyPath != "" {
 		if err := commitRotatedKey(keyPath, pendingKeyPath); err != nil {
@@ -1106,6 +1377,7 @@ func setupStaticARM64SSH(
 	if err := startup.checkStockRows(ctx, verify); err != nil {
 		return nil, err
 	}
+	sshCommitted = true
 
 	// 4) Lock silent-upgrade switches and capture original values.
 	if opts.LockUpgrade {
@@ -1500,14 +1772,29 @@ func collectQDUUSSHFacts(ctx context.Context, tr Transport, res *InspectResult) 
 	} else {
 		addFact("QDCfg 自启", "读取失败", false, safeErr(err))
 	}
-	state, err := checkQDUUPluginSafe(ctx, tr)
-	if state == "foreign" {
-		addFact("UU 自启钩子", "发现非 ZTEPlus 原厂二进制（只读保护）", false, QDUUPluginPath)
-		res.Warnings = append(res.Warnings, fmt.Sprintf("检测到非 ZTEPlus 的原厂 %s；为避免影响原厂功能，工具箱不会覆盖或删除它", QDUUPluginPath))
-	} else if err != nil {
+	st, err := probeQDUUHookStatus(ctx, tr)
+	if err != nil {
 		addFact("UU 自启钩子", "读取失败", false, safeErr(err))
+	} else if st.pluginIsDir {
+		addFact("UU 自启钩子", "异常目录（只读保护）", false, QDUUPluginPath)
+		res.Warnings = append(res.Warnings, fmt.Sprintf("检测到 %s 是目录而非可执行文件；为避免损坏系统，工具箱不会修改或删除它", QDUUPluginPath))
+	} else if st.pluginState == "foreign" {
+		res.StockUUDetected = true
+		addFact("UU 自启钩子", "发现非 ZTEPlus 原厂二进制（只读保护）", false, QDUUPluginPath)
+		res.Warnings = append(res.Warnings, fmt.Sprintf("检测到非 ZTEPlus 的原厂 %s（BE3600 Pro 依赖 uuplugind 自启 SSH/ZTEPlus）；请先在路由器原厂后台关闭/卸载网易 UU 加速器，或在工具箱勾选「与原厂 UU 加速器链式共存（Beta）」", QDUUPluginPath))
+	} else if st.pluginState == "zteplus" && st.stockBinExists {
+		res.StockUUChained = true
+		addFact("UU 自启钩子", "zteplus (chain-uu)", true, "已开启 Beta 链式共存：启动 SSH/ZTEPlus 后继续拉起已备份的原厂 UU 加速器，彻底还原时自动原样恢复")
+	} else if st.pluginState == "absent" && st.confState != "absent" {
+		res.StockUUDetected = true
+		addFact("UU 自启钩子", "发现残留原厂 uu.conf（只读保护）", false, QDUUConfPath)
+		res.Warnings = append(res.Warnings, fmt.Sprintf("检测到 %s 但未见 ZTEPlus 钩子（可能属于原厂网易 UU 加速器）；请先在路由器原厂后台关闭/卸载网易 UU 加速器，或在工具箱勾选「与原厂 UU 加速器链式共存（Beta）」", QDUUConfPath))
+	} else if st.pluginState == "zteplus" && st.confState != "absent" && !st.confIsOurs {
+		res.StockUUDetected = true
+		addFact("UU 自启钩子", "发现非 ZTEPlus 的 uu.conf（只读保护）", false, QDUUConfPath)
+		res.Warnings = append(res.Warnings, fmt.Sprintf("检测到非 ZTEPlus 的 %s；请先在路由器原厂后台关闭/卸载网易 UU 加速器，或在工具箱勾选「与原厂 UU 加速器链式共存（Beta）」", QDUUConfPath))
 	} else {
-		addFact("UU 自启钩子", state, true, QDUUPluginPath)
+		addFact("UU 自启钩子", st.pluginState, true, QDUUPluginPath)
 	}
 	if isBridge, detail := probeQDUUBridgeMode(ctx, tr); isBridge {
 		addFact("运行模式", "AP/桥接/Slave（"+detail+"）", false, "uuplugind 在桥接模式下会跳过开机自启")

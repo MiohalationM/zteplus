@@ -447,3 +447,99 @@ func TestCLIFlagsAfterSubcommandHelpAndExplicitHostGuard(t *testing.T) {
 		t.Fatalf("seenHost = %q, want 192.168.6.1", seenHost)
 	}
 }
+
+type cliQDUUForeignShell struct {
+	cmds []string
+}
+
+func (s *cliQDUUForeignShell) Run(_ context.Context, cmd string) (string, string, int, error) {
+	s.cmds = append(s.cmds, cmd)
+	switch {
+	case strings.Contains(cmd, "softVersion"):
+		return "V1.0.0.2B4.8000\n", "", 0, nil
+	case strings.Contains(cmd, "boardtype"):
+		return "type : SR7011\n", "", 0, nil
+	case strings.Contains(cmd, "bad_blocks"):
+		return "0 11\n", "", 0, nil
+	case strings.HasPrefix(cmd, "df -k "):
+		return "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/mtdblock10 30720 4160 26560 14% /Plugin\n", "", 0, nil
+	case strings.HasPrefix(cmd, "sendcmd 1 DB p QDCfg"):
+		return `<Tbl name="QDCfg" RowCount="1"><Row No="0"><DM name="QdUUplugindEnable" val="1"/></Row></Tbl>` + "\n", "", 0, nil
+	case strings.Contains(cmd, "echo zteplus; else echo foreign"):
+		return "foreign\n", "", 0, nil
+	case strings.HasPrefix(cmd, "if [ -s ") && strings.Contains(cmd, "then echo exists; elif [ -e "):
+		return "absent\n", "", 0, nil
+	case strings.HasPrefix(cmd, "test -d "):
+		return "no\n", "", 0, nil
+	default:
+		return "", "", 0, nil
+	}
+}
+func (*cliQDUUForeignShell) UploadBytes(context.Context, string, []byte, uint32) error { return nil }
+func (*cliQDUUForeignShell) DownloadBytes(context.Context, string) ([]byte, error)     { return nil, nil }
+func (*cliQDUUForeignShell) Close() error                                              { return nil }
+
+type cliSR7011FakeWeb struct {
+	cliFakeWeb
+}
+
+func (cliSR7011FakeWeb) DeviceInfo(context.Context) (workflow.WebDeviceInfo, error) {
+	return workflow.WebDeviceInfo{Model: "BE3600 Pro", Firmware: "V1.0.0.2B4.8000"}, nil
+}
+
+func TestCLIChainStockUUFlagForSSHAndInstall(t *testing.T) {
+	sr, ok := ztecfg.ProfileByID("sr7011")
+	if !ok {
+		t.Fatal("sr7011 profile missing")
+	}
+	srXML := []byte(`<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="BE3600 Pro"/></Row></Tbl><Tbl name="QDCfg" RowCount="1"><Row No="0"><DM name="QdUUplugindEnable" val="1"/></Row></Tbl><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/></Row></Tbl></DB>`)
+	srBlob, err := ztecfg.Encode(srXML, sr.Keys[0], sr.DefaultChunkSize())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origDeps := cliDeps
+	t.Cleanup(func() { cliDeps = origDeps })
+	cliDeps = func(workflow.Request) workflow.Deps {
+		return workflow.Deps{
+			NewWeb: func(workflow.Request) workflow.WebAPI {
+				return &cliSR7011FakeWeb{cliFakeWeb: cliFakeWeb{blob: srBlob}}
+			},
+			OpenSSH: func(context.Context, workflow.Request) (workflow.Transport, error) {
+				return &cliQDUUForeignShell{}, nil
+			},
+			DownloadArtifact: func(context.Context, string, string) ([]byte, error) {
+				return nil, errors.New("reached download")
+			},
+			Probe: func(context.Context, string, int, time.Duration) bool { return false },
+			Sleep: func(context.Context, time.Duration) error { return nil },
+		}
+	}
+
+	// Default install without --chain-stock-uu fails with ErrStockUUConflict.
+	var out, errOut bytes.Buffer
+	if err := run([]string{"--cli", "install", "--host", "192.168.5.1", "--password", "pw", "--profile", "sr7011", "--work-dir", t.TempDir()}, &out, &errOut); !errors.Is(err, workflow.ErrStockUUConflict) {
+		t.Fatalf("install without --chain-stock-uu err = %v, want ErrStockUUConflict", err)
+	}
+
+	// With --chain-stock-uu, install passes the UU check and reaches DownloadArtifact.
+	out.Reset()
+	errOut.Reset()
+	if err := run([]string{"--cli", "install", "--chain-stock-uu", "--host", "192.168.5.1", "--password", "pw", "--profile", "sr7011", "--work-dir", t.TempDir()}, &out, &errOut); err == nil || errors.Is(err, workflow.ErrStockUUConflict) {
+		t.Fatalf("install with --chain-stock-uu err = %v, expected to pass UU check", err)
+	}
+
+	// Default ssh without --chain-stock-uu fails with ErrStockUUConflict.
+	out.Reset()
+	errOut.Reset()
+	if err := run([]string{"--cli", "ssh", "--host", "192.168.5.1", "--password", "pw", "--profile", "sr7011", "--work-dir", t.TempDir()}, &out, &errOut); !errors.Is(err, workflow.ErrStockUUConflict) {
+		t.Fatalf("ssh without --chain-stock-uu err = %v, want ErrStockUUConflict", err)
+	}
+
+	// With --chain-stock-uu, ssh passes the foreign UU check (does not return ErrStockUUConflict).
+	out.Reset()
+	errOut.Reset()
+	err = run([]string{"--cli", "ssh", "--chain-stock-uu", "--host", "192.168.5.1", "--password", "pw", "--profile", "sr7011", "--work-dir", t.TempDir()}, &out, &errOut)
+	if errors.Is(err, workflow.ErrStockUUConflict) {
+		t.Fatalf("ssh with --chain-stock-uu still hit ErrStockUUConflict: %v", err)
+	}
+}
