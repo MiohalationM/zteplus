@@ -152,7 +152,7 @@ function pluginCards(full = false) {
     ${full ? `<p>${text}</p><div class="row meta"><span class="pkg">ARM64　约 ${size}</span><span class="repo">${githubIcon}GitHub ${icon('arrow-up-right')}</span></div>` : ''}</a>`,
     )
     .join('')}
-    ${full ? `<a class="author" href="/docs/plugins/"><span class="glyph">${icon('code-xml')}</span><h3>发布你的插件</h3><p>使用 RPKG v1 打包，在独立仓库添加 zteplus-plugin 话题，上传 Release 后即可被市场发现。</p><span class="author-cta">查看上架指南${icon('arrow-right')}</span></a>` : ''}</div>`
+    ${full ? `<a class="author" href="/docs/plugins/"><span class="glyph">${icon('code-xml')}</span><h3>发布你的插件</h3><p>使用 RPKG v1 打包，在独立仓库添加 zteplus-plugin 与 zteplus-cat-* 分类话题，上传 Release 后即可按分类进入市场。</p><span class="author-cta">查看上架指南${icon('arrow-right')}</span></a>` : ''}</div>`
 }
 
 const benchmarks: {
@@ -255,7 +255,7 @@ const pluginDevPillars: [string, string, string][] = [
   [
     'share-2',
     '独立仓库发布，直达社区市场',
-    '在自己的 GitHub 仓库添加 zteplus-plugin 话题并发布 Release，无需向主仓提审即可被市场检索安装；也可先在在线体验页拖入本地 .rpkg 预览。',
+    '在自己的 GitHub 仓库添加 zteplus-plugin 与 zteplus-cat-* 分类话题并发布 Release，无需向主仓提审即可按分类检索安装；也可先在在线体验页拖入本地 .rpkg 预览。',
   ],
 ]
 
@@ -331,7 +331,7 @@ export function devicePage() {
 
 export function pluginPage() {
   return `<div class="wrap subpage"><div class="intro"><div class="eyebrow">${icon('blocks')}插件中心 · Beta</div><h1>插件生态</h1>
-    <p>在控制台打开「插件 → 探索市场」，按需安装。市场会核对设备架构与 /Plugin 剩余空间，自动匹配精简版或完整版。</p></div>
+    <p>在控制台打开「插件 → 探索市场」，按分类与近期热度浏览或直接粘贴 GitHub 仓库链接安装。市场会核对设备架构与 /Plugin 剩余空间自动匹配版本，并支持弱网自动断点续传。</p></div>
     <div class="row"><h2>官方插件 <small>MIT</small></h2>${textLink('/docs/plugin-beta/', '安装与救援手册')}</div>
     ${pluginCards(true)}
     <aside class="notice">${icon('info')}<div>这七款插件面向 <a href="/devices/">ARM64 完整版机型</a>，不适用于 Lite。BE5100 已实测其中五款及 Tailscale 精简版，Tailscale 完整版与智能流控（smart-qos）持续补测中。安装社区插件前请核对来源、签名和权限。</div></aside>

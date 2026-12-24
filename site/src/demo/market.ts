@@ -10,7 +10,17 @@ type Repo = {
   description: string
   stargazers_count: number
   topics: string[]
+  topics_known?: boolean
   html_url: string
+}
+const officialCategoryTopics: Record<string, string[]> = {
+  'lan-speed': ['zteplus-cat-monitor', 'speedtest'],
+  ddns: ['zteplus-cat-network', 'ddns', 'ipv6'],
+  wireguard: ['zteplus-cat-network', 'vpn', 'wireguard'],
+  tailscale: ['zteplus-cat-network', 'mesh', 'tailscale'],
+  'home-dns': ['zteplus-cat-dns', 'dns'],
+  'net-capture': ['zteplus-cat-monitor', 'pcap', 'traffic'],
+  'smart-qos': ['zteplus-cat-network', 'qos', 'sqm'],
 }
 const validRepo = (r: string) => /^[\w-]+\/[\w.-]+$/.test(r) && !r.endsWith('/..') && !r.endsWith('/.')
 const repositories = new Map<string, Repo>(
@@ -20,7 +30,8 @@ const repositories = new Map<string, Repo>(
       full_name: p.repo,
       description: p.description,
       stargazers_count: 0,
-      topics: ['zteplus-plugin', p.id],
+      topics: ['zteplus-plugin', ...(officialCategoryTopics[p.id] || [p.id])],
+      topics_known: true,
       html_url: 'https://github.com/' + p.repo,
     },
   ]),
@@ -69,6 +80,8 @@ export async function search({ query = '', sort }: Body) {
     const normalized = {
       ...repo,
       description: repo.description || '',
+      topics: Array.isArray(repo.topics) ? repo.topics : [],
+      topics_known: Array.isArray(repo.topics),
       html_url: 'https://github.com/' + repo.full_name,
     }
     repositories.set(repo.full_name, normalized)
@@ -80,7 +93,7 @@ export async function search({ query = '', sort }: Body) {
   }
   return [...matches.values()]
 }
-export async function release(repo: string, free: number, budget: number) {
+export async function release(repo: string, free: number, budget: number, includeRepo = false) {
   const { item } = identify(repo)
   let rel = releases.get(repo)
   if (!rel) {
@@ -106,11 +119,21 @@ export async function release(repo: string, free: number, budget: number) {
     })
   const choices = assets.filter((a) => a.name.endsWith('.rpkg') && a.arch_match && a.fits_storage)
   const recommended = choices.find((a) => a.variant === 'full') || choices[0]
+  const cachedRepo = [...repositories.values()].find((r) => r.full_name.toLowerCase() === repo.toLowerCase())
+  const repoExtra = includeRepo && cachedRepo
+    ? {
+        repo_topics: cachedRepo.topics,
+        repo_topics_known: cachedRepo.topics_known !== false,
+        repo_stars: cachedRepo.stargazers_count,
+        repo_html_url: cachedRepo.html_url,
+      }
+    : {}
   return {
     assets,
     tag_name: rel.tag_name,
     name: rel.name,
     published_at: rel.published_at,
+    html_url: 'https://github.com/' + repo + '/releases/tag/' + encodeURIComponent(rel.tag_name),
     body: rel.body || '',
     host_arch: 'arm64',
     plugin_free_bytes: free,
@@ -120,5 +143,6 @@ export async function release(repo: string, free: number, budget: number) {
     recommended_reason: recommended
       ? '按 ARM64 与可用空间匹配，保留 2.5 MiB。仅模拟安装，不下载或执行程序。'
       : '没有符合架构和空间要求的安装包',
+    ...repoExtra,
   }
 }

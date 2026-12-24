@@ -215,6 +215,10 @@ export async function plugins({ path, method, body }: RequestData) {
         running: i.running,
         kind: i.manifest.kind,
       }))
+  if (path === '/rpkg/market/progress')
+    return { active: false, downloaded_bytes: 0, total_bytes: 0 }
+  if (path === '/rpkg/market/cancel')
+    return { ok: true, canceled: false, status: 'idle', op_id: typeof body?.op_id === 'string' ? body.op_id : undefined }
   if (path === '/rpkg/market') {
     if (!body.repo) return search(body)
     const { id } = identify(body.repo)
@@ -223,6 +227,7 @@ export async function plugins({ path, method, body }: RequestData) {
       body.repo,
       s.plugin_free_bytes,
       s.plugin_installable_bytes + (getPlugin(id)?.bytes || 0),
+      Boolean(body.include_repo),
     )
     if (!body.install) return rel
     const pkg = rel.assets.find(

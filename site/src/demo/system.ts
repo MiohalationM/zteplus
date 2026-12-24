@@ -67,6 +67,7 @@ export function changed({ path, method, body }: RequestData) {
     method === 'GET' ||
     path === '/system/update/check' ||
     path.endsWith('/inspect') ||
+    path === '/rpkg/market/cancel' ||
     (path === '/rpkg/market' && !body.install) ||
     ['preview', 'lookup'].includes(body.action)
   )
