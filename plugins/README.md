@@ -9,9 +9,9 @@ ZTEPlus 2.0 的 `.rpkg`（Router Package）坚持**“宿主提供通用能力�
 
 ---
 
-## 一、官方正式插件（6 款 · 独立公开仓库 · 已上架插件市场）
+## 一、官方正式插件（7 款 · 独立公开仓库 · 已上架插件市场）
 
-官方 6 款正式插件均维护在各自的独立公开 GitHub 仓库中（独立 CI、源码、详细文档、Ed25519 签名 Release 与 `zteplus-plugin` Topic），与主仓 `src/zteplus/go.mod` 完全解耦：
+官方 7 款正式插件均维护在各自的独立公开 GitHub 仓库中（独立 CI、源码、详细文档、Ed25519 签名 Release 与 `zteplus-plugin` Topic），与主仓 `src/zteplus/go.mod` 完全解耦：
 
 | 官方插件仓库 | 定位与形态 | 适用平台 | 典型体积 | 说明 |
 |---|---|---|---|---|
@@ -21,6 +21,7 @@ ZTEPlus 2.0 的 `.rpkg`（Router Package）坚持**“宿主提供通用能力�
 | [zteplus-plugin-tailscale](https://github.com/MiohalationM/zteplus-plugin-tailscale) | Tailscale 异地组网（纯 Go LocalAPI + 双变体） | Full ARM64 | 精简 `~4.3 MiB`<br />完整 `~18.5 MiB` | 免公网 IP 零配置异地组网、子网路由与出口节点，内置纯 Go 扫码绑定与宿主掉线/过期通知；Release 同发完整与精简双变体，市场按闪存自动匹配 |
 | [zteplus-plugin-home-dns](https://github.com/MiohalationM/zteplus-plugin-home-dns) | 家庭内网域名与 DNS 守护（纯 Go 零依赖） | Full ARM64 | `~2.0 MiB` | 给路由器/NAS 配好记的内网域名（支持通配符）、按后缀分流内网 DNS 与一键家庭守护过滤；完整示范 `network.dns_port`、`RPKG_UPSTREAM_DNS` 宿主加密上游复用与异常毫秒回落 |
 | [zteplus-plugin-net-capture](https://github.com/MiohalationM/zteplus-plugin-net-capture) | 全屋抓包与流量分析（纯 Go 零依赖） | Full ARM64 | `~2.0 MiB` | 基于 `AF_PACKET` 与内核 BPF 的全屋局域网抓包：按设备透视协议、DNS/HTTP/TLS/QUIC v1 域名与异常，短时纯内存环形抓包并一键导出 Wireshark `.pcap`，不改原厂 FFE 加速、零闪存磨损 |
+| [zteplus-plugin-smart-qos](https://github.com/MiohalationM/zteplus-plugin-smart-qos) | 智能流控与单设备限速（纯 Go 零依赖） | Full ARM64 | `~2.1 MiB` | 基于原厂 `tc` HTB + 纯 Go Netlink `fq_codel` 抗缓冲膨胀，默认仅上行 SQM 与游戏/ACK 优先，双向模式内网互传 `2500mbit` 旁路零限速，保留原厂 FFE 加速、停机自动清理 |
 
 > 官方插件发布者 Ed25519 公钥：`rpkg-v1-public 1347a70547897558af0068c33de919750521cd34cce23a25b635b5e8a6d3a925`（随各插件 Release 的 `zteplus-official-plugins.pub` 提供）。
 
