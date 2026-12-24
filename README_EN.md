@@ -167,6 +167,7 @@ See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and [`docs/devices/README.m
 | **ZTE BE3600 Pro** | `SR7011` | `V1.0.0.2B4.8000+` | ✅ Verified | ✅ Compact |
 | **ZTE BE6800 Pro+** | `SR7310` | `V1.0.0.4B8.8000+` | ✅ Verified | ✅ Full |
 | **ZTE BE7200 Pro+** | `SR7410` | `V1.0.0.7B4.8000+` | ✅ Verified | ✅ Full |
+| **[ZTE BE7200 Max](docs/devices/SR7420.md)** | `SR7420` | `V1.0.0.2B4.8000` | Backup and SSH tested | Full install and restart tested, uninstall pending |
 | **ZTE AX3000** | `E2631` | `V1.0.0.7B6.8000+` | ✅ Verified | 🧪 Lite (Beta) |
 | **Other ZTE / ZXHN Models** | Retail & Carrier `ZXHN` | — | 🤝 PRs Welcome | 🤝 AI-Assisted |
 

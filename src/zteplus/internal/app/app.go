@@ -1577,6 +1577,8 @@ func (a *App) displayModelName(cfg config.Config) string {
 			switch {
 			case strings.Contains(upBoard, "SR7410"):
 				return "BE7200 Pro+ / ZXSLC SR7410"
+			case upBoard == "SR7420":
+				return "BE7200 Max / ZXSLC SR7420"
 			case strings.Contains(upBoard, "SR7310"):
 				return "BE6800 Pro+ / ZXSLC SR7310"
 			case strings.Contains(upBoard, "E3710P") || strings.Contains(upBoard, "SR7110"):

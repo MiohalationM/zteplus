@@ -132,6 +132,21 @@ DEVICE_PROFILES = [
         "no_plugin_platform": True,
         "lite_platform": True,
     },
+    {
+        "id": "sr7420",
+        "display_name": "中兴问天 BE7200 Max（ZXSLC SR7420）",
+        "model": "BE7200 Max / ZXSLC SR7420",
+        "board_type": "SR7420",
+        "aliases": ["BE7200Max"],
+        # Stock 2B4 exports share the Pro+ format. DevInfo identifies the Max.
+        "keys": [("SR7410Key80748010", "SR7410Iv80748010")],
+        "declared_keys_only": True,
+        "chunk_size": 65536,
+        "firmware_min": "V1.0.0.2B4.8000",
+        "telnet_table": "TelnetCfg",
+        "port_control_table": "PortControl",
+        "port_control_server": "TELNET",
+    },
 ]
 
 _EXPLICIT_BOARD_RE = re.compile(r"\b(?:SR|E)\d{4}[A-Z0-9]*\b", re.ASCII)
@@ -176,11 +191,14 @@ def profile_by_board_or_model(model="", board_type=""):
     profiles = default_profiles()
 
     def _match_longest(haystack, tokens_fn):
+        has_board_code = _EXPLICIT_BOARD_RE.search(haystack)
         best = None
         best_len = 0
         for p in profiles:
             for raw_tok in tokens_fn(p):
                 tok = (raw_tok or "").strip().upper()
+                if has_board_code and not _EXPLICIT_BOARD_RE.search(tok):
+                    continue
                 if tok and len(tok) > best_len and re.search(
                     rf"(?<![A-Z0-9]){re.escape(tok)}(?![A-Z0-9])", haystack
                 ):
@@ -224,7 +242,7 @@ def profile_accepts_key(profile, key_str):
     if keys and keys[0][0].strip().upper() == want_upper:
         return True
     bt = (profile.get("board_type") or "").strip().upper()
-    if bt and want_upper.startswith(bt):
+    if not profile.get("declared_keys_only") and bt and want_upper.startswith(bt):
         return True
     for kp in keys:
         if kp[0].strip().upper() != want_upper:
@@ -270,8 +288,8 @@ def profile_by_key(key_str):
 
     Checks each profile's primary key (keys[0]) and exact board_type prefix
     before secondary fallback keys so SR7410Key80748010 maps to sr7410 (never
-    shadowed by be5100's catch-all list) and unknown cross-family keys such as
-    SR7420Key80748010 return None.
+    shadowed by be5100's catch-all list). A board prefix alone cannot
+    identify an undeclared format on a declared-keys-only device.
     """
     want = (key_str or "").strip()
     if not want:
@@ -286,7 +304,7 @@ def profile_by_key(key_str):
     # 2) Exact board_type prefix match.
     for p in profiles:
         bt = (p.get("board_type") or "").strip().upper()
-        if bt and want_upper.startswith(bt):
+        if not p.get("declared_keys_only") and bt and want_upper.startswith(bt):
             return p
     # 3) Secondary key match within the same SRxx family.
     for p in profiles:
@@ -376,7 +394,9 @@ def _split(blob):
     return plain_size, cipher_size, blob[72:]
 
 
-def _decompress(plain, chunk_size=None):
+def _decompress(plain):
+    if len(plain) < 60:
+        raise ValueError("truncated inner header")
     header = struct.unpack(">15I", plain[:60])
     if header[0] != MAGIC or header[1] != 0:
         raise ValueError("bad inner header")
@@ -388,6 +408,7 @@ def _decompress(plain, chunk_size=None):
     if not (0 < chunk <= MAX_XML):
         raise ValueError("bad chunk length")
     position, crc, parts, total = 60, 0, [], 0
+    frames = []
     while True:
         if position + 12 > len(plain):
             raise ValueError("truncated chunk header")
@@ -407,6 +428,7 @@ def _decompress(plain, chunk_size=None):
         if total > MAX_XML:
             raise ValueError("decompressed xml exceeds the 16 MiB ceiling")
         parts.append(data)
+        frames.append((size, comp))
         crc = zlib.crc32(comp, crc)
         if following == 0:
             break
@@ -419,13 +441,20 @@ def _decompress(plain, chunk_size=None):
         raise ValueError("decompressed size mismatch")
     if crc & 0xFFFFFFFF != header[5]:
         raise ValueError("payload crc mismatch")
-    return xml, chunk
+    return xml, chunk, frames
+
+
+def _decode_frames(blob, key_str, iv_str):
+    plain_size, cipher_size, cipher = _split(blob)
+    if plain_size > cipher_size:
+        raise ValueError("plain size exceeds container length")
+    plain = cbc_decrypt(sha256(key_str.encode()), sha256(iv_str.encode())[:16], cipher)[:plain_size]
+    xml, chunk, frames = _decompress(plain)
+    return xml, chunk, plain_size, frames
 
 
 def decode(blob, key_str, iv_str):
-    plain_size, _, cipher = _split(blob)
-    plain = cbc_decrypt(sha256(key_str.encode()), sha256(iv_str.encode())[:16], cipher)[:plain_size]
-    xml, chunk = _decompress(plain)
+    xml, chunk, plain_size, _ = _decode_frames(blob, key_str, iv_str)
     return xml, chunk, plain_size
 
 
@@ -444,16 +473,23 @@ def discover_key(blob, profile_id=None):
 
 
 def encode(xml, key_str, iv_str, chunk_size):
-    blocks, crc, cumulative = [], 0, 60
+    frames = []
     for offset in range(0, len(xml), chunk_size):
         raw = xml[offset:offset + chunk_size]
-        comp = zlib.compress(raw, 9)
-        following = offset + len(raw) < len(xml)
+        frames.append((len(raw), zlib.compress(raw, 9)))
+    return _pack_frames(frames, key_str, iv_str, chunk_size)
+
+
+def _pack_frames(frames, key_str, iv_str, chunk_size):
+    blocks, crc, cumulative, xml_size = [], 0, 60, 0
+    for index, (size, comp) in enumerate(frames):
+        xml_size += size
+        following = index + 1 < len(frames)
         if following:
             cumulative += len(comp) + 12
-        blocks.append(struct.pack(">3I", len(raw), len(comp), cumulative if following else 0) + comp)
+        blocks.append(struct.pack(">3I", size, len(comp), cumulative if following else 0) + comp)
         crc = zlib.crc32(comp, crc)
-    header = struct.pack(">6I", MAGIC, 0, len(xml), cumulative, chunk_size, crc & 0xFFFFFFFF)
+    header = struct.pack(">6I", MAGIC, 0, xml_size, cumulative, chunk_size, crc & 0xFFFFFFFF)
     plain = header + struct.pack(">I", zlib.crc32(header) & 0xFFFFFFFF) + bytes(32) + b"".join(blocks)
     # ZTE stock cspd Type-4 encoder always appends 1..16 zero bytes (including
     # a full 16-byte zero block when len(plain) % 16 == 0).
@@ -489,7 +525,7 @@ def _autostart_mode(profile):
 
 def roundtrip_report(blob, profile_id=None):
     key_str, iv_str = discover_key(blob, profile_id=profile_id)
-    xml, chunk, plain_size = decode(blob, key_str, iv_str)
+    xml, chunk, plain_size, frames = _decode_frames(blob, key_str, iv_str)
     hint = profile_hint_from_xml(xml, key_str)
     pid = (profile_id or "").strip()
     if pid and pid.lower() != "auto":
@@ -500,7 +536,10 @@ def roundtrip_report(blob, profile_id=None):
             raise ValueError(f"profile conflict: requested {pid}, DevInfo identifies {hint['id']}")
     else:
         matched = hint or profile_by_key(key_str)
-    rebuilt = encode(xml, key_str, iv_str, chunk)
+    # Match Go's RoundTripVerify. Different zlib implementations can emit
+    # different valid streams. Reuse only fully inflated and CRC-checked frames,
+    # rebuilding their offsets, headers, checksums, padding and outer container.
+    rebuilt = _pack_frames(frames, key_str, iv_str, chunk)
     qd_boot = bool(matched and matched.get("qd_boot_platform"))
     return {
         "profile_id": matched["id"] if matched else "",

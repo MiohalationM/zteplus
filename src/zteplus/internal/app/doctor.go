@@ -369,7 +369,7 @@ func (a *App) diagnosticDocument(ctx context.Context, includeDoctor bool) map[st
 			"model":             a.displayModelName(cfg),
 			"kernel":            kernelVersion(),
 			"firmware":          curFW,
-			"firmware_baseline": model.FirmwareBaseline,
+			"firmware_baseline": model.FirmwareBaselineFor(hw.BoardType, st.Model, curFW),
 			"uptime_seconds":    int64(now.Sub(a.started).Seconds()),
 			"generated_at":      now.UTC().Format(time.RFC3339),
 		},

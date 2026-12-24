@@ -311,18 +311,16 @@ def main():
     # 2) decode the container in memory to verify codec + roundtrip (plaintext only on opt-in)
     try:
         import zte_cfg
-        key_str, iv_str = zte_cfg.discover_key(config_bin)
-        xml, chunk, _plain_size = zte_cfg.decode(config_bin, key_str, iv_str)
-        roundtrip_ok = zte_cfg.encode(xml, key_str, iv_str, chunk) == config_bin
+        report, xml = zte_cfg.roundtrip_report(config_bin)
         if args.write_plaintext:
             with open(os.path.join(dest, "config.xml"), "wb") as fh:
                 fh.write(xml)
         facts["config_codec"] = {
-            "key_len": len(key_str),
-            "iv_len": len(iv_str),
-            "chunk": chunk,
+            "key_len": len(report["key"]),
+            "iv_len": len(report["iv"]),
+            "chunk": report["chunk_size"],
             "xml_bytes": len(xml),
-            "roundtrip_identical": roundtrip_ok,
+            "roundtrip_identical": report["byte_identical"],
         }
     except Exception as exc:
         facts["config_codec"] = {"error": str(exc)}

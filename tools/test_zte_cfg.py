@@ -5,6 +5,8 @@ import os
 import sys
 import tempfile
 import unittest
+import zlib
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import zte_cfg  # noqa: E402
@@ -151,6 +153,31 @@ class DeviceProfileRegistryTests(unittest.TestCase):
             with self.subTest(model=model, board=board):
                 self.assertIsNone(zte_cfg.profile_by_board_or_model(model, board))
 
+    def test_sr7420_uses_devinfo_to_distinguish_max_from_pro_plus(self):
+        for model in ("ZXSLC SR7420", "BE7200 Max", "中兴问天 BE7200MAX"):
+            with self.subTest(model=model):
+                self.assertEqual(zte_cfg.profile_by_board_or_model(model)["id"], "sr7420")
+        self.assertIsNone(zte_cfg.profile_by_board_or_model("BE7200 Max / ZXSLC SR7420A"))
+        self.assertIsNone(zte_cfg.profile_by_board_or_model("BE7200Max / ZXSLC SR7420A"))
+        self.assertEqual(zte_cfg.profile_by_board_or_model("BE7200Max / ZXSLC SR7410")["id"], "sr7410")
+        profile = zte_cfg.profile_by_id("sr7420")
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.0.2B4.8000", profile["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.2B3.8000", profile["firmware_min"]))
+        self.assertFalse(zte_cfg.profile_accepts_key(profile, "SR7420Key80748010"))
+        pro = zte_cfg.profile_by_id("sr7410")
+        xml = SYNTHETIC_STOCK_XML.replace(
+            b"</DB>",
+            b'<Tbl name="DevInfo"><Row No="0"><DM name="HostName" val="SR7420-test"/></Row></Tbl></DB>',
+        )
+        blob = zte_cfg.encode(xml, *pro["keys"][0], 65536)
+        for pin in ("auto", "sr7420"):
+            report, decoded = zte_cfg.roundtrip_report(blob, profile_id=pin)
+            self.assertEqual(report["profile_id"], "sr7420")
+            self.assertTrue(report["byte_identical"])
+            self.assertEqual(decoded, xml)
+        with self.assertRaisesRegex(ValueError, "profile conflict"):
+            zte_cfg.roundtrip_report(blob, profile_id="sr7410")
+
     def test_firmware_supported_requires_two_valid_versions(self):
         for bad in ("Vunknown", "V9.9.9.invalid", "V1.0.0.4B8.1073741825", "V９.0.0.4B8.8000"):
             with self.subTest(bad=bad):
@@ -169,6 +196,22 @@ class DeviceProfileRegistryTests(unittest.TestCase):
 
 
 class SR7410ContainerRoundTripTests(unittest.TestCase):
+    def test_roundtrip_validates_original_deflate_frames_across_compressors(self):
+        # Model a stock encoder that does not emit the host zlib's bitstream.
+        key, iv = zte_cfg.profile_by_id("sr7420")["keys"][0]
+        compress = zlib.compress
+        with mock.patch.object(zlib, "compress", lambda data, level: compress(data, 1)):
+            blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, key, iv, 256)
+        self.assertNotEqual(blob, zte_cfg.encode(SYNTHETIC_STOCK_XML, key, iv, 256))
+        report, xml = zte_cfg.roundtrip_report(blob, profile_id="sr7420")
+        self.assertEqual(xml, SYNTHETIC_STOCK_XML)
+        self.assertTrue(report["byte_identical"])
+
+        # The outer header must still be rebuilt, never copied verbatim.
+        noncanonical = blob[:12] + b"\x01" + blob[13:]
+        report, _ = zte_cfg.roundtrip_report(noncanonical, profile_id="sr7420")
+        self.assertFalse(report["byte_identical"])
+
     def test_sr7410_encode_discover_decode_roundtrip(self):
         sr7410 = zte_cfg.profile_by_id("sr7410")
         key_str, iv_str = sr7410["keys"][0]
@@ -360,11 +403,13 @@ class SR7410ContainerRoundTripTests(unittest.TestCase):
 
         key_str, iv_str = "SR7110Key80718010", "SR7110Iv80718010"
         found = None
-        for i in range(512):
+        # Grow a non-repeating field so both zlib and zlib-ng cover a whole
+        # block of compressed lengths. Repeated "ab" can stay the same size.
+        alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        for i in range(len(alphabet) + 1):
             xml = (
                 b'<DB><Tbl name="PadTest"><Row No="0"><DM name="V" val="'
-                + (b"ab" * (i % 17))
-                + bytes([ord("a") + (i % 26), ord("0") + ((i // 26) % 10)])
+                + alphabet[:i]
                 + b'"/></Row></Tbl></DB>'
             )
             blob = zte_cfg.encode(xml, key_str, iv_str, 65536)

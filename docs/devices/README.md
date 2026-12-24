@@ -8,7 +8,7 @@
 
 ---
 
-## 已验证真机硬件横评（6 款）
+## 真机硬件横评与验收范围
 
 | 型号（后台代号） | 支持级别 / 运行档位 | SoC & 架构 | 内核 | 内存 / 扩展分区 | 无线方案 | 开机自启机制 | 验证固件 | 详细档案 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -17,6 +17,7 @@
 | **中兴巡天 BE3600 Pro**<br />`ZXSLC SR7011`（`SR7010`） | Tier 2 完整版<br />**`紧凑档 · 256M`**（Direct-ELF） | `ZX279129` 双核 A53 `aarch64` @ 1 GHz（**含硬件 AES-CE**） | `Linux 6.1.33` | `256 MiB` / `/Plugin` `30 MiB`（装后余 `11.56 MiB`） | 联发科 `MT7993` Wi-Fi 7 | `QDCfg` + `uuplugind`（仅路由模式） | `V1.0.0.2B4.8000+` | [`SR7011.md`](SR7011.md) |
 | **中兴问天 BE6800 Pro+**<br />`ZXSLC SR7310` | Tier 2 完整版<br />`标准档 · 512M` | `ZX279133` 双核 A53 `aarch64` @ 1 GHz（无 AES-CE） | `Linux 5.4` | `512 MiB` / `/Plugin` `30 MiB`（装后余 `17.0 MiB`） | 联发科 `MT7992` Wi-Fi 7 | `PluginInfo` | `V1.0.0.4B8.8000+` | [`SR7310.md`](SR7310.md) |
 | **中兴问天 BE7200 Pro+**<br />`ZXSLC SR7410` | Tier 2 完整版<br />`增强档 · 1G` | 中兴 `ZX279133` 双核 A53 `aarch64` @ 1 GHz（无 AES-CE） | `Linux 5.4` | `1 GiB` / `/Plugin` `42 MiB`（装后余 `30.6–31.4 MiB`） | 双高通 `QCN6224` Wi-Fi 7（`wlanconfig`/`apstats`） | `PluginInfo` | `V1.0.0.7B4.8000+`（实测 `7B4`/`8B4`） | [`SR7410.md`](SR7410.md) |
+| **中兴问天 BE7200 Max**<br />`ZXSLC SR7420` | Tier 2 完整版<br />`增强档 · 1G` | 中兴 `ZX279133` 双核 `aarch64` | `Linux 5.4` | `1 GiB` / `/Plugin` `64 MiB`（装后余 `57.36 MiB`） | 高通 Wi-Fi 7（`wlanconfig`/`apstats`） | `PluginInfo` | `V1.0.0.2B4.8000` | [`SR7420.md`](SR7420.md) |
 | **中兴巡天 AX3000**<br />`ZXHN E2631`（`E1630`） | **`ZTEPlus-Lite (Beta)`**<br />`lite_beta`（无 `/Plugin`） | `ZX279128S` 双核 `armv7l` 软浮点（无 VFP/NEON） | `Linux 4.1.25` | `256 MiB` / `/status`（装后余 `2.76 MiB`） | 联发科 Wi-Fi 6 | `QDCfg` + `/owdptsplugin/bin/owdpts` | `V1.0.0.7B6.8000+`（实测 `7B6`/`8B8`） | [`E2631.md`](E2631.md) |
 
 ---

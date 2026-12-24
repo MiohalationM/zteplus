@@ -6,7 +6,7 @@
 
 > **欢迎使用 AI 辅助适配**：如果你手头有其他中兴路由器真机，可以直接克隆仓库后让支持读取仓库文件的 AI 编程助手加载 **[`skills/zteplus-device-adapt/SKILL.md`](../skills/zteplus-device-adapt/SKILL.md)** 与 **[`AGENTS.md`](../AGENTS.md)**，按第 2 节采集脱敏信息交由 AI 自动分诊并生成 `DeviceProfile` 与脱敏单测，再由你在真机按第 4 节跑通验收并提交 PR。
 >
-> **实战范本**：可以参考 **[`docs/devices/CASE-STUDY-SR7410.md`](devices/CASE-STUDY-SR7410.md)**（问天 BE7200 Pro+ 从零适配到三层多机型统一架构的完整排坑记录），以及 **[`docs/devices/README.md`](devices/README.md)** 汇总的 6 款已验证真机硬件档案。
+> **实战范本**：可以参考 [问天 BE7200 Pro+ 适配案例](devices/CASE-STUDY-SR7410.md)、[问天 BE7200 Max 的共用容器识别](devices/SR7420.md) 和[真机硬件档案](devices/README.md)。
 >
 > **没有开发经验？** 也可以直接提交 [新机型适配申请 Issue](../.github/ISSUE_TEMPLATE/device_adaptation.yml)，填上型号、固件版本和是否方便协助测试即可。
 
