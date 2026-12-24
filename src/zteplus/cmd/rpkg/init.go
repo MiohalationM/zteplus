@@ -296,6 +296,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -359,7 +360,13 @@ func Main() {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
-	mux.Handle("GET /", http.FileServer(http.Dir(webDir)))
+	fileSrv := http.FileServer(http.Dir(webDir))
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(strings.ToLower(r.URL.Path), ".js") {
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		}
+		fileSrv.ServeHTTP(w, r)
+	})
 
 	ln, err := openListener()
 	if err != nil {
@@ -469,10 +476,20 @@ BIN="${RPKG_PKG_DIR:-$(dirname "$SELF_DIR")}/bin/%s"
 if [ -x "$BIN" ]; then
   exec "$BIN" "$@"
 fi
+if [ -f "$BIN" ] && [ -n "${RPKG_RUNTIME_DIR:-}" ]; then
+  STAGE="${RPKG_RUNTIME_DIR}/%s"
+  TMP="${STAGE}.tmp.$$"
+  mkdir -p "$RPKG_RUNTIME_DIR"
+  if cp "$BIN" "$TMP" && chmod 0755 "$TMP" && mv -f "$TMP" "$STAGE"; then
+    exec "$STAGE" "$@"
+  fi
+  rm -f "$TMP"
+fi
 echo "Build the Go binary first: go build -o bin/%s ./cmd/%s" >&2
 exit 1
-`, id, id, id)
+`, id, id, id, id)
 	indexHTML := buildGoWebHTML(id, name)
+	appJS := buildGoWebJS()
 	readme := fmt.Sprintf(`# %s (%s)
 
 Pure Go stdlib service plugin for ZTEPlus (`+"`kind: service`"+`, `+"`web_ui.auto_port: true`"+`, `+"`reload: sighup`"+`).
@@ -501,6 +518,7 @@ rpkg pack -dir . -out %s.rpkg
 		{rel: "cmd/" + id + "/main.go", data: []byte(mainGo), mode: 0o644},
 		{rel: "bin/run.sh", data: []byte(runShim), mode: 0o755},
 		{rel: "web/index.html", data: []byte(indexHTML), mode: 0o644},
+		{rel: "web/app.js", data: []byte(appJS), mode: 0o644},
 		{rel: "README.md", data: []byte(readme), mode: 0o644},
 	}, nil
 }
@@ -539,40 +557,43 @@ func buildGoWebHTML(id, name string) string {
       </div>
     </div>
   </div>
-  <script>
-    (function () {
-      var sdk = window.ZTEPlusSDK;
-      function load() {
-        Promise.all([sdk.context(), sdk.api('api/status')]).then(function (res) {
-          var ctx = res[0] || {}, st = res[1] || {};
-          document.getElementById('status-badge').textContent = 'Running';
-          document.getElementById('m-devices').textContent = String(st.device_count || 0);
-          document.getElementById('m-reloads').textContent = String(st.reloads || 0);
-          document.getElementById('m-bridge').textContent = st.lan_bridge || ctx.lan_bridge || '-';
-          document.getElementById('m-tier').textContent = st.hw_tier || ctx.hw_tier || '-';
-          sdk.syncHeight();
-        }).catch(function (err) {
-          document.getElementById('status-badge').textContent = 'Error';
-          sdk.toast(err.message || 'Load failed', 'err');
-        });
-      }
-      document.getElementById('btn-refresh').addEventListener('click', load);
-      document.getElementById('btn-summary').addEventListener('click', function () {
-        sdk.api('api/summary', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: 'Updated from plugin UI' })
-        }).then(function () {
-          sdk.toast('Summary pushed', 'ok');
-        }).catch(function (err) {
-          sdk.toast(err.message || 'Summary failed', 'err');
-        });
-      });
-      load();
-    })();
-  </script>
+  <script src="app.js" defer></script>
 </body>
 </html>
+`
+}
+
+func buildGoWebJS() string {
+	return `(function () {
+  var sdk = window.ZTEPlusSDK;
+  function load() {
+    Promise.all([sdk.context(), sdk.api('api/status')]).then(function (res) {
+      var ctx = res[0] || {}, st = res[1] || {};
+      document.getElementById('status-badge').textContent = 'Running';
+      document.getElementById('m-devices').textContent = String(st.device_count || 0);
+      document.getElementById('m-reloads').textContent = String(st.reloads || 0);
+      document.getElementById('m-bridge').textContent = st.lan_bridge || ctx.lan_bridge || '-';
+      document.getElementById('m-tier').textContent = st.hw_tier || ctx.hw_tier || '-';
+      sdk.syncHeight();
+    }).catch(function (err) {
+      document.getElementById('status-badge').textContent = 'Error';
+      sdk.toast(err.message || 'Load failed', 'err');
+    });
+  }
+  document.getElementById('btn-refresh').addEventListener('click', load);
+  document.getElementById('btn-summary').addEventListener('click', function () {
+    sdk.api('api/summary', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Updated from plugin UI' })
+    }).then(function () {
+      sdk.toast('Summary pushed', 'ok');
+    }).catch(function (err) {
+      sdk.toast(err.message || 'Summary failed', 'err');
+    });
+  });
+  load();
+})();
 `
 }
 
@@ -628,30 +649,31 @@ func buildPageTemplate(id, name string) ([]scaffoldFile, error) {
       </div>
     </div>
   </div>
-  <script>
-    (function () {
-      var sdk = window.ZTEPlusSDK;
-      function render(force) {
-        sdk.context(!!force).then(function (ctx) {
-          document.getElementById('ctx-vendor').textContent = ctx.vendor || 'host';
-          document.getElementById('ctx-version').textContent = ctx.version || '-';
-          document.getElementById('ctx-bridge').textContent = ctx.lan_bridge || '-';
-          document.getElementById('ctx-cidr').textContent = ctx.lan_cidr || '-';
-          document.getElementById('ctx-tier').textContent = ctx.hw_tier || '-';
-          sdk.syncHeight();
-        }).catch(function (err) {
-          sdk.toast(err.message || 'Context unavailable', 'err');
-        });
-      }
-      document.getElementById('btn-refresh').addEventListener('click', function () { render(true); });
-      document.getElementById('btn-toast').addEventListener('click', function () {
-        sdk.toast('Hello from ` + escID + `', 'ok');
-      });
-      render(false);
-    })();
-  </script>
+  <script src="app.js" defer></script>
 </body>
 </html>
+`
+	appJS := `(function () {
+  var sdk = window.ZTEPlusSDK;
+  var pluginID = ` + jsonStringLiteral(id) + `;
+  function render(force) {
+    sdk.context(!!force).then(function (ctx) {
+      document.getElementById('ctx-vendor').textContent = ctx.vendor || 'host';
+      document.getElementById('ctx-version').textContent = ctx.version || '-';
+      document.getElementById('ctx-bridge').textContent = ctx.lan_bridge || '-';
+      document.getElementById('ctx-cidr').textContent = ctx.lan_cidr || '-';
+      document.getElementById('ctx-tier').textContent = ctx.hw_tier || '-';
+      sdk.syncHeight();
+    }).catch(function (err) {
+      sdk.toast(err.message || 'Context unavailable', 'err');
+    });
+  }
+  document.getElementById('btn-refresh').addEventListener('click', function () { render(true); });
+  document.getElementById('btn-toast').addEventListener('click', function () {
+    sdk.toast('Hello from ' + pluginID, 'ok');
+  });
+  render(false);
+})();
 `
 	readme := fmt.Sprintf(`# %s (%s)
 
@@ -669,8 +691,14 @@ rpkg pack -dir . -out %s.rpkg
 	return []scaffoldFile{
 		{rel: "manifest.json", data: mBytes, mode: 0o644},
 		{rel: "web/index.html", data: []byte(indexHTML), mode: 0o644},
+		{rel: "web/app.js", data: []byte(appJS), mode: 0o644},
 		{rel: "README.md", data: []byte(readme), mode: 0o644},
 	}, nil
+}
+
+func jsonStringLiteral(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 func buildRuntimeTemplate(id, name string) ([]scaffoldFile, error) {

@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -45,6 +47,7 @@ func TestInitTemplatesAndLint(t *testing.T) {
 				"cmd/demo-svc/main.go",
 				"bin/run.sh",
 				"web/index.html",
+				"web/app.js",
 				"README.md",
 			},
 		},
@@ -55,6 +58,7 @@ func TestInitTemplatesAndLint(t *testing.T) {
 			mustExist: []string{
 				"manifest.json",
 				"web/index.html",
+				"web/app.js",
 				"README.md",
 			},
 		},
@@ -133,6 +137,18 @@ func TestInitTemplatesAndLint(t *testing.T) {
 				if !strings.Contains(string(webRaw), "/api/v1/rpkg-sdk/theme.css") || !strings.Contains(string(webRaw), "/api/v1/rpkg-sdk/bridge.js") {
 					t.Fatalf("go web/index.html missing SDK imports")
 				}
+				assertNoInlineScript(t, "go web/index.html", string(webRaw))
+				if !strings.Contains(string(webRaw), `<script src="app.js" defer></script>`) {
+					t.Fatalf("go web/index.html missing external app.js script tag: %s", webRaw)
+				}
+				runShPath := filepath.Join(outDir, "bin", "run.sh")
+				if shOut, err := exec.Command("sh", "-n", runShPath).CombinedOutput(); err != nil {
+					t.Fatalf("sh -n go bin/run.sh failed: %v\n%s", err, shOut)
+				}
+				runShRaw, _ := os.ReadFile(runShPath)
+				if !strings.Contains(string(runShRaw), "RPKG_RUNTIME_DIR") {
+					t.Fatalf("go bin/run.sh missing noexec RPKG_RUNTIME_DIR fallback: %s", runShRaw)
+				}
 				goModRaw, _ := os.ReadFile(filepath.Join(outDir, "go.mod"))
 				if strings.Contains(string(goModRaw), "require") {
 					t.Fatalf("go template must have zero third-party deps: %s", goModRaw)
@@ -143,13 +159,30 @@ func TestInitTemplatesAndLint(t *testing.T) {
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("go build generated plugin failed: %v\n%s", err, out)
 				}
+				// Verify bin/run.sh stages a non-executable binary to RPKG_RUNTIME_DIR (noexec USB fallback).
+				noexecDir := filepath.Join(root, "noexec-pkg")
+				_ = os.MkdirAll(filepath.Join(noexecDir, "bin"), 0o755)
+				_ = os.WriteFile(filepath.Join(noexecDir, "bin", tc.id), []byte("#!/bin/sh\necho staged-ok\n"), 0o644)
+				_ = os.WriteFile(filepath.Join(noexecDir, "bin", "run.sh"), runShRaw, 0o755)
+				rtDir := filepath.Join(root, "noexec-rt")
+				stageCmd := exec.Command("sh", filepath.Join(noexecDir, "bin", "run.sh"))
+				stageCmd.Env = append(os.Environ(), "RPKG_PKG_DIR="+noexecDir, "RPKG_RUNTIME_DIR="+rtDir)
+				stageOut, err := stageCmd.CombinedOutput()
+				if err != nil || !strings.Contains(string(stageOut), "staged-ok") {
+					t.Fatalf("noexec staging run.sh failed: err=%v out=%s", err, stageOut)
+				}
 			case "page":
 				webRaw, _ := os.ReadFile(filepath.Join(outDir, "web", "index.html"))
-				if !strings.Contains(string(webRaw), "ZTEPlusSDK.context") && !strings.Contains(string(webRaw), "sdk.context") {
-					t.Fatalf("page web/index.html missing SDK context call")
+				assertNoInlineScript(t, "page web/index.html", string(webRaw))
+				if !strings.Contains(string(webRaw), `<script src="app.js" defer></script>`) {
+					t.Fatalf("page web/index.html missing external app.js script tag: %s", webRaw)
 				}
-				if !strings.Contains(string(webRaw), "sdk.toast") && !strings.Contains(string(webRaw), "ZTEPlusSDK.toast") {
-					t.Fatalf("page web/index.html missing SDK toast call")
+				jsRaw, _ := os.ReadFile(filepath.Join(outDir, "web", "app.js"))
+				if !strings.Contains(string(jsRaw), "ZTEPlusSDK.context") && !strings.Contains(string(jsRaw), "sdk.context") {
+					t.Fatalf("page web/app.js missing SDK context call")
+				}
+				if !strings.Contains(string(jsRaw), "sdk.toast") && !strings.Contains(string(jsRaw), "ZTEPlusSDK.toast") {
+					t.Fatalf("page web/app.js missing SDK toast call")
 				}
 			case "runtime":
 				raw, _ := os.ReadFile(filepath.Join(outDir, "manifest.json"))
@@ -250,7 +283,7 @@ func TestDevServerPagePlugin(t *testing.T) {
 		}
 	}
 
-	// Static plugin UI is served under /api/v1/rpkg-ui/<id>/.
+	// Static plugin UI is served under /api/v1/rpkg-ui/<id>/ with strict CSP and app.js.
 	resp, err = http.Get(ds.URL() + "/api/v1/rpkg-ui/sample-page/")
 	if err != nil {
 		t.Fatal(err)
@@ -259,6 +292,24 @@ func TestDevServerPagePlugin(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(uiBody), "Sample Page") {
 		t.Fatalf("GET plugin UI status=%d body=%s", resp.StatusCode, uiBody)
+	}
+	if gotCSP := resp.Header.Get("Content-Security-Policy"); gotCSP != devPluginUICSP {
+		t.Fatalf("plugin UI CSP = %q, want %q", gotCSP, devPluginUICSP)
+	}
+	resp, err = http.Get(ds.URL() + "/api/v1/rpkg-ui/sample-page/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(jsBody), "sdk.context") {
+		t.Fatalf("GET plugin app.js status=%d body=%s", resp.StatusCode, jsBody)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/javascript") {
+		t.Fatalf("plugin app.js Content-Type = %q", ct)
+	}
+	if gotCSP := resp.Header.Get("Content-Security-Policy"); gotCSP != devPluginUICSP {
+		t.Fatalf("plugin app.js CSP = %q, want %q", gotCSP, devPluginUICSP)
 	}
 
 	// Status endpoint reports page plugin ready.
@@ -346,6 +397,23 @@ func TestDevServerServicePluginAutoPortAndHostAPI(t *testing.T) {
 	}
 	if statusBody["lan_bridge"] != "br-lan" || statusBody["vendor"] != "zte" || statusBody["hw_tier"] != "standard" {
 		t.Fatalf("unexpected RPKG_* env reflected in status: %+v", statusBody)
+	}
+
+	// Verify proxied UI and external app.js carry strict CSP header.
+	jsResp, err := http.Get(ds.URL() + "/api/v1/rpkg-ui/live-svc/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsBody, _ := io.ReadAll(jsResp.Body)
+	jsResp.Body.Close()
+	if jsResp.StatusCode != http.StatusOK || !strings.Contains(string(jsBody), "api/status") {
+		t.Fatalf("proxied app.js status=%d body=%s", jsResp.StatusCode, jsBody)
+	}
+	if ct := jsResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/javascript") {
+		t.Fatalf("proxied app.js Content-Type=%q", ct)
+	}
+	if gotCSP := jsResp.Header.Get("Content-Security-Policy"); gotCSP != devPluginUICSP {
+		t.Fatalf("proxied UI CSP = %q, want %q", gotCSP, devPluginUICSP)
 	}
 
 	// Verify unauthorized request to mock Host API returns 401.
@@ -509,5 +577,103 @@ func TestDevServerScopeEnforcementAndScriptTask(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"lan_bridge":"br-lan"`) {
 		t.Fatalf("GET /v1/network status=%d body=%s", resp.StatusCode, raw)
+	}
+}
+
+func assertNoInlineScript(t *testing.T, label, htmlText string) {
+	t.Helper()
+	rest := htmlText
+	for {
+		idx := strings.Index(strings.ToLower(rest), "<script")
+		if idx < 0 {
+			return
+		}
+		rest = rest[idx:]
+		gt := strings.IndexByte(rest, '>')
+		if gt < 0 {
+			t.Fatalf("%s has unclosed <script tag", label)
+		}
+		openTag := rest[:gt+1]
+		if !strings.Contains(strings.ToLower(openTag), "src=") {
+			t.Fatalf("%s contains inline <script> without src: %s", label, openTag)
+		}
+		rest = rest[gt+1:]
+		end := strings.Index(strings.ToLower(rest), "</script>")
+		if end < 0 {
+			t.Fatalf("%s missing closing </script>", label)
+		}
+		if strings.TrimSpace(rest[:end]) != "" {
+			t.Fatalf("%s contains inline script body inside %s", label, openTag)
+		}
+		rest = rest[end+len("</script>"):]
+	}
+}
+
+func TestDevServerConcurrentReloadAndClose(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "reload-race")
+	_ = os.MkdirAll(filepath.Join(src, "bin"), 0o755)
+	_ = os.WriteFile(filepath.Join(src, "manifest.json"), []byte(`{
+  "format": 1,
+  "id": "reload-race",
+  "name": "Reload Race",
+  "version": "1.0.0",
+  "arch": "any",
+  "kind": "service",
+  "entry": "bin/run.sh"
+}`), 0o644)
+	_ = os.WriteFile(filepath.Join(src, "bin", "run.sh"), []byte("#!/bin/sh\nsleep 30\n"), 0o755)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ds, err := startDevServer(ctx, devConfig{Dir: src, Listen: "127.0.0.1:0", Theme: "light"})
+	if err != nil {
+		t.Fatalf("startDevServer: %v", err)
+	}
+
+	// Stop failure during reload must abort without spawning a second orphan process.
+	ds.mu.Lock()
+	origPID := ds.proc.pid
+	ds.mu.Unlock()
+	ds.stopProc = func(*devRunningProc) error { return errors.New("simulated stop failure") }
+	failResp, err := http.Post(ds.URL()+"/_dev/reload", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failResp.Body.Close()
+	if failResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when stop fails during reload, got %d", failResp.StatusCode)
+	}
+	ds.mu.Lock()
+	afterPID := ds.proc.pid
+	ds.mu.Unlock()
+	if afterPID != origPID {
+		t.Fatalf("reload spawned new pid %d after stop failure (orig %d)", afterPID, origPID)
+	}
+	ds.stopProc = nil
+
+	// Concurrent reloads racing against Close must never race or spawn after Close.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Post(ds.URL()+"/_dev/reload", "", nil)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}()
+	}
+	time.Sleep(15 * time.Millisecond)
+	closeErr := ds.Close()
+	wg.Wait()
+	if closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
+	ds.mu.Lock()
+	finalProc := ds.proc
+	ds.mu.Unlock()
+	if finalProc != nil && finalProc.alive() {
+		t.Fatalf("orphan plugin process still alive after Close (pid=%d)", finalProc.pid)
 	}
 }

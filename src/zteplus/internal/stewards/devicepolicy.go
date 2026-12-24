@@ -139,6 +139,11 @@ func (r *DeviceRegistry) Refresh() []model.Device {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if out, _, err := cmd.Run(ctx, sendcmdBin, "1", "DB", "p", "DHCPSHostInfo"); err == nil {
 			for _, rec := range ParseDHCPSHostInfo(out) {
+				_, inARP := arp[rec.dev.MAC]
+				_, inLeases := leases[rec.dev.MAC]
+				if !allowStrictLANRecord(rec, inARP, inLeases, lanBridge, lanPrefix, strictBridge) {
+					continue
+				}
 				cur := leases[rec.dev.MAC]
 				if cur.dev.MAC == "" {
 					cur.dev.MAC = rec.dev.MAC
@@ -168,6 +173,9 @@ func (r *DeviceRegistry) Refresh() []model.Device {
 				}
 				_, inARP := arp[rec.dev.MAC]
 				_, inLeases := leases[rec.dev.MAC]
+				if !allowStrictLANRecord(rec, inARP, inLeases, lanBridge, lanPrefix, strictBridge) {
+					continue
+				}
 				if !rec.active && !inARP && !inLeases {
 					// Ignore dormant historical AccessDev records not seen in ARP or DHCP.
 					continue
@@ -414,6 +422,27 @@ func (r *DeviceRegistry) ReplaceOverrides(overrides map[string]config.DeviceOver
 			}
 		}
 	}
+}
+
+func allowStrictLANRecord(rec dhcpInfo, inARP, inLeases bool, lanBridge string, lanPrefix netip.Prefix, strictBridge bool) bool {
+	if !strictBridge {
+		return true
+	}
+	lowIface := strings.ToLower(strings.TrimSpace(rec.dev.Interface))
+	if strings.HasPrefix(lowIface, "br-") && rec.dev.Interface != lanBridge {
+		return false
+	}
+	if lanPrefix.IsValid() {
+		if rec.dev.IP != "" {
+			ip, err := netip.ParseAddr(rec.dev.IP)
+			if err != nil || !lanPrefix.Contains(ip.Unmap()) {
+				return false
+			}
+			return true
+		}
+		return inARP || inLeases
+	}
+	return true
 }
 
 func isWirelessDeviceIface(iface string) bool {

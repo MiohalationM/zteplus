@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,6 +47,110 @@ func TestScheduleParsingAndNext(t *testing.T) {
 		if _, err := ParseSchedule(bad); err == nil {
 			t.Errorf("expected schedule %q to fail", bad)
 		}
+	}
+}
+
+func TestScheduleNextDSTSpringForward(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("America/New_York tzdata unavailable: %v", err)
+	}
+	base := time.Date(2026, 3, 8, 1, 30, 0, 0, ny)
+
+	// 0 3 * * * across 2026-03-08 02:00->03:00 DST gap must land at 2026-03-08 03:00:00 EDT.
+	cron3, err := ParseSchedule("0 3 * * *")
+	if err != nil {
+		t.Fatalf("parse 0 3 * * *: %v", err)
+	}
+	got3 := cron3.Next(base)
+	want3 := time.Date(2026, 3, 8, 3, 0, 0, 0, ny)
+	if !got3.Equal(want3) {
+		t.Fatalf("0 3 * * * Next(%v) = %v, want %v", base, got3, want3)
+	}
+
+	// 0 2 * * * skips nonexistent 2026-03-08 02:00 and lands at 2026-03-09 02:00:00 EDT.
+	cron2, err := ParseSchedule("0 2 * * *")
+	if err != nil {
+		t.Fatalf("parse 0 2 * * *: %v", err)
+	}
+	got2 := cron2.Next(base)
+	want2 := time.Date(2026, 3, 9, 2, 0, 0, 0, ny)
+	if !got2.Equal(want2) {
+		t.Fatalf("0 2 * * * Next(%v) = %v, want %v", base, got2, want2)
+	}
+}
+
+func TestManifestPageStaticOnlyAndExtractOptions(t *testing.T) {
+	// L2: kind=page strictly requires static_dir and rejects port/auto_port/unix_socket.
+	validPage := Manifest{
+		Format:  1,
+		ID:      "static-page",
+		Name:    "Static Page",
+		Version: "1.0.0",
+		Arch:    ArchAny,
+		Kind:    KindPage,
+		WebUI:   &WebUISpec{StaticDir: "web"},
+	}
+	if err := validPage.NormalizeAndValidate(); err != nil {
+		t.Fatalf("valid page rejected: %v", err)
+	}
+	for _, badUI := range []*WebUISpec{
+		nil,
+		{StaticDir: "   "},
+		{Port: 9118},
+		{StaticDir: "web", Port: 9118},
+		{StaticDir: "web", AutoPort: true},
+		{StaticDir: "web", UnixSocket: true},
+	} {
+		p := validPage
+		p.WebUI = badUI
+		if err := p.NormalizeAndValidate(); err == nil {
+			t.Fatalf("expected page with web_ui=%+v to fail", badUI)
+		}
+	}
+
+	// M8: EstimatedDiskBytes, AllocBlockSize, and MaxFiles enforcement.
+	src := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(src, "bin"), 0o755)
+	_ = os.WriteFile(filepath.Join(src, "manifest.json"), []byte(`{"format":1,"id":"disk-opt","name":"Disk Opt","version":"1.0.0","arch":"any","kind":"service","entry":"bin/run.sh"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(src, "bin/run.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(src, "a.txt"), []byte("1"), 0o644)
+	var pkgBuf bytes.Buffer
+	rep, err := Pack(context.Background(), src, &pkgBuf, PackOptions{Format: "tar"})
+	if err != nil {
+		t.Fatalf("Pack: %v", err)
+	}
+	if rep.EstimatedDiskBytes != 3*DefaultAllocBlockSize {
+		t.Fatalf("EstimatedDiskBytes = %d, want %d", rep.EstimatedDiskBytes, 3*DefaultAllocBlockSize)
+	}
+	// Exceeds MaxFiles (3 files vs cap 2).
+	if _, err := ExtractWithOptions(context.Background(), bytes.NewReader(pkgBuf.Bytes()), int64(pkgBuf.Len()), t.TempDir(), nil, ExtractOptions{
+		MaxFiles: 2,
+	}); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("MaxFiles=2 err = %v, want ErrTooLarge", err)
+	}
+	// Exceeds block-aligned MaxExpanded (3 * 32768 > 65536 even though logical bytes < 1 KiB).
+	if _, err := ExtractWithOptions(context.Background(), bytes.NewReader(pkgBuf.Bytes()), int64(pkgBuf.Len()), t.TempDir(), nil, ExtractOptions{
+		MaxExpanded:    64 << 10,
+		AllocBlockSize: 32 << 10,
+	}); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("AllocBlockSize=32KiB err = %v, want ErrTooLarge", err)
+	}
+
+	// M9: TolerateChmodErr ignores chmod failure on non-POSIX filesystems.
+	origChmod := chmodFile
+	chmodFile = func(string, os.FileMode) error { return errors.New("operation not permitted") }
+	t.Cleanup(func() { chmodFile = origChmod })
+
+	if _, err := ExtractWithOptions(context.Background(), bytes.NewReader(pkgBuf.Bytes()), int64(pkgBuf.Len()), t.TempDir(), nil, ExtractOptions{
+		TolerateChmodErr: false,
+	}); err == nil {
+		t.Fatal("expected chmod error when TolerateChmodErr=false")
+	}
+	if _, err := ExtractWithOptions(context.Background(), bytes.NewReader(pkgBuf.Bytes()), int64(pkgBuf.Len()), t.TempDir(), nil, ExtractOptions{
+		TolerateChmodErr: true,
+	}); err != nil {
+		t.Fatalf("expected TolerateChmodErr=true to ignore chmod error, got %v", err)
 	}
 }
 

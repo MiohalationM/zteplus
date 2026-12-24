@@ -60,6 +60,12 @@ tmpfs /var tmpfs rw,nosuid,nodev 0 0
 /dev/sde1 /mnt/ext4-noexec ext4 rw,noexec,relatime 0 0
 /dev/sdf1 /mnt/ext4-ro ext4 ro,relatime 0 0
 /dev/mmcblk1p1 /mnt/sdcard f2fs rw,relatime 0 0
+/dev/mmcblk0p1 /mnt/emmc ext4 rw,relatime 0 0
+/dev/mmcblk2p1 /mnt/emmc-nosys ext4 rw,relatime 0 0
+/dev/nvme1n1p1 /mnt/internal-nvme ext4 rw,relatime 0 0
+192.0.2.10:/export /mnt/nfs-share nfs4 rw,relatime 0 0
+//192.0.2.11/share /media/cifs-share cifs rw,relatime 0 0
+sshuser@192.0.2.12:/data /mnt/sshfs-share fuse.sshfs rw,relatime 0 0
 /dev/disk/by-label/BACKUP /srv/usb-custom btrfs rw,relatime 0 0
 /dev/nvme0n1p1 /srv/usb-sysfs xfs rw,relatime 0 0
 `
@@ -67,6 +73,9 @@ tmpfs /var tmpfs rw,nosuid,nodev 0 0
 		files: map[string][]byte{
 			"/proc/mounts":                     []byte(mounts),
 			"/mnt/usb-ext4/.zteplus/volume-id": []byte("deadbeef01234567\n"),
+			"/sys/block/mmcblk1/removable":     []byte("1\n"),
+			"/sys/block/mmcblk0/removable":     []byte("0\n"),
+			"/sys/block/nvme1n1/removable":     []byte("0\n"),
 			"/sys/block/nvme0n1/removable":     []byte("1\n"),
 		},
 		symlinks: map[string]string{
@@ -83,6 +92,12 @@ tmpfs /var tmpfs rw,nosuid,nodev 0 0
 			"/mnt/ext4-noexec":    {16 << 30, 10 << 30},
 			"/mnt/ext4-ro":        {16 << 30, 10 << 30},
 			"/mnt/sdcard":         {64 << 30, 50 << 30},
+			"/mnt/emmc":           {32 << 30, 16 << 30},
+			"/mnt/emmc-nosys":     {32 << 30, 16 << 30},
+			"/mnt/internal-nvme":  {128 << 30, 80 << 30},
+			"/mnt/nfs-share":      {1 << 40, 512 << 30},
+			"/media/cifs-share":   {1 << 40, 512 << 30},
+			"/mnt/sshfs-share":    {1 << 40, 512 << 30},
 			"/srv/usb-custom":     {128 << 30, 100 << 30},
 			"/srv/usb-sysfs":      {256 << 30, 200 << 30},
 		},
@@ -97,10 +112,14 @@ tmpfs /var tmpfs rw,nosuid,nodev 0 0
 		byMount[v.MountPoint] = v
 	}
 
-	// Internal/pseudo/flash mounts must never appear.
-	for _, ignored := range []string{"/", "/proc", "/sys", "/tmp", "/var", "/Plugin", "/data", "/status", "/mnt/flash-ubi"} {
+	// Internal/pseudo/flash, fixed eMMC/NVMe, and network mounts must never appear.
+	for _, ignored := range []string{
+		"/", "/proc", "/sys", "/tmp", "/var", "/Plugin", "/data", "/status",
+		"/mnt/flash-ubi", "/mnt/emmc", "/mnt/emmc-nosys", "/mnt/internal-nvme",
+		"/mnt/nfs-share", "/media/cifs-share", "/mnt/sshfs-share",
+	} {
 		if _, ok := byMount[ignored]; ok {
-			t.Fatalf("expected internal/pseudo mount %q to be ignored", ignored)
+			t.Fatalf("expected internal/pseudo/fixed/network mount %q to be ignored", ignored)
 		}
 	}
 
@@ -213,5 +232,121 @@ func TestUnescapeProcMount(t *testing.T) {
 	want := "/tmp/mnt/My USB\tDrive\\A\nB"
 	if got := unescapeProcMount(in); got != want {
 		t.Fatalf("unescapeProcMount(%q) = %q, want %q", in, got, want)
+	}
+}
+
+func TestOpenMetaRootAndVerifyVolumeAtConfinement(t *testing.T) {
+	dir := t.TempDir()
+
+	// OpenExistingMetaRoot returns os.ErrNotExist without creating .zteplus.
+	if _, err := OpenExistingMetaRoot(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenExistingMetaRoot empty dir = %v, want os.ErrNotExist", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, MetaDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected OpenExistingMetaRoot not to create %s", MetaDir)
+	}
+
+	// Bind + VerifyVolumeAt succeeds and returns a confined *os.Root.
+	okStat := &fakeStat{spaces: map[string][2]int64{dir: {16 << 30, 12 << 30}}}
+	volID, err := BindVolume(dir, okStat)
+	if err != nil {
+		t.Fatalf("BindVolume: %v", err)
+	}
+	metaRoot, err := VerifyVolumeAt(dir, volID)
+	if err != nil {
+		t.Fatalf("VerifyVolumeAt: %v", err)
+	}
+	if _, err := metaRoot.Open("../outside"); err == nil {
+		_ = metaRoot.Close()
+		t.Fatal("expected confined metaRoot to reject parent traversal")
+	}
+	_ = metaRoot.Close()
+
+	// Mismatched volume ID fails with ErrVolumeMismatch.
+	if _, err := VerifyVolumeAt(dir, "0123456789abcdef0123456789abcdef"); !errors.Is(err, ErrVolumeMismatch) {
+		t.Fatalf("VerifyVolumeAt mismatch = %v, want ErrVolumeMismatch", err)
+	}
+
+	// Reject symlinked .zteplus directory.
+	symMount := t.TempDir()
+	outsideDir := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(symMount, MetaDir)); err != nil {
+		t.Fatalf("symlink .zteplus: %v", err)
+	}
+	if _, err := OpenMetaRoot(symMount); !errors.Is(err, ErrInvalidMountPoint) {
+		t.Fatalf("OpenMetaRoot symlink = %v, want ErrInvalidMountPoint", err)
+	}
+	if _, err := OpenExistingMetaRoot(symMount); !errors.Is(err, ErrInvalidMountPoint) {
+		t.Fatalf("OpenExistingMetaRoot symlink = %v, want ErrInvalidMountPoint", err)
+	}
+
+	// Reject symlinked volume-id.
+	symVolMount := t.TempDir()
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte(volID+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(symVolMount, MetaDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(symVolMount, MetaDir, VolumeIDFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyVolumeAt(symVolMount, volID); !errors.Is(err, ErrInvalidMountPoint) {
+		t.Fatalf("VerifyVolumeAt symlink volume-id = %v, want ErrInvalidMountPoint", err)
+	}
+
+	// Reject oversized volume-id (> 128 bytes).
+	bigMount := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(bigMount, MetaDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bigMount, MetaDir, VolumeIDFile), []byte(strings.Repeat("a", maxVolumeIDBytes+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyVolumeAt(bigMount, volID); !errors.Is(err, ErrInvalidMountPoint) {
+		t.Fatalf("VerifyVolumeAt oversized volume-id = %v, want ErrInvalidMountPoint", err)
+	}
+	if _, err := BindVolume(bigMount, &fakeStat{spaces: map[string][2]int64{bigMount: {16 << 30, 12 << 30}}}); !errors.Is(err, ErrInvalidMountPoint) {
+		t.Fatalf("BindVolume oversized volume-id = %v, want ErrInvalidMountPoint", err)
+	}
+}
+
+func TestDiscoverVolumesRejectsNetworkFSAndOversizedVolumeID(t *testing.T) {
+	const mounts = `
+server:/share /mnt/net nfs rw,relatime 0 0
+//nas/share /mnt/smb smb3 rw,relatime 0 0
+/dev/sda1 /mnt/usb ext4 rw,relatime 0 0
+/dev/sdb1 /mnt/usb-hdd ext4 rw,relatime 0 0
+`
+	fs := &fakeFS{
+		files: map[string][]byte{
+			"/proc/mounts":                []byte(mounts),
+			"/mnt/usb/.zteplus/volume-id": []byte(strings.Repeat("a", maxVolumeIDBytes+1)),
+			"/sys/block/sdb/removable":    []byte("0\n"),
+		},
+		symlinks: map[string]string{
+			"/sys/block/sdb": "/sys/devices/platform/xhci/usb1/1-1/block/sdb",
+		},
+	}
+	stat := &fakeStat{
+		spaces: map[string][2]int64{
+			"/mnt/net":     {1 << 40, 1 << 39},
+			"/mnt/smb":     {1 << 40, 1 << 39},
+			"/mnt/usb":     {16 << 30, 8 << 30},
+			"/mnt/usb-hdd": {64 << 30, 32 << 30},
+		},
+	}
+	vols, err := DiscoverVolumes(fs, stat)
+	if err != nil {
+		t.Fatalf("DiscoverVolumes: %v", err)
+	}
+	if len(vols) != 2 {
+		t.Fatalf("got %d volumes (%+v), want 2", len(vols), vols)
+	}
+	for _, v := range vols {
+		if v.MountPoint == "/mnt/usb" && v.Bound {
+			t.Fatalf("oversized volume-id must not bind: %+v", v)
+		}
 	}
 }

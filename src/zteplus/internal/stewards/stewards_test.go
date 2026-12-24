@@ -93,6 +93,76 @@ func TestDeviceRegistryMultiVLANBridgeAndCIDRIsolation(t *testing.T) {
 	}
 }
 
+type fakeSendcmdRunner struct {
+	tables map[string]string
+}
+
+func (f fakeSendcmdRunner) Run(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+	if name == "sendcmd" && len(args) > 0 {
+		if out, ok := f.tables[args[len(args)-1]]; ok {
+			return []byte(out), nil, nil
+		}
+	}
+	return nil, nil, os.ErrNotExist
+}
+
+func TestDeviceRegistryStrictNonBr0FiltersSendcmdTables(t *testing.T) {
+	dir := t.TempDir()
+	arpPath := filepath.Join(dir, "arp")
+	leasePath := filepath.Join(dir, "leases")
+	arp := "IP address HW type Flags HW address Mask Device\n" +
+		"198.51.100.10 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n"
+	if err := os.WriteFile(arpPath, []byte(arp), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(leasePath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runner := fakeSendcmdRunner{
+		tables: map[string]string{
+			"DHCPSHostInfo": "" +
+				"<Row No=\"0\"><DM name=\"MacAddr\" val=\"aa:bb:cc:dd:ee:10\"/><DM name=\"IpAddr\" val=\"198.51.100.20\"/><DM name=\"HostName\" val=\"lan-ok\"/><DM name=\"PhyPort\" val=\"LAN1\"/></Row>\n" +
+				"<Row No=\"1\"><DM name=\"MacAddr\" val=\"aa:bb:cc:dd:ee:11\"/><DM name=\"IpAddr\" val=\"192.0.2.55\"/><DM name=\"HostName\" val=\"iot-leak\"/><DM name=\"PhyPort\" val=\"br-iot\"/></Row>\n" +
+				"<Row No=\"2\"><DM name=\"MacAddr\" val=\"aa:bb:cc:dd:ee:12\"/><DM name=\"IpAddr\" val=\"192.0.2.66\"/><DM name=\"HostName\" val=\"guest-ip-leak\"/><DM name=\"PhyPort\" val=\"WLAN1\"/></Row>\n",
+			"AccessDev": "" +
+				"<Row No=\"0\"><DM name=\"MACAddress\" val=\"aa:bb:cc:dd:ee:20\"/><DM name=\"IPAddress\" val=\"198.51.100.21\"/><DM name=\"HostName\" val=\"lan-active\"/><DM name=\"Interface\" val=\"br-lan\"/><DM name=\"Active\" val=\"1\"/></Row>\n" +
+				"<Row No=\"1\"><DM name=\"MACAddress\" val=\"aa:bb:cc:dd:ee:21\"/><DM name=\"IPAddress\" val=\"192.0.2.77\"/><DM name=\"HostName\" val=\"iot-active\"/><DM name=\"Interface\" val=\"br-iot\"/><DM name=\"Active\" val=\"1\"/></Row>\n" +
+				"<Row No=\"2\"><DM name=\"MACAddress\" val=\"aa:bb:cc:dd:ee:22\"/><DM name=\"IPAddress\" val=\"192.0.2.88\"/><DM name=\"HostName\" val=\"vlan-active\"/><DM name=\"Interface\" val=\"LAN2\"/><DM name=\"Active\" val=\"1\"/></Row>\n",
+		},
+	}
+
+	// Strict non-br0 mode filters foreign VLAN records from both DHCPSHostInfo and AccessDev.
+	r := NewDeviceRegistry(arpPath, leasePath, nil, time.Now)
+	r.SetLANBridge("br-lan")
+	r.SetLANCIDR("198.51.100.0/24")
+	r.SetCommandRunner(runner)
+	got := r.Refresh()
+	byMAC := map[string]model.Device{}
+	for _, d := range got {
+		byMAC[d.MAC] = d
+	}
+	for _, allowed := range []string{"aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:20"} {
+		if _, ok := byMAC[allowed]; !ok {
+			t.Fatalf("expected main-LAN device %s to be present, got %+v", allowed, got)
+		}
+	}
+	for _, leaked := range []string{"aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12", "aa:bb:cc:dd:ee:21", "aa:bb:cc:dd:ee:22"} {
+		if d, ok := byMAC[leaked]; ok {
+			t.Fatalf("foreign VLAN sendcmd device leaked into strict br-lan registry: %+v", d)
+		}
+	}
+
+	// Legacy br0 compatibility remains unchanged.
+	rLegacy := NewDeviceRegistry(arpPath, leasePath, nil, time.Now)
+	rLegacy.SetLANBridge("br0")
+	rLegacy.SetLANCIDR("198.51.100.0/24")
+	rLegacy.SetCommandRunner(runner)
+	legacyGot := rLegacy.Refresh()
+	if len(legacyGot) < 7 {
+		t.Fatalf("expected legacy br0 mode to retain all sendcmd records, got %d (%+v)", len(legacyGot), legacyGot)
+	}
+}
+
 func TestDeviceRegistryMergeUpdateAndNewDevice(t *testing.T) {
 	dir := t.TempDir()
 	arpPath := filepath.Join(dir, "arp")

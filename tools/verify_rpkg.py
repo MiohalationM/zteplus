@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import gzip
 import hashlib
 import io
@@ -35,7 +36,7 @@ VERSION_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,63}$")
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 REPO_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,38}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$")
 CAP_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,31}$")
-DUR_PART_RE = re.compile(r"(\d+)(ns|us|µs|μs|ms|s|m|h)")
+DUR_PART_RE = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)")
 LAN_PORT_RE = re.compile(r"^([1-9][0-9]{0,4})/(tcp|udp)$")
 HOST_API_SCOPES = frozenset({"notify", "devices:read", "network:read", "events:sub", "summary:write"})
 STORAGE_MODES = frozenset({"", "any", "usb_preferred", "usb_required"})
@@ -144,23 +145,65 @@ def _validate_cron_field(field: str, min_val: int, max_val: int) -> None:
                 raise ValueError("cron value out of bounds")
 
 
+def _require_bool(obj: dict, key: str, ctx: str) -> bool:
+    if key not in obj:
+        return False
+    val = obj[key]
+    if type(val) is not bool:
+        raise ValueError(f"invalid boolean {ctx}")
+    return val
+
+
+def _require_port(obj: dict, key: str, ctx: str, *, forbid_9099: bool = False) -> int:
+    if key not in obj:
+        return 0
+    val = obj[key]
+    if type(val) is not int:
+        raise ValueError(f"invalid {ctx}")
+    if val != 0 and (not 1024 <= val <= 65535 or (forbid_9099 and val == 9099)):
+        raise ValueError(f"invalid {ctx}")
+    return val
+
+
 def _validate_schedule(expr: str) -> None:
     raw = expr.strip()
     if not raw:
         raise ValueError("empty schedule")
     if raw.lower().startswith("@every "):
         dur = raw[len("@every "):].strip()
+        if not dur:
+            raise ValueError("invalid @every duration")
+        if dur[0] == "-":
+            raise ValueError("@every duration must be positive")
+        if dur[0] == "+":
+            dur = dur[1:]
+        if not dur or dur == "0":
+            raise ValueError("@every duration out of range")
         pos = 0
-        total_s = 0.0
-        unit_s = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "μs": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0}
+        total_ns = Decimal(0)
+        unit_ns = {
+            "ns": Decimal(1),
+            "us": Decimal(1_000),
+            "µs": Decimal(1_000),
+            "μs": Decimal(1_000),
+            "ms": Decimal(1_000_000),
+            "s": Decimal(1_000_000_000),
+            "m": Decimal(60_000_000_000),
+            "h": Decimal(3_600_000_000_000),
+        }
         for m in DUR_PART_RE.finditer(dur):
             if m.start() != pos:
                 raise ValueError("invalid @every duration")
-            total_s += int(m.group(1)) * unit_s[m.group(2)]
+            try:
+                total_ns += Decimal(m.group(1)) * unit_ns[m.group(2)]
+            except InvalidOperation as exc:
+                raise ValueError("invalid @every duration") from exc
             pos = m.end()
         if pos == 0 or pos != len(dur):
             raise ValueError("invalid @every duration")
-        if total_s < 30.0 or total_s > 7 * 24 * 3600.0:
+        if total_ns > (1 << 63) - 1:
+            raise ValueError("@every duration overflow")
+        if total_ns < 30_000_000_000 or total_ns > 7 * 24 * 3600 * 1_000_000_000:
             raise ValueError("@every duration out of range")
         return
     fields = raw.split()
@@ -177,7 +220,7 @@ def _validate_manifest(manifest: dict) -> dict:
     if not isinstance(manifest, dict):
         raise ValueError("manifest must be a JSON object")
     fmt = manifest.get("format", 1)
-    if fmt != 1:
+    if type(fmt) is not int or fmt != 1:
         raise ValueError("unsupported format version")
     pid = str(manifest.get("id", "")).strip()
     if not ID_RE.fullmatch(pid):
@@ -200,20 +243,38 @@ def _validate_manifest(manifest: dict) -> dict:
     kind = str(manifest.get("kind") or "service").strip()
     if kind not in ("service", "task", "page", "runtime"):
         raise ValueError("unsupported kind")
+    privileged = _require_bool(manifest, "privileged", "privileged")
     entry = str(manifest.get("entry") or "").strip()
     web_ui = manifest.get("web_ui")
+    ui_port = 0
+    ui_auto_port = False
+    ui_unix_sock = False
+    ui_static_dir = ""
+    if web_ui is not None:
+        if not isinstance(web_ui, dict):
+            raise ValueError("invalid web_ui")
+        ui_port = _require_port(web_ui, "port", "web_ui.port", forbid_9099=True)
+        ui_auto_port = _require_bool(web_ui, "auto_port", "web_ui.auto_port")
+        ui_unix_sock = _require_bool(web_ui, "unix_socket", "web_ui.unix_socket")
+        if ui_port != 0 and (ui_auto_port or ui_unix_sock):
+            raise ValueError("web_ui.port cannot be combined with auto_port or unix_socket")
+        if ui_auto_port and ui_unix_sock:
+            raise ValueError("web_ui.auto_port and unix_socket are mutually exclusive")
+        raw_static = web_ui.get("static_dir", "")
+        if raw_static is not None and not isinstance(raw_static, str):
+            raise ValueError("invalid web_ui.static_dir")
+        ui_static_dir = (raw_static or "").strip()
+        if ui_static_dir:
+            ui_static_dir = _safe_rel(ui_static_dir)
     if kind == "page":
         if entry:
             raise ValueError("page plugin cannot set entry")
-        if not isinstance(web_ui, dict) or (
-            not web_ui.get("static_dir")
-            and not web_ui.get("port")
-            and not web_ui.get("auto_port")
-            and not web_ui.get("unix_socket")
-        ):
+        if not isinstance(web_ui, dict) or not ui_static_dir:
             raise ValueError("page plugin requires web_ui.static_dir")
+        if ui_port != 0 or ui_auto_port or ui_unix_sock:
+            raise ValueError("page plugin only supports static_dir (cannot set port, auto_port, or unix_socket)")
     elif kind == "runtime":
-        if manifest.get("privileged"):
+        if privileged:
             raise ValueError("runtime package cannot set privileged=true")
         if manifest.get("network") is not None:
             raise ValueError("runtime package cannot declare network hooks")
@@ -254,9 +315,7 @@ def _validate_manifest(manifest: dict) -> dict:
         dep_repo = str(req_pkg.get("repo") or "").strip()
         if dep_repo and not REPO_RE.fullmatch(dep_repo):
             raise ValueError("invalid requires_pkg.repo")
-        dep_opt = req_pkg.get("optional", False)
-        if not isinstance(dep_opt, bool):
-            raise ValueError("invalid requires_pkg.optional")
+        _require_bool(req_pkg, "optional", "requires_pkg.optional")
     reqs = manifest.get("requires")
     if reqs is not None:
         if not isinstance(reqs, dict):
@@ -296,18 +355,6 @@ def _validate_manifest(manifest: dict) -> dict:
         if cpu_aff not in ("", "auto", "non_cpu0"):
             if not cpu_aff.isdigit() or not 0 <= int(cpu_aff) <= 15 or str(int(cpu_aff)) != cpu_aff:
                 raise ValueError("invalid cpu_affinity")
-    if web_ui is not None:
-        if not isinstance(web_ui, dict):
-            raise ValueError("invalid web_ui")
-        ui_port = web_ui.get("port", 0)
-        auto_port = bool(web_ui.get("auto_port", False))
-        unix_sock = bool(web_ui.get("unix_socket", False))
-        if ui_port and (not isinstance(ui_port, int) or isinstance(ui_port, bool) or not 1024 <= ui_port <= 65535 or ui_port == 9099):
-            raise ValueError("invalid web_ui.port")
-        if ui_port and (auto_port or unix_sock):
-            raise ValueError("web_ui.port cannot be combined with auto_port or unix_socket")
-        if auto_port and unix_sock:
-            raise ValueError("web_ui.auto_port and unix_socket are mutually exclusive")
     hc = manifest.get("healthcheck")
     if hc is not None:
         if not isinstance(hc, dict) or kind != "service":
@@ -316,42 +363,47 @@ def _validate_manifest(manifest: dict) -> dict:
         if hp:
             if not hp.startswith("/") or any(ch in hp for ch in " \r\n\t"):
                 raise ValueError("invalid healthcheck.http_path")
-            if not isinstance(web_ui, dict) or (not web_ui.get("port") and not web_ui.get("auto_port") and not web_ui.get("unix_socket")):
+            if not isinstance(web_ui, dict) or (ui_port == 0 and not ui_auto_port and not ui_unix_sock):
                 raise ValueError("healthcheck.http_path requires active web_ui")
-        iv = hc.get("interval_s", 30)
-        if not isinstance(iv, int) or isinstance(iv, bool) or not 10 <= iv <= 300:
-            raise ValueError("invalid healthcheck.interval_s")
-        to = hc.get("timeout_s", 3)
-        if not isinstance(to, int) or isinstance(to, bool) or not 1 <= to <= 15:
-            raise ValueError("invalid healthcheck.timeout_s")
-        rt = hc.get("retries", 3)
-        if not isinstance(rt, int) or isinstance(rt, bool) or not 1 <= rt <= 10:
-            raise ValueError("invalid healthcheck.retries")
+        for field, default, lo, hi in (
+            ("interval_s", 30, 10, 300),
+            ("timeout_s", 3, 1, 15),
+            ("retries", 3, 1, 10),
+        ):
+            val = hc.get(field, 0)
+            if type(val) is not int:
+                raise ValueError(f"invalid healthcheck.{field}")
+            if val == 0:
+                val = default
+            if not lo <= val <= hi:
+                raise ValueError(f"invalid healthcheck.{field}")
     net = manifest.get("network")
     if net is not None:
         if not isinstance(net, dict):
             raise ValueError("invalid network object")
+        net_ports: dict[str, int] = {}
+        net_autos: dict[str, bool] = {}
         for key, auto_key in (
             ("dns_port", "auto_dns_port"),
             ("redirect_tcp_port", "auto_redirect_tcp"),
             ("redirect_udp_port", "auto_redirect_udp"),
         ):
-            port = net.get(key, 0)
-            auto_flag = bool(net.get(auto_key, False))
-            if port and auto_flag:
+            port = _require_port(net, key, f"network.{key}")
+            auto_flag = _require_bool(net, auto_key, f"network.{auto_key}")
+            if port != 0 and auto_flag:
                 raise ValueError(f"{key} and {auto_key} are mutually exclusive")
-            if port and (not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535):
-                raise ValueError(f"invalid {key}")
+            net_ports[key] = port
+            net_autos[auto_key] = auto_flag
         cidrs = net.get("redirect_cidrs")
         if cidrs is not None:
             if not isinstance(cidrs, list):
                 raise ValueError("invalid redirect_cidrs")
             if len(cidrs) > 0:
                 if not (
-                    net.get("redirect_tcp_port")
-                    or net.get("redirect_udp_port")
-                    or net.get("auto_redirect_tcp")
-                    or net.get("auto_redirect_udp")
+                    net_ports["redirect_tcp_port"]
+                    or net_ports["redirect_udp_port"]
+                    or net_autos["auto_redirect_tcp"]
+                    or net_autos["auto_redirect_udp"]
                 ):
                     raise ValueError("redirect_cidrs requires redirect_tcp_port or redirect_udp_port")
                 if len(cidrs) > 16:
@@ -376,7 +428,7 @@ def _validate_manifest(manifest: dict) -> dict:
         for hook in ("net_up", "net_down"):
             val = net.get(hook)
             if val:
-                if not manifest.get("privileged"):
+                if not privileged:
                     raise ValueError(f"{hook} requires privileged=true")
                 _safe_rel(str(val))
     return {
@@ -391,7 +443,7 @@ def _validate_manifest(manifest: dict) -> dict:
         "reload": reload_hook,
         "icon": icon,
         "publisher": str(manifest.get("publisher") or ""),
-        "privileged": bool(manifest.get("privileged", False)),
+        "privileged": privileged,
     }
 
 

@@ -5,7 +5,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -286,6 +288,153 @@ class VerifyRpkgTests(unittest.TestCase):
                 "manifest.json": json.dumps(bad_ui).encode("utf-8"),
                 "bin/run.sh": b"#!/bin/sh\necho ok\n",
             }))
+
+    def test_m31_and_l2_validation_parity_rules(self):
+        # 1. @every fractional, compound, and leading-plus Go durations within [30s, 7d].
+        task_base = {
+            "format": 1,
+            "id": "sched-demo",
+            "name": "Sched Demo",
+            "version": "1.0.0",
+            "arch": "any",
+            "kind": "task",
+            "entry": "bin/run.sh",
+        }
+        for good_sched in ("@every 30.5s", "@every 1m30s", "@every .5m", "@every 30000ms", "@every +1m", "@every 168h"):
+            with self.subTest(good_sched=good_sched):
+                verifier._validate_manifest(dict(task_base, schedule=good_sched))
+        for bad_sched in ("@every 0", "@every 0s", "@every -1m", "@every 29.9s", "@every 5s", "@every 168h1ms", "@every 1d", "@every .s"):
+            with self.subTest(bad_sched=bad_sched), self.assertRaises(ValueError):
+                verifier._validate_manifest(dict(task_base, schedule=bad_sched))
+
+        # 2. Strict boolean checks (reject "false", 1, etc. instead of truthy coercion).
+        svc_base = {
+            "format": 1,
+            "id": "bool-demo",
+            "name": "Bool Demo",
+            "version": "1.0.0",
+            "arch": "any",
+            "kind": "service",
+            "entry": "bin/run.sh",
+        }
+        bad_bool_manifests = [
+            dict(svc_base, privileged="false"),
+            dict(svc_base, requires_pkg={"id": "other-rt", "optional": "false"}),
+            dict(svc_base, web_ui={"auto_port": "false"}),
+            dict(svc_base, web_ui={"unix_socket": "false"}),
+            dict(svc_base, network={"auto_dns_port": 1}),
+            dict(svc_base, network={"auto_redirect_tcp": "false"}),
+            dict(svc_base, network={"auto_redirect_udp": "true"}),
+        ]
+        for idx, bm in enumerate(bad_bool_manifests):
+            with self.subTest(bad_bool=idx), self.assertRaises(ValueError):
+                verifier._validate_manifest(bm)
+
+        # 3. Healthcheck zeros mean defaults (Go parity); negative or out-of-range fail.
+        verifier._validate_manifest(dict(svc_base, healthcheck={"interval_s": 0, "timeout_s": 0, "retries": 0}))
+        for bad_hc in (
+            {"interval_s": -1},
+            {"interval_s": 5},
+            {"timeout_s": -1},
+            {"timeout_s": 20},
+            {"retries": -1},
+            {"retries": 11},
+        ):
+            with self.subTest(bad_hc=bad_hc), self.assertRaises(ValueError):
+                verifier._validate_manifest(dict(svc_base, healthcheck=bad_hc))
+
+        # 4. kind == "page" strictly requires static_dir and forbids dynamic listeners (L2).
+        page_base = {
+            "format": 1,
+            "id": "page-demo",
+            "name": "Page Demo",
+            "version": "1.0.0",
+            "arch": "any",
+            "kind": "page",
+        }
+        verifier._validate_manifest(dict(page_base, web_ui={"static_dir": "web"}))
+        for bad_ui in (
+            {"port": 9118},
+            {"static_dir": "   "},
+            {"static_dir": "web", "port": 9118},
+            {"static_dir": "web", "auto_port": True},
+            {"static_dir": "web", "unix_socket": True},
+        ):
+            with self.subTest(bad_page_ui=bad_ui), self.assertRaises(ValueError):
+                verifier._validate_manifest(dict(page_base, web_ui=bad_ui))
+
+    def test_go_python_lint_parity(self):
+        if not shutil.which("go"):
+            if os.environ.get("REQUIRE_RPKG_INTEROP") == "1":
+                raise RuntimeError("Go is required when REQUIRE_RPKG_INTEROP=1")
+            self.skipTest("go toolchain unavailable")
+
+        go_root = Path(__file__).resolve().parents[1] / "src" / "zteplus"
+        cases = [
+            ("every_fractional", True, {
+                "format": 1, "id": "par-frac", "name": "Parity Frac", "version": "1.0.0",
+                "arch": "any", "kind": "task", "entry": "bin/run.sh", "schedule": "@every 30.5s",
+            }),
+            ("every_negative", False, {
+                "format": 1, "id": "par-neg", "name": "Parity Neg", "version": "1.0.0",
+                "arch": "any", "kind": "task", "entry": "bin/run.sh", "schedule": "@every -1m",
+            }),
+            ("auto_port_string_false", False, {
+                "format": 1, "id": "par-bool", "name": "Parity Bool", "version": "1.0.0",
+                "arch": "any", "kind": "service", "entry": "bin/run.sh", "web_ui": {"auto_port": "false"},
+            }),
+            ("healthcheck_zeros", True, {
+                "format": 1, "id": "par-hc0", "name": "Parity HC0", "version": "1.0.0",
+                "arch": "any", "kind": "service", "entry": "bin/run.sh",
+                "healthcheck": {"interval_s": 0, "timeout_s": 0, "retries": 0},
+            }),
+            ("page_auto_port", False, {
+                "format": 1, "id": "par-page-ap", "name": "Parity Page AP", "version": "1.0.0",
+                "arch": "any", "kind": "page", "web_ui": {"static_dir": "web", "auto_port": True},
+            }),
+            ("page_unix_socket", False, {
+                "format": 1, "id": "par-page-us", "name": "Parity Page US", "version": "1.0.0",
+                "arch": "any", "kind": "page", "web_ui": {"static_dir": "web", "unix_socket": True},
+            }),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            env = {
+                **os.environ,
+                "GOPROXY": "off", "GOSUMDB": "off", "GOTOOLCHAIN": "local",
+                "GOWORK": "off", "CGO_ENABLED": "0",
+            }
+            rpkg_bin = work / "rpkg"
+            built = subprocess.run(
+                ["go", "build", "-buildvcs=false", "-trimpath", "-o", str(rpkg_bin), "./cmd/rpkg"],
+                cwd=go_root, env=env, capture_output=True, timeout=180,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr.decode(errors="replace"))
+
+            for name, expect_ok, manifest in cases:
+                with self.subTest(case=name):
+                    pdir = work / name
+                    pdir.mkdir()
+                    (pdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                    if manifest.get("entry"):
+                        ep = pdir / manifest["entry"]
+                        ep.parent.mkdir(parents=True, exist_ok=True)
+                        ep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                        ep.chmod(0o755)
+                    if manifest.get("kind") == "page":
+                        (pdir / "web").mkdir(exist_ok=True)
+                        (pdir / "web" / "index.html").write_text("<h1>ok</h1>", encoding="utf-8")
+
+                    py_ok = True
+                    try:
+                        verifier._validate_manifest(manifest)
+                    except ValueError:
+                        py_ok = False
+                    go_res = subprocess.run([str(rpkg_bin), "lint", "-dir", str(pdir)], capture_output=True, timeout=20)
+                    go_ok = go_res.returncode == 0
+                    self.assertEqual(py_ok, expect_ok, f"python result mismatch for {name}")
+                    self.assertEqual(go_ok, expect_ok, f"go result mismatch for {name}: {go_res.stderr.decode(errors='replace')}")
+                    self.assertEqual(py_ok, go_ok, f"go/python parity mismatch for {name}")
 
 
 if __name__ == "__main__":

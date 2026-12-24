@@ -379,8 +379,11 @@ func (m *Manifest) NormalizeAndValidate() error {
 		if m.Entry != "" {
 			return errors.New("rpkg: page plugin cannot set entry")
 		}
-		if m.WebUI == nil || (m.WebUI.StaticDir == "" && m.WebUI.Port == 0 && !m.WebUI.AutoPort && !m.WebUI.UnixSocket) {
+		if m.WebUI == nil || strings.TrimSpace(m.WebUI.StaticDir) == "" {
 			return errors.New("rpkg: page plugin requires web_ui.static_dir")
+		}
+		if m.WebUI.Port != 0 || m.WebUI.AutoPort || m.WebUI.UnixSocket {
+			return errors.New("rpkg: page plugin only supports static_dir (cannot set port, auto_port, or unix_socket)")
 		}
 	case KindRuntime:
 		if m.Privileged {
@@ -621,7 +624,7 @@ func (m *Manifest) NormalizeAndValidate() error {
 		if u.Port != 0 && (u.Port < 1024 || u.Port > 65535 || u.Port == 9099) {
 			return fmt.Errorf("rpkg: invalid web_ui.port %d", u.Port)
 		}
-		if u.StaticDir != "" {
+		if u.StaticDir = strings.TrimSpace(u.StaticDir); u.StaticDir != "" {
 			clean, err := SafeRelPath(u.StaticDir)
 			if err != nil {
 				return fmt.Errorf("rpkg: invalid web_ui.static_dir: %w", err)

@@ -51,6 +51,7 @@ const (
 	devMaxNotifications = 20
 	devMaxEventQueue    = 16
 	devMaxSubscribers   = 16
+	devPluginUICSP      = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
 )
 
 type devConfig struct {
@@ -612,6 +613,9 @@ type devServer struct {
 	proxy          *httputil.ReverseProxy
 	proxyTransport *http.Transport
 
+	lifecycleMu sync.Mutex
+	stopProc    func(*devRunningProc) error
+
 	mu        sync.Mutex
 	proc      *devRunningProc
 	lastExit  string
@@ -820,7 +824,10 @@ func startDevServer(ctx context.Context, cfg devConfig) (*devServer, error) {
 	}
 
 	if ds.shouldRunProcess() {
-		if _, err := ds.startPluginProcess(); err != nil {
+		ds.lifecycleMu.Lock()
+		_, err := ds.startPluginProcessLocked()
+		ds.lifecycleMu.Unlock()
+		if err != nil {
 			_ = ln.Close()
 			_ = hostAPI.Close()
 			if ds.proxyTransport != nil {
@@ -908,6 +915,8 @@ func (d *devServer) initProxy() error {
 	}
 	proxy.ModifyResponse = func(res *http.Response) error {
 		res.Header.Del("Set-Cookie")
+		res.Header.Set("X-Content-Type-Options", "nosniff")
+		res.Header.Set("Content-Security-Policy", devPluginUICSP)
 		if loc := res.Header.Get("Location"); strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") {
 			if prefix := strings.TrimSuffix(uiPath, "/"); prefix != "" && strings.HasPrefix(loc, prefix+"/") {
 				loc = strings.TrimPrefix(loc, prefix)
@@ -952,7 +961,21 @@ func (d *devServer) pluginEnvVars() map[string]string {
 	return vars
 }
 
-func (d *devServer) startPluginProcess() (int, error) {
+func (d *devServer) stopPluginProc(p *devRunningProc) error {
+	if d.stopProc != nil {
+		return d.stopProc(p)
+	}
+	return p.stop()
+}
+
+// startPluginProcessLocked spawns the plugin process. Callers MUST hold d.lifecycleMu.
+func (d *devServer) startPluginProcessLocked() (int, error) {
+	d.mu.Lock()
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
+		return 0, errors.New("dev server closing")
+	}
 	entryPath := filepath.Join(d.absDir, filepath.FromSlash(d.manifest.Entry))
 	if _, err := os.Stat(entryPath); err != nil {
 		return 0, fmt.Errorf("plugin entry not found (%s): %w", entryPath, err)
@@ -1028,14 +1051,17 @@ func (d *devServer) Close() error {
 	d.closeOnce.Do(func() {
 		close(d.closingCh)
 
+		d.lifecycleMu.Lock()
 		d.mu.Lock()
 		d.closed = true
 		proc := d.proc
 		d.mu.Unlock()
+		stopErr := d.stopPluginProc(proc)
+		d.lifecycleMu.Unlock()
 
 		d.hostAPI.cancelStreams()
-		if err := proc.stop(); err != nil {
-			retErr = errors.Join(retErr, err)
+		if stopErr != nil {
+			retErr = errors.Join(retErr, stopErr)
 		}
 		if err := d.hostAPI.Close(); err != nil {
 			retErr = errors.Join(retErr, err)
@@ -1136,6 +1162,10 @@ func (d *devServer) handlePluginUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", devPluginUICSP)
+	if strings.HasSuffix(strings.ToLower(full), ".js") {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	}
 	http.ServeFile(w, r, full)
 }
 
@@ -1223,6 +1253,9 @@ func (d *devServer) handleDevReload(w http.ResponseWriter, _ *http.Request) {
 		writeDevJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "static"})
 		return
 	}
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+
 	d.mu.Lock()
 	closed := d.closed
 	proc := d.proc
@@ -1244,9 +1277,12 @@ func (d *devServer) handleDevReload(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	if proc != nil {
-		_ = proc.stop()
+		if err := d.stopPluginProc(proc); err != nil {
+			writeDevJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": fmt.Sprintf("stop previous process failed: %v", err)})
+			return
+		}
 	}
-	pid, err := d.startPluginProcess()
+	pid, err := d.startPluginProcessLocked()
 	if err != nil {
 		writeDevJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return

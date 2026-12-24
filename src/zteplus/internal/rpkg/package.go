@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,13 +27,29 @@ import (
 var (
 	ErrInvalidSignature = errors.New("rpkg: Ed25519 签名校验失败")
 	ErrTooLarge         = errors.New("rpkg: 插件包或解压体积超过限制")
+
+	// Overridable in unit tests to simulate non-POSIX chmod failures.
+	chmodFile = os.Chmod
 )
 
 const (
 	SigVerified         = "verified"
 	SigSignedUnverified = "signed_unverified"
 	SigUnsigned         = "unsigned"
+
+	DefaultMaxFiles       = 2048
+	DefaultAllocBlockSize = int64(4096)
 )
+
+// ExtractOptions configures extraction limits, block-aligned disk estimation,
+// and filesystem compatibility (e.g. non-POSIX USB mounts such as FAT32/exFAT/NTFS).
+type ExtractOptions struct {
+	MaxPackage       int64
+	MaxExpanded      int64
+	MaxFiles         int
+	AllocBlockSize   int64
+	TolerateChmodErr bool
+}
 
 // FileEntry summarizes one file inside an .rpkg archive.
 type FileEntry struct {
@@ -42,15 +59,16 @@ type FileEntry struct {
 
 // Report is the result of inspecting, packing, or extracting an .rpkg file.
 type Report struct {
-	Manifest        Manifest    `json:"manifest"`
-	Schema          *UISchema   `json:"schema,omitempty"`
-	Files           []FileEntry `json:"files"`
-	PackageBytes    int64       `json:"package_bytes"`
-	ExpandedBytes   int64       `json:"expanded_bytes"`
-	SHA256          string      `json:"package_sha256"`
-	SignatureStatus string      `json:"signature_status"` // verified | signed_unverified | unsigned
-	Publisher       string      `json:"publisher,omitempty"`
-	Warnings        []string    `json:"warnings,omitempty"`
+	Manifest           Manifest    `json:"manifest"`
+	Schema             *UISchema   `json:"schema,omitempty"`
+	Files              []FileEntry `json:"files"`
+	PackageBytes       int64       `json:"package_bytes"`
+	ExpandedBytes      int64       `json:"expanded_bytes"`
+	EstimatedDiskBytes int64       `json:"estimated_disk_bytes,omitempty"`
+	SHA256             string      `json:"package_sha256"`
+	SignatureStatus    string      `json:"signature_status"` // verified | signed_unverified | unsigned
+	Publisher          string      `json:"publisher,omitempty"`
+	Warnings           []string    `json:"warnings,omitempty"`
 }
 
 // PackOptions controls deterministic .rpkg creation.
@@ -111,7 +129,7 @@ func VerifyManifest(manifestRaw, sig []byte, pub ed25519.PublicKey) bool {
 
 // Inspect validates an .rpkg archive without extracting it to disk.
 func Inspect(ctx context.Context, r io.ReaderAt, size int64, pub ed25519.PublicKey) (*Report, error) {
-	return readArchive(ctx, r, size, "", pub, MaxPackage, MaxExpanded)
+	return ExtractWithOptions(ctx, r, size, "", pub, ExtractOptions{})
 }
 
 // Extract validates and unpacks an .rpkg archive into dstDir (which must exist).
@@ -121,18 +139,68 @@ func Extract(ctx context.Context, r io.ReaderAt, size int64, dstDir string, pub 
 
 // InspectWithLimits validates an .rpkg archive with explicit package/expanded caps.
 func InspectWithLimits(ctx context.Context, r io.ReaderAt, size int64, pub ed25519.PublicKey, maxPkg, maxExp int64) (*Report, error) {
-	return readArchive(ctx, r, size, "", pub, maxPkg, maxExp)
+	if maxPkg <= 0 || maxExp <= 0 {
+		return nil, ErrTooLarge
+	}
+	return ExtractWithOptions(ctx, r, size, "", pub, ExtractOptions{
+		MaxPackage:  maxPkg,
+		MaxExpanded: maxExp,
+	})
 }
 
 // ExtractLimited caps peak staged bytes, including concurrent .xz and raw entry.
 func ExtractLimited(ctx context.Context, r io.ReaderAt, size int64, dstDir string, pub ed25519.PublicKey, limit int64) (*Report, error) {
-	return readArchive(ctx, r, size, dstDir, pub, MaxPackage, min(MaxExpanded, limit))
+	if limit <= 0 {
+		return nil, ErrTooLarge
+	}
+	return ExtractWithOptions(ctx, r, size, dstDir, pub, ExtractOptions{
+		MaxPackage:  MaxPackage,
+		MaxExpanded: min(MaxExpanded, limit),
+	})
 }
 
 // ExtractWithLimits unpacks an .rpkg archive with explicit package and expanded size limits
 // (used for external USB storage targets that safely exceed the 32/64 MiB internal flash cap).
 func ExtractWithLimits(ctx context.Context, r io.ReaderAt, size int64, dstDir string, pub ed25519.PublicKey, maxPkg, maxExp int64) (*Report, error) {
-	return readArchive(ctx, r, size, dstDir, pub, maxPkg, maxExp)
+	if maxPkg <= 0 || maxExp <= 0 {
+		return nil, ErrTooLarge
+	}
+	return ExtractWithOptions(ctx, r, size, dstDir, pub, ExtractOptions{
+		MaxPackage:  maxPkg,
+		MaxExpanded: maxExp,
+	})
+}
+
+// ExtractWithOptions validates and (when dst != "") unpacks an .rpkg archive
+// using explicit size, file-count, block-alignment, and chmod-tolerance options.
+func ExtractWithOptions(ctx context.Context, r io.ReaderAt, size int64, dst string, trusted ed25519.PublicKey, opts ExtractOptions) (*Report, error) {
+	if opts.MaxPackage <= 0 {
+		opts.MaxPackage = MaxPackage
+	}
+	if opts.MaxExpanded <= 0 {
+		opts.MaxExpanded = MaxExpanded
+	}
+	if opts.MaxFiles <= 0 {
+		opts.MaxFiles = DefaultMaxFiles
+	}
+	if opts.AllocBlockSize <= 0 {
+		opts.AllocBlockSize = DefaultAllocBlockSize
+	}
+	return readArchive(ctx, r, size, dst, trusted, opts)
+}
+
+func alignUp(n, block int64) int64 {
+	if n <= 0 || block <= 1 {
+		return n
+	}
+	rem := n % block
+	if rem == 0 {
+		return n
+	}
+	if n > math.MaxInt64-(block-rem) {
+		return math.MaxInt64
+	}
+	return n + (block - rem)
 }
 
 func openTarStream(ctx context.Context, r io.ReaderAt, size int64) (*tar.Reader, func(), error) {
@@ -197,7 +265,9 @@ func startXZDecompress(ctx context.Context, src io.Reader, dst io.Writer) (*exec
 	return nil, errors.New("rpkg: xz decompressor unavailable")
 }
 
-func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, pub ed25519.PublicKey, maxPkg, maxExp int64) (*Report, error) {
+func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, pub ed25519.PublicKey, opts ExtractOptions) (*Report, error) {
+	maxPkg := opts.MaxPackage
+	maxExp := opts.MaxExpanded
 	if size <= 0 || size > maxPkg {
 		return nil, ErrTooLarge
 	}
@@ -215,14 +285,15 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 	defer closeStream()
 
 	var (
-		manifestRaw []byte
-		sigRaw      []byte
-		schemaRaw   []byte
-		files       []FileEntry
-		fileSet     = map[string]bool{}
-		fileSizes   = map[string]int64{}
-		digests     = map[string]string{}
-		expanded    int64
+		manifestRaw   []byte
+		sigRaw        []byte
+		schemaRaw     []byte
+		files         []FileEntry
+		fileSet       = map[string]bool{}
+		fileSizes     = map[string]int64{}
+		digests       = map[string]string{}
+		expanded      int64
+		estimatedDisk int64
 	)
 
 	for {
@@ -246,12 +317,17 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 		if fileSet[name] {
 			return nil, fmt.Errorf("rpkg: duplicate entry %q", name)
 		}
-		if hdr.Size < 0 || expanded+hdr.Size > maxExp {
+		if len(files) >= opts.MaxFiles {
+			return nil, ErrTooLarge
+		}
+		entryDisk := alignUp(hdr.Size, opts.AllocBlockSize)
+		if hdr.Size < 0 || hdr.Size > maxExp-expanded || entryDisk > maxExp-estimatedDisk {
 			return nil, ErrTooLarge
 		}
 		fileSet[name] = true
 		fileSizes[name] = hdr.Size
 		expanded += hdr.Size
+		estimatedDisk += entryDisk
 		files = append(files, FileEntry{Path: name, Size: hdr.Size})
 
 		var capture *[]byte
@@ -355,7 +431,7 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 			if dstDir != "" && !hasRaw && hasXZ {
 				xzPath := filepath.Join(dstDir, filepath.FromSlash(m.Entry+".xz"))
 				rawPath := filepath.Join(dstDir, filepath.FromSlash(m.Entry))
-				if err := decompressXZFile(ctx, xzPath, rawPath, maxExp-expanded); err != nil {
+				if err := decompressXZFile(ctx, xzPath, rawPath, min(maxExp-expanded, maxExp-estimatedDisk)); err != nil {
 					return nil, err
 				}
 				if err := os.Remove(xzPath); err != nil {
@@ -364,7 +440,7 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 			}
 			if dstDir != "" {
 				rawPath := filepath.Join(dstDir, filepath.FromSlash(m.Entry))
-				if err := os.Chmod(rawPath, 0o755); err != nil {
+				if err := chmodFile(rawPath, 0o755); err != nil && !opts.TolerateChmodErr {
 					return nil, err
 				}
 			}
@@ -459,15 +535,16 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 	}
 
 	return &Report{
-		Manifest:        m,
-		Schema:          schema,
-		Files:           files,
-		PackageBytes:    size,
-		ExpandedBytes:   expanded,
-		SHA256:          pkgSHA,
-		SignatureStatus: sigStatus,
-		Publisher:       publisher,
-		Warnings:        warnings,
+		Manifest:           m,
+		Schema:             schema,
+		Files:              files,
+		PackageBytes:       size,
+		ExpandedBytes:      expanded,
+		EstimatedDiskBytes: estimatedDisk,
+		SHA256:             pkgSHA,
+		SignatureStatus:    sigStatus,
+		Publisher:          publisher,
+		Warnings:           warnings,
 	}, nil
 }
 

@@ -271,6 +271,81 @@ func main() {
             "ddns-stub:hi",
         )
 
+    def test_h10_refuses_unmarked_dir_and_overlapping_paths(self) -> None:
+        specs = build_box.parse_applets("ddns")
+        unmarked = self.tmp / "user-data"
+        unmarked.mkdir()
+        keep = unmarked / "important.txt"
+        keep.write_text("do-not-delete", encoding="utf-8")
+
+        # H10: refuse to delete an existing non-empty directory without marker.
+        with self.assertRaises(ValueError):
+            build_box.generate_box_module(unmarked, self.plugins_dir, specs)
+        self.assertTrue(keep.exists())
+        self.assertEqual(keep.read_text(encoding="utf-8"), "do-not-delete")
+
+        # H10: refuse to overwrite or overlap plugins-dir (parent, equal, or child).
+        for bad_target in (self.plugins_dir, self.plugins_dir.parent, self.plugins_dir / "nested-out"):
+            with self.subTest(bad_target=bad_target), self.assertRaises(ValueError):
+                build_box.generate_box_module(bad_target, self.plugins_dir, specs)
+
+        # CLI also rejects --out / --pack-rpkg overlapping --plugins-dir.
+        with self.assertRaises(ValueError):
+            build_box.main([
+                "--plugins-dir", str(self.plugins_dir),
+                "--applets", "ddns",
+                "--arch", "arm64",
+                "--out", str(self.plugins_dir / "bad-out"),
+            ])
+
+    def test_l3_relative_out_and_l4_pack_rpkg_arch_guard(self) -> None:
+        # L4: pack_runtime_rpkg rejects amd64, host, and any (never downgrades to "any").
+        fake_bin = self.tmp / "fake-box"
+        fake_elf = bytearray(64)
+        fake_elf[0:4] = b"\x7fELF"
+        fake_elf[4] = 2
+        struct.pack_into("<H", fake_elf, 18, 183)
+        fake_bin.write_bytes(bytes(fake_elf))
+        for bad_arch in ("amd64", "host", "any"):
+            with self.subTest(bad_arch=bad_arch), self.assertRaises(ValueError):
+                build_box.pack_runtime_rpkg(fake_bin, self.tmp / f"bad-{bad_arch}.rpkg", arch=bad_arch)
+
+        # L4: CLI rejects --pack-rpkg with --arch amd64 or --arch host.
+        for bad_arch in ("amd64", "host"):
+            with self.subTest(cli_bad_arch=bad_arch), self.assertRaises(SystemExit):
+                build_box.main([
+                    "--plugins-dir", str(self.plugins_dir),
+                    "--applets", "ddns",
+                    "--arch", bad_arch,
+                    "--pack-rpkg", str(self.tmp / f"cli-bad-{bad_arch}.rpkg"),
+                ])
+
+        # L3 + L4: relative --out and --pack-rpkg resolve correctly before cwd changes for `go build`.
+        caller_cwd = self.tmp / "caller"
+        caller_cwd.mkdir()
+        script_path = Path(__file__).resolve().parent / "build_box.py"
+        res = subprocess.run(
+            [
+                sys.executable, str(script_path),
+                "--plugins-dir", str(self.plugins_dir),
+                "--applets", "ddns",
+                "--arch", "arm64",
+                "--out", "rel-out/zteplus-box-arm64",
+                "--pack-rpkg", "rel-out/zteplus-box.rpkg",
+            ],
+            cwd=caller_cwd,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rel_bin = caller_cwd / "rel-out" / "zteplus-box-arm64"
+        rel_rpkg = caller_cwd / "rel-out" / "zteplus-box.rpkg"
+        self.assertTrue(rel_bin.is_file())
+        self.assertTrue(rel_rpkg.is_file())
+        report = verify_rpkg.verify_files(rel_rpkg)
+        self.assertEqual(report["arch"], "arm64")
+        self.assertEqual(report["kind"], "runtime")
+
 
 if __name__ == "__main__":
     unittest.main()

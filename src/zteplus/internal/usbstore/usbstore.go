@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,6 +27,8 @@ const (
 	// MinBindBytes is the minimum free space required to bind a USB volume (64 MiB).
 	MinBindBytes = int64(64 << 20)
 
+	maxVolumeIDBytes = 128
+
 	procMountsPath = "/proc/mounts"
 	sysBlockPath   = "/sys/block"
 )
@@ -37,6 +40,8 @@ var (
 	ErrReadOnly = errors.New("usbstore: USB 存储卷只读或不可写")
 	// ErrInvalidMountPoint indicates an empty or reserved system/flash path.
 	ErrInvalidMountPoint = errors.New("usbstore: 不允许绑定系统或原厂闪存挂载点")
+	// ErrVolumeMismatch indicates a mounted volume's volume-id does not match the expected binding.
+	ErrVolumeMismatch = errors.New("usbstore: 存储卷 ID 不匹配")
 )
 
 // FSReader abstracts filesystem reads needed for /proc/mounts and sysfs inspection.
@@ -144,11 +149,9 @@ func DiscoverVolumes(fs FSReader, stat StatFS) ([]Volume, error) {
 			NoExec:      noExec,
 			ExecCapable: execCapable,
 		}
-		if idRaw, err := fs.ReadFile(filepath.Join(mountPoint, MetaDir, VolumeIDFile)); err == nil {
-			if id := strings.TrimSpace(string(idRaw)); validVolumeID(id) {
-				v.VolumeID = id
-				v.Bound = true
-			}
+		if id, ok := readVolumeID(fs, mountPoint); ok {
+			v.VolumeID = id
+			v.Bound = true
 		}
 		// Later entries win on duplicate mountpoints, matching VFS stacking order.
 		byMount[mountPoint] = v
@@ -164,13 +167,177 @@ func DiscoverVolumes(fs FSReader, stat StatFS) ([]Volume, error) {
 	return vols, nil
 }
 
-// BindVolume verifies mountPoint is writable with at least MinBindBytes free,
-// creates <mountPoint>/.zteplus/, writes a random hex volume-id if absent,
-// and returns the VolumeID. Stock mountpoints are never modified or unmounted.
-func BindVolume(mountPoint string, stat StatFS) (string, error) {
+func cleanBindMountPoint(mountPoint string) (string, error) {
 	clean := filepath.Clean(strings.TrimSpace(mountPoint))
 	if clean == "" || clean == "." || isReservedBindTarget(clean) {
 		return "", fmt.Errorf("%w: %q", ErrInvalidMountPoint, mountPoint)
+	}
+	return clean, nil
+}
+
+func openMetaRoot(mountPoint string, create bool) (*os.Root, error) {
+	clean, err := cleanBindMountPoint(mountPoint)
+	if err != nil {
+		return nil, err
+	}
+	mountRoot, err := os.OpenRoot(clean)
+	if err != nil {
+		return nil, err
+	}
+	defer mountRoot.Close()
+
+	mountInfo, err := mountRoot.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	if !mountInfo.IsDir() {
+		return nil, fmt.Errorf("%w: %q 不是目录", ErrInvalidMountPoint, clean)
+	}
+
+	metaInfo, err := mountRoot.Lstat(MetaDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) || !create {
+			return nil, err
+		}
+		if mkErr := mountRoot.Mkdir(MetaDir, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return nil, wrapWriteErr(mkErr)
+		}
+		metaInfo, err = mountRoot.Lstat(MetaDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if metaInfo.Mode()&os.ModeSymlink != 0 || !metaInfo.IsDir() {
+		return nil, fmt.Errorf("%w: %s 不是普通目录或为符号链接", ErrInvalidMountPoint, MetaDir)
+	}
+	if same, known := sameDevice(mountInfo, metaInfo); known && !same {
+		return nil, fmt.Errorf("%w: %s 跨文件系统", ErrInvalidMountPoint, MetaDir)
+	}
+
+	metaRoot, err := mountRoot.OpenRoot(MetaDir)
+	if err != nil {
+		return nil, err
+	}
+	openedInfo, err := metaRoot.Stat(".")
+	if err != nil {
+		_ = metaRoot.Close()
+		return nil, err
+	}
+	if !openedInfo.IsDir() || !os.SameFile(metaInfo, openedInfo) {
+		_ = metaRoot.Close()
+		return nil, fmt.Errorf("%w: %s 在打开期间发生变化", ErrInvalidMountPoint, MetaDir)
+	}
+	if same, known := sameDevice(mountInfo, openedInfo); known && !same {
+		_ = metaRoot.Close()
+		return nil, fmt.Errorf("%w: %s 跨文件系统", ErrInvalidMountPoint, MetaDir)
+	}
+	return metaRoot, nil
+}
+
+// OpenMetaRoot validates mountPoint, rejects symlinked or cross-filesystem
+// .zteplus directories, creates .zteplus if absent, and returns a confined
+// *os.Root for it. The caller must close the returned root.
+func OpenMetaRoot(mountPoint string) (*os.Root, error) {
+	return openMetaRoot(mountPoint, true)
+}
+
+// OpenExistingMetaRoot performs the same boundary, symlink, and same-device
+// checks as OpenMetaRoot without creating .zteplus. Returns os.ErrNotExist if
+// .zteplus is absent. The caller must close the returned root.
+func OpenExistingMetaRoot(mountPoint string) (*os.Root, error) {
+	return openMetaRoot(mountPoint, false)
+}
+
+// VerifyVolumeAt safely opens mountPoint/.zteplus, reads volume-id as a
+// bounded regular file (<= 128 bytes), verifies it exactly matches
+// expectedVolID, and returns the confined *os.Root for .zteplus.
+// The caller must close the returned root.
+func VerifyVolumeAt(mountPoint, expectedVolID string) (*os.Root, error) {
+	want := strings.TrimSpace(expectedVolID)
+	if !validVolumeID(want) {
+		return nil, fmt.Errorf("%w: 无效的卷 ID", ErrInvalidMountPoint)
+	}
+	metaRoot, err := OpenExistingMetaRoot(mountPoint)
+	if err != nil {
+		return nil, err
+	}
+	id, err := readVolumeIDFromRoot(metaRoot)
+	if err != nil {
+		_ = metaRoot.Close()
+		return nil, err
+	}
+	if id != want {
+		_ = metaRoot.Close()
+		return nil, fmt.Errorf("%w: got %q, want %q", ErrVolumeMismatch, id, want)
+	}
+	return metaRoot, nil
+}
+
+func readVolumeID(fs FSReader, mountPoint string) (string, bool) {
+	if _, isOS := fs.(osFSReader); isOS {
+		metaRoot, err := OpenExistingMetaRoot(mountPoint)
+		if err != nil {
+			return "", false
+		}
+		defer metaRoot.Close()
+		id, err := readVolumeIDFromRoot(metaRoot)
+		if err != nil || !validVolumeID(id) {
+			return "", false
+		}
+		return id, true
+	}
+	idRaw, err := fs.ReadFile(filepath.Join(mountPoint, MetaDir, VolumeIDFile))
+	if err != nil || len(idRaw) > maxVolumeIDBytes {
+		return "", false
+	}
+	id := strings.TrimSpace(string(idRaw))
+	if !validVolumeID(id) {
+		return "", false
+	}
+	return id, true
+}
+
+func readVolumeIDFromRoot(metaRoot *os.Root) (string, error) {
+	info, err := metaRoot.Lstat(VolumeIDFile)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: %s 不是普通文件", ErrInvalidMountPoint, VolumeIDFile)
+	}
+	if info.Size() > maxVolumeIDBytes {
+		return "", fmt.Errorf("%w: %s 超过 %d 字节上限", ErrInvalidMountPoint, VolumeIDFile, maxVolumeIDBytes)
+	}
+	f, err := metaRoot.Open(VolumeIDFile)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return "", fmt.Errorf("%w: %s 在读取期间发生变化或不是普通文件", ErrInvalidMountPoint, VolumeIDFile)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxVolumeIDBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxVolumeIDBytes {
+		return "", fmt.Errorf("%w: %s 超过 %d 字节上限", ErrInvalidMountPoint, VolumeIDFile, maxVolumeIDBytes)
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+// BindVolume verifies mountPoint is writable with at least MinBindBytes free,
+// creates <mountPoint>/.zteplus/ safely within an os.Root boundary, writes a
+// random hex volume-id if absent, and returns the VolumeID. Stock mountpoints
+// are never modified or unmounted.
+func BindVolume(mountPoint string, stat StatFS) (string, error) {
+	clean, err := cleanBindMountPoint(mountPoint)
+	if err != nil {
+		return "", err
 	}
 	if stat == nil {
 		stat = osStatFS{}
@@ -190,15 +357,15 @@ func BindVolume(mountPoint string, stat StatFS) (string, error) {
 		return "", fmt.Errorf("%w（当前可用 %.1f MiB）", ErrInsufficientSpace, float64(free)/(1024*1024))
 	}
 
-	metaDir := filepath.Join(clean, MetaDir)
-	if err := os.MkdirAll(metaDir, 0o755); err != nil {
-		return "", wrapWriteErr(err)
+	metaRoot, err := OpenMetaRoot(clean)
+	if err != nil {
+		return "", err
 	}
+	defer metaRoot.Close()
 
-	idPath := filepath.Join(metaDir, VolumeIDFile)
-	if raw, err := os.ReadFile(idPath); err == nil {
-		if existing := strings.TrimSpace(string(raw)); validVolumeID(existing) {
-			if err := probeWritable(metaDir); err != nil {
+	if existing, err := readVolumeIDFromRoot(metaRoot); err == nil {
+		if validVolumeID(existing) {
+			if err := probeWritableRoot(metaRoot); err != nil {
 				return "", wrapWriteErr(err)
 			}
 			return existing, nil
@@ -212,7 +379,7 @@ func BindVolume(mountPoint string, stat StatFS) (string, error) {
 		return "", err
 	}
 	id := hex.EncodeToString(buf[:])
-	if err := writeFilePortable(idPath, []byte(id+"\n")); err != nil {
+	if err := writeFilePortableRoot(metaRoot, VolumeIDFile, []byte(id+"\n")); err != nil {
 		return "", wrapWriteErr(err)
 	}
 	return id, nil
@@ -254,28 +421,44 @@ func scoreVolume(v Volume) int {
 	return score
 }
 
-func probeWritable(dir string) error {
-	f, err := os.CreateTemp(dir, ".write-probe-*")
+func createTempInRoot(root *os.Root, prefix string) (*os.File, string, error) {
+	for i := 0; i < 16; i++ {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return nil, "", err
+		}
+		name := prefix + hex.EncodeToString(rnd[:])
+		f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			return f, name, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", os.ErrExist
+}
+
+func probeWritableRoot(root *os.Root) error {
+	f, name, err := createTempInRoot(root, ".write-probe-")
 	if err != nil {
 		return err
 	}
-	name := f.Name()
 	closeErr := f.Close()
-	rmErr := os.Remove(name)
+	rmErr := root.Remove(name)
 	return errors.Join(closeErr, rmErr)
 }
 
-// writeFilePortable writes data via temp file + fsync + rename without failing
-// when non-POSIX USB filesystems (exFAT/FAT32) reject chmod or directory fsync.
-func writeFilePortable(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+// writeFilePortableRoot writes data via temp file + fsync + rename inside root
+// without failing when non-POSIX USB filesystems (exFAT/FAT32/NTFS) reject
+// chmod or directory fsync.
+func writeFilePortableRoot(root *os.Root, name string, data []byte) error {
+	f, tmp, err := createTempInRoot(root, "."+filepath.Base(name)+".tmp-")
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
 	defer func() {
-		_ = os.Remove(tmp)
+		_ = root.Remove(tmp)
 	}()
 	_ = f.Chmod(0o644)
 	if _, err := f.Write(data); err != nil {
@@ -289,10 +472,10 @@ func writeFilePortable(path string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := root.Rename(tmp, name); err != nil {
 		return err
 	}
-	if d, err := os.Open(dir); err == nil {
+	if d, err := root.Open("."); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
 	}
@@ -329,8 +512,18 @@ func isPseudoFS(fsType string) bool {
 	}
 }
 
+func isNetworkFS(fsType string) bool {
+	switch fsType {
+	case "nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "sshfs",
+		"9p", "davfs", "davfs2", "afs", "glusterfs", "ceph":
+		return true
+	default:
+		return false
+	}
+}
+
 func isIgnoredMount(mountPoint, fsType string) bool {
-	if isPseudoFS(fsType) {
+	if isPseudoFS(fsType) || isNetworkFS(fsType) {
 		return true
 	}
 	switch mountPoint {
@@ -389,18 +582,27 @@ func hasUSBMountPrefix(mountPoint string) bool {
 }
 
 func isRemovableOrUSBMount(fs FSReader, device, mountPoint string) bool {
-	if strings.HasPrefix(device, "/dev/sd") || strings.HasPrefix(device, "/dev/mmcblk") {
+	removable, isUSB, known := sysfsRemovableState(fs, device)
+	if isUSB || removable {
 		return true
 	}
-	if hasUSBMountPrefix(mountPoint) {
+	if known {
+		// Explicitly non-removable and not on a USB bus (e.g. fixed eMMC/SATA/NVMe).
+		return false
+	}
+	if strings.HasPrefix(device, "/dev/mmcblk") {
+		// Do not unconditionally accept mmcblk*: require removable=1 or USB topology.
+		return false
+	}
+	if strings.HasPrefix(device, "/dev/sd") {
 		return true
 	}
-	return isSysfsRemovableOrUSB(fs, device)
+	return hasUSBMountPrefix(mountPoint)
 }
 
-func isSysfsRemovableOrUSB(fs FSReader, device string) bool {
+func sysfsRemovableState(fs FSReader, device string) (removable, isUSB, known bool) {
 	if !strings.HasPrefix(device, "/dev/") {
-		return false
+		return false, false, false
 	}
 	resolved := device
 	if realDev, err := fs.EvalSymlinks(device); err == nil && strings.HasPrefix(realDev, "/dev/") {
@@ -408,20 +610,17 @@ func isSysfsRemovableOrUSB(fs FSReader, device string) bool {
 	}
 	disk := baseBlockDevice(filepath.Base(resolved))
 	if disk == "" {
-		return false
+		return false, false, false
 	}
 	sysDir := filepath.Join(sysBlockPath, disk)
 	if raw, err := fs.ReadFile(filepath.Join(sysDir, "removable")); err == nil {
-		if strings.TrimSpace(string(raw)) == "1" {
-			return true
-		}
+		known = true
+		removable = strings.TrimSpace(string(raw)) == "1"
 	}
 	if target, err := fs.EvalSymlinks(sysDir); err == nil {
-		if strings.Contains(target, "/usb") {
-			return true
-		}
+		isUSB = strings.Contains(target, "/usb")
 	}
-	return false
+	return removable, isUSB, known
 }
 
 // baseBlockDevice converts partition device names to their parent /sys/block entry:

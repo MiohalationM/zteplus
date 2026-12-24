@@ -151,26 +151,66 @@ func (s *Schedule) Next(t time.Time) time.Time {
 	// Advance to the start of the next whole minute.
 	cand := t.Truncate(time.Minute).Add(time.Minute)
 	limit := cand.AddDate(5, 0, 0)
-	for !cand.After(limit) {
+	const maxIterations = 5*366*24 + 4096
+	for iter := 0; iter < maxIterations && !cand.After(limit); iter++ {
+		prev := cand
 		if s.month&(1<<uint(cand.Month())) == 0 {
-			cand = time.Date(cand.Year(), cand.Month()+1, 1, 0, 0, 0, 0, cand.Location())
-			continue
-		}
-		if !s.matchDay(cand) {
-			cand = time.Date(cand.Year(), cand.Month(), cand.Day()+1, 0, 0, 0, 0, cand.Location())
-			continue
-		}
-		if s.hour&(1<<uint(cand.Hour())) == 0 {
-			cand = time.Date(cand.Year(), cand.Month(), cand.Day(), cand.Hour()+1, 0, 0, 0, cand.Location())
-			continue
-		}
-		if s.minute&(1<<uint(cand.Minute())) == 0 {
+			cand = advanceMonth(cand)
+		} else if !s.matchDay(cand) {
+			cand = advanceDay(cand)
+		} else if s.hour&(1<<uint(cand.Hour())) == 0 {
+			cand = advanceHour(cand)
+		} else if s.minute&(1<<uint(cand.Minute())) == 0 {
 			cand = cand.Add(time.Minute)
-			continue
+		} else {
+			return cand
 		}
-		return cand
+		if !cand.After(prev) {
+			return time.Time{}
+		}
 	}
 	return time.Time{}
+}
+
+func advanceMonth(cand time.Time) time.Time {
+	next := time.Date(cand.Year(), cand.Month()+1, 1, 0, 0, 0, 0, cand.Location())
+	if !next.After(cand) {
+		alt := cand.AddDate(0, 1, 0)
+		next = time.Date(alt.Year(), alt.Month(), 1, 0, 0, 0, 0, cand.Location())
+		for !next.After(cand) {
+			next = next.Add(time.Minute)
+		}
+	}
+	return next
+}
+
+func advanceDay(cand time.Time) time.Time {
+	next := time.Date(cand.Year(), cand.Month(), cand.Day()+1, 0, 0, 0, 0, cand.Location())
+	if !next.After(cand) {
+		// Fallback across a DST spring-forward gap at midnight: step forward in elapsed time.
+		minsToMidnight := 24*60 - (cand.Hour()*60 + cand.Minute())
+		next = cand.Add(time.Duration(minsToMidnight) * time.Minute)
+		next = time.Date(next.Year(), next.Month(), next.Day(), next.Hour(), next.Minute(), 0, 0, cand.Location())
+		if !next.After(cand) {
+			next = cand.Add(24 * time.Hour)
+		}
+	}
+	return next
+}
+
+func advanceHour(cand time.Time) time.Time {
+	next := time.Date(cand.Year(), cand.Month(), cand.Day(), cand.Hour()+1, 0, 0, 0, cand.Location())
+	if !next.After(cand) {
+		// Across a DST spring-forward gap (e.g. America/New_York 01:30 -> 02:00),
+		// Go normalizes the nonexistent wall time back into 01:00. Advance in
+		// elapsed time to reach the post-gap boundary cleanly (03:00 EDT).
+		next = cand.Add(time.Duration(60-cand.Minute()) * time.Minute)
+		next = time.Date(next.Year(), next.Month(), next.Day(), next.Hour(), next.Minute(), 0, 0, cand.Location())
+		if !next.After(cand) {
+			next = cand.Add(time.Hour)
+		}
+	}
+	return next
 }
 
 func (s *Schedule) matchDay(t time.Time) bool {
