@@ -102,10 +102,13 @@ type Manifest struct {
 }
 
 // PackageDependency declares a single-level flat runtime package dependency.
+// When Optional is true, the plugin runs standalone if the runtime is absent
+// and automatically reuses RPKG_DEP_BIN when a compatible runtime is installed.
 type PackageDependency struct {
 	ID         string `json:"id"`
 	MinVersion string `json:"min_version,omitempty"`
 	Repo       string `json:"repo,omitempty"`
+	Optional   bool   `json:"optional,omitempty"`
 }
 
 // Requirements declares optional hardware, capability, and storage gates.

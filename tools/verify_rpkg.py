@@ -254,6 +254,9 @@ def _validate_manifest(manifest: dict) -> dict:
         dep_repo = str(req_pkg.get("repo") or "").strip()
         if dep_repo and not REPO_RE.fullmatch(dep_repo):
             raise ValueError("invalid requires_pkg.repo")
+        dep_opt = req_pkg.get("optional", False)
+        if not isinstance(dep_opt, bool):
+            raise ValueError("invalid requires_pkg.optional")
     reqs = manifest.get("requires")
     if reqs is not None:
         if not isinstance(reqs, dict):

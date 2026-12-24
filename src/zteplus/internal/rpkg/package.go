@@ -119,9 +119,20 @@ func Extract(ctx context.Context, r io.ReaderAt, size int64, dstDir string, pub 
 	return ExtractLimited(ctx, r, size, dstDir, pub, MaxExpanded)
 }
 
+// InspectWithLimits validates an .rpkg archive with explicit package/expanded caps.
+func InspectWithLimits(ctx context.Context, r io.ReaderAt, size int64, pub ed25519.PublicKey, maxPkg, maxExp int64) (*Report, error) {
+	return readArchive(ctx, r, size, "", pub, maxPkg, maxExp)
+}
+
 // ExtractLimited caps peak staged bytes, including concurrent .xz and raw entry.
 func ExtractLimited(ctx context.Context, r io.ReaderAt, size int64, dstDir string, pub ed25519.PublicKey, limit int64) (*Report, error) {
 	return readArchive(ctx, r, size, dstDir, pub, MaxPackage, min(MaxExpanded, limit))
+}
+
+// ExtractWithLimits unpacks an .rpkg archive with explicit package and expanded size limits
+// (used for external USB storage targets that safely exceed the 32/64 MiB internal flash cap).
+func ExtractWithLimits(ctx context.Context, r io.ReaderAt, size int64, dstDir string, pub ed25519.PublicKey, maxPkg, maxExp int64) (*Report, error) {
+	return readArchive(ctx, r, size, dstDir, pub, maxPkg, maxExp)
 }
 
 func openTarStream(ctx context.Context, r io.ReaderAt, size int64) (*tar.Reader, func(), error) {
@@ -436,7 +447,7 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 			warnings = append(warnings, "该插件申请访问宿主能力桥（"+strings.Join(extra, ", ")+"）")
 		}
 	}
-	if m.RequiresPkg != nil {
+	if m.RequiresPkg != nil && !m.RequiresPkg.Optional {
 		msg := "该插件依赖共享运行时 " + m.RequiresPkg.ID
 		if m.RequiresPkg.MinVersion != "" {
 			msg += "（>= " + m.RequiresPkg.MinVersion + "）"

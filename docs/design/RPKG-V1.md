@@ -67,7 +67,7 @@ RPKG v1（`.rpkg`，Router Package）是 ZTEPlus 2.0 的统一扩展包格式，
 - **多变体 Release 自动分发命名约定**：同一插件仓库可在单个 GitHub Release 同时上传多个架构或体积变体（如 `<id>-arm64.rpkg` 完整版、`<id>-arm64-slim.rpkg` 精简版、`<id>-armv5.rpkg` Lite 版；变体共用相同 `manifest.id` 以保持配置与状态平滑互通）。ZTEPlus 社区市场与自动更新会根据路由器本机架构与 `/Plugin` 可用空间（含同仓库原地升级可回收空间）自动推荐与分发最优变体：空间充裕机型默认选中完整版，空间紧凑机型自动回落至精简版。
 - `kind`：`service`（常驻服务）、`task`（单次或定时任务）、`page`（纯静态网页，零后台进程，需声明 `web_ui.static_dir`）或 `runtime`（`v2.1+` 共享运行时包：不常驻、零 `privileged` 权限、禁止网络钩子，供其他插件通过 `requires_pkg` 单层复用）。
 - `min_host_version`（`v2.1+` 可选）：要求宿主最低版本号（如 `"2.1.0"`），低于该版本时宿主与市场拒绝安装并提示升级。
-- `requires_pkg`（`v2.1+` 可选）：声明单个共享运行时依赖（`{ "id", "min_version", "repo" }`），严格限制为 **1 层扁平依赖**（`runtime` 包不可再声明 `requires_pkg`，无传递依赖与环路）；启动时宿主自动注入 `RPKG_DEP_DIR` 与 `RPKG_DEP_BIN`，且在仍有依赖插件安装时禁止卸载该运行时。
+- `requires_pkg`（`v2.1+` 可选）：声明单个共享运行时依赖（`{ "id", "min_version", "repo", "optional" }`），严格限制为 **1 层扁平依赖**（`runtime` 包不可再声明 `requires_pkg`，无传递依赖与环路）；启动时宿主自动注入 `RPKG_DEP_DIR` 与 `RPKG_DEP_BIN`，强依赖（`optional: false`）在仍有依赖插件安装时禁止卸载该运行时；独立完整包可设 `optional: true` 实现“未装运行时照常独立跑、已装运行时自动共享代码页”。
 - `requires`（`v2.1+` 可选）：声明硬件与存储门禁（`{ "min_ram_mb", "capabilities": ["usb", ...], "storage": "any" | "usb_preferred" | "usb_required" }`）。
 - `entry`：静态 ELF 二进制（支持 `<entry>.xz` 自动解压）或 `#!/bin/sh` 脚本（`kind: "runtime"` 时可选）；`args` 支持 `${RPKG_*}` 环境变量展开。
 - `entry_mode`（`v2.1+` 可选）：默认 `"extract"`（安装时解压 `<entry>.xz`）；设为 `"xz_runtime"` 时在闪存中保留压缩后的 `<entry>.xz` 节省 35%–45% 空间，启动时由宿主按 SHA-256 原子解压至 `tmpfs` 内容寻址缓存（跨同源薄壳共享、零重复解压、零 BusyBox 校验命令依赖）。
