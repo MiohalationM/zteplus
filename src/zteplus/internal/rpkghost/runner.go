@@ -59,8 +59,6 @@ func (l *logRing) Reset() {
 	l.mu.Unlock()
 }
 
-const cgroupMemBase = "/sys/fs/cgroup/memory/zteplus-plugins"
-
 // applyCgroupLimit enforces a best-effort hardened cgroup v1 memory limit via
 // internal/core. On non-Linux hosts or kernels without a mounted cgroup v1
 // memory controller, it returns (nil, false) without creating files.
@@ -68,7 +66,11 @@ func applyCgroupLimit(pluginID string, pid, memoryMB int, disabled bool) (*core.
 	if disabled || memoryMB <= 0 || pid <= 0 {
 		return nil, false
 	}
-	cg := core.NewCgroup(filepath.Join(cgroupMemBase, pluginID))
+	mnt := core.MemoryCgroupMount()
+	if mnt == "" {
+		return nil, false
+	}
+	cg := core.NewCgroup(filepath.Join(mnt, "zteplus-plugins", pluginID))
 	if err := cg.Create(memoryMB); err != nil {
 		_ = cg.Remove()
 		return nil, false

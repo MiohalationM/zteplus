@@ -12,6 +12,16 @@ import (
 // cgroupSuperMagic is Linux CGROUP_SUPER_MAGIC (0x27e0eb).
 const cgroupSuperMagic int64 = 0x27e0eb
 
+// MemoryCgroupMount returns the active cgroup v1 mount exposing the memory
+// controller (dedicated or co-mounted), or "" when unavailable.
+func MemoryCgroupMount() string {
+	mounts, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return ""
+	}
+	return ResolveMemoryCgroupMount(mounts)
+}
+
 func verifyCgroupMemoryMount(root string) error {
 	clean := filepath.Clean(root)
 	probe := clean

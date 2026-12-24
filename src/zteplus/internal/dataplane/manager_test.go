@@ -2,6 +2,8 @@ package dataplane
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -107,6 +109,42 @@ func TestBypassFlushesLegacyChainsAndKeepsSecGuard(t *testing.T) {
 	}
 	if len(k.ipRules) != 0 || len(k.routes["1000"]) != 0 {
 		t.Fatalf("bypass left legacy reservation: rules=%v routes=%v", k.ipRules, k.routes["1000"])
+	}
+}
+
+func TestStandaloneDirectCleanCustomBridge(t *testing.T) {
+	kernel := newFakeKernel()
+	kernel.ip6Enabled = true
+	kernel.iptablesVer = "iptables v1.6.2"
+	kernel.ip6tablesVer = "ip6tables v1.6.2"
+	manager := New(kernel, fakeSysctl{kernel}, Options{
+		BrIface: "br-lan", LanCIDR: "192.0.2.0/24", DisableDefaultStockPorts: true,
+		StateFile: t.TempDir() + "/ipforward-owned",
+	})
+	if err := manager.VerifyEngine(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	policy := Policy{DefaultRole: model.RoleDirectClean, StandaloneDNS: true}
+	if err := manager.Apply(t.Context(), model.ModeBypass, policy); err != nil {
+		t.Fatal(err)
+	}
+	for _, rules := range [][][]string{kernel.tables["filter"]["INPUT"], kernel.ip6Tables["filter"]["INPUT"]} {
+		if !ruleHas(rules, "--dports", "1053,1054,9099", "-j", ChainSecGuard) ||
+			!ruleHas(rules, "--dports", "1053,1054", "-j", ChainSecGuard) {
+			t.Fatalf("wrong security ports: %v", rules)
+		}
+	}
+	if !ruleHas(kernel.ip6Tables["filter"][ChainSecGuard], "-i", "br-lan", "-j", "RETURN") {
+		t.Fatal("missing LAN exemption on IPv6")
+	}
+	for _, proto := range []string{"udp", "tcp"} {
+		if !ruleHas(kernel.chainRules("nat", "PREROUTING"), "-i", "br-lan", "-p", proto, "--dport", "53", "-j", ChainDNSRedir) {
+			t.Fatalf("missing %s LAN hook", proto)
+		}
+	}
+	if ruleHas(kernel.chainRules("nat", ChainDNSRedir), "-j", "REDIRECT") ||
+		ruleHas(kernel.ip6Tables["filter"][ChainDNS6Guard], "-j", "REJECT") {
+		t.Fatal("direct_clean intercepted DNS without a device override")
 	}
 }
 
@@ -277,7 +315,7 @@ func TestValidatePolicyNormalizesAndDeduplicates(t *testing.T) {
 	}
 }
 
-func TestVerifyEngineRequires14xAndBlocksMutationsOnFailure(t *testing.T) {
+func TestVerifyEngineRequiresLegacyAndBlocksMutationsOnFailure(t *testing.T) {
 	m, k := newTestManager(t)
 	ctx := context.Background()
 	k.setVersion("iptables v1.8.8 (nf_tables)")
@@ -304,6 +342,98 @@ func TestTeardownAllRemovesSecGuard(t *testing.T) {
 	}
 	if k.hasChain("filter", ChainSecGuard) {
 		t.Fatal("TeardownAll left ZTEPLUS_SEC_GUARD")
+	}
+}
+
+func TestTeardownAllDualStack(t *testing.T) {
+	manager, kernel := newTestManager(t)
+	kernel.ip6Enabled = true
+	kernel.iptablesVer = "iptables v1.6.2"
+	kernel.ip6tablesVer = "ip6tables v1.6.2"
+	stock := [][]string{{"-i", "wg0", "-j", "ACCEPT"}, {"-j", ChainSecGuard + "_OTHER"}}
+	for _, family := range []map[string]map[string][][]string{kernel.tables, kernel.ip6Tables} {
+		family["filter"]["INPUT"] = append([][]string(nil), stock...)
+		family["filter"][ChainSecGuard+"_OTHER"] = [][]string{{"-j", "RETURN"}}
+	}
+	if err := manager.Apply(t.Context(), model.ModeBypass, testPolicy()); err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range []map[string]map[string][][]string{kernel.tables, kernel.ip6Tables} {
+		if !ruleHas(family["filter"]["INPUT"], "--dports", "1053,1054", "-j", ChainSecGuard) || len(family["filter"][ChainSecGuard]) == 0 {
+			t.Fatal("expected a live security guard before teardown")
+		}
+		family["filter"]["INPUT"] = append(family["filter"]["INPUT"], []string{"-j", ChainSecGuard})
+	}
+	for range 2 {
+		if err := manager.TeardownAll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		for name, family := range map[string]map[string]map[string][][]string{"v4": kernel.tables, "v6": kernel.ip6Tables} {
+			filter := family["filter"]
+			if _, found := filter[ChainSecGuard]; found || !reflect.DeepEqual(filter["INPUT"], stock) ||
+				!reflect.DeepEqual(filter[ChainSecGuard+"_OTHER"], [][]string{{"-j", "RETURN"}}) {
+				t.Fatalf("%s guard cleanup left stale rules or changed unrelated state: %v", name, filter)
+			}
+		}
+	}
+}
+
+func TestTeardownAllRejectsFailedEngine(t *testing.T) {
+	manager, kernel := newTestManager(t)
+	kernel.setVersion("iptables v1.8.8 (nf_tables)")
+	if err := manager.VerifyEngine(t.Context()); err == nil {
+		t.Fatal("expected backend rejection")
+	}
+	kernel.calls = nil
+	if err := manager.TeardownAll(t.Context()); err == nil || !strings.Contains(err.Error(), errEngineCheckFailedMsg) || len(kernel.calls) != 0 {
+		t.Fatalf("blocked teardown returned %v, commands %v", err, kernel.calls)
+	}
+}
+
+func TestTeardownAllReportsIPv6FailureAndRetries(t *testing.T) {
+	manager, kernel := newTestManager(t)
+	kernel.ip6Enabled = true
+	if err := manager.EnsureSecGuard(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	injected := errors.New("delete denied")
+	kernel.failHook = func(name string, args []string) error {
+		if name == "ip6tables" && strings.Contains(strings.Join(args, " "), "-D INPUT ") {
+			return injected
+		}
+		return nil
+	}
+	if err := manager.TeardownAll(t.Context()); !errors.Is(err, injected) {
+		t.Fatalf("unreported IPv6 failure: %v", err)
+	}
+	kernel.failHook = nil
+	if err := manager.TeardownAll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, found := kernel.ip6Tables["filter"][ChainSecGuard]; found {
+		t.Fatal("IPv6 guard survived successful retry")
+	}
+}
+
+func TestTeardownAllRejectsStaleDNS6Guard(t *testing.T) {
+	manager, kernel := newTestManager(t)
+	kernel.ip6Enabled = true
+	kernel.ip6Tables["filter"][ChainDNS6Guard] = nil
+	kernel.failHook = func(name string, args []string) error {
+		if name == "ip6tables" && strings.Join(args, " ") == "-X "+ChainDNS6Guard {
+			return errors.New("busy")
+		}
+		return nil
+	}
+	if err := manager.TeardownAll(t.Context()); err == nil || !strings.Contains(err.Error(), ChainDNS6Guard) {
+		t.Fatalf("missed residual IPv6 DNS guard: %v", err)
+	}
+	kernel.failHook = nil
+	if err := manager.TeardownAll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, found := kernel.ip6Tables["filter"][ChainDNS6Guard]; found {
+		t.Fatal("residual DNS guard after retry")
 	}
 }
 
@@ -339,5 +469,93 @@ func TestReservationDeletesOnlyTheExactTuple(t *testing.T) {
 	}
 	if len(k.ipRules) != 1 || !strings.Contains(k.ipRules[0], "lookup 999") {
 		t.Fatalf("expected foreign pref 100 rule to stay intact, got %v", k.ipRules)
+	}
+}
+
+func TestOpenWrtFW3GuardHeadPlacementAndRelocation(t *testing.T) {
+	k := newFakeKernel()
+	k.ip6Enabled = true
+	k.iptablesVer = "iptables v1.6.2"
+	k.ip6tablesVer = "ip6tables v1.6.2"
+	// Populate OpenWrt fw3 terminating zone chains ahead of any trailing rules.
+	k.tables["filter"]["INPUT"] = [][]string{
+		{"-i", "br-lan", "-j", "zone_lan_input"},
+		{"-i", "wg0", "-j", "zone_wg_input"},
+		// Legacy misplaced SEC_GUARD jump sitting behind zone_wg_input:
+		{"-p", "tcp", "-m", "multiport", "--dports", "1053,1054,9099", "-j", ChainSecGuard},
+	}
+	k.tables["filter"]["FORWARD"] = [][]string{
+		{"-i", "br-lan", "-j", "zone_lan_forward"},
+		{"-j", "reject"},
+	}
+	k.ip6Tables["filter"]["INPUT"] = [][]string{
+		{"-i", "br-lan", "-j", "zone_lan_input"},
+		{"-i", "wg0", "-j", "zone_wg_input"},
+		{"-p", "tcp", "-m", "multiport", "--dports", "1053,1054,9099", "-j", ChainSecGuard},
+		{"-i", "br-lan", "-p", "udp", "--dport", "53", "-j", ChainDNS6Guard},
+	}
+	k.ip6Tables["filter"]["FORWARD"] = [][]string{
+		{"-i", "br-lan", "-j", "zone_lan_forward"},
+		{"-j", "reject"},
+		{"-i", "br-lan", "-p", "udp", "--dport", "53", "-j", ChainDNS6Guard},
+	}
+
+	m := New(k, fakeSysctl{k}, Options{
+		BrIface:                  "br-lan",
+		LanCIDR:                  "192.0.2.0/24",
+		DisableDefaultStockPorts: true,
+		AntiDOT:                  true,
+		StateFile:                t.TempDir() + "/owned",
+	})
+	ctx := context.Background()
+	if err := m.VerifyEngine(ctx); err != nil {
+		t.Fatalf("VerifyEngine: %v", err)
+	}
+	// Pre-relocation Check must detect misplaced trailing SEC_GUARD.
+	if chk := m.Check(ctx); chk.SecGuard {
+		t.Fatalf("misplaced trailing SEC_GUARD behind zone_wg_input must not report healthy: %+v", chk)
+	}
+	pol := Policy{DefaultRole: model.RoleAdblockOnly, StandaloneDNS: true, AdblockFiltering: true}
+	if err := m.Apply(ctx, model.ModeBypass, pol); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	assertBeforeBarrier := func(name string, rules [][]string, target, barrier string) {
+		t.Helper()
+		bIdx, hits := -1, 0
+		for i, r := range rules {
+			jt := jumpTarget(append([]string{"-A", "X"}, r...))
+			if jt == barrier && bIdx == -1 {
+				bIdx = i
+			}
+			if jt == target {
+				hits++
+				if bIdx != -1 && i >= bIdx {
+					t.Fatalf("%s: %s at index %d shadowed by %s at index %d: %v", name, target, i, barrier, bIdx, rules)
+				}
+			}
+		}
+		if hits == 0 {
+			t.Fatalf("%s: missing %s jump in %v", name, target, rules)
+		}
+	}
+
+	assertBeforeBarrier("v4 INPUT", k.tables["filter"]["INPUT"], ChainSecGuard, "zone_lan_input")
+	assertBeforeBarrier("v4 FORWARD", k.tables["filter"]["FORWARD"], ChainFwdGuard, "zone_lan_forward")
+	assertBeforeBarrier("v6 INPUT sec", k.ip6Tables["filter"]["INPUT"], ChainSecGuard, "zone_lan_input")
+	assertBeforeBarrier("v6 INPUT dns6", k.ip6Tables["filter"]["INPUT"], ChainDNS6Guard, "zone_lan_input")
+	assertBeforeBarrier("v6 FORWARD dns6", k.ip6Tables["filter"]["FORWARD"], ChainDNS6Guard, "zone_lan_forward")
+
+	if chk := m.Check(ctx); !chk.OK || !chk.SecGuard {
+		t.Fatalf("post-apply Check failed: %+v", chk)
+	}
+	// Idempotent Reconcile should not mutate healthy head-placed guards.
+	before := len(k.callList())
+	if err := m.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	for _, c := range k.callList()[before:] {
+		if strings.Contains(c, " -I ") || strings.Contains(c, " -A ") || strings.Contains(c, " -D ") {
+			t.Fatalf("healthy fw3 head guards mutated during Reconcile: %s", c)
+		}
 	}
 }

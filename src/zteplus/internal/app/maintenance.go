@@ -10,7 +10,8 @@ import (
 // Coordinate firmware-preserving package changes with the toolbox's SSH
 // transaction. Recovery and status queries remain available independently.
 func (a *App) beginPackageMaintenance() (func(), error) {
-	if !strings.HasPrefix(filepath.Clean(a.binDir), "/Plugin/") {
+	clean := filepath.Clean(a.binDir)
+	if !strings.HasPrefix(clean, "/Plugin/") && !strings.HasPrefix(clean, "/data/") {
 		return func() {}, nil
 	}
 	return claimMaintenance("/tmp/.zteplus-maintenance")

@@ -2,12 +2,29 @@ package dataplane
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os/exec"
+	"regexp"
 	"strings"
 )
 
+var legacyVersion = regexp.MustCompile(`^v1\.([46]\.[0-9]+( \(legacy\))?|8\.[0-9]+ \(legacy\))$`)
+
+func (b iptablesBackend) verifyFamily(ctx context.Context, family string) error {
+	out, err := run(b.r, ctx, family, "--version")
+	if err != nil {
+		return err
+	}
+	version, ok := strings.CutPrefix(out, family+" ")
+	if !ok || !legacyVersion.MatchString(version) {
+		return fmt.Errorf("dataplane: unsupported %s %q (requires legacy 1.4/1.6/1.8)", family, out)
+	}
+	return nil
+}
+
 // Backend abstracts the kernel packet-filter command backend.
-// The shipped implementation targets legacy iptables/ip6tables v1.4.x while
+// The shipped implementation targets legacy iptables/ip6tables while
 // leaving a clean seam for a future nftables backend without modifying
 // callers in internal/app.
 type Backend interface {
@@ -33,19 +50,18 @@ func newIPTablesBackend(r Runner) Backend {
 func (iptablesBackend) Name() string { return "iptables" }
 
 func (b iptablesBackend) VerifyVersion(ctx context.Context) error {
-	out, err := run(b.r, ctx, "iptables", "--version")
-	if err != nil {
+	if err := b.verifyFamily(ctx, "iptables"); err != nil {
 		return err
 	}
-	if !strings.Contains(out, "v1.4") {
-		return fmt.Errorf("dataplane: unsupported iptables %q (4B8 requires 1.4.x)", out)
+	err := b.verifyFamily(ctx, "ip6tables")
+	if errors.Is(err, exec.ErrNotFound) {
+		return nil
 	}
-	return nil
+	return err
 }
 
 func (b iptablesBackend) HasIPv6(ctx context.Context) bool {
-	_, _, err := b.r.Run(ctx, "ip6tables", "--version")
-	return err == nil
+	return b.verifyFamily(ctx, "ip6tables") == nil
 }
 
 func (b iptablesBackend) ExecTable(ctx context.Context, table string, args ...string) (string, error) {

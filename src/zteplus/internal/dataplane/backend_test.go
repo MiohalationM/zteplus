@@ -3,6 +3,7 @@ package dataplane
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -64,11 +65,92 @@ func TestDefaultIPTablesBackend(t *testing.T) {
 	if m.BackendName() != "iptables" {
 		t.Fatalf("BackendName = %q, want iptables", m.BackendName())
 	}
-	if err := m.VerifyEngine(context.Background()); err != nil {
-		t.Fatalf("VerifyEngine: %v", err)
+	for _, okVer := range []string{
+		"iptables v1.4.13",
+		"iptables v1.4.21",
+		"iptables v1.6.2",
+		"iptables v1.8.7 (legacy)",
+	} {
+		fk.iptablesVer = okVer
+		if err := m.VerifyEngine(context.Background()); err != nil {
+			t.Fatalf("VerifyEngine(%q): %v", okVer, err)
+		}
 	}
-	fk.iptablesVer = "iptables v1.8.9 (nf_tables)"
-	if err := m.VerifyEngine(context.Background()); err == nil {
-		t.Fatal("expected non-1.4 iptables to be rejected")
+	for _, badVer := range []string{
+		"iptables v1.8.9 (nf_tables)",
+		"iptables v1.8.9 (nft)",
+		"iptables v1.8.9",
+		"iptables v1.6.2.1",
+		"unknown v1.8.9 (legacy)",
+		"ip6tables v1.6.2",
+		"iptables v1.6.2\nunexpected",
+		"iptables v1.3.8",
+		"iptables v2.0.0",
+		"unknown",
+	} {
+		fk.iptablesVer = badVer
+		if err := m.VerifyEngine(context.Background()); err == nil {
+			t.Errorf("expected %q to be rejected", badVer)
+		}
+	}
+}
+
+func TestMixedPacketFilterBackendsBlockMutations(t *testing.T) {
+	manager, kernel := newTestManager(t)
+	kernel.failHook = func(name string, args []string) error {
+		if name == "ip6tables" {
+			return errors.New("permission denied")
+		}
+		return nil
+	}
+	if err := manager.VerifyEngine(t.Context()); err == nil || !manager.EngineFailed() {
+		t.Fatal("ip6tables probe failure treated as missing executable")
+	}
+	kernel.failHook = nil
+	kernel.calls = nil
+	kernel.iptablesVer = "iptables v1.8.7 (legacy)"
+	kernel.ip6Enabled = true
+	kernel.ip6tablesVer = "ip6tables v1.8.7 (nf_tables)"
+	if err := manager.VerifyEngine(t.Context()); err == nil || !manager.EngineFailed() {
+		t.Fatal("mixed legacy / nf_tables engines passed verification")
+	}
+	if err := manager.EnsureSecGuard(t.Context()); err == nil {
+		t.Fatal("mixed engines allowed security guard writes")
+	}
+	if got := strings.Join(kernel.calls, ","); got != "iptables --version,ip6tables --version" {
+		t.Fatalf("unexpected commands after failed verification: %s", got)
+	}
+	kernel.ip6tablesVer = "ip6tables v1.6.2"
+	kernel.iptablesVer = "iptables v1.6.2"
+	if err := manager.VerifyEngine(t.Context()); err != nil || manager.EngineFailed() {
+		t.Fatalf("valid legacy pair did not recover: %v", err)
+	}
+}
+
+func TestSecGuardPortsOption(t *testing.T) {
+	fk := newFakeKernel()
+	mDefault := New(fk, fakeSysctl{k: fk}, Options{ConsolePort: 9099, DNSRealPort: 1054})
+	tcp, udp := mDefault.secGuardPorts()
+	if tcp != "1053,1054,8085,8086,9099" {
+		t.Fatalf("default secGuardPorts tcp = %q, want 8085 and 8086", tcp)
+	}
+	if udp != "1053,1054" {
+		t.Fatalf("default secGuardPorts udp = %q, want 1054", udp)
+	}
+	if ports := mDefault.Check(t.Context()).ProtectedPorts; !slices.Equal(ports, []int{8085, 8086}) {
+		t.Fatalf("ZTE stock port status = %v", ports)
+	}
+
+	mCustom := New(fk, fakeSysctl{k: fk}, Options{
+		ConsolePort:              9199,
+		DNSRealPort:              1154,
+		DisableDefaultStockPorts: true,
+	})
+	tcp, udp = mCustom.secGuardPorts()
+	if tcp != "1053,1154,9199" || udp != "1053,1154" {
+		t.Fatalf("custom secGuardPorts tcp=%q udp=%q", tcp, udp)
+	}
+	if ports := mCustom.Check(t.Context()).ProtectedPorts; !slices.Equal(ports, []int{1053, 1154, 9199}) {
+		t.Fatalf("custom port status = %v", ports)
 	}
 }

@@ -45,6 +45,9 @@ func (c *Cgroup) Create(limitMB int) error {
 	if err := os.MkdirAll(c.Root, 0o755); err != nil {
 		return fmt.Errorf("cgroup: mkdir: %w", err)
 	}
+	if err := inheritCpusetChain(c.Root, c.AllowTempDir); err != nil {
+		return fmt.Errorf("cgroup: cpuset: %w", err)
+	}
 	limitPath := filepath.Join(c.Root, "memory.limit_in_bytes")
 	if !c.AllowTempDir {
 		if err := requireExistingControlFile(limitPath); err != nil {
@@ -171,6 +174,108 @@ func requireExistingControlFile(path string) error {
 	}
 	if !st.Mode().IsRegular() {
 		return fmt.Errorf("control file %s is not a regular file", filepath.Base(path))
+	}
+	return nil
+}
+
+// ResolveMemoryCgroupMount finds the active cgroup v1 mount exposing the memory
+// controller from /proc/mounts content. It prefers a dedicated memory-only
+// mount (e.g. /sys/fs/cgroup/memory) and falls back to a co-mounted v1
+// hierarchy (e.g. /sys/fs/cgroup on OpenWrt kernels).
+// Returns "" when no cgroup v1 memory controller is mounted.
+func ResolveMemoryCgroupMount(mountsRaw []byte) string {
+	var bestDedicated, bestShared string
+	for _, line := range strings.Split(string(mountsRaw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[2] != "cgroup" {
+			continue
+		}
+		opts := strings.Split(fields[3], ",")
+		hasMemory := false
+		hasOtherController := false
+		for _, opt := range opts {
+			switch opt {
+			case "memory":
+				hasMemory = true
+			case "cpuset", "cpu", "cpuacct", "blkio", "devices", "freezer", "net_cls", "net_prio", "pids", "hugetlb", "perf_event", "rdma":
+				hasOtherController = true
+			}
+		}
+		if !hasMemory {
+			continue
+		}
+		mnt := filepath.Clean(unescapeProcMountPath(fields[1]))
+		if !hasOtherController {
+			if bestDedicated == "" || mnt == "/sys/fs/cgroup/memory" {
+				bestDedicated = mnt
+			}
+		} else if bestShared == "" {
+			bestShared = mnt
+		}
+	}
+	if bestDedicated != "" {
+		return bestDedicated
+	}
+	return bestShared
+}
+
+// inheritCpusetChain populates empty cpuset.cpus and cpuset.mems top-down when
+// the memory controller is co-mounted with cpuset (e.g. unified cgroup v1 mount
+// with cgroup.clone_children=0). No-op on dedicated memory mounts.
+func inheritCpusetChain(root string, allowTempDir bool) error {
+	hasCpuset := func(dir string) bool {
+		if allowTempDir {
+			_, e1 := os.Stat(filepath.Join(dir, "cpuset.cpus"))
+			_, e2 := os.Stat(filepath.Join(dir, "cpuset.mems"))
+			return e1 == nil && e2 == nil
+		}
+		return requireExistingControlFile(filepath.Join(dir, "cpuset.cpus")) == nil &&
+			requireExistingControlFile(filepath.Join(dir, "cpuset.mems")) == nil
+	}
+	clean := filepath.Clean(root)
+	if !hasCpuset(clean) {
+		return nil
+	}
+	readTrim := func(path string) string {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(b))
+	}
+	// Walk upward to find the nearest ancestor with non-empty cpuset.cpus & cpuset.mems.
+	var chain []string
+	cur := clean
+	var srcCPUs, srcMems string
+	for {
+		cpus := readTrim(filepath.Join(cur, "cpuset.cpus"))
+		mems := readTrim(filepath.Join(cur, "cpuset.mems"))
+		if cpus != "" && mems != "" {
+			srcCPUs, srcMems = cpus, mems
+			break
+		}
+		chain = append(chain, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur || !hasCpuset(parent) {
+			break
+		}
+		cur = parent
+	}
+	if srcCPUs == "" || srcMems == "" {
+		return nil
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		dir := chain[i]
+		if readTrim(filepath.Join(dir, "cpuset.mems")) == "" {
+			if err := writeSys(filepath.Join(dir, "cpuset.mems"), srcMems); err != nil {
+				return err
+			}
+		}
+		if readTrim(filepath.Join(dir, "cpuset.cpus")) == "" {
+			if err := writeSys(filepath.Join(dir, "cpuset.cpus"), srcCPUs); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

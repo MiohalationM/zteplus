@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -428,6 +429,33 @@ func TestIPv6RuleValidationBeforeApply(t *testing.T) {
 	}
 	if len(a.IPv6Rules()) != 0 {
 		t.Fatal("invalid rule persisted")
+	}
+}
+
+func TestIPv6ChangesBlockedAfterEngineFailure(t *testing.T) {
+	app := newTestApp(t)
+	runner := &fakeCmdRunner{}
+	app.ip6 = stewards.NewIPv6Guard(runner)
+	rule := config.IPv6Rule{ID: "existing", Suffix: "::2", Proto: "tcp", Ports: []int{443}, Enabled: true}
+	if err := app.store.Update(func(cfg *config.Config) error {
+		cfg.IPv6 = []config.IPv6Rule{rule}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app.setDPEngineFailed(errors.New("unsupported ip6tables"))
+	other := rule
+	other.ID = "new"
+	_, addErr := app.AddIPv6Rule(t.Context(), other)
+	_, updateErr := app.UpdateIPv6Rule(t.Context(), rule.ID, server.IPv6RulePatch{Enabled: new(false)})
+	deleteErr := app.DeleteIPv6Rule(t.Context(), rule.ID)
+	for _, err := range []error{addErr, updateErr, deleteErr} {
+		if err == nil || !strings.Contains(err.Error(), errDPEngineFailedMsg) {
+			t.Errorf("expected engine failure, got %v", err)
+		}
+	}
+	if len(runner.calls) != 0 || !ipv6RulesEqual(app.IPv6Rules(), []config.IPv6Rule{rule}) {
+		t.Fatalf("blocked changes executed %d commands, rules=%v", len(runner.calls), app.IPv6Rules())
 	}
 }
 
@@ -969,7 +997,7 @@ func (r *memIPTablesRunner) Run(_ context.Context, name string, args ...string) 
 		}
 	}
 	if name == "ip6tables" {
-		return nil, []byte("ip6tables unavailable"), errors.New("ip6tables unavailable")
+		return nil, []byte("ip6tables unavailable"), exec.ErrNotFound
 	}
 	if name == "ip" {
 		return nil, nil, nil
