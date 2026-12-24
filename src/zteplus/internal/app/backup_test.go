@@ -887,3 +887,261 @@ func TestCaptureSettingsWithRecipesValidatesAtExport(t *testing.T) {
 		t.Fatal("expected export-time validation error for invalid plugin recipe ID")
 	}
 }
+
+func TestBackupRestoreRecipesAtomicBeforeConfigAndHeadroom(t *testing.T) {
+	ctx := t.Context()
+	src := newTestApp(t)
+	srcMgr := attachTestRPKGHost(t, src)
+	svcBytes := demoServicePkg(t)
+	if _, err := srcMgr.Install(ctx, bytes.NewReader(svcBytes), int64(len(svcBytes)), nil, "example/zeta-service", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.store.Update(func(c *config.Config) error {
+		c.Adblock.Blacklist = []string{"recipe-atomic.example.net"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	exp, err := src.Backup(ctx, server.BackupRequest{Action: "export"})
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+
+	// (a) Unconditional flash headroom check when recipes exist even if adblock lists didn't change.
+	lowSpace := newTestApp(t)
+	lowSpace.freeFunc = func(string) (int64, error) { return 5 << 20, nil }
+	prevLow, err := lowSpace.Backup(ctx, server.BackupRequest{Action: "preview", Data: exp.Data})
+	if err != nil {
+		t.Fatalf("low-space preview: %v", err)
+	}
+	if _, err := lowSpace.Backup(ctx, server.BackupRequest{Action: "restore", Data: exp.Data, Confirm: prevLow.Confirm}); err == nil || !strings.Contains(err.Error(), "闪存可用空间不足") {
+		t.Fatalf("expected flash headroom error with unchanged adblock and plugin recipes, got %v", err)
+	}
+	if lowSpace.store.Get().RestoreID != "" || len(lowSpace.PendingPluginRecipes()) != 0 {
+		t.Fatalf("low-space restore mutated state: restoreID=%q pending=%v", lowSpace.store.Get().RestoreID, lowSpace.PendingPluginRecipes())
+	}
+
+	// (b) Failed recipe write leaves config uncommitted and returns error cleanly.
+	failWrite := newTestApp(t)
+	recipePath := failWrite.pendingPluginRecipesPath()
+	if err := os.Mkdir(recipePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prevFail, err := failWrite.Backup(ctx, server.BackupRequest{Action: "preview", Data: exp.Data})
+	if err != nil {
+		t.Fatalf("fail-write preview: %v", err)
+	}
+	if _, err := failWrite.Backup(ctx, server.BackupRequest{Action: "restore", Data: exp.Data, Confirm: prevFail.Confirm}); err == nil {
+		t.Fatal("expected restore failure when pending-plugin-recipes.json cannot be written")
+	}
+	if failWrite.store.Get().RestoreID != "" || len(failWrite.store.Get().Adblock.Blacklist) != 0 {
+		t.Fatalf("config committed despite recipe write failure: restoreID=%q blacklist=%v",
+			failWrite.store.Get().RestoreID, failWrite.store.Get().Adblock.Blacklist)
+	}
+
+	// (c) Failed store.Update rolls back staged pending-plugin-recipes.json (both new and pre-existing).
+	rollbackApp := newTestApp(t)
+	if err := rollbackApp.store.Update(func(c *config.Config) error {
+		c.RestoreID = "committed-before-fail"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldPayload, _ := json.Marshal(persistedPluginRecipes{
+		RestoreID: "committed-before-fail",
+		Recipes:   []PluginRecipe{{ID: "keep-old", Name: "Keep Old", Version: "1.0.0", Kind: rpkg.KindTask}},
+	})
+	if err := os.WriteFile(rollbackApp.pendingPluginRecipesPath(), oldPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rollbackApp.loadPendingPluginRecipes("")
+	// store.Update refuses further writes once RestoreID changed (restarting state).
+	prevRb, err := rollbackApp.Backup(ctx, server.BackupRequest{Action: "preview", Data: exp.Data})
+	if err != nil {
+		t.Fatalf("rollback preview: %v", err)
+	}
+	if _, err := rollbackApp.Backup(ctx, server.BackupRequest{Action: "restore", Data: exp.Data, Confirm: prevRb.Confirm}); err == nil {
+		t.Fatal("expected store.Update failure in restarting state")
+	}
+	gotDisk, err := os.ReadFile(rollbackApp.pendingPluginRecipesPath())
+	if err != nil {
+		t.Fatalf("old pending recipes file was lost on failed store.Update: %v", err)
+	}
+	var rbDisk persistedPluginRecipes
+	if err := json.Unmarshal(gotDisk, &rbDisk); err != nil || rbDisk.RestoreID != "committed-before-fail" || len(rbDisk.Recipes) != 1 || rbDisk.Recipes[0].ID != "keep-old" {
+		t.Fatalf("pending recipes file was not rolled back: err=%v disk=%+v", err, rbDisk)
+	}
+	if gotMem := rollbackApp.PendingPluginRecipes(); len(gotMem) != 1 || gotMem[0].ID != "keep-old" {
+		t.Fatalf("in-memory pending recipes mutated on failed store.Update: %+v", gotMem)
+	}
+
+	// (d) Stale RestoreID reconciliation in recoverRestore().
+	reconcileApp := newTestApp(t)
+	staleRaw, _ := json.Marshal(persistedPluginRecipes{
+		RestoreID: "stale-aborted-restore",
+		Recipes:   []PluginRecipe{{ID: "stale-plug", Name: "Stale", Version: "1.0.0", Kind: rpkg.KindTask}},
+	})
+	if err := os.WriteFile(reconcileApp.pendingPluginRecipesPath(), staleRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileApp.recoverRestore(); err != nil {
+		t.Fatalf("recoverRestore stale: %v", err)
+	}
+	if _, err := os.Stat(reconcileApp.pendingPluginRecipesPath()); !os.IsNotExist(err) {
+		t.Fatalf("expected stale pending-plugin-recipes.json removed, err=%v", err)
+	}
+	if len(reconcileApp.PendingPluginRecipes()) != 0 {
+		t.Fatalf("stale recipes were loaded: %+v", reconcileApp.PendingPluginRecipes())
+	}
+
+	if err := reconcileApp.store.Update(func(c *config.Config) error {
+		c.RestoreID = "committed-id-1"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	goodRaw, _ := json.Marshal(persistedPluginRecipes{
+		RestoreID: "committed-id-1",
+		Recipes:   []PluginRecipe{{ID: "good-plug", Name: "Good", Version: "1.0.0", Kind: rpkg.KindTask}},
+	})
+	if err := os.WriteFile(reconcileApp.pendingPluginRecipesPath(), goodRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileApp.recoverRestore(); err != nil {
+		t.Fatalf("recoverRestore matching: %v", err)
+	}
+	if got := reconcileApp.PendingPluginRecipes(); len(got) != 1 || got[0].ID != "good-plug" {
+		t.Fatalf("matching recipes not loaded: %+v", got)
+	}
+	// Mismatched RestoreID when another restore committed must discard file without replacing memory.
+	otherRaw, _ := json.Marshal(persistedPluginRecipes{
+		RestoreID: "other-restore-id",
+		Recipes:   []PluginRecipe{{ID: "other-plug", Name: "Other", Version: "1.0.0", Kind: rpkg.KindTask}},
+	})
+	if err := os.WriteFile(reconcileApp.pendingPluginRecipesPath(), otherRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileApp.recoverRestore(); err != nil {
+		t.Fatalf("recoverRestore mismatched: %v", err)
+	}
+	if _, err := os.Stat(reconcileApp.pendingPluginRecipesPath()); !os.IsNotExist(err) {
+		t.Fatalf("expected mismatched pending-plugin-recipes.json removed, err=%v", err)
+	}
+	if got := reconcileApp.PendingPluginRecipes(); len(got) != 1 || got[0].ID != "good-plug" {
+		t.Fatalf("mismatched file overwrote valid in-memory recipes: %+v", got)
+	}
+}
+
+func TestApplyPluginRecipeConfigGenerationGuard(t *testing.T) {
+	ctx := t.Context()
+	a := newTestApp(t)
+	m := attachTestRPKGHost(t, a)
+	svcBytes := demoServicePkg(t)
+	if _, err := m.Install(ctx, bytes.NewReader(svcBytes), int64(len(svcBytes)), nil, "example/zeta-service", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Configure(ctx, "zeta-service", rpkghost.ConfigPatch{
+		Values: map[string]any{"mode": "balanced", "port": 9000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	a.setPendingPluginRecipes([]PluginRecipe{{
+		ID:     "zeta-service",
+		Name:   "Zeta Service",
+		Kind:   rpkg.KindService,
+		Values: map[string]any{"mode": "fast", "port": 18080},
+	}})
+
+	// Hold pluginHost.mu so ApplyPluginRecipeConfig captures (recipe, oldGen) and waits.
+	a.pluginHost.mu.Lock()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := a.ApplyPluginRecipeConfig(ctx, "zeta-service")
+		errCh <- err
+	}()
+	// Wait briefly for the goroutine to capture the snapshot and block on pluginHost.mu.
+	time.Sleep(30 * time.Millisecond)
+
+	// Simulate a concurrent restore replacing pending recipes.
+	a.setPendingPluginRecipes([]PluginRecipe{
+		{ID: "alpha-runtime", Name: "Alpha Runtime", Kind: rpkg.KindRuntime},
+		{ID: "zeta-service", Name: "Zeta Service", Kind: rpkg.KindService, Values: map[string]any{"mode": "balanced", "port": 19090}},
+	})
+	a.pluginHost.mu.Unlock()
+
+	if err := <-errCh; err == nil {
+		t.Fatal("expected ApplyPluginRecipeConfig to abort on generation mismatch")
+	}
+	// Stale values must NOT have been applied.
+	inv := m.List()
+	if len(inv.Items) != 1 || inv.Items[0].Config["mode"] != "balanced" || inv.Items[0].Config["port"] != int64(9000) {
+		t.Fatalf("stale recipe applied despite concurrent restore: %+v", inv.Items)
+	}
+	// Newly restored recipe set must remain intact.
+	rem := a.PendingPluginRecipes()
+	if len(rem) != 2 || rem[0].ID != "alpha-runtime" || rem[1].ID != "zeta-service" || rem[1].Values["port"] != float64(19090) {
+		t.Fatalf("concurrently restored recipes were clobbered: %+v", rem)
+	}
+
+	// Verify removePendingPluginRecipeIfGen ignores stale gen even across Clear + re-restore (no ABA).
+	_, staleGen, ok := a.lookupPendingPluginRecipe("zeta-service")
+	if !ok {
+		t.Fatal("expected zeta-service recipe present")
+	}
+	a.ClearPendingPluginRecipes()
+	a.setPendingPluginRecipes([]PluginRecipe{
+		{ID: "zeta-service", Name: "Zeta Service", Kind: rpkg.KindService, Values: map[string]any{"mode": "fast", "port": 19999}},
+	})
+	if a.removePendingPluginRecipeIfGen("zeta-service", staleGen) {
+		t.Fatal("removePendingPluginRecipeIfGen deleted recipe with stale generation")
+	}
+	if got := a.PendingPluginRecipes(); len(got) != 1 || got[0].Values["port"] != float64(19999) {
+		t.Fatalf("freshly restored recipe lost after stale removal: %+v", got)
+	}
+}
+
+func TestExportSnapshotValidatesPluginRecipes(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+	snap, err := a.CreateSnapshot(ctx, server.SnapshotCreateRequest{Name: "oversized-recipes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tooMany := make([]PluginRecipe, maxBackupPluginRecipes+1)
+	for i := range tooMany {
+		tooMany[i] = PluginRecipe{ID: fmt.Sprintf("plug-%03d", i), Name: "P", Version: "1.0.0", Kind: rpkg.KindTask}
+	}
+	p := portableSettings{
+		Created:       time.Now().UTC(),
+		PluginRecipes: tooMany,
+	}
+	gz, err := gzipPortableSettings(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.snapshotFilePath(snap.ID), gz, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.snapMu.Lock()
+	idx, err := a.loadSnapshotIndexLocked()
+	if err != nil {
+		a.snapMu.Unlock()
+		t.Fatal(err)
+	}
+	for i := range idx.Snapshots {
+		if idx.Snapshots[i].ID == snap.ID {
+			idx.Snapshots[i].SizeBytes = int64(len(gz))
+			idx.Snapshots[i].SHA256 = ""
+		}
+	}
+	err = a.saveSnapshotIndexLocked(idx)
+	a.snapMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := a.ExportSnapshot(snap.ID, ""); err == nil {
+		t.Fatal("expected ExportSnapshot to reject snapshot with oversized plugin_recipes")
+	}
+}

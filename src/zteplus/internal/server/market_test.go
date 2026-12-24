@@ -2084,6 +2084,8 @@ type marketInstallStubBackend struct {
 	onInstall func(context.Context, io.ReaderAt, int64, string, int64) (rpkghost.Item, error)
 }
 
+func (b *marketInstallStubBackend) RPKGList() rpkghost.Inventory { return rpkghost.Inventory{} }
+
 func (b *marketInstallStubBackend) RPKGInstall(ctx context.Context, r io.ReaderAt, size int64, _ ed25519.PublicKey, repo string, pkgID int64) (rpkghost.Item, error) {
 	if b.onInstall != nil {
 		return b.onInstall(ctx, r, size, repo, pkgID)
@@ -4211,6 +4213,138 @@ func TestMarketUSBStorageAndBuiltinApplets(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"fits_usb":false`) {
 		t.Fatalf("expected raw JSON to contain \"fits_usb\":false, got %d %s", w.Code, w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), `"shared_runtime_matched":true`) {
+		t.Fatalf("expected raw JSON to contain \"shared_runtime_matched\":true when builtin applet matches, got %s", w.Body.String())
+	}
+
+	// 9. shared_runtime_matched is false/omitted when no matching runtime or applet exists (M25).
+	noMatch := annotateMarketRelease(rel, marketHostInfo{
+		Arch:              "arm64",
+		Repo:              "example/ddns",
+		PluginFreeBytes:   30 * MiB,
+		PluginFloorBytes:  config.DefaultFlashFloorBytes,
+		InstalledRuntimes: map[string]string{"unrelated": "1.0.0"},
+		BuiltinApplets:    []string{"other"},
+	})
+	if noMatch.SharedRuntimeMatched {
+		t.Fatalf("expected SharedRuntimeMatched=false for unrelated runtimes/applets")
+	}
+	if b, _ := json.Marshal(noMatch); strings.Contains(string(b), `"shared_runtime_matched":true`) {
+		t.Fatalf("unexpected shared_runtime_matched:true in JSON: %s", b)
+	}
+
+	// 10. Omitted storage with install=true inherits existing USB placement before the 32 MiB cap (M22)
+	//     and uses confined OpenUSBStageRoot without falling back to ActiveUSBStageDir (M3).
+	tmpFreeSpace = func(string) (int64, error) { return 256 * MiB, nil }
+	bigSize := int64(34 * MiB)
+	bigPayload := make([]byte, bigSize)
+	bigHC := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/example/bigusb/releases/latest":
+			body := []byte(fmt.Sprintf(`{"tag_name":"v2","assets":[{"state":"uploaded","id":40,"name":"bigusb-arm64.rpkg","size":%d}]}`, bigSize))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+		case "/repos/example/bigusb/releases/assets/40":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(bigPayload)), ContentLength: bigSize, Request: req}, nil
+		default:
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+			return nil, nil
+		}
+	})}
+	inheritStub := &marketUSBInheritStub{
+		marketUSBAndBoxStubBackend: &marketUSBAndBoxStubBackend{
+			marketGateStubBackend: &marketGateStubBackend{client: bigHC},
+			usbBound:              true,
+			usbFreeBytes:          256 * MiB,
+			stageDir:              usbStage,
+		},
+		items: []rpkghost.Item{{ID: "bigusb", MarketRepo: "example/bigusb", StorageLocation: rpkghost.StorageUSB}},
+	}
+	rw := httptest.NewRecorder()
+	err = serveMarketWithBackend(t.Context(), rw, bigHC, marketQuery{
+		Repo: "example/bigusb", Package: 40, Install: true, Storage: "",
+	}, inheritStub, inheritStub, unknownMarketHost(), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("omitted-storage >32 MiB USB upgrade failed: %v", err)
+	}
+	if inheritStub.installedOpts == nil || inheritStub.installedOpts.Storage != rpkghost.StorageUSB {
+		t.Fatalf("expected inherited Storage=usb, got %+v", inheritStub.installedOpts)
+	}
+	if inheritStub.openCalls.Load() != 1 || inheritStub.dirCalls.Load() != 0 {
+		t.Fatalf("expected OpenUSBStageRoot=1 ActiveUSBStageDir=0, got %d/%d", inheritStub.openCalls.Load(), inheritStub.dirCalls.Load())
+	}
+	if entries, err := os.ReadDir(tmpDir); err != nil || len(entries) != 0 {
+		t.Fatalf("TMPDIR must stay empty on inherited USB upgrade: %v %v", entries, err)
+	}
+	if entries, err := os.ReadDir(usbStage); err != nil || len(entries) != 0 {
+		t.Fatalf("USB stage file leaked: %v %v", entries, err)
+	}
+
+	// OpenUSBStageRoot failure must NOT fall back to ActiveUSBStageDir.
+	inheritStub.openErr = os.ErrNotExist
+	err = serveMarketWithBackend(t.Context(), httptest.NewRecorder(), bigHC, marketQuery{
+		Repo: "example/bigusb", Package: 40, Install: true, Storage: "usb",
+	}, inheritStub, inheritStub, unknownMarketHost(), nil, nil, nil)
+	if !errors.Is(err, os.ErrNotExist) || inheritStub.dirCalls.Load() != 0 {
+		t.Fatalf("expected OpenUSBStageRoot error without fallback, got err=%v dirCalls=%d", err, inheritStub.dirCalls.Load())
+	}
+}
+
+type marketUSBInheritStub struct {
+	*marketUSBAndBoxStubBackend
+	items     []rpkghost.Item
+	openErr   error
+	openCalls atomic.Int32
+	dirCalls  atomic.Int32
+}
+
+func (b *marketUSBInheritStub) RPKGList() rpkghost.Inventory {
+	return rpkghost.Inventory{Items: b.items}
+}
+func (b *marketUSBInheritStub) RPKGConfigFiles(string) (map[string]string, error) {
+	return nil, nil
+}
+func (b *marketUSBInheritStub) RPKGInspect(context.Context, io.ReaderAt, int64, ed25519.PublicKey) (*rpkg.Report, error) {
+	return nil, nil
+}
+func (b *marketUSBInheritStub) RPKGInstall(context.Context, io.ReaderAt, int64, ed25519.PublicKey, string, int64) (rpkghost.Item, error) {
+	return rpkghost.Item{}, nil
+}
+func (b *marketUSBInheritStub) RPKGConfigure(context.Context, string, rpkghost.ConfigPatch) (rpkghost.Item, error) {
+	return rpkghost.Item{}, nil
+}
+func (b *marketUSBInheritStub) RPKGStart(context.Context, string) (rpkghost.Item, error) {
+	return rpkghost.Item{}, nil
+}
+func (b *marketUSBInheritStub) RPKGStop(context.Context, string) (rpkghost.Item, error) {
+	return rpkghost.Item{}, nil
+}
+func (b *marketUSBInheritStub) RPKGRestart(context.Context, string) (rpkghost.Item, error) {
+	return rpkghost.Item{}, nil
+}
+func (b *marketUSBInheritStub) RPKGRollback(context.Context, string) (rpkghost.Item, error) {
+	return rpkghost.Item{}, nil
+}
+func (b *marketUSBInheritStub) RPKGRemove(context.Context, string) error { return nil }
+func (b *marketUSBInheritStub) RPKGLogs(string) (string, error)          { return "", nil }
+func (b *marketUSBInheritStub) RPKGRunAction(context.Context, string, string) (rpkghost.ActionResult, error) {
+	return rpkghost.ActionResult{}, nil
+}
+func (b *marketUSBInheritStub) RPKGServeUI(http.ResponseWriter, *http.Request, string, string) {}
+func (b *marketUSBInheritStub) RPKGPlacements() []rpkghost.Placement                           { return nil }
+func (b *marketUSBInheritStub) OpenUSBStageRoot() (*os.Root, string, error) {
+	b.openCalls.Add(1)
+	if b.openErr != nil {
+		return nil, "", b.openErr
+	}
+	root, err := os.OpenRoot(b.stageDir)
+	if err != nil {
+		return nil, "", err
+	}
+	return root, b.stageDir, nil
+}
+func (b *marketUSBInheritStub) ActiveUSBStageDir() (string, error) {
+	b.dirCalls.Add(1)
+	return b.marketUSBAndBoxStubBackend.ActiveUSBStageDir()
 }
 
 func TestSelectMarketPackageUnrelatedRuntimeIgnored(t *testing.T) {

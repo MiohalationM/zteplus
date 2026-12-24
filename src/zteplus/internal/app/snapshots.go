@@ -863,6 +863,9 @@ func (a *App) ExportSnapshot(id, password string) (server.BackupResult, server.C
 	if err != nil {
 		return server.BackupResult{}, server.ConfigSnapshot{}, err
 	}
+	if err := validatePluginRecipes(p.PluginRecipes); err != nil {
+		return server.BackupResult{}, server.ConfigSnapshot{}, err
+	}
 	res, err := (server.BackupRequest{Action: "export", Password: password}).Seal(p)
 	if err != nil {
 		return server.BackupResult{}, server.ConfigSnapshot{}, err

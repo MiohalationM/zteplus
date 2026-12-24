@@ -225,9 +225,12 @@ func TestEjectAndUnbindUSBReturnBusyDuringPackageWork(t *testing.T) {
 	a := newTestApp(t)
 	attachTestRPKGHost(t, a)
 
-	// Unbound ActiveUSBStageDir returns ErrUSBUnavailable.
+	// Unbound ActiveUSBStageDir and OpenUSBStageRoot return ErrUSBUnavailable.
 	if _, err := a.ActiveUSBStageDir(); !errors.Is(err, rpkghost.ErrUSBUnavailable) {
 		t.Fatalf("ActiveUSBStageDir unbound err=%v, want ErrUSBUnavailable", err)
+	}
+	if root, _, err := a.OpenUSBStageRoot(); !errors.Is(err, rpkghost.ErrUSBUnavailable) || root != nil {
+		t.Fatalf("OpenUSBStageRoot unbound=(%v,%v), want (nil,ErrUSBUnavailable)", root, err)
 	}
 
 	release, ok := a.TryPackageWork()
@@ -355,5 +358,192 @@ func TestPublishHostEventsDeviceAndWANToSSE(t *testing.T) {
 	ev, data = readEvt()
 	if ev != "event: wan_changed" || !strings.Contains(data, `"iface":"eth0"`) {
 		t.Fatalf("unexpected wan_changed SSE: ev=%q data=%q", ev, data)
+	}
+}
+
+func TestWANLinkStateAndSameIfaceLossRecovery(t *testing.T) {
+	if evalWANLinkState("br0", "1", "up", true, true, true) {
+		t.Fatal("br0 must never report WAN up")
+	}
+	if evalWANLinkState("lo", "1", "up", true, true, true) {
+		t.Fatal("lo must never report WAN up")
+	}
+	if evalWANLinkState("eth0", "0", "up", true, true, true) {
+		t.Fatal("carrier=0 must report WAN down")
+	}
+	for _, st := range []string{"down", "lowerlayerdown", "notpresent", "dormant"} {
+		if evalWANLinkState("eth0", "1", st, true, true, true) {
+			t.Fatalf("operstate=%s must report WAN down", st)
+		}
+	}
+	if evalWANLinkState("eth0", "1", "up", false, true, true) {
+		t.Fatal("admin-down interface must report WAN down")
+	}
+	if evalWANLinkState("eth0", "1", "up", true, false, false) {
+		t.Fatal("interface without default route or global IP must report WAN down")
+	}
+	if !evalWANLinkState("ppp0", "", "unknown", true, true, false) {
+		t.Fatal("ppp0 with FlagUp and default route should report WAN up")
+	}
+	if !evalWANLinkState("nbif0", "1", "up", true, false, true) {
+		t.Fatal("ZTE table-90 nbif0 with carrier=1 and global IP should report WAN up")
+	}
+
+	v4Route := "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n" +
+		"eth0\t00000000\t0100A8C0\t0003\t0\t0\t0\t00000000\n"
+	if !procRouteHasDefault([]byte(v4Route), "eth0") || procRouteHasDefault([]byte(v4Route), "ppp0") {
+		t.Fatal("procRouteHasDefault mismatch")
+	}
+	v4Down := "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n" +
+		"eth0\t00000000\t0100A8C0\t0000\t0\t0\t0\t00000000\n"
+	if procRouteHasDefault([]byte(v4Down), "eth0") {
+		t.Fatal("RTF_UP=0 route should not count as active default route")
+	}
+	v6Route := "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003 ppp0\n"
+	if !procIPv6RouteHasDefault([]byte(v6Route), "ppp0") || procIPv6RouteHasDefault([]byte(v6Route), "eth0") {
+		t.Fatal("procIPv6RouteHasDefault mismatch")
+	}
+
+	ctx := t.Context()
+	a := newTestApp(t)
+	cfg := a.store.Get()
+	m, err := rpkghost.New(rpkghost.Options{
+		Root:             filepath.Join(cfg.Plugins.Dir, "rpkg-v1"),
+		Runtime:          filepath.Join(cfg.RuntimeDir, "rpkg-v1"),
+		Floor:            0,
+		HostVersion:      model.Version,
+		HostVendor:       "zte",
+		LANIP:            netip.MustParseAddr("127.0.0.1"),
+		EnableHostBridge: true,
+		DisableCgroup:    true,
+	})
+	if err != nil {
+		t.Fatalf("rpkghost.New: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	a.pluginHost.signed.Store(m)
+
+	subPkg := packBackupTestPlugin(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "evt-wan-usb",
+		Name:    "Event WAN USB",
+		Version: "1.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindService,
+		Entry:   "bin/run.sh",
+		HostAPI: []string{rpkg.ScopeEventsSub},
+	}, nil, map[string]string{
+		"bin/run.sh": "#!/bin/sh\nprintf '%s\\n%s\\n' \"$RPKG_HOST_API\" \"$RPKG_HOST_TOKEN\" > \"$RPKG_DATA_DIR/api.env\"\nexec sleep 30\n",
+	})
+	if _, err := m.Install(ctx, bytes.NewReader(subPkg), int64(len(subPkg)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(ctx, "evt-wan-usb"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.Stop(ctx, "evt-wan-usb", false) }()
+
+	envPath := filepath.Join(cfg.Plugins.Dir, "rpkg-v1", "evt-wan-usb", "data", "api.env")
+	var baseURL, tok string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(envPath); err == nil {
+			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if len(lines) == 2 {
+				baseURL, tok = lines[0], lines[1]
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if baseURL == "" || tok == "" {
+		t.Fatal("timed out waiting for evt-wan-usb api.env")
+	}
+
+	sseCtx, sseCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer sseCancel()
+	req, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/v1/events", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE open failed: err=%v resp=%v", err, resp)
+	}
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	_, _ = reader.ReadString('\n')
+	_, _ = reader.ReadString('\n')
+
+	readEvt := func() (string, string) {
+		t.Helper()
+		evLine, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read event line: %v", err)
+		}
+		dataLine, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read data line: %v", err)
+		}
+		_, _ = reader.ReadString('\n')
+		return strings.TrimSpace(evLine), strings.TrimSpace(dataLine)
+	}
+
+	linkUp := true
+	a.hostEvents.wanLinkProbe = func(iface string) bool {
+		return iface == "eth0" && linkUp
+	}
+
+	// Prime eth0 up silently.
+	t0 := time.Now()
+	a.publishWANEvent(model.WANStatus{Iface: "eth0", UpdatedAt: t0})
+	// UpdatedAt advancing without link change emits nothing.
+	a.publishWANEvent(model.WANStatus{Iface: "eth0", UpdatedAt: t0.Add(2 * time.Second)})
+
+	// Same-interface WAN link loss emits wan_changed with up=false; duplicate suppressed.
+	linkUp = false
+	a.publishWANEvent(model.WANStatus{Iface: "eth0", UpdatedAt: t0.Add(4 * time.Second)})
+	a.publishWANEvent(model.WANStatus{Iface: "eth0", UpdatedAt: t0.Add(6 * time.Second)})
+	ev, data := readEvt()
+	if ev != "event: wan_changed" || !strings.Contains(data, `"iface":"eth0"`) || !strings.Contains(data, `"up":false`) {
+		t.Fatalf("expected wan_changed down on eth0, got ev=%q data=%q", ev, data)
+	}
+
+	// Same-interface WAN recovery emits wan_changed with up=true.
+	linkUp = true
+	a.publishWANEvent(model.WANStatus{Iface: "eth0", UpdatedAt: t0.Add(8 * time.Second)})
+	ev, data = readEvt()
+	if ev != "event: wan_changed" || !strings.Contains(data, `"iface":"eth0"`) || !strings.Contains(data, `"up":true`) {
+		t.Fatalf("expected wan_changed up on eth0, got ev=%q data=%q", ev, data)
+	}
+
+	// Duplicate usb_mounted is suppressed, and busy EjectUSBVolume must NOT emit usb_detached.
+	a.publishUSBMounted("/mnt/usb1", "vol-1", true)
+	a.publishUSBMounted("/mnt/usb1", "vol-1", true)
+	ev, data = readEvt()
+	if ev != "event: usb_mounted" || !strings.Contains(data, `"volume_id":"vol-1"`) {
+		t.Fatalf("expected usb_mounted vol-1, got ev=%q data=%q", ev, data)
+	}
+
+	release, ok := a.TryPackageWork()
+	if !ok {
+		t.Fatal("TryPackageWork failed")
+	}
+	if err := a.EjectUSBVolume(ctx); !errors.Is(err, rpkghost.ErrBusy) {
+		release()
+		t.Fatalf("expected ErrBusy, got %v", err)
+	}
+	release()
+
+	// Successful eject emits usb_detached and resets mount dedupe so re-bind emits again.
+	if err := a.EjectUSBVolume(ctx); err != nil {
+		t.Fatalf("EjectUSBVolume failed: %v", err)
+	}
+	ev, data = readEvt()
+	if ev != "event: usb_detached" || !strings.Contains(data, `"ejected":true`) {
+		t.Fatalf("expected usb_detached (failed busy eject must be suppressed), got ev=%q data=%q", ev, data)
+	}
+	a.publishUSBMounted("/mnt/usb1", "vol-1", true)
+	ev, data = readEvt()
+	if ev != "event: usb_mounted" || !strings.Contains(data, `"volume_id":"vol-1"`) {
+		t.Fatalf("expected re-mounted usb_mounted vol-1 after eject, got ev=%q data=%q", ev, data)
 	}
 }

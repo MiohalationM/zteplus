@@ -542,4 +542,137 @@ func TestCheckReleaseUSBAware(t *testing.T) {
 	if got := checkRelease(t.Context(), sharedClient, standaloneStub, tStandalone); got != "manual" || standaloneStub.pickedID != 0 {
 		t.Fatalf("standalone auto-update picked shared release: got %s picked=%d, want manual/0", got, standaloneStub.pickedID)
 	}
+
+	// 5. Shared thin-shell plugin must NOT silently auto-switch to standalone full/slim release.
+	standaloneOnlyJSON := `{"tag_name":"v2","assets":[` +
+		`{"state":"uploaded","name":"demo-arm64.rpkg","id":80,"size":4096},` +
+		`{"state":"uploaded","name":"demo-arm64-slim.rpkg","id":81,"size":2048}` +
+		`]}`
+	standaloneOnlyClient := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/repos/example/demo/releases/latest" {
+			t.Fatalf("should not download standalone asset for shared plugin: %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(standaloneOnlyJSON)), Request: req}, nil
+	})}
+	sharedStub := &usbUpdateStub{
+		client: standaloneOnlyClient,
+		status: model.Status{
+			Storage: model.StorageStatus{
+				PluginFreeBytes:  30 * MiB,
+				PluginFloorBytes: config.DefaultFlashFloorBytes,
+			},
+		},
+	}
+	tShared := rpkghost.UpdateTarget{
+		ID:                    "demo",
+		Repo:                  "example/demo",
+		AssetID:               1,
+		Auto:                  true,
+		Verified:              true,
+		StorageLocation:       rpkghost.StorageInternal,
+		RequiresSharedRuntime: true,
+	}
+	if got := checkRelease(t.Context(), standaloneOnlyClient, sharedStub, tShared); got != "manual" || sharedStub.pickedID != 0 {
+		t.Fatalf("shared auto-update picked standalone release: got %s picked=%d, want manual/0", got, sharedStub.pickedID)
+	}
+
+	// 6. Shared target still auto-updates when a -shared.rpkg asset is present alongside standalone.
+	mixedPayload := bytes.Repeat([]byte("s"), 2048)
+	mixedJSON := `{"tag_name":"v2","assets":[` +
+		`{"state":"uploaded","name":"demo-arm64.rpkg","id":82,"size":4096},` +
+		`{"state":"uploaded","name":"demo-any-shared.rpkg","id":83,"size":2048}` +
+		`]}`
+	mixedClient := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/example/demo/releases/latest":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(mixedJSON)), Request: req}, nil
+		case "/repos/example/demo/releases/assets/83":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(mixedPayload)), ContentLength: int64(len(mixedPayload)), Request: req}, nil
+		default:
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+			return nil, nil
+		}
+	})}
+	sharedStub.client = mixedClient
+	if got := checkRelease(t.Context(), mixedClient, sharedStub, tShared); got != "updated" || sharedStub.pickedID != 83 {
+		t.Fatalf("shared auto-update mixed release got (%s,%d), want (updated,83)", got, sharedStub.pickedID)
+	}
+}
+
+type confinedRootUpdateStub struct {
+	*usbUpdateStub
+	openErr   error
+	openCalls atomic.Int32
+	dirCalls  atomic.Int32
+}
+
+func (b *confinedRootUpdateStub) OpenUSBStageRoot() (*os.Root, string, error) {
+	b.openCalls.Add(1)
+	if b.openErr != nil {
+		return nil, "", b.openErr
+	}
+	root, err := os.OpenRoot(b.stageDir)
+	if err != nil {
+		return nil, "", err
+	}
+	return root, b.stageDir, nil
+}
+
+func (b *confinedRootUpdateStub) ActiveUSBStageDir() (string, error) {
+	b.dirCalls.Add(1)
+	return b.usbUpdateStub.ActiveUSBStageDir()
+}
+
+func TestCheckReleasePrefersOpenUSBStageRootWithoutFallback(t *testing.T) {
+	const MiB = int64(1 << 20)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 256 * MiB, nil }
+
+	usbStage := t.TempDir()
+	payload := bytes.Repeat([]byte("u"), 4096)
+	relJSON := `{"tag_name":"v2","assets":[{"state":"uploaded","name":"usb-arm64.rpkg","id":90,"size":4096}]}`
+	client := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/example/usb/releases/latest":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(relJSON)), Request: req}, nil
+		case "/repos/example/usb/releases/assets/90":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(payload)), ContentLength: int64(len(payload)), Request: req}, nil
+		default:
+			t.Fatalf("unexpected route: %s", req.URL.Path)
+			return nil, nil
+		}
+	})}
+	stub := &confinedRootUpdateStub{
+		usbUpdateStub: &usbUpdateStub{
+			client:   client,
+			usbBound: true,
+			usbFree:  256 * MiB,
+			stageDir: usbStage,
+		},
+	}
+	target := rpkghost.UpdateTarget{
+		ID:              "usb",
+		Repo:            "example/usb",
+		AssetID:         1,
+		Auto:            true,
+		Verified:        true,
+		StorageLocation: rpkghost.StorageUSB,
+	}
+	if got := checkRelease(t.Context(), client, stub, target); got != "updated" || stub.pickedID != 90 {
+		t.Fatalf("confined root update got (%s,%d), want (updated,90)", got, stub.pickedID)
+	}
+	if stub.openCalls.Load() != 1 || stub.dirCalls.Load() != 0 {
+		t.Fatalf("expected OpenUSBStageRoot=1 ActiveUSBStageDir=0, got %d/%d", stub.openCalls.Load(), stub.dirCalls.Load())
+	}
+	if entries, err := os.ReadDir(usbStage); err != nil || len(entries) != 0 {
+		t.Fatalf("confined USB stage file leaked: %v %v", entries, err)
+	}
+
+	// Error from OpenUSBStageRoot must fail closed without falling back to ActiveUSBStageDir.
+	stub.openErr = os.ErrNotExist
+	stub.pickedID = 0
+	if got := checkRelease(t.Context(), client, stub, target); got != "manual" || stub.pickedID != 0 || stub.dirCalls.Load() != 0 {
+		t.Fatalf("expected manual without fallback, got=%s picked=%d dirCalls=%d", got, stub.pickedID, stub.dirCalls.Load())
+	}
 }

@@ -110,6 +110,7 @@ type marketRelease struct {
 	USBBudgetBytes       int64         `json:"usb_budget_bytes,omitempty"`
 	InstalledRuntimes    []string      `json:"installed_runtimes,omitempty"`
 	BuiltinApplets       []string      `json:"builtin_applets,omitempty"`
+	SharedRuntimeMatched bool          `json:"shared_runtime_matched,omitempty"`
 	Assets               []marketAsset `json:"assets"`
 }
 
@@ -3102,6 +3103,7 @@ func annotateMarketRelease(raw marketRelease, host marketHostInfo) marketRelease
 	} else {
 		rel.BuiltinApplets = nil
 	}
+	rel.SharedRuntimeMatched = hasMatchingSharedRuntime(host)
 	return rel
 }
 
@@ -3172,33 +3174,58 @@ func serveMarketWithBackend(ctx context.Context, w http.ResponseWriter, c *http.
 		p.TotalBytes = pkg.Size
 	})
 
-	useUSB := storage == rpkghost.StorageUSB
-	stageDir := ""
+	effectiveStorage := storage
+	if effectiveStorage == "" && q.Install && rb != nil {
+		for _, item := range rb.RPKGList().Items {
+			if strings.EqualFold(item.MarketRepo, q.Repo) && item.StorageLocation == rpkghost.StorageUSB {
+				effectiveStorage = rpkghost.StorageUSB
+				break
+			}
+		}
+	}
+	useUSB := effectiveStorage == rpkghost.StorageUSB
+	var (
+		stageRoot  *os.Root
+		tmp        *os.File
+		tmpRelName string
+		tmpPath    string
+	)
+	defer func() {
+		if tmp != nil {
+			_ = tmp.Close()
+		}
+		if stageRoot != nil {
+			if tmpRelName != "" {
+				_ = stageRoot.Remove(tmpRelName)
+			}
+			_ = stageRoot.Close()
+		} else if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	if useUSB {
 		if pkg.Size > rpkghost.USBMaxPackage {
 			return fmt.Errorf("插件包超过 USB 扩展存储上限（%d MiB）", rpkghost.USBMaxPackage>>20)
 		}
-		usbStageBe, ok := hostBe.(interface{ ActiveUSBStageDir() (string, error) })
-		if !ok {
-			return rpkghost.ErrUSBUnavailable
-		}
-		dir, err := usbStageBe.ActiveUSBStageDir()
-		if err != nil || strings.TrimSpace(dir) == "" {
-			if err != nil {
-				return err
-			}
-			return rpkghost.ErrUSBUnavailable
-		}
-		if err := ensureSafeUSBStageDir(dir); err != nil {
+		root, dir, err := openUSBStageHandle(hostBe)
+		if err != nil {
 			obs.recordCause(err)
-			return errors.New("无法创建或校验 USB 暂存目录")
+			return err
 		}
+		stageRoot = root
 		free, err := tmpFreeSpace(dir)
 		if err != nil || free < pkg.Size+rpkghost.USBFloorBytes {
 			obs.recordCause(err)
 			return errors.New("USB 扩展存储可用空间不足或不可用，无法下载该插件包")
 		}
-		stageDir = dir
+		f, relName, err := createTempInStageRoot(stageRoot, "zteplus-market-")
+		if err != nil {
+			obs.recordCause(err)
+			return errors.New("无法创建临时下载文件")
+		}
+		tmp = f
+		tmpRelName = relName
+		tmpPath = f.Name()
 	} else {
 		if pkg.Size > rpkg.MaxPackage {
 			return fmt.Errorf("插件包超过内置闪存上限（%d MiB），请选择外接 USB 扩展存储安装", rpkg.MaxPackage>>20)
@@ -3208,18 +3235,14 @@ func serveMarketWithBackend(ctx context.Context, w http.ResponseWriter, c *http.
 			obs.recordCause(err)
 			return errors.New("路由器临时空间不足或不可用，无法下载该插件包")
 		}
+		f, err := os.CreateTemp("", "zteplus-market-*.rpkg")
+		if err != nil {
+			obs.recordCause(err)
+			return errors.New("无法创建临时下载文件")
+		}
+		tmp = f
+		tmpPath = f.Name()
 	}
-
-	tmp, err := os.CreateTemp(stageDir, "zteplus-market-*.rpkg")
-	if err != nil {
-		obs.recordCause(err)
-		return errors.New("无法创建临时下载文件")
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}()
 
 	dlClient := prepareMarketDownloadClient(c)
 	defer dlClient.CloseIdleConnections()
@@ -3296,13 +3319,15 @@ func serveMarketWithBackend(ctx context.Context, w http.ResponseWriter, c *http.
 			item rpkghost.Item
 			err  error
 		)
-		switch storage {
+		switch effectiveStorage {
 		case rpkghost.StorageUSB:
-			optBe, ok := hostBe.(rpkgInstallOptsBackend)
-			if !ok {
+			if optBe, ok := hostBe.(rpkgInstallOptsBackend); ok {
+				item, err = optBe.RPKGInstallWithOptions(installCtx, tmp, n, pubKey, q.Repo, pkg.ID, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB})
+			} else if storage == "" && rb != nil {
+				item, err = rb.RPKGInstall(installCtx, tmp, n, pubKey, q.Repo, pkg.ID)
+			} else {
 				return rpkghost.ErrUSBUnavailable
 			}
-			item, err = optBe.RPKGInstallWithOptions(installCtx, tmp, n, pubKey, q.Repo, pkg.ID, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB})
 		case rpkghost.StorageInternal:
 			if optBe, ok := hostBe.(rpkgInstallOptsBackend); ok {
 				item, err = optBe.RPKGInstallWithOptions(installCtx, tmp, n, pubKey, q.Repo, pkg.ID, rpkghost.InstallOptions{Storage: rpkghost.StorageInternal})
@@ -3328,7 +3353,10 @@ func serveMarketWithBackend(ctx context.Context, w http.ResponseWriter, c *http.
 		writeJSON(w, http.StatusOK, item)
 		return nil
 	}
-	var rep *rpkg.Report
+	var (
+		rep *rpkg.Report
+		err error
+	)
 	if useUSB {
 		rep, err = rpkg.InspectWithLimits(installCtx, tmp, n, pubKey, rpkghost.USBMaxPackage, rpkghost.USBMaxExpanded)
 	} else {

@@ -187,6 +187,7 @@ type App struct {
 	restoreExpiry               time.Time
 	restorePending              bool
 	restorePendingFlag          atomic.Bool
+	pendingRecipesGen           uint64     // protected by pendingRecipesMu in backup_recipes.go
 	snapMu                      sync.Mutex // serialize snapshot index/file writes and restores
 	lastSnapTime                time.Time
 	feedMu                      sync.Mutex // serialize validation, aggregate limits and publication
@@ -198,12 +199,14 @@ type App struct {
 	teleMu     sync.Mutex
 	teleSubs   map[chan model.TrafficSample]struct{}
 	hostEvents struct {
-		mu           sync.Mutex
-		primedDevs   bool
-		onlineByMAC  map[string]bool
-		primedWAN    bool
-		lastWANIface string
-		lastWANUp    bool
+		mu                 sync.Mutex
+		primedDevs         bool
+		onlineByMAC        map[string]bool
+		primedWAN          bool
+		lastWANIface       string
+		lastWANUp          bool
+		lastPublishedUSBID string
+		wanLinkProbe       func(iface string) bool
 	}
 
 	binDir   string
@@ -1361,9 +1364,116 @@ func (a *App) publishDeviceEvents(devs []model.Device) {
 	}
 }
 
+func evalWANLinkState(iface, carrier, operstate string, hasFlagUp, hasDefaultRoute, hasGlobalIP bool) bool {
+	iface = strings.TrimSpace(iface)
+	if iface == "" || iface == "br0" || iface == "lo" || !hasFlagUp {
+		return false
+	}
+	if c := strings.TrimSpace(carrier); c != "" && c != "1" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(operstate)) {
+	case "down", "lowerlayerdown", "notpresent", "dormant":
+		return false
+	}
+	return hasDefaultRoute || hasGlobalIP
+}
+
+func procRouteHasDefault(data []byte, iface string) bool {
+	lines := strings.Split(string(data), "\n")
+	for i, line := range lines {
+		if i == 0 {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[0] != iface || fields[1] != "00000000" {
+			continue
+		}
+		flags, err := strconv.ParseUint(fields[3], 16, 32)
+		if err != nil || flags&0x1 != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func procIPv6RouteHasDefault(data []byte, iface string) bool {
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 10 {
+			continue
+		}
+		if fields[9] == iface && fields[0] == "00000000000000000000000000000000" && fields[1] == "00" {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultWANLinkUp(iface string) bool {
+	iface = strings.TrimSpace(iface)
+	if iface == "" || iface == "br0" || iface == "lo" {
+		return false
+	}
+	ifi, err := net.InterfaceByName(iface)
+	if err != nil {
+		return false
+	}
+	hasFlagUp := ifi.Flags&net.FlagUp != 0
+	var carrier, operstate string
+	if raw, err := os.ReadFile("/sys/class/net/" + iface + "/carrier"); err == nil {
+		carrier = string(raw)
+	}
+	if raw, err := os.ReadFile("/sys/class/net/" + iface + "/operstate"); err == nil {
+		operstate = string(raw)
+	}
+	if !evalWANLinkState(iface, carrier, operstate, hasFlagUp, true, false) {
+		return false
+	}
+	hasGlobalIP := false
+	if addrs, err := ifi.Addrs(); err == nil {
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip != nil && ip.IsGlobalUnicast() {
+				hasGlobalIP = true
+				break
+			}
+		}
+	}
+	hasDefaultRoute := false
+	if !hasGlobalIP {
+		if raw, err := os.ReadFile("/proc/net/route"); err == nil && procRouteHasDefault(raw, iface) {
+			hasDefaultRoute = true
+		} else if raw, err := os.ReadFile("/proc/net/ipv6_route"); err == nil && procIPv6RouteHasDefault(raw, iface) {
+			hasDefaultRoute = true
+		}
+	}
+	return evalWANLinkState(iface, carrier, operstate, hasFlagUp, hasDefaultRoute, hasGlobalIP)
+}
+
+func (a *App) wanLinkUp(wan model.WANStatus) bool {
+	iface := strings.TrimSpace(wan.Iface)
+	if iface == "" || iface == "br0" || iface == "lo" || wan.UpdatedAt.IsZero() {
+		return false
+	}
+	a.hostEvents.mu.Lock()
+	probe := a.hostEvents.wanLinkProbe
+	a.hostEvents.mu.Unlock()
+	if probe != nil {
+		return probe(iface)
+	}
+	return defaultWANLinkUp(iface)
+}
+
 func (a *App) publishWANEvent(wan model.WANStatus) {
 	iface := strings.TrimSpace(wan.Iface)
-	up := iface != "" && iface != "br0" && !wan.UpdatedAt.IsZero()
+	up := a.wanLinkUp(wan)
 	var emit bool
 	a.hostEvents.mu.Lock()
 	if !a.hostEvents.primedWAN {

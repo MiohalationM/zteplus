@@ -120,36 +120,74 @@ func (a *App) USBStorageStatus() USBStorageStatus {
 	return st
 }
 
-// ActiveUSBStageDir re-probes and verifies the bound USB volume live, ensures
-// .stage exists inside the confined .zteplus root (rejecting symlinks), and
-// returns its path so large USB plugin uploads never exhaust /tmp tmpfs.
-func (a *App) ActiveUSBStageDir() (string, error) {
+// OpenUSBStageRoot re-probes and verifies the bound USB volume live, ensures
+// .stage exists as a non-symlink directory inside the confined .zteplus root,
+// and returns the confined *os.Root handle together with its path. Callers
+// must close the returned *os.Root.
+func (a *App) OpenUSBStageRoot() (*os.Root, string, error) {
 	boundID := strings.TrimSpace(a.store.Get().Plugins.USBVolumeID)
 	if boundID == "" {
-		return "", rpkghost.ErrUSBUnavailable
+		return nil, "", rpkghost.ErrUSBUnavailable
 	}
 	vols := a.discoverUSBVolumes(true)
 	vol, ok := usbstore.ResolveBoundVolume(vols, boundID)
 	if !ok || vol.ReadOnly {
-		return "", rpkghost.ErrUSBUnavailable
+		return nil, "", rpkghost.ErrUSBUnavailable
 	}
-	root, err := usbstore.VerifyVolumeAt(vol.MountPoint, boundID)
+	metaRoot, err := usbstore.VerifyVolumeAt(vol.MountPoint, boundID)
 	if err != nil {
-		return "", rpkghost.ErrUSBUnavailable
+		return nil, "", rpkghost.ErrUSBUnavailable
 	}
-	defer root.Close()
-	if fi, err := root.Lstat(".stage"); err == nil {
+	defer metaRoot.Close()
+	if fi, err := metaRoot.Lstat(".stage"); err == nil {
 		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-			return "", errors.New("USB 暂存目录异常，拒绝写入符号链接或非目录")
+			return nil, "", errors.New("USB 暂存目录异常，拒绝写入符号链接或非目录")
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
-		if err := root.Mkdir(".stage", 0o755); err != nil {
-			return "", fmt.Errorf("无法创建 USB 暂存目录: %w", err)
+		if err := metaRoot.Mkdir(".stage", 0o755); err != nil {
+			return nil, "", fmt.Errorf("无法创建 USB 暂存目录: %w", err)
 		}
 	} else {
-		return "", fmt.Errorf("检查 USB 暂存目录失败: %w", err)
+		return nil, "", fmt.Errorf("检查 USB 暂存目录失败: %w", err)
 	}
-	return filepath.Join(vol.MountPoint, usbstore.MetaDir, ".stage"), nil
+	stageRoot, err := metaRoot.OpenRoot(".stage")
+	if err != nil {
+		return nil, "", errors.New("USB 暂存目录异常，拒绝写入符号链接或非目录")
+	}
+	return stageRoot, filepath.Join(vol.MountPoint, usbstore.MetaDir, ".stage"), nil
+}
+
+// ActiveUSBStageDir re-probes and verifies the bound USB volume live, ensures
+// .stage exists inside the confined .zteplus root (rejecting symlinks), and
+// returns its path so large USB plugin uploads never exhaust /tmp tmpfs.
+func (a *App) ActiveUSBStageDir() (string, error) {
+	root, dir, err := a.OpenUSBStageRoot()
+	if err != nil {
+		return "", err
+	}
+	_ = root.Close()
+	return dir, nil
+}
+
+func (a *App) publishUSBMounted(mountPoint, volID string, execCapable bool) {
+	m := a.pluginHost.signed.Load()
+	if m == nil {
+		return
+	}
+	var emit bool
+	a.hostEvents.mu.Lock()
+	if a.hostEvents.lastPublishedUSBID != volID {
+		a.hostEvents.lastPublishedUSBID = volID
+		emit = true
+	}
+	a.hostEvents.mu.Unlock()
+	if emit {
+		m.PublishHostEvent("usb_mounted", map[string]any{
+			"mount_point":  mountPoint,
+			"volume_id":    volID,
+			"exec_capable": execCapable,
+		})
+	}
 }
 
 // BindUSBVolume verifies that mountPoint is a discovered writable USB volume,
@@ -184,13 +222,7 @@ func (a *App) BindUSBVolume(mountPoint string) (USBStorageStatus, error) {
 		return USBStorageStatus{}, err
 	}
 	a.invalidateUSBCache()
-	if m := a.pluginHost.signed.Load(); m != nil {
-		m.PublishHostEvent("usb_mounted", map[string]any{
-			"mount_point":  matched.MountPoint,
-			"volume_id":    volID,
-			"exec_capable": matched.ExecCapable,
-		})
-	}
+	a.publishUSBMounted(matched.MountPoint, volID, matched.ExecCapable)
 	return a.USBStorageStatus(), nil
 }
 
@@ -203,7 +235,12 @@ func (a *App) ejectUSBVolumeWithWork(ctx context.Context) error {
 		return nil
 	}
 	err := m.EjectUSB(ctx)
-	m.PublishHostEvent("usb_detached", map[string]any{"ejected": err == nil})
+	if err == nil {
+		a.hostEvents.mu.Lock()
+		a.hostEvents.lastPublishedUSBID = ""
+		a.hostEvents.mu.Unlock()
+		m.PublishHostEvent("usb_detached", map[string]any{"ejected": true})
+	}
 	a.invalidateUSBCache()
 	return err
 }

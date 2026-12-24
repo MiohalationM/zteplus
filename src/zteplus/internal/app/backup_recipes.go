@@ -248,6 +248,7 @@ func (a *App) writePendingPluginRecipesFileLocked(restoreID string, recipes []Pl
 }
 
 func (a *App) setPendingRecipesLocked(wp weak.Pointer[App], state pendingRecipeState) {
+	a.pendingRecipesGen++
 	if len(state.recipes) == 0 {
 		delete(pendingRecipes, wp)
 		return
@@ -270,6 +271,16 @@ func (a *App) setPendingPluginRecipes(recipes []PluginRecipe) {
 	pendingRecipesMu.Lock()
 	defer pendingRecipesMu.Unlock()
 	a.setPendingRecipesLocked(wp, pendingRecipeState{recipes: clonePluginRecipes(recipes)})
+}
+
+func (a *App) setPendingPluginRecipesForRestore(restoreID string, recipes []PluginRecipe) {
+	if a == nil {
+		return
+	}
+	wp := weak.Make(a)
+	pendingRecipesMu.Lock()
+	defer pendingRecipesMu.Unlock()
+	a.setPendingRecipesLocked(wp, pendingRecipeState{restoreID: restoreID, recipes: clonePluginRecipes(recipes)})
 }
 
 func (a *App) commitPendingPluginRecipes(restoreID string, recipes []PluginRecipe) error {
@@ -295,6 +306,13 @@ func (a *App) loadPendingPluginRecipes(discardRestoreID string) {
 	if path == "" {
 		return
 	}
+	committedRestoreID := ""
+	if a.store != nil {
+		committedRestoreID = a.store.Get().RestoreID
+	}
+	wp := weak.Make(a)
+	pendingRecipesMu.Lock()
+	defer pendingRecipesMu.Unlock()
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return
@@ -313,16 +331,18 @@ func (a *App) loadPendingPluginRecipes(discardRestoreID string) {
 		_ = os.Rename(path, path+".corrupt")
 		return
 	}
-	if discardRestoreID != "" && payload.RestoreID == discardRestoreID {
+	if payload.RestoreID != "" && (payload.RestoreID == discardRestoreID || payload.RestoreID != committedRestoreID) {
 		_ = os.Remove(path)
+		if cur, ok := pendingRecipes[wp]; ok && cur.restoreID == payload.RestoreID {
+			a.setPendingRecipesLocked(wp, pendingRecipeState{})
+		}
 		return
 	}
-	wp := weak.Make(a)
-	pendingRecipesMu.Lock()
-	defer pendingRecipesMu.Unlock()
 	if len(payload.Recipes) == 0 {
 		_ = os.Remove(path)
-		delete(pendingRecipes, wp)
+		if _, ok := pendingRecipes[wp]; ok {
+			a.setPendingRecipesLocked(wp, pendingRecipeState{})
+		}
 		return
 	}
 	a.setPendingRecipesLocked(wp, pendingRecipeState{
@@ -361,6 +381,7 @@ func (a *App) ClearPendingPluginRecipes() {
 	wp := weak.Make(a)
 	pendingRecipesMu.Lock()
 	defer pendingRecipesMu.Unlock()
+	a.pendingRecipesGen++
 	delete(pendingRecipes, wp)
 	if path := a.pendingPluginRecipesPath(); path != "" {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) && a.log != nil {
@@ -369,23 +390,59 @@ func (a *App) ClearPendingPluginRecipes() {
 	}
 }
 
-func (a *App) removePendingPluginRecipe(id string) {
+func (a *App) lookupPendingPluginRecipe(id string) (PluginRecipe, uint64, bool) {
 	if a == nil {
-		return
+		return PluginRecipe{}, 0, false
 	}
 	wp := weak.Make(a)
 	pendingRecipesMu.Lock()
 	defer pendingRecipesMu.Unlock()
 	cur := pendingRecipes[wp]
-	if len(cur.recipes) == 0 {
-		return
-	}
-	next := make([]PluginRecipe, 0, len(cur.recipes)-1)
 	for _, r := range cur.recipes {
-		if r.ID != id {
-			next = append(next, r)
+		if r.ID == id {
+			cloned := clonePluginRecipes([]PluginRecipe{r})
+			return cloned[0], a.pendingRecipesGen, true
 		}
 	}
+	return PluginRecipe{}, a.pendingRecipesGen, false
+}
+
+func (a *App) pendingRecipeGenMatches(gen uint64) bool {
+	if a == nil {
+		return false
+	}
+	pendingRecipesMu.Lock()
+	defer pendingRecipesMu.Unlock()
+	return a.pendingRecipesGen == gen
+}
+
+func (a *App) removePendingPluginRecipeIfGen(id string, expectedGen uint64) bool {
+	if a == nil {
+		return false
+	}
+	wp := weak.Make(a)
+	pendingRecipesMu.Lock()
+	defer pendingRecipesMu.Unlock()
+	if a.pendingRecipesGen != expectedGen {
+		return false
+	}
+	cur := pendingRecipes[wp]
+	if len(cur.recipes) == 0 {
+		return false
+	}
+	next := make([]PluginRecipe, 0, len(cur.recipes)-1)
+	removed := false
+	for _, r := range cur.recipes {
+		if r.ID == id {
+			removed = true
+			continue
+		}
+		next = append(next, r)
+	}
+	if !removed {
+		return false
+	}
+	a.pendingRecipesGen++
 	if len(next) == 0 {
 		delete(pendingRecipes, wp)
 		if path := a.pendingPluginRecipesPath(); path != "" {
@@ -393,7 +450,7 @@ func (a *App) removePendingPluginRecipe(id string) {
 				a.log.Printf("pending plugin recipes remove failed: %v", err)
 			}
 		}
-		return
+		return true
 	}
 	cur.recipes = next
 	pendingRecipes[wp] = cur
@@ -408,6 +465,7 @@ func (a *App) removePendingPluginRecipe(id string) {
 			}
 		}
 	}
+	return true
 }
 
 func (a *App) installedPluginIDs() map[string]bool {
@@ -480,21 +538,16 @@ func (a *App) recordRestoredPluginRecipes(restoreID string, recipes []PluginReci
 // Secret fields on the target router are always preserved and never overwritten.
 func (a *App) ApplyPluginRecipeConfig(ctx context.Context, id string) (rpkghost.Item, error) {
 	id = strings.TrimSpace(id)
-	var recipe PluginRecipe
-	found := false
-	for _, r := range a.PendingPluginRecipes() {
-		if r.ID == id {
-			recipe = r
-			found = true
-			break
-		}
-	}
+	recipe, gen, found := a.lookupPendingPluginRecipe(id)
 	if !found {
 		return rpkghost.Item{}, fmt.Errorf("未找到待恢复的插件配置配方 %q: %w", id, rpkghost.ErrNotFound)
 	}
 	h := &a.pluginHost
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !a.pendingRecipeGenMatches(gen) {
+		return rpkghost.Item{}, errors.New("待恢复的插件配置配方已变更，请刷新后重试")
+	}
 	m := h.signed.Load()
 	if m == nil {
 		return rpkghost.Item{}, rpkghost.ErrUnavailable
@@ -525,6 +578,6 @@ func (a *App) ApplyPluginRecipeConfig(ctx context.Context, id string) (rpkghost.
 	if err != nil {
 		return rpkghost.Item{}, err
 	}
-	a.removePendingPluginRecipe(id)
+	a.removePendingPluginRecipeIfGen(id, gen)
 	return item, nil
 }

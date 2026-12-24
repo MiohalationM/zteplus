@@ -84,19 +84,20 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 	if !t.Auto || !t.Verified {
 		return "available"
 	}
-	candidates := rpkgs
-	if !t.RequiresSharedRuntime {
-		filtered := make([]marketAsset, 0, len(rpkgs))
-		for _, a := range rpkgs {
-			if _, vTag := classifyMarketAsset(a.Name); vTag == "shared" {
+	candidates := make([]marketAsset, 0, len(rpkgs))
+	for _, a := range rpkgs {
+		_, vTag := classifyMarketAsset(a.Name)
+		if t.RequiresSharedRuntime {
+			if vTag != "shared" {
 				continue
 			}
-			filtered = append(filtered, a)
+		} else if vTag == "shared" {
+			continue
 		}
-		candidates = filtered
-		if len(candidates) == 0 {
-			return "manual"
-		}
+		candidates = append(candidates, a)
+	}
+	if len(candidates) == 0 {
+		return "manual"
 	}
 	internalReclaimable := t.DiskBytes
 	if isUSB {
@@ -123,37 +124,54 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 		return "available"
 	}
 	defer release()
-	stageDir := ""
+	var (
+		stageRoot  *os.Root
+		f          *os.File
+		tmpRelName string
+		tmpPath    string
+	)
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+		if stageRoot != nil {
+			if tmpRelName != "" {
+				_ = stageRoot.Remove(tmpRelName)
+			}
+			_ = stageRoot.Close()
+		} else if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	freeCheckDir := os.TempDir()
 	floor := int64(config.DefaultFlashFloorBytes)
 	if isUSB {
-		usbStageBe, ok := b.(interface{ ActiveUSBStageDir() (string, error) })
-		if !ok {
+		root, dir, err := openUSBStageHandle(b)
+		if err != nil {
 			return "manual"
 		}
-		dir, err := usbStageBe.ActiveUSBStageDir()
-		if err != nil || strings.TrimSpace(dir) == "" {
-			return "manual"
-		}
-		if err := ensureSafeUSBStageDir(dir); err != nil {
-			return "manual"
-		}
-		stageDir = dir
+		stageRoot = root
 		freeCheckDir = dir
 		floor = rpkghost.USBFloorBytes
 	}
 	if free, e := tmpFreeSpace(freeCheckDir); e != nil || free < a.Size+floor {
 		return "manual"
 	}
-	f, e := os.CreateTemp(stageDir, "zteplus-market-*.rpkg")
-	if e != nil {
-		return "failed"
+	if stageRoot != nil {
+		var e error
+		f, tmpRelName, e = createTempInStageRoot(stageRoot, "zteplus-market-")
+		if e != nil {
+			return "failed"
+		}
+		tmpPath = f.Name()
+	} else {
+		var e error
+		f, e = os.CreateTemp("", "zteplus-market-*.rpkg")
+		if e != nil {
+			return "failed"
+		}
+		tmpPath = f.Name()
 	}
-	tmpName := f.Name()
-	defer func() {
-		_ = f.Close()
-		_ = os.Remove(tmpName)
-	}()
 	dlClient := prepareMarketDownloadClient(c)
 	defer dlClient.CloseIdleConnections()
 	dlCtx, dlCancel := context.WithTimeout(ctx, marketDownloadMaxTimeout)

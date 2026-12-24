@@ -383,9 +383,11 @@ func (a *App) Backup(ctx context.Context, req server.BackupRequest) (server.Back
 }
 
 type restoreJournal struct {
-	ID      string
-	Changed bool
-	Existed bool
+	ID             string
+	Changed        bool
+	Existed        bool
+	RecipesChanged bool
+	RecipesExisted bool
 }
 
 func (a *App) restoreDir() string {
@@ -419,6 +421,26 @@ func (a *App) recoverRestore() error {
 				}
 			} else if err = os.Remove(a.feedPath("adblock")); err != nil && !os.IsNotExist(err) {
 				return err
+			}
+		}
+		if journal.RecipesChanged {
+			if recipePath := a.pendingPluginRecipesPath(); recipePath != "" {
+				pendingRecipesMu.Lock()
+				if journal.RecipesExisted {
+					err = os.Rename(filepath.Join(dir, "recipes.old"), recipePath)
+					if os.IsNotExist(err) {
+						err = nil
+					}
+				} else {
+					err = os.Remove(recipePath)
+					if os.IsNotExist(err) {
+						err = nil
+					}
+				}
+				pendingRecipesMu.Unlock()
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -466,16 +488,21 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 	if err != nil {
 		return err
 	}
-	var recipeBytes int64
+	var (
+		recipeBytes   int64
+		recipePayload []byte
+		clonedRecipes []PluginRecipe
+	)
 	if len(p.PluginRecipes) > 0 {
-		rawRecipes, rErr := json.Marshal(persistedPluginRecipes{
+		clonedRecipes = clonePluginRecipes(p.PluginRecipes)
+		recipePayload, err = json.Marshal(persistedPluginRecipes{
 			RestoreID: journal.ID,
-			Recipes:   p.PluginRecipes,
+			Recipes:   clonedRecipes,
 		})
-		if rErr != nil {
-			return rErr
+		if err != nil {
+			return err
 		}
-		recipeBytes = int64(len(rawRecipes))
+		recipeBytes = int64(len(recipePayload))
 	}
 	freeFn := a.freeFunc
 	if freeFn == nil {
@@ -494,14 +521,44 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if !bytes.Equal(adData, old) {
-		if free, e := freeFn(dir); e != nil || free-int64(len(adData)) < floor {
+	adChanged := !bytes.Equal(adData, old)
+	if adChanged || len(p.PluginRecipes) > 0 {
+		adNeed := int64(0)
+		if adChanged {
+			adNeed = int64(len(adData))
+		}
+		if free, e := freeFn(dir); e != nil || free-adNeed < floor {
 			return errors.New("闪存可用空间不足，无法恢复")
 		}
+	}
+	if adChanged {
 		journal.Changed = true
 		journal.Existed = err == nil
 		if err = util.AtomicWriteFile(filepath.Join(dir, "adblock.new"), adData, 0600); err != nil {
 			return err
+		}
+	}
+	recipePath := a.pendingPluginRecipesPath()
+	var oldRecipes []byte
+	var oldRecipesErr error
+	if recipePath != "" {
+		oldRecipes, oldRecipesErr = os.ReadFile(recipePath)
+		if oldRecipesErr != nil && !os.IsNotExist(oldRecipesErr) {
+			return oldRecipesErr
+		}
+		if len(recipePayload) > 0 {
+			if !bytes.Equal(oldRecipes, recipePayload) || oldRecipesErr != nil {
+				journal.RecipesChanged = true
+				journal.RecipesExisted = oldRecipesErr == nil
+			}
+		} else if oldRecipesErr == nil {
+			journal.RecipesChanged = true
+			journal.RecipesExisted = true
+		}
+		if journal.RecipesChanged && journal.RecipesExisted {
+			if err = util.AtomicWriteFile(filepath.Join(dir, "recipes.old"), oldRecipes, 0600); err != nil {
+				return err
+			}
 		}
 	}
 	raw, err := json.Marshal(journal)
@@ -510,6 +567,21 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 	}
 	if err = util.AtomicWriteFile(filepath.Join(dir, "journal"), raw, 0600); err != nil {
 		return err
+	}
+	if journal.RecipesChanged && recipePath != "" {
+		pendingRecipesMu.Lock()
+		if len(recipePayload) > 0 {
+			err = util.AtomicWriteFile(recipePath, recipePayload, 0600)
+		} else {
+			err = os.Remove(recipePath)
+			if os.IsNotExist(err) {
+				err = nil
+			}
+		}
+		pendingRecipesMu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
 	if journal.Changed {
 		if journal.Existed {
@@ -535,5 +607,6 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 	if err != nil {
 		return err
 	}
-	return a.commitPendingPluginRecipes(journal.ID, p.PluginRecipes)
+	a.setPendingPluginRecipesForRestore(journal.ID, clonedRecipes)
+	return nil
 }
