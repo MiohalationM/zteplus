@@ -372,29 +372,31 @@ export function resolveStockTuningBadge(status?: Pick<AIStatus, 'allow_stock_tun
   return { tone: 'muted', label: '未开启' }
 }
 
-export function groupAITools(tools: readonly AIToolItem[], allowStockTuning = true) {
+export function groupAITools(tools: readonly AIToolItem[], allowStockTuning = true, stockTuningSupported = true) {
   const normalized = tools.map(resolveAIToolItem)
-  return AI_TOOL_CATEGORIES.map((cat) => {
-    const items = normalized.filter((item) => item.category === cat.id)
-    const unlockableItems = items.filter((item) => !item.stock_tuning || allowStockTuning)
-    const enabledCount = items.filter((item) => item.enabled).length
-    const enabledUnlockableCount = unlockableItems.filter((item) => item.enabled).length
-    const unlockableCount = unlockableItems.length
-    const readCount = items.filter((item) => !item.write).length
-    const writeCount = items.filter((item) => item.write).length
-    return {
-      ...cat,
-      items,
-      enabledCount,
-      totalCount: items.length,
-      unlockableCount,
-      enabledUnlockableCount,
-      readCount,
-      writeCount,
-      allEnabled: unlockableCount > 0 && enabledUnlockableCount === unlockableCount,
-      partial: enabledUnlockableCount > 0 && enabledUnlockableCount < unlockableCount,
-    }
-  }).filter((group) => group.totalCount > 0)
+  return AI_TOOL_CATEGORIES.filter((cat) => stockTuningSupported || cat.id !== 'stock_tuning')
+    .map((cat) => {
+      const items = normalized.filter((item) => item.category === cat.id)
+      const unlockableItems = items.filter((item) => !item.stock_tuning || allowStockTuning)
+      const enabledCount = items.filter((item) => item.enabled).length
+      const enabledUnlockableCount = unlockableItems.filter((item) => item.enabled).length
+      const unlockableCount = unlockableItems.length
+      const readCount = items.filter((item) => !item.write).length
+      const writeCount = items.filter((item) => item.write).length
+      return {
+        ...cat,
+        items,
+        enabledCount,
+        totalCount: items.length,
+        unlockableCount,
+        enabledUnlockableCount,
+        readCount,
+        writeCount,
+        allEnabled: unlockableCount > 0 && enabledUnlockableCount === unlockableCount,
+        partial: enabledUnlockableCount > 0 && enabledUnlockableCount < unlockableCount,
+      }
+    })
+    .filter((group) => group.totalCount > 0)
 }
 
 function buildPatchFromDesiredMap(
@@ -745,7 +747,7 @@ function SnippetCopyButton({ value, ariaLabel }: { value: string; ariaLabel: str
   )
 }
 
-function AISkillActions() {
+function AISkillActions({ stockTuningSupported = true }: { stockTuningSupported?: boolean }) {
   const { notify } = useConsole()
   const [copying, setCopying] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -812,7 +814,10 @@ function AISkillActions() {
         <div class="stack tight ai-skill-copy">
           <b>配套 AI 运维技能（SKILL.md）</b>
           <small class="muted">
-            导入支持 Skills 的 AI 助手或技能管理器后，AI 会更懂中兴路由器的硬件红线、排障流程与安全调优规则；不装也可直接通过 MCP 读取内置的 <code>zteplus://guide</code>。
+            {stockTuningSupported
+              ? '导入支持 Skills 的 AI 助手或技能管理器后，AI 会更懂中兴路由器的硬件红线、排障流程与安全调优规则；不装也可直接通过 MCP 读取内置的 '
+              : '导入支持 Skills 的 AI 助手或技能管理器后，AI 会更懂当前路由器的硬件红线、排障流程与安全规则；不装也可直接通过 MCP 读取内置的 '}
+            <code>zteplus://guide</code>。
           </small>
         </div>
         <div class="row wrap ai-skill-btns">
@@ -849,6 +854,7 @@ export function AICard() {
   }
   const [hasStockPending, setHasStockPending] = useState(false)
   const remote = useRemote<AIStatus>('/ai', resolveAIPollMs(hasStockPending))
+  const sysInfo = useRemote<{ features?: { stock_tuning?: boolean } }>('/system/info')
   const action = useAction()
   const [latest, setLatest] = useState<AIStatus>()
   const [busyOp, setBusyOp] = useState('')
@@ -871,7 +877,8 @@ export function AICard() {
   }, [data?.allow_write, pendingConfirm])
   const stockStatus = data?.stock_tuning
   const stockPending = stockStatus?.pending ?? null
-  const allowStockTuning = !!data?.allow_stock_tuning
+  const stockTuningSupported = sysInfo.data?.features?.stock_tuning !== false
+  const allowStockTuning = stockTuningSupported && !!data?.allow_stock_tuning
   const pendingActive = !!stockPending
   const pendingTxId = resolveStockPendingTxId(stockPending)
   const pendingStage = (stockPending?.stage || '').trim()
@@ -914,7 +921,8 @@ export function AICard() {
   const stockTools = data?.stock_tools ?? DEFAULT_AI_STOCK_TOOLS
   const toolCount = data?.tool_count ?? readTools + writeTools
   const tools = data?.tools ?? []
-  const toolGroups = groupAITools(tools, allowStockTuning)
+  const toolGroups = groupAITools(tools, allowStockTuning, stockTuningSupported)
+  const visibleToolCount = toolGroups.reduce((sum, group) => sum + group.totalCount, 0) || toolCount
   const unlockableToolCount = resolveUnlockableToolCount(data)
   const enabledReadTools = data?.enabled_read_tools ?? readTools
   const enabledWriteTools =
@@ -1315,7 +1323,7 @@ export function AICard() {
                     class="ai-preset-btn ai-expand-all"
                     onClick={toggleAllGroupsExpanded}
                   >
-                    {allGroupsExpanded ? '收起全部' : `展开逐项 (${toolCount})`}
+                    {allGroupsExpanded ? '收起全部' : `展开逐项 (${visibleToolCount})`}
                   </Button>
                 )}
               </div>
@@ -1340,102 +1348,104 @@ export function AICard() {
               </small>
             </div>
 
-            <div class="ai-stock-inline">
-              <div class="ai-stock-inline-head">
-                <span class="ai-stock-inline-label">
-                  <span>允许 AI 调整路由器原厂设置</span>
-                  <Badge tone={stockBadge.tone}>{stockBadge.label}</Badge>
-                </span>
-                <Toggle
-                  label=""
-                  aria-label="允许 AI 调整路由器原厂设置"
-                  checked={allowStockTuning}
-                  disabled={busy || (!allowStockTuning && !data.allow_write)}
-                  onChange={handleStockTuningToggle}
-                />
+            {stockTuningSupported && (
+              <div class="ai-stock-inline">
+                <div class="ai-stock-inline-head">
+                  <span class="ai-stock-inline-label">
+                    <span>允许 AI 调整路由器原厂设置</span>
+                    <Badge tone={stockBadge.tone}>{stockBadge.label}</Badge>
+                  </span>
+                  <Toggle
+                    label=""
+                    aria-label="允许 AI 调整路由器原厂设置"
+                    checked={allowStockTuning}
+                    disabled={busy || (!allowStockTuning && !data.allow_write)}
+                    onChange={handleStockTuningToggle}
+                  />
+                </div>
+                <small class="muted">
+                  {allowStockTuning
+                    ? '可随时关闭；高风险修改会自动开启 60 秒回滚保护。'
+                    : !data.allow_write
+                      ? '请先开启上方的「允许 AI 修改配置」'
+                      : '默认关闭；开启后 AI 可调整 Wi-Fi 信道、静态 IP、端口转发与网络参数，高风险修改自带 60 秒回滚保护。'}
+                </small>
+
+                {pendingConfirm === 'enable_stock_tuning' && !allowStockTuning && data.allow_write && (
+                  <div class="ai-confirm ai-stock-disclaimer" role="alert">
+                    <div class="ai-confirm-copy">
+                      <AlertTriangle />
+                      <small>
+                        开启后，AI 可调整 Wi-Fi 信道、静态 IP、端口转发与网络参数（绝不修改密码和 Wi-Fi 名称）。高风险修改会自动开启 60 秒回滚保护，超时未确认将自动还原。
+                      </small>
+                    </div>
+                    <div class="actions">
+                      <Button kind="ghost" disabled={busy} onClick={() => setPendingConfirm(undefined)}>
+                        {t.cancel}
+                      </Button>
+                      <Button
+                        kind="primary"
+                        busy={busyOp === 'stock_tuning'}
+                        disabled={busy}
+                        onClick={() => toggleStockTuning(true)}
+                      >
+                        确认开启
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {stockStatus && stockStatus.baseline_count > 0 && (
+                  <div class="ai-stock-actions">
+                    <Button
+                      kind="ghost"
+                      class="inline-btn red"
+                      disabled={busy}
+                      onClick={() => setPendingConfirm(pendingConfirm === 'rollback_all' ? undefined : 'rollback_all')}
+                    >
+                      一键恢复全部原厂调优
+                    </Button>
+                  </div>
+                )}
+
+                {pendingConfirm === 'rollback_all' && (
+                  <div class="ai-confirm danger" role="alert">
+                    <div class="ai-confirm-copy">
+                      <AlertTriangle />
+                      <small>
+                        确认撤销 AI 做过的全部原厂设置修改，恢复为修改前的原样？涉及 Wi-Fi 时无线会短暂重连数秒。
+                      </small>
+                    </div>
+                    <div class="actions">
+                      <Button kind="ghost" disabled={busy} onClick={() => setPendingConfirm(undefined)}>
+                        {t.cancel}
+                      </Button>
+                      <Button
+                        kind="danger"
+                        busy={busyOp === 'stock_rollback_all'}
+                        disabled={busy}
+                        onClick={() =>
+                          runStockAction(
+                            'stock_rollback_all',
+                            '/ai/stock-tuning/rollback-all',
+                            {},
+                            '已恢复全部原厂调优',
+                          )
+                        }
+                      >
+                        确认恢复
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {stockWarnings.length > 0 && (
+                  <div class="hint amber" role="status">
+                    操作已完成，但有提醒：{stockWarnings.join('；')}
+                  </div>
+                )}
               </div>
-              <small class="muted">
-                {allowStockTuning
-                  ? '可随时关闭；高风险修改会自动开启 60 秒回滚保护。'
-                  : !data.allow_write
-                    ? '请先开启上方的「允许 AI 修改配置」'
-                    : '默认关闭；开启后 AI 可调整 Wi-Fi 信道、静态 IP、端口转发与网络参数，高风险修改自带 60 秒回滚保护。'}
-              </small>
-
-              {pendingConfirm === 'enable_stock_tuning' && !allowStockTuning && data.allow_write && (
-                <div class="ai-confirm ai-stock-disclaimer" role="alert">
-                  <div class="ai-confirm-copy">
-                    <AlertTriangle />
-                    <small>
-                      开启后，AI 可调整 Wi-Fi 信道、静态 IP、端口转发与网络参数（绝不修改密码和 Wi-Fi 名称）。高风险修改会自动开启 60 秒回滚保护，超时未确认将自动还原。
-                    </small>
-                  </div>
-                  <div class="actions">
-                    <Button kind="ghost" disabled={busy} onClick={() => setPendingConfirm(undefined)}>
-                      {t.cancel}
-                    </Button>
-                    <Button
-                      kind="primary"
-                      busy={busyOp === 'stock_tuning'}
-                      disabled={busy}
-                      onClick={() => toggleStockTuning(true)}
-                    >
-                      确认开启
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              {stockStatus && stockStatus.baseline_count > 0 && (
-                <div class="ai-stock-actions">
-                  <Button
-                    kind="ghost"
-                    class="inline-btn red"
-                    disabled={busy}
-                    onClick={() => setPendingConfirm(pendingConfirm === 'rollback_all' ? undefined : 'rollback_all')}
-                  >
-                    一键恢复全部原厂调优
-                  </Button>
-                </div>
-              )}
-
-              {pendingConfirm === 'rollback_all' && (
-                <div class="ai-confirm danger" role="alert">
-                  <div class="ai-confirm-copy">
-                    <AlertTriangle />
-                    <small>
-                      确认撤销 AI 做过的全部原厂设置修改，恢复为修改前的原样？涉及 Wi-Fi 时无线会短暂重连数秒。
-                    </small>
-                  </div>
-                  <div class="actions">
-                    <Button kind="ghost" disabled={busy} onClick={() => setPendingConfirm(undefined)}>
-                      {t.cancel}
-                    </Button>
-                    <Button
-                      kind="danger"
-                      busy={busyOp === 'stock_rollback_all'}
-                      disabled={busy}
-                      onClick={() =>
-                        runStockAction(
-                          'stock_rollback_all',
-                          '/ai/stock-tuning/rollback-all',
-                          {},
-                          '已恢复全部原厂调优',
-                        )
-                      }
-                    >
-                      确认恢复
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              {stockWarnings.length > 0 && (
-                <div class="hint amber" role="status">
-                  操作已完成，但有提醒：{stockWarnings.join('；')}
-                </div>
-              )}
-            </div>
+            )}
 
             {toolGroups.length > 0 && (
               <div class="ai-tool-groups">
@@ -1595,7 +1605,7 @@ export function AICard() {
               </small>
             </div>
 
-            <AISkillActions />
+            <AISkillActions stockTuningSupported={stockTuningSupported} />
           </div>
 
           <div class="ai-stats">

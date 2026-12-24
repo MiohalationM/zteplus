@@ -42,7 +42,10 @@ type Direction = 'rx_bps' | 'tx_bps'
 type Range = keyof typeof t.ranges
 type History = { bucket_seconds: number; points: { time: string; rx_bytes: number; tx_bytes: number; sampled_seconds?: number }[] | null }
 const directions: Direction[] = ['rx_bps', 'tx_bps']
-const ifaceLabel = (iface: string) => (iface === 'br0' ? `${t.bridgeIface} · br0` : `WAN · ${iface || '—'}`)
+export const ifaceLabel = (iface: string) =>
+  iface === 'br0' || iface === 'br-lan' || iface.startsWith('br-')
+    ? `${t.bridgeIface} · ${iface}`
+    : `WAN · ${iface || '—'}`
 
 type Sample = { x: number; rx_bps: number; tx_bps: number }
 type View = { samples: Sample[]; span: number; scale: number; end: number }

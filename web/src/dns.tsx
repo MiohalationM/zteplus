@@ -67,6 +67,24 @@ interface CacheView {
   misses: number
   hit_rate: number
 }
+export function resolveStockDNSAddr(effectiveStock?: string, host?: string): string {
+  const trimmed = (effectiveStock || '').trim()
+  if (trimmed) return trimmed
+  const h = (host || '').trim()
+  if (h) return h.includes(':') && !h.startsWith('[') ? `[${h}]:53` : `${h}:53`
+  return '本机:53'
+}
+
+export function resolveExampleHostIP(host?: string): string {
+  const h = (host || '').trim()
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (m && m.slice(1).every((part) => Number(part) <= 255)) {
+    const last = Number(m[4]) === 10 ? 20 : 10
+    return `${m[1]}.${m[2]}.${m[3]}.${last}`
+  }
+  return '192.168.5.10'
+}
+
 interface DNSConfig {
   strategy: Strategy
   upstreams: Upstream[]
@@ -810,7 +828,10 @@ export function DNSOptimizer() {
           const safe = status.safe_mode || status.recovery.safe_mode
           const activeScope = resolveDNSActiveScope(view, status)
           const cacheTotal = view.cache.hits + view.cache.misses
-          const stockAddr = view.effective_stock || '192.168.5.1:53'
+          const stockAddr = resolveStockDNSAddr(
+            view.effective_stock,
+            typeof window !== 'undefined' ? window.location?.hostname : undefined,
+          )
           const stockHealth = health.get('stock') || view.upstreams_health.find((h) => h.stock)
           const stockIssue = upstreamIssue(stockHealth)
           const stockMeasured = measured['stock'] || measured[stockAddr]
@@ -1405,6 +1426,7 @@ function HostForm({
   const [ip, setIP] = useState(initial?.ip || '')
   const [note, setNote] = useState(initial?.note || '')
   const [err, setErr] = useState('')
+  const exampleIP = resolveExampleHostIP(typeof location !== 'undefined' ? location.hostname : '')
   const lanDevices = devices.filter((d) => !d.internal && d.ip)
 
   return (
@@ -1420,7 +1442,7 @@ function HostForm({
           return
         }
         if (!isValidHostIP(cleanIP)) {
-          setErr('请输入有效的局域网 IP 地址（如 192.168.5.10）。')
+          setErr(`请输入有效的局域网 IP 地址（如 ${exampleIP}）。`)
           return
         }
         const duplicate = existing.some((h, i) => i !== editIndex && h.domain.toLowerCase() === cleanDomain)
@@ -1496,7 +1518,7 @@ function HostForm({
             setIP(e.currentTarget.value)
             setErr('')
           }}
-          placeholder="192.168.5.10"
+          placeholder={exampleIP}
         />
         <small>{t.dnsHostsIPHint}</small>
       </label>

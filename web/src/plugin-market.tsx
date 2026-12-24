@@ -544,7 +544,7 @@ export function ReleaseModal({
 
             {requiresUsb && (
               <div class="hint amber">
-                <small>该插件需要外接 USB 存储空间，仅适用于具备 USB 接口的机型（如 BE7200 Pro+）。</small>
+                <small>该插件需要外接 USB 存储空间，仅适用于具备 USB 接口的路由器机型。</small>
               </div>
             )}
 
