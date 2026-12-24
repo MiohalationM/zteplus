@@ -4,7 +4,12 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import * as esbuild from 'esbuild'
 import { t } from '../src/i18n.ts'
-import { resolveUpdateCheckState } from '../src/model.ts'
+import {
+  describeSystemUpdateProgress,
+  mergeUpdateProgress,
+  parseReleaseNotesBlocks,
+  resolveUpdateCheckState,
+} from '../src/model.ts'
 
 async function loadParseApiFailure() {
   const entry = fileURLToPath(new URL('../src/api.ts', import.meta.url))
@@ -186,4 +191,190 @@ test('resolveUpdateCheckState maps all 5 check_state values honestly and never c
     }),
     { state: 'up_to_date', label: '当前版本较新', tone: 'green' },
   )
+})
+
+test('parseReleaseNotesBlocks safely parses multi-line markdown, strips links/backticks, and handles legacy notes', () => {
+  const v205 = [
+    '## ZTEPlus v2.0.5',
+    '',
+    '聚焦 **社区插件市场 v2** 全面升级：按分类与近期热度浏览插件。',
+    '',
+    '---',
+    '',
+    '### 更新亮点',
+    '',
+    '- **分类浏览与排序**：新增 7 大分类，支持 `owner/repo` 直贴。',
+    '- **弱网大包下载**: 改用空闲停滞检测与断点续传。',
+    '* 普通星号条目',
+    '',
+    '### 升级方式',
+    '',
+    '- **工具箱**：前往 [`zteplus.org/download/`](https://zteplus.org/download/) 下载覆盖安装。',
+  ].join('\r\n')
+
+  assert.deepEqual(parseReleaseNotesBlocks(v205), [
+    { kind: 'paragraph', text: '聚焦 社区插件市场 v2 全面升级：按分类与近期热度浏览插件。' },
+    { kind: 'heading', text: '更新亮点' },
+    { kind: 'item', title: '分类浏览与排序', text: '新增 7 大分类，支持 owner/repo 直贴。' },
+    { kind: 'item', title: '弱网大包下载', text: '改用空闲停滞检测与断点续传。' },
+    { kind: 'item', text: '普通星号条目' },
+    { kind: 'heading', text: '升级方式' },
+    { kind: 'item', title: '工具箱', text: '前往 zteplus.org/download/ 下载覆盖安装。' },
+  ])
+
+  assert.deepEqual(parseReleaseNotesBlocks(''), [])
+  assert.deepEqual(parseReleaseNotesBlocks('   \r\n  '), [])
+  assert.deepEqual(parseReleaseNotesBlocks('修复若干稳定性问题'), [
+    { kind: 'paragraph', text: '修复若干稳定性问题' },
+  ])
+  assert.deepEqual(parseReleaseNotesBlocks('第一行\n第二行'), [
+    { kind: 'paragraph', text: '第一行' },
+    { kind: 'paragraph', text: '第二行' },
+  ])
+  assert.deepEqual(parseReleaseNotesBlocks('<script>alert(1)</script>'), [
+    { kind: 'paragraph', text: '<script>alert(1)</script>' },
+  ])
+
+  const manyLines = Array.from({ length: 80 }, (_, i) => `- 条目 ${i + 1}`).join('\n')
+  const parsedMany = parseReleaseNotesBlocks(manyLines)
+  assert.equal(parsedMany.length, 40)
+  assert.equal(parsedMany[0].text, '条目 1')
+  assert.equal(parsedMany[39].text, '条目 40')
+})
+
+test('describeSystemUpdateProgress formats manifest, downloading, stalled, verifying, done, and canceled views', () => {
+  assert.deepEqual(
+    describeSystemUpdateProgress(
+      { active: true, phase: 'manifest', downloaded_bytes: 0, total_bytes: 0 },
+      5,
+    ),
+    {
+      label: '正在获取并校验官方签名清单…',
+      detail: '已耗时 5s',
+      ratio: 0,
+      indeterminate: true,
+    },
+  )
+
+  assert.deepEqual(
+    describeSystemUpdateProgress(
+      {
+        active: true,
+        phase: 'downloading',
+        source: 'GitHub',
+        downloaded_bytes: 2 * 1024 * 1024,
+        total_bytes: 4 * 1024 * 1024,
+        speed_bps: 512 * 1024,
+      },
+      4,
+    ),
+    {
+      label: '正在下载新版系统包（GitHub）',
+      detail: '2 MiB / 4 MiB · 50% · 512 KiB/s · 已耗时 4s',
+      ratio: 0.5,
+      indeterminate: false,
+    },
+  )
+
+  const stalled = describeSystemUpdateProgress(
+    {
+      active: true,
+      phase: 'downloading',
+      downloaded_bytes: 1024 * 1024,
+      total_bytes: 4 * 1024 * 1024,
+      speed_bps: 1024,
+      stalled_sec: 7,
+    },
+    12,
+  )
+  assert.equal(stalled.label, '正在下载新版系统包…')
+  assert.equal(stalled.ratio, 0.25)
+  assert.equal(stalled.indeterminate, false)
+  assert.equal(stalled.detail, '1 MiB / 4 MiB · 25% · 等待数据 7s · 已耗时 12s')
+
+  const unknownTotal = describeSystemUpdateProgress(
+    {
+      active: true,
+      phase: 'downloading',
+      downloaded_bytes: 512 * 1024,
+      total_bytes: 0,
+      speed_bps: 128 * 1024,
+    },
+    3,
+  )
+  assert.equal(unknownTotal.indeterminate, true)
+  assert.equal(unknownTotal.detail, '512 KiB · 128 KiB/s · 已耗时 3s')
+
+  for (const phase of ['verifying', 'done']) {
+    assert.deepEqual(
+      describeSystemUpdateProgress(
+        { active: true, phase, downloaded_bytes: 10, total_bytes: 10 },
+        9,
+      ),
+      {
+        label: '下载完成，正在核对 SHA-256、解压并验证签名…',
+        detail: '已耗时 9s',
+        ratio: 1,
+        indeterminate: true,
+      },
+    )
+  }
+
+  assert.deepEqual(
+    describeSystemUpdateProgress(
+      { active: true, phase: 'canceled', downloaded_bytes: 0, total_bytes: 0 },
+      6,
+    ),
+    {
+      label: '正在取消下载并清理临时文件…',
+      detail: '已耗时 6s',
+      ratio: 0,
+      indeterminate: true,
+    },
+  )
+})
+
+test('mergeUpdateProgress enforces strict op_id correlation and monotonic verifying/done guard', () => {
+  const base = { active: true, op_id: 'op-1', phase: 'downloading', downloaded_bytes: 50, total_bytes: 100 }
+  const verifying = { active: true, op_id: 'op-1', phase: 'verifying', downloaded_bytes: 100, total_bytes: 100 }
+  const done = { active: false, op_id: 'op-1', phase: 'done', downloaded_bytes: 100, total_bytes: 100 }
+  const staleManifest = { active: true, op_id: 'op-1', phase: 'manifest', downloaded_bytes: 0, total_bytes: 0 }
+  const staleCanceled = { active: false, op_id: 'op-1', phase: 'canceled', downloaded_bytes: 50, total_bytes: 100 }
+  const failed = { active: false, op_id: 'op-1', phase: 'error', downloaded_bytes: 100, total_bytes: 100, error: 'sha mismatch' }
+  const wrongOp = { active: true, op_id: 'op-2', phase: 'downloading', downloaded_bytes: 10, total_bytes: 100 }
+  const missingOp = { active: true, phase: 'downloading', downloaded_bytes: 10, total_bytes: 100 }
+
+  // Strict op_id correlation
+  assert.equal(mergeUpdateProgress(base, wrongOp, 'op-1'), base)
+  assert.equal(mergeUpdateProgress(base, missingOp, 'op-1'), base)
+  assert.equal(mergeUpdateProgress(undefined, base, ''), undefined)
+  assert.equal(mergeUpdateProgress(undefined, base, 'op-1'), base)
+
+  // Monotonic guard from verifying: reject older manifest/downloading/canceled, allow done/error
+  assert.equal(mergeUpdateProgress(verifying, base, 'op-1'), verifying)
+  assert.equal(mergeUpdateProgress(verifying, staleManifest, 'op-1'), verifying)
+  assert.equal(mergeUpdateProgress(verifying, staleCanceled, 'op-1'), verifying)
+  assert.equal(mergeUpdateProgress(verifying, done, 'op-1'), done)
+  assert.equal(mergeUpdateProgress(verifying, failed, 'op-1'), failed)
+
+  // Monotonic guard from done: reject verifying/downloading/manifest/canceled/error
+  assert.equal(mergeUpdateProgress(done, verifying, 'op-1'), done)
+  assert.equal(mergeUpdateProgress(done, base, 'op-1'), done)
+  assert.equal(mergeUpdateProgress(done, staleManifest, 'op-1'), done)
+  assert.equal(mergeUpdateProgress(done, staleCanceled, 'op-1'), done)
+  assert.equal(mergeUpdateProgress(done, failed, 'op-1'), done)
+
+  // New op_id supersedes an older completed op_id when expectedOpId matches the new op_id
+  const nextOp = { active: true, op_id: 'op-2', phase: 'manifest', downloaded_bytes: 0, total_bytes: 0 }
+  assert.equal(mergeUpdateProgress(done, nextOp, 'op-2'), nextOp)
+})
+
+test('UpdateCard uses safe ReleaseNotes, progress polling/cancel, and uploadForm without dangerouslySetInnerHTML', () => {
+  const maintenanceSrc = readFileSync(new URL('../src/maintenance.tsx', import.meta.url), 'utf8')
+  assert.equal(maintenanceSrc.includes('dangerouslySetInnerHTML'), false)
+  assert.equal(maintenanceSrc.includes('<ReleaseNotes notes={check?.notes} />'), true)
+  assert.equal(maintenanceSrc.includes('<ReleaseNotes notes={preview.notes} />'), true)
+  assert.equal(maintenanceSrc.includes('/system/update/progress'), true)
+  assert.equal(maintenanceSrc.includes('/system/update/cancel'), true)
+  assert.equal(maintenanceSrc.includes('uploadForm<UpdatePreview>'), true)
 })

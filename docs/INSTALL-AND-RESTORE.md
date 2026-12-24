@@ -5,7 +5,7 @@
 >
 > **问天 BE7200 Max（`SR7420`）** 请使用 **`v2.0.1` 及以上**内置 `sr7420` 档案的工具箱（`v2.0.0` 工具箱不含此档案），安装前请核对[实测版本与验收范围](devices/SR7420.md)。
 >
-> **现行公开发版**：`v2.0.1`（发行说明见 [`docs/versions/README.md`](versions/README.md)）。
+> **发行说明与版本记录**：详见 [`docs/versions/README.md`](versions/README.md)。
 >
 > **合规与定位声明**：
 > 1. **非官方社区项目**：本项目为非中兴通讯（ZTE）官方的独立开源社区项目（GPL-3.0）。
@@ -43,6 +43,8 @@
 4. **访问控制台**：浏览器打开 **`http://192.168.5.1:9099`** 设置控制台口令即可使用。
 
 > **在线清单验签说明**：`ZTEPlus-Tool` 会校验 `manifest.json` 内联的 `manifest_signature`（`ZTEPLUS-MANIFEST-V1`），在存在 V2 扩展字段时同步强制核验内联 `manifest_signature_v2`（`ZTEPLUS-MANIFEST-V2`）；独立的 `manifest.json.sig` 文件仅用于外部人工核验，`ZTEPlus-Tool` 不读取该独立文件。
+>
+> **巡天 BE3600 Pro（`SR7011`）与原厂网易 UU 共存提示**：该机型通过原厂 `uuplugind`（仅路由模式生效，AP/桥接模式跳过自启）与 `/Plugin/uuplugin` 拉起服务。若路由器已安装原厂网易 UU 加速器，`ZTEPlus-Tool` 默认只读保护不覆盖；可在工具箱开启 **「与原厂 UU 加速器链式共存（Beta）」**（CLI `--chain-stock-uu`），原子备份原厂 UU 文件并链式拉起 SSH / ZTEPlus 与原厂 UU，彻底还原时自动恢复原厂 UU 文件，详见 [`docs/devices/SR7011.md`](devices/SR7011.md)。
 
 ---
 
@@ -74,7 +76,7 @@ REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -p 'test_rpkg_inter
 
 1. **路由器内置配置快照（`/api/v1/system/snapshots`）**：按硬件档位提供滚动槽位（支持锁定 `baseline` 防自动覆盖、对比预览与热恢复）。
 2. **可选口令便携配置备份（`/api/v1/system/backup`）**：留空导出明文 `ZTEP0`（`.zteplus`），设置口令导出加密 `ZTEP1`，覆盖 DNS/去广告/设备/WOL/IPv6/SideStore 等可移植配置（不含口令与令牌）。
-3. **可控单文件自升级**：在线检查或离线上传 `zteplus.xz` 时自动核验 CRC32 流、静态 AArch64 ELF、`/Plugin` 底线与内嵌 **80 字节 `ZTEPSIG1` Ed25519 签名尾标**。启动新版后进入 **35 秒只读试用窗口**（写接口返回 `HTTP 423 update_pending_readonly`），本机健康检查失败时尝试恢复可验证的上一版。没有可用上一版时保留 SSH，进入直连保护等待修复。
+3. **可控单文件自升级**：支持面板内**一键在线更新**（经官方加速源 `dl.zteplus.org` 下载）或本地上传 `zteplus.xz`，全程显示**实时下载/上传进度条、支持安全取消，并在面板内直接查看更新日志**；同时自动核验 CRC32 流、静态 AArch64 ELF、`/Plugin` 底线与内嵌 **80 字节 `ZTEPSIG1` Ed25519 签名尾标**。启动新版后进入 **35 秒只读试用窗口**（写接口返回 `HTTP 423 update_pending_readonly`），本机健康检查失败时尝试恢复可验证的上一版。没有可用上一版时保留 SSH，进入直连保护等待修复。
 
 ### 3.2 使用 `zteplus-tool ctl` 与 MCP 远程诊断
 
@@ -106,7 +108,7 @@ ZTEPlus-Tool mcp
 
 ### 3.4 通用扩展插件平台（Beta）
 
-`v2.0.0` 在社区插件市场提供 5 款独立开源（MIT 协议）的官方 ARM64 插件（`lan-speed` / `ddns` / `wireguard` / `tailscale` 完整与精简双变体 / `home-dns`）。在控制台「插件」页可直接拖入本地 `.rpkg` 导入（支持未签名本地包与同 ID 平滑升级），或在「探索市场」按本机架构与 `/Plugin` 余量自动匹配安装；更新主程序不会自动安装或授权任何插件，完整操作见[插件 Beta 指引](PLUGIN-BETA.md)与[插件目录说明](../plugins/README.md)。
+社区插件市场现提供 **7 款独立开源（MIT 协议）的官方 ARM64 插件**（`lan-speed` / `ddns` / `wireguard` / `tailscale` 完整与精简双变体 / `home-dns` / `net-capture` / `smart-qos`）。在控制台「插件」页可直接拖入本地 `.rpkg` 导入（支持未签名本地包与同 ID 平滑升级），或在「探索市场」按 7 大固定分类与近期热度筛选、直接粘贴任意 GitHub 仓库链接，全部公开社区仓库均走 SHA-256 验签镜像加速，并支持按本机架构与 `/Plugin` 余量自动匹配版本、弱网自动断点续传与一键取消；更新主程序不会自动安装或授权任何插件，完整操作见[插件 Beta 指引](PLUGIN-BETA.md)与[插件目录说明](../plugins/README.md)。
 
 ### 3.5 安全模式与紧急恢复
 

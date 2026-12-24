@@ -39,6 +39,36 @@ import (
 // support path; `root` is the account a dropbear bootstrap usually lands on.
 var DefaultUsers = []string{"Z500_w9bZ", "root"}
 
+// DefaultHostKeyAlgorithms sets the client host-key negotiation preference.
+//
+// golang.org/x/crypto/ssh's built-in default places ssh-ed25519 last (behind
+// ECDSA and RSA). Older Dropbear servers (such as 2022.83) that only load an
+// Ed25519 host key can still advertise rsa-sha2-256/ssh-rsa and abort with a
+// NULL RSA key assertion if the client picks RSA. Preferring ssh-ed25519 first
+// matches OpenSSH while retaining full ECDSA and RSA fallbacks.
+var DefaultHostKeyAlgorithms = []string{
+	ssh.KeyAlgoED25519,
+	ssh.KeyAlgoECDSA256,
+	ssh.KeyAlgoECDSA384,
+	ssh.KeyAlgoECDSA521,
+	ssh.KeyAlgoRSASHA256,
+	ssh.KeyAlgoRSASHA512,
+	ssh.KeyAlgoRSA,
+}
+
+// legacyPinnedHostKeyAlgorithms mirrors golang.org/x/crypto/ssh's pre-Ed25519
+// preference order (ECDSA then RSA). It is used only as a strict-pin retry when
+// a caller passes a non-empty HostKeyFingerprint that does not match the peer's
+// Ed25519 key (e.g. a multi-key router pinned by an earlier ZTEPlus-Tool build).
+var legacyPinnedHostKeyAlgorithms = []string{
+	ssh.KeyAlgoECDSA256,
+	ssh.KeyAlgoECDSA384,
+	ssh.KeyAlgoECDSA521,
+	ssh.KeyAlgoRSASHA256,
+	ssh.KeyAlgoRSASHA512,
+	ssh.KeyAlgoRSA,
+}
+
 // DefaultPort is the stock SSH port.
 const DefaultPort = 22
 
@@ -199,6 +229,82 @@ type Client struct {
 	closed bool
 }
 
+type sshDialResult struct {
+	conn    ssh.Conn
+	chans   <-chan ssh.NewChannel
+	reqs    <-chan *ssh.Request
+	fp      string
+	keyType string
+	err     error
+}
+
+func dialSSHAttempt(
+	ctx context.Context,
+	dialer *net.Dialer,
+	addr string,
+	cfg Config,
+	user string,
+	auth []ssh.AuthMethod,
+	hostKeyAlgos []string,
+) (sshDialResult, error) {
+	var (
+		mu              sync.Mutex
+		capturedFP      string
+		capturedKeyType string
+	)
+	hkCallback := hostKeyCallback(cfg, func(fp, keyType string) {
+		mu.Lock()
+		capturedFP = fp
+		capturedKeyType = keyType
+		mu.Unlock()
+	})
+	sshCfg := &ssh.ClientConfig{
+		User:              user,
+		Auth:              auth,
+		HostKeyCallback:   hkCallback,
+		HostKeyAlgorithms: append([]string(nil), hostKeyAlgos...),
+		Timeout:           cfg.Timeout,
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		// A TCP-level failure (connection refused / timeout / unreachable)
+		// will not succeed under another username; fail fast instead of
+		// multiplying the connect delay by len(users).
+		return sshDialResult{}, fmt.Errorf("sshclient: cannot connect to %s: %w", addr, err)
+	}
+	if cfg.Timeout > 0 {
+		deadline := time.Now().Add(cfg.Timeout)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		_ = conn.SetDeadline(deadline)
+	} else if ctxDeadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(ctxDeadline)
+	}
+	ch := make(chan sshDialResult, 1)
+	go func() {
+		c, chans, reqs, err := ssh.NewClientConn(conn, addr, sshCfg)
+		mu.Lock()
+		fp := capturedFP
+		kt := capturedKeyType
+		mu.Unlock()
+		if err != nil {
+			_ = conn.Close()
+			ch <- sshDialResult{fp: fp, keyType: kt, err: err}
+			return
+		}
+		_ = conn.SetDeadline(time.Time{})
+		ch <- sshDialResult{conn: c, chans: chans, reqs: reqs, fp: fp, keyType: kt}
+	}()
+	select {
+	case <-ctx.Done():
+		_ = conn.Close()
+		return sshDialResult{}, ctx.Err()
+	case res := <-ch:
+		return res, nil
+	}
+}
+
 // Dial connects with the automatic username fallback.
 func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	if strings.TrimSpace(cfg.Host) == "" {
@@ -214,17 +320,13 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	var (
-		capturedHostKeyMu sync.Mutex
-		capturedHostKey   string
-	)
-	hkCallback, err := hostKeyCallback(cfg, func(fp string) {
-		capturedHostKeyMu.Lock()
-		capturedHostKey = fp
-		capturedHostKeyMu.Unlock()
-	})
-	if err != nil {
-		return nil, err
+	dialer := &net.Dialer{Timeout: cfg.Timeout}
+	if cfg.BindAddr != "" {
+		local := net.ParseIP(cfg.BindAddr)
+		if local == nil {
+			return nil, fmt.Errorf("sshclient: invalid bind address %q", cfg.BindAddr)
+		}
+		dialer.LocalAddr = &net.TCPAddr{IP: local}
 	}
 	users := cfg.Users
 	if cfg.User != "" {
@@ -235,73 +337,55 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	addr := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
+	hostKeyAlgos := append([]string(nil), DefaultHostKeyAlgorithms...)
+	pinned := strings.TrimSpace(cfg.HostKeyFingerprint) != ""
+	usedLegacyPinFallback := false
 	var lastErr error
+
 	for _, user := range users {
-		capturedHostKeyMu.Lock()
-		capturedHostKey = ""
-		capturedHostKeyMu.Unlock()
-		sshCfg := &ssh.ClientConfig{
-			User:            user,
-			Auth:            auth,
-			HostKeyCallback: hkCallback,
-			Timeout:         cfg.Timeout,
-		}
-		dialer := &net.Dialer{Timeout: cfg.Timeout}
-		if cfg.BindAddr != "" {
-			local := net.ParseIP(cfg.BindAddr)
-			if local == nil {
-				return nil, fmt.Errorf("sshclient: invalid bind address %q", cfg.BindAddr)
-			}
-			dialer.LocalAddr = &net.TCPAddr{IP: local}
-		}
-		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		res, err := dialSSHAttempt(ctx, dialer, addr, cfg, user, auth, hostKeyAlgos)
 		if err != nil {
-			// A TCP-level failure (connection refused / timeout / unreachable)
-			// will not succeed under another username; fail fast instead of
-			// multiplying the connect delay by len(users).
-			return nil, fmt.Errorf("sshclient: cannot connect to %s: %w", addr, err)
+			return nil, err
 		}
-		type result struct {
-			conn  ssh.Conn
-			chans <-chan ssh.NewChannel
-			reqs  <-chan *ssh.Request
-			err   error
-		}
-		ch := make(chan result, 1)
-		go func() {
-			c, chans, reqs, err := ssh.NewClientConn(conn, addr, sshCfg)
-			if err != nil {
-				_ = conn.Close()
-				ch <- result{err: err}
-				return
-			}
-			ch <- result{conn: c, chans: chans, reqs: reqs}
-		}()
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-			return nil, ctx.Err()
-		case res := <-ch:
-			if res.err != nil {
-				if errors.Is(res.err, ErrHostKeyChanged) {
+		if res.err != nil {
+			if errors.Is(res.err, ErrHostKeyChanged) {
+				if pinned && !usedLegacyPinFallback && res.keyType == ssh.KeyAlgoED25519 {
+					usedLegacyPinFallback = true
+					hostKeyAlgos = append([]string(nil), legacyPinnedHostKeyAlgorithms...)
+					legacyRes, legacyDialErr := dialSSHAttempt(ctx, dialer, addr, cfg, user, auth, hostKeyAlgos)
+					if legacyDialErr != nil {
+						if ctx.Err() != nil {
+							return nil, legacyDialErr
+						}
+						return nil, res.err
+					}
+					if legacyRes.err != nil {
+						if legacyRes.fp == "" {
+							// The peer never proved possession of the pinned host key;
+							// preserve the original ErrHostKeyChanged mismatch error.
+							return nil, res.err
+						}
+						lastErr = legacyRes.err
+						continue
+					}
+					res = legacyRes
+				} else {
 					return nil, res.err
 				}
+			} else {
 				lastErr = res.err
 				continue
 			}
-			capturedHostKeyMu.Lock()
-			fp := capturedHostKey
-			capturedHostKeyMu.Unlock()
-			if fp != "" && cfg.OnHostKey != nil {
-				cfg.OnHostKey(fp)
-			}
-			return &Client{
-				cfg:                cfg,
-				client:             ssh.NewClient(res.conn, res.chans, res.reqs),
-				user:               user,
-				hostKeyFingerprint: fp,
-			}, nil
 		}
+		if res.fp != "" && cfg.OnHostKey != nil {
+			cfg.OnHostKey(res.fp)
+		}
+		return &Client{
+			cfg:                cfg,
+			client:             ssh.NewClient(res.conn, res.chans, res.reqs),
+			user:               user,
+			hostKeyFingerprint: res.fp,
+		}, nil
 	}
 	if lastErr == nil {
 		lastErr = ErrAuthFailed
@@ -351,18 +435,22 @@ func authMethods(cfg *Config) ([]ssh.AuthMethod, error) {
 	return methods, nil
 }
 
-func hostKeyCallback(cfg Config, record func(string)) (ssh.HostKeyCallback, error) {
+func hostKeyCallback(cfg Config, record func(fp, keyType string)) ssh.HostKeyCallback {
 	want := strings.TrimSpace(cfg.HostKeyFingerprint)
 	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
 		got := ssh.FingerprintSHA256(key)
+		keyType := key.Type()
 		if want != "" && got != want {
+			if record != nil {
+				record("", keyType)
+			}
 			return fmt.Errorf("%w: got %s want %s", ErrHostKeyChanged, got, want)
 		}
 		if record != nil {
-			record(got)
+			record(got, keyType)
 		}
 		return nil
-	}, nil
+	}
 }
 
 // User returns the username that authenticated.

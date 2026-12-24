@@ -57,8 +57,15 @@ const mime = {
   '.woff2': 'font/woff2',
   '.json': 'application/json',
 }
+let leakedApiRequests = []
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost')
+  if (url.pathname.startsWith('/api/v1/')) {
+    leakedApiRequests.push(`${req.method} ${url.pathname}`)
+    res.writeHead(500)
+    res.end('unexpected real /api/v1 request in demo')
+    return
+  }
   const file = resolve('dist', '.' + url.pathname + (url.pathname.endsWith('/') ? 'index.html' : ''))
   try {
     assert(file.startsWith(resolve('dist') + '/'))
@@ -388,7 +395,7 @@ try {
   assert(github >= 2)
   const beforeOffline = github
   await page.context().setOffline(true)
-  assert.equal((await api('/rpkg/market', { query: '' })).length, 5)
+  assert.equal((await api('/rpkg/market', { query: '' })).length, 7)
   assert((await api('/rpkg/market', { repo: tailRepo })).recommended_package_id)
   assert.equal(github, beforeOffline)
   await page.context().setOffline(false)
@@ -396,8 +403,9 @@ try {
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   assert(await body.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   console.log(
-    'DNS, traffic policies, all 5 embedded demos, malformed archives, offline fallback and 375px OK',
+    'DNS, traffic policies, all embedded demos, malformed archives, offline fallback and 375px OK',
   )
+  assert.deepEqual(leakedApiRequests, [])
   assert.deepEqual(errors, [])
   console.log('Navigation, timeline, themes, 390px, reset and reload OK. No errors or failed requests.')
 } catch (e) {

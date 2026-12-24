@@ -69,10 +69,13 @@ func NewSecGuard(dp GuardPlane, runner CommandRunner, lanCIDR string, now func()
 // always forks the external probes, so callers polling a status page should
 // prefer CheckCached.
 func (s *SecGuard) Check(ctx context.Context) SecurityStatus {
-	st := SecurityStatus{ProtectedPorts: []int{8085, 8086}, LanCIDR: s.lan, LastCheck: s.now()}
+	st := SecurityStatus{ProtectedPorts: []int{}, LanCIDR: s.lan, LastCheck: s.now()}
 	if s.dp != nil {
 		res := s.dp.Check(ctx)
 		st.SecGuard = res.SecGuard
+		if res.ProtectedPorts != nil {
+			st.ProtectedPorts = res.ProtectedPorts
+		}
 	}
 	st.SilentUpgrade = s.readSwitches(ctx)
 	s.mu.Lock()

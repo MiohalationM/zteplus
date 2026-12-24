@@ -40,6 +40,7 @@ type cliOptions struct {
 	KeepTelnet           bool
 	LockUpgrade          bool
 	ForceKey             bool
+	ChainStockUU         bool
 	AutoSSH              bool
 	PanelPassword        string
 	ClearPanelPassword   bool
@@ -118,6 +119,7 @@ func runCLI(stdout io.Writer, opts cliOptions, stderr io.Writer) error {
 			LockUpgrade:  opts.LockUpgrade,
 			KeepTelnet:   opts.KeepTelnet,
 			ForceKey:     opts.ForceKey,
+			ChainStockUU: opts.ChainStockUU,
 			DropbearPath: opts.DropbearPath,
 		}, emit)
 	case "lock-upgrade":
@@ -134,10 +136,12 @@ func runCLI(stdout io.Writer, opts cliOptions, stderr io.Writer) error {
 			MirrorMode:       opts.MirrorMode,
 			MirrorPrefix:     opts.MirrorPrefix,
 			SetupSSHIfNeeded: opts.AutoSSH,
+			ChainStockUU:     opts.ChainStockUU,
 			SSHOptions: workflow.SetupSSHOptions{
 				LockUpgrade:  opts.LockUpgrade,
 				KeepTelnet:   opts.KeepTelnet,
 				ForceKey:     opts.ForceKey,
+				ChainStockUU: opts.ChainStockUU,
 				DropbearPath: opts.DropbearPath,
 			},
 		}, emit)
@@ -236,10 +240,10 @@ func usageError() error {
   zteplus-tool --cli plugins-recover      仅恢复插件管理，需主程序在线（需 --host）
   zteplus-tool --cli backup          冷备原厂 config.bin
   zteplus-tool --cli telnet          开启 LAN Telnet（--enable=false 关闭）
-  zteplus-tool --cli ssh             一键固化 SSH（--force-key 重新生成密钥；多设备自动极速追加公钥）
+  zteplus-tool --cli ssh             一键固化 SSH（--force-key 重新生成密钥；--chain-stock-uu 启用 UU 链式共存 Beta）
   zteplus-tool --cli ssh-keys        查看路由器已授权的 SSH 公钥列表
   zteplus-tool --cli lock-upgrade    单独关闭原厂 4 项静默升级开关
-  zteplus-tool --cli install         安装 ZTEPlus（支持 --mirror-mode auto|mirror|direct 与 --mirror-prefix）
+  zteplus-tool --cli install         安装 ZTEPlus（支持 --mirror-mode、--mirror-prefix 与 --chain-stock-uu）
   zteplus-tool --cli check-update    检查 GitHub Releases 签名更新（支持镜像加速回退）
   zteplus-tool --cli restore               恢复原厂（--tier full 需 --confirm-full）
   zteplus-tool --cli reset-panel-password  重置 ZTEPlus 面板密码（--panel-password 或 --clear-panel-password）

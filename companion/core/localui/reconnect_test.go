@@ -630,3 +630,51 @@ func TestPostInstallReadinessFailurePreservesReceipt(t *testing.T) {
 		t.Fatalf("expected pending receipt cleared after pre-write local validation failure, code=%d body=%s receipt=%q err=%v", badRec.Code, badRec.Body.String(), receipt, err)
 	}
 }
+
+func TestBeginChangeFailurePreservesLastFailure(t *testing.T) {
+	// 1. Profile-capability rejection inside beginChange must not erase lastFailure.
+	srv, _ := reconnectServer(t, t.TempDir(), t.TempDir())
+	cfg := srv.config()
+	cfg.ProfileID = "e2631"
+	cfg.ProfilePinned = true
+	srv.setConfig(cfg)
+	srv.lastFailure = &DiagnosticOperationSummary{
+		Action:       "stock-authorize",
+		Outcome:      "error",
+		ErrorCode:    "other",
+		ErrorSummary: "prior failure",
+	}
+	rec := changePost(t, srv, "/api/stock-tuning/authorize", "{}")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported profile authorize status=%d, want 400 body=%s", rec.Code, rec.Body.String())
+	}
+	srv.mu.Lock()
+	lastOp, lastFailure := srv.lastOp, srv.lastFailure
+	srv.mu.Unlock()
+	if lastOp == nil || lastOp.Outcome != "error" || lastFailure == nil || lastFailure.Action != "stock-authorize" || lastFailure.Outcome != "error" {
+		t.Fatalf("beginChange capability rejection cleared or misrecorded failure: lastOp=%+v lastFailure=%+v", lastOp, lastFailure)
+	}
+
+	// 2. Local marker persistence failure inside beginChange must not erase lastFailure.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv2, _ := reconnectServer(t, filepath.Join(blocker, "profile"), t.TempDir())
+	srv2.lastFailure = &DiagnosticOperationSummary{
+		Action:       "install",
+		Outcome:      "error",
+		ErrorCode:    "cloud_download_failed",
+		ErrorSummary: "prior install failure",
+	}
+	rec2 := changePost(t, srv2, "/api/install", "{}")
+	if rec2.Code != http.StatusInternalServerError {
+		t.Fatalf("unwritable profileDir install status=%d, want 500 body=%s", rec2.Code, rec2.Body.String())
+	}
+	srv2.mu.Lock()
+	lastOp2, lastFailure2 := srv2.lastOp, srv2.lastFailure
+	srv2.mu.Unlock()
+	if lastOp2 == nil || lastOp2.Outcome != "error" || lastFailure2 == nil || lastFailure2.Action != "install" || lastFailure2.Outcome != "error" {
+		t.Fatalf("beginChange disk failure cleared or misrecorded failure: lastOp=%+v lastFailure=%+v", lastOp2, lastFailure2)
+	}
+}

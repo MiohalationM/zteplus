@@ -657,6 +657,7 @@ export type MarketProgress = {
   op_id?: string
   repo?: string
   package_id?: number
+  source?: string
   file_name?: string
   phase?: 'metadata' | 'pubkey' | 'downloading' | 'resuming' | 'installing' | 'done' | 'canceled' | 'error' | ''
   downloaded_bytes: number
@@ -782,6 +783,7 @@ export function describeMarketProgress(
   elapsedSec = 0,
 ): TransferView {
   const name = progress?.file_name || fallbackName
+  const source = progress?.source?.trim() || ''
   const secSuffix = elapsedSec >= 2 ? `已耗时 ${elapsedSec}s` : ''
   const phase = progress?.phase || 'metadata'
   if (phase === 'pubkey') {
@@ -814,8 +816,9 @@ export function describeMarketProgress(
     const resumes = Math.max(1, progress?.resumes ?? 1)
     const maxResumes = progress?.max_resumes ?? 0
     const attempt = maxResumes > 0 ? `第 ${resumes}/${maxResumes} 次` : `第 ${resumes} 次`
+    const attemptDetail = source ? `${attempt} · ${source}` : attempt
     return {
-      label: `正在自动断点续传（${attempt}）…`,
+      label: `正在自动断点续传（${attemptDetail}）…`,
       detail: [sizeText, pct, secSuffix].filter(Boolean).join(' · ') || name,
       ratio,
       indeterminate: !hasTotal || downloaded === 0,
@@ -840,7 +843,9 @@ export function describeMarketProgress(
         ? formatTransferBytes(downloaded)
         : ''
     return {
-      label: name ? `正在下载 ${name}` : '正在下载插件包…',
+      label: name
+        ? (source ? `正在下载 ${name}（${source}）` : `正在下载 ${name}`)
+        : (source ? `正在下载插件包（${source}）…` : '正在下载插件包…'),
       detail: [sizeText, pct, speedOrStall, resumeText, secSuffix].filter(Boolean).join(' · ') || '正在连接 GitHub 下载节点…',
       ratio,
       indeterminate: !hasTotal || downloaded === 0,

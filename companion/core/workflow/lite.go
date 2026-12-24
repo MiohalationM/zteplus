@@ -1142,34 +1142,47 @@ func stopLiteDropbearCmd(detached bool) string {
 
 // Check the live process table, not a removable pidfile. Include the
 // supervisor since it may otherwise launch another daemon during repair.
-// readlink is optional: some BusyBox v1.17.2 builds do not ship it. Fall back
-// to cmdline scanning for the daemon as well as the supervisor and plugins.
-const liteStoppedCheck = `test -r /proc/self/cmdline || exit 1; has_readlink=0; if command -v readlink >/dev/null 2>&1; then has_readlink=1; fi; for d in /proc/[0-9]*; do if [ "$has_readlink" = 1 ]; then case "$(readlink "$d/exe" 2>/dev/null)" in /tmp/zteplus-lite/bin/zteplus-lite*|*/rpkg-v1/*) exit 1;; esac; fi; pid=${d##*/}; if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "$d/cmdline" ]; then arg=$(tr "\000" "\n" < "$d/cmdline" 2>/dev/null | sed -n '1,2p'); if printf '%s\n' "$arg" | grep -qx '/tmp/zteplus-lite/supervise.sh' || printf '%s\n' "$arg" | grep -qE '^/[^[:space:]]*/rpkg-v1/' || printf '%s\n' "$arg" | grep -qE '(^|/)zteplus-lite$'; then exit 1; fi; fi; done; true`
+// BusyBox v1.17.2 on ZTE routers omits readlink and grep -x: fall back to
+// `ls -l` for /proc/<pid>/exe when available, and match daemon, supervisor,
+// and plugin cmdline arguments with POSIX case.
+const liteStoppedCheck = `test -r /proc/self/cmdline || exit 1; tab=$(printf '\t'); for d in /proc/[0-9]*; do [ -d "$d" ] || continue; if command -v readlink >/dev/null 2>&1; then exe=$(readlink "$d/exe" 2>/dev/null); elif command -v ls >/dev/null 2>&1; then entry=$(ls -l "$d/exe" 2>/dev/null); case "$entry" in *" -> "*) exe=${entry#* -> };; *) exe=;; esac; else exe=; fi; case "$exe" in /tmp/zteplus-lite/bin/zteplus-lite*|*/rpkg-v1/*) exit 1;; esac; pid=${d##*/}; if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "$d/cmdline" ]; then tr "\000" "\n" < "$d/cmdline" 2>/dev/null | sed -n "1,2p" | while IFS= read -r a || [ -n "$a" ]; do case "$a" in /tmp/zteplus-lite/supervise.sh|/tmp/zteplus-lite/bin/zteplus-lite) exit 1;; /*/rpkg-v1/*) case "$a" in *" "*|*"$tab"*) ;; *) exit 1;; esac;; esac; done || exit 1; fi; done; true`
+
+func stopLiteDaemonBody() string {
+	return `[ -x /status/zteplus-lite/bin/stop.sh ]&&/bin/sh /status/zteplus-lite/bin/stop.sh 2>/dev/null||:; ` +
+		`B=/tmp/zteplus-lite; ` +
+		`k(){ kill "$s" "$1" 2>/dev/null||:; }; ` +
+		`ck(){ case "$1" in ""|*[!0-9]*) return 1;; esac; [ "$1" != "$$" ]&&[ "$1" != "$PPID" ]&&[ -r "/proc/$1/cmdline" ]; }; ` +
+		`kp(){ s=$1; ` +
+		`for p in $(cat /var/run/zteplus-lite-sup.pid 2>/dev/null) $(pgrep -f "[/]tmp/zteplus-lite/supervise.sh" 2>/dev/null); do ck "$p"&&case "$(tr "\000" " "<"/proc/$p/cmdline" 2>/dev/null)" in *"$B/supervise.sh"*) k "$p";; esac; done; ` +
+		`for p in $(cat /var/run/zteplus-lite.pid 2>/dev/null) $(pgrep -f "[/]tmp/zteplus-lite/bin/zteplus-lite" 2>/dev/null); do ck "$p"&&case "$(tr "\000" "\n"<"/proc/$p/cmdline" 2>/dev/null|sed -n 1p)" in $B/bin/zteplus-lite|*/zteplus-lite|zteplus-lite) k "$p";; esac; done; ` +
+		`for d in /proc/[0-9]*; do p=${d#/proc/}; ck "$p"||continue; a=$(tr "\000" "\n"<"$d/cmdline" 2>/dev/null|sed -n "1,2p"); ` +
+		`case "$(printf "%s\n" "$a"|sed -n 1p)" in $B/bin/zteplus-lite|*/zteplus-lite|zteplus-lite|$B/supervise.sh) k "$p";; esac; ` +
+		`case "$(printf "%s\n" "$a"|sed -n 2p)" in $B/supervise.sh) k "$p";; esac; done; }; ` +
+		`kp -TERM; killall -TERM zteplus-lite 2>/dev/null||:; sleep 1; kp -KILL; killall -KILL zteplus-lite 2>/dev/null||:; rm -f /var/run/zteplus-lite-sup.pid /var/run/zteplus-lite.pid`
+}
+
+const liteStopScriptPath = "/tmp/zteplus-lite-stop.sh"
+
+func liteStopRunCmd() string {
+	return "/bin/sh " + liteStopScriptPath + "; rm -f " + liteStopScriptPath + "; " + liteStoppedCheck
+}
 
 func stopLiteDaemonCmd() string {
-	killPass := func(sig string) string {
-		return fmt.Sprintf(
-			`if [ -r /var/run/zteplus-lite-sup.pid ]; then pid=$(cat /var/run/zteplus-lite-sup.pid 2>/dev/null); `+
-				`case "$pid" in ""|*[!0-9]*) ;; *) if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "/proc/$pid/cmdline" ]; then `+
-				`cmd=$(tr "\000" " " < "/proc/$pid/cmdline" 2>/dev/null); `+
-				`case "$cmd" in *"/tmp/zteplus-lite/supervise.sh"*) kill %s "$pid" 2>/dev/null || true ;; esac; fi ;; esac; fi; `+
-				`for pid in $(pgrep -f "[/]tmp/zteplus-lite/supervise.sh" 2>/dev/null); do `+
-				`case "$pid" in ""|*[!0-9]*) ;; *) if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "/proc/$pid/cmdline" ]; then `+
-				`cmd=$(tr "\000" " " < "/proc/$pid/cmdline" 2>/dev/null); `+
-				`case "$cmd" in *"/tmp/zteplus-lite/supervise.sh"*) kill %s "$pid" 2>/dev/null || true ;; esac; fi ;; esac; done; `+
-				`if [ -r /var/run/zteplus-lite.pid ]; then pid=$(cat /var/run/zteplus-lite.pid 2>/dev/null); `+
-				`case "$pid" in ""|*[!0-9]*) ;; *) if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "/proc/$pid/cmdline" ]; then `+
-				`arg0=$(tr "\000" "\n" < "/proc/$pid/cmdline" 2>/dev/null | sed -n 1p); `+
-				`case "$arg0" in /tmp/zteplus-lite/bin/zteplus-lite|*/zteplus-lite|zteplus-lite) kill %s "$pid" 2>/dev/null || true ;; esac; fi ;; esac; fi; `+
-				`for pid in $(pgrep -f "[/]tmp/zteplus-lite/bin/zteplus-lite" 2>/dev/null); do `+
-				`case "$pid" in ""|*[!0-9]*) ;; *) if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "/proc/$pid/cmdline" ]; then `+
-				`arg0=$(tr "\000" "\n" < "/proc/$pid/cmdline" 2>/dev/null | sed -n 1p); `+
-				`case "$arg0" in /tmp/zteplus-lite/bin/zteplus-lite|*/zteplus-lite|zteplus-lite) kill %s "$pid" 2>/dev/null || true ;; esac; fi ;; esac; done; `+
-				`killall %s zteplus-lite 2>/dev/null || true`,
-			sig, sig, sig, sig, sig)
+	return stopLiteDaemonBody() + "; " + liteStoppedCheck
+}
+
+// runLiteStopDaemon stages stopLiteDaemonBody() to tmpfs using uploadFileLite
+// (SSH stdin or Telnet-safe printf chunks without base64/sha256sum) so the
+// executed command stays safely under E2631's ~1,024-byte telnetd line buffer.
+func runLiteStopDaemon(ctx context.Context, tr Transport) (string, string, int, error) {
+	script := []byte("#!/bin/sh\n" + stopLiteDaemonBody() + "\n")
+	if err := uploadFileLite(ctx, tr, "", liteStopScriptPath, script, 0o700); err != nil {
+		if ctx.Err() != nil {
+			return "", "", 1, ctx.Err()
+		}
+		return tr.Run(ctx, stopLiteDaemonCmd())
 	}
-	return `if [ -x /status/zteplus-lite/bin/stop.sh ]; then /bin/sh /status/zteplus-lite/bin/stop.sh 2>/dev/null || true; fi; ` +
-		killPass("-TERM") + "; sleep 1; " + killPass("-KILL") + "; rm -f /var/run/zteplus-lite-sup.pid /var/run/zteplus-lite.pid; " + liteStoppedCheck
+	return tr.Run(ctx, liteStopRunCmd())
 }
 
 func joinShellOneLine(script string) string {
@@ -1876,10 +1889,16 @@ func runLiteInstallPreflight(
 		return nil, fmt.Errorf("workflow: 未能读取任何 MTD NAND 坏块计数（/sys/class/mtd 不可读），拒绝按 0 坏块安装")
 	}
 	pf.badBlocks = bad
-	if bad != 0 {
-		return nil, fmt.Errorf("workflow: 检测到 %d 个 NAND 坏块，拒绝安装", bad)
+	if bad > MaxAllowedNANDBadBlocks {
+		return nil, fmt.Errorf("workflow: 检测到 %d 个 NAND 坏块（超过 SPI-NAND 安全阈值 %d），拒绝安装", bad, MaxAllowedNANDBadBlocks)
 	}
-	Emit(emit, StepPreflight, TotalSteps, "NAND 坏块检查通过", "0", LevelInfo, 35)
+	if bad > 0 {
+		Emit(emit, StepPreflight, TotalSteps, "NAND 坏块检查通过（含少量出厂坏块）",
+			fmt.Sprintf("检测到 %d 个坏块（在 SPI-NAND 正常容差 ≤%d 内，JFFS2 会自动跳过）", bad, MaxAllowedNANDBadBlocks),
+			LevelWarn, 35)
+	} else {
+		Emit(emit, StepPreflight, TotalSteps, "NAND 坏块检查通过", "0", LevelInfo, 35)
+	}
 
 	cfgState, cfgErr := probeRemoteFileState(ctx, tr, LiteConfigPath)
 	if cfgErr != nil && configMode != "reset" {
@@ -2561,12 +2580,16 @@ func runLiteRestoreCore(
 
 	// 1) Standard cleanup: stop zteplus-lite, flush DNS/guard chains, remove daemon files, keep SSH & hook.
 	Emit(emit, StepPreflight, TotalSteps, "停止 ZTEPlus-Lite 并清理 DNS 防火墙链", "", LevelInfo, 25)
-	if err := run("停止 zteplus-lite", stopLiteDaemonCmd()); err != nil {
+	if _, errOut, code, err := runLiteStopDaemon(ctx, tr); err != nil || code != 0 {
+		if err == nil {
+			err = fmt.Errorf("停止 zteplus-lite 失败（rc=%d）：%s", code, truncate(strings.TrimSpace(errOut), 160))
+		}
 		res.Partial = true
 		res.Warnings = append(res.Warnings, "停止 zteplus-lite 未确认完成："+safeErr(err))
 		Emit(emit, StepVerify, TotalSteps, "停止 zteplus-lite 出现告警", safeErr(err), LevelWarn, 30)
 		return res, true, errors.New("无法确认 Lite 已停止，未删除任何配置或插件，已保留 SSH")
 	}
+	res.Executed = append(res.Executed, "停止 zteplus-lite")
 	if err := run("清理 ZTEPLUS DNS 防火墙链", flushLiteFirewallCmd()); err != nil {
 		res.Partial = true
 		res.Warnings = append(res.Warnings, "清理 ZTEPLUS 防火墙链未确认完成："+safeErr(err))

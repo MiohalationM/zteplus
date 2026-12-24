@@ -656,7 +656,7 @@ func (a *App) RestoreSnapshot(ctx context.Context, id, clientIP string) (outcome
 		return server.SnapshotRestoreResult{}, err
 	}
 	// Verify committed config is re-readable before deleting the old target snapshot.
-	if _, rErr := config.ValidateFile(a.store.Path()); rErr != nil {
+	if _, rErr := a.store.ValidateFile(); rErr != nil {
 		if rollbackAuto != nil {
 			rErr = errors.Join(rErr, rollbackAuto())
 		}
@@ -723,11 +723,15 @@ func (a *App) RestoreSnapshot(ctx context.Context, id, clientIP string) (outcome
 	a.feedMu.Unlock()
 
 	if a.ip6 != nil && !ipv6RulesEqual(beforeCfg.IPv6, afterCfg.IPv6) {
-		a.ip6Mu.Lock()
-		ip6Err := a.ip6.Apply(ctx, afterCfg.IPv6)
-		a.ip6Mu.Unlock()
-		if ip6Err != nil {
-			warnings = append(warnings, "IPv6 规则热加载失败")
+		if a.dpBlocked() {
+			warnings = append(warnings, "IPv6 规则热加载已跳过，"+errDPEngineFailedMsg)
+		} else {
+			a.ip6Mu.Lock()
+			ip6Err := a.ip6.Apply(ctx, afterCfg.IPv6)
+			a.ip6Mu.Unlock()
+			if ip6Err != nil {
+				warnings = append(warnings, "IPv6 规则热加载失败")
+			}
 		}
 	}
 

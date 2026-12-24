@@ -1,9 +1,66 @@
 package dnsguard
 
 import (
+	"encoding/binary"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestEncryptedResolverThroughSockets(t *testing.T) {
+	for _, protocol := range []string{"dot", "doh"} {
+		t.Run(protocol, func(t *testing.T) {
+			ca := newTestCA(t)
+			var received atomic.Int32
+			handler := func(query []byte) []byte {
+				parsed, err := ParseQuery(query)
+				if err != nil || (parsed.Name != "udp.example" && parsed.Name != "tcp.example") {
+					t.Errorf("unexpected upstream query %q: %v", parsed.Name, err)
+					return nil
+				}
+				received.Add(1)
+				return answerFor(query, net.ParseIP(realIP))
+			}
+			var address string
+			if protocol == "dot" {
+				address = "tls://" + startDoTServer(t, ca, handler)
+			} else {
+				address = startDoHServer(t, ca, handler).URL + "/dns-query"
+			}
+			server := New(Config{
+				Listen:    "127.0.0.1:0",
+				CAFile:    ca.caFile,
+				Blacklist: []string{"ads.example"},
+				Resolver: &ResolverConfig{Upstreams: []ResolverUpstream{
+					{ID: protocol, Name: protocol, Address: address, Role: "domestic"},
+				}},
+			})
+			if err := server.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			for _, transport := range []string{"udp", "tcp"} {
+				exchange, listener := exchangeUDP, server.UDPAddr()
+				if transport == "tcp" {
+					exchange, listener = exchangeTCP, server.TCPAddr()
+				}
+				resp := exchange(t, listener, makeQuery(transport+".example", typeA, 0x71))
+				if ip, ok := AnswerA(resp); !ok || ip != realIP || ResponseRCode(resp) != rcodeNoError || binary.BigEndian.Uint16(resp) != 0x71 {
+					t.Fatalf("%s allowed response=%x", transport, resp)
+				}
+				blocked := exchange(t, listener, makeQuery("ads.example", typeA, 0x72))
+				if ResponseRCode(blocked) != rcodeNXDomain || binary.BigEndian.Uint16(blocked) != 0x72 {
+					t.Fatalf("%s blocked response=%x", transport, blocked)
+				}
+			}
+			health := server.UpstreamHealth()
+			if received.Load() != 2 || len(health) != 1 || health[0].Queries != 2 || health[0].Errors != 0 {
+				t.Fatalf("received=%d health=%+v", received.Load(), health)
+			}
+		})
+	}
+}
 
 // TestEndToEndStockResolverThroughSockets proves the optimiser works over the
 // real listeners, including the stock fallback and the bounded cache.

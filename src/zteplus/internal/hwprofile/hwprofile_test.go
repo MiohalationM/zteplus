@@ -599,3 +599,59 @@ func TestResolveIWOrder(t *testing.T) {
 		delete(fs.stats, want)
 	}
 }
+
+func TestProbeSysfsPortFallbackAndFlexibleSpeedFormats(t *testing.T) {
+	t.Run("sysfs_fallback_when_ethernetmac_absent", func(t *testing.T) {
+		fs := &fakeFS{
+			files: map[string]string{
+				"/proc/capability/boardtype":  "type : SR7011\ncpuname : ZX279129\ntotalram : 256M\n",
+				"/proc/meminfo":               "MemTotal: 215040 kB\n",
+				"/sys/class/net/eth0/carrier": "1\n",
+				"/sys/class/net/eth0/speed":   "2500\n",
+				"/sys/class/net/eth1/carrier": "0\n",
+				"/sys/class/net/eth1/speed":   "-1\n",
+				"/sys/class/net/eth2/carrier": "1\n",
+			},
+			dirs: map[string][]string{
+				"/sys/class/net": {"lo", "br0", "eth0", "eth0.1", "eth2", "eth1", "wlan0"},
+			},
+		}
+		p := Probe(context.Background(), fs, nil)
+		want := []EthPort{
+			{Name: "eth0", MaxSpeedMbps: 2500, Role: "wan", LinkUp: true},
+			{Name: "eth1", MaxSpeedMbps: 0, Role: "lan", LinkUp: false},
+			{Name: "eth2", MaxSpeedMbps: 0, Role: "lan", LinkUp: true},
+		}
+		if len(p.Ports) != len(want) {
+			t.Fatalf("sysfs fallback ports = %+v, want %+v", p.Ports, want)
+		}
+		for i := range want {
+			if p.Ports[i] != want[i] {
+				t.Fatalf("port[%d] = %+v, want %+v", i, p.Ports[i], want[i])
+			}
+		}
+		if !p.HasCapability(Cap25G) {
+			t.Fatalf("expected 25g cap from sysfs speed 2500: %v", p.Capabilities)
+		}
+		// RefreshDynamic populates speed once a previously unknown-speed port links up.
+		fs.files["/sys/class/net/eth1/carrier"] = "1\n"
+		fs.files["/sys/class/net/eth1/speed"] = "1000\n"
+		RefreshDynamic(context.Background(), &p, fs, nil)
+		if !p.Ports[1].LinkUp || p.Ports[1].MaxSpeedMbps != 1000 {
+			t.Fatalf("RefreshDynamic did not pick up eth1 speed: %+v", p.Ports[1])
+		}
+	})
+
+	t.Run("ethernetmac_gigabit_shorthand_speeds", func(t *testing.T) {
+		ports := parseEthernetMac([]byte("IfName Speed Duplex\neth0 2.5G full\neth1 1Gbps full\neth2 1000M full\nwan_lport: 0\n"))
+		want := []int{2500, 1000, 1000}
+		if len(ports) != len(want) {
+			t.Fatalf("parsed ports = %+v", ports)
+		}
+		for i, w := range want {
+			if ports[i].MaxSpeedMbps != w {
+				t.Fatalf("port[%d].MaxSpeedMbps = %d, want %d", i, ports[i].MaxSpeedMbps, w)
+			}
+		}
+	})
+}

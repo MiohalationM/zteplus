@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -109,6 +110,9 @@ type Options struct {
 	// DNSGuardEnabled reports whether the real-IP adblock resolver is usable.
 	// When false, adblock-only devices fall back to the stock dnsmasq path.
 	DNSGuardEnabled bool
+	// DisableDefaultStockPorts omits ZTE custom_webd ports (8085/8086) from
+	// ZTEPLUS_SEC_GUARD on non-ZTE platforms.
+	DisableDefaultStockPorts bool
 	// Backend optionally overrides the packet-filter backend (defaults to
 	// legacy iptables/ip6tables backed by Runner).
 	Backend Backend
@@ -419,7 +423,7 @@ func (m *Manager) applyStandaloneDNSLocked(ctx context.Context, policy Policy) e
 		if err := m.ensureChainLocked(ctx, "filter", ChainFwdGuard); err != nil {
 			return err
 		}
-		if err := m.ensureJumpLocked(ctx, "filter", "FORWARD", ChainFwdGuard,
+		if err := m.ensureHeadJumpLocked(ctx, "filter", "FORWARD", ChainFwdGuard,
 			[]string{"-i", m.o.BrIface}); err != nil {
 			return err
 		}
@@ -621,42 +625,41 @@ func (m *Manager) applyDNS6GuardLocked(ctx context.Context, policy Policy, _ boo
 		if err != nil {
 			return
 		}
-		for _, want := range wantSpecs {
-			found := false
-			for _, line := range splitRules(pOut) {
-				toks := strings.Fields(line)
-				if len(toks) >= 4 && toks[0] == "-A" && toks[1] == parent && canonicalDNS6Rule(toks[2:]) == want {
-					found = true
-					break
-				}
-			}
-			if !found {
-				args := append([]string{"-A", parent}, strings.Fields(want)...)
-				if _, err := m.backend.ExecFamily(ctx, "ip6tables", args...); err != nil {
-					return
-				}
-			}
-		}
-		pOut2, err := m.backend.ExecFamily(ctx, "ip6tables", "-S", parent)
-		if err != nil {
-			return
-		}
+		barrier := firstFilterBarrierIndex(pOut, parent)
 		wantSet := make(map[string]bool, len(wantSpecs))
 		for _, w := range wantSpecs {
 			wantSet[w] = true
 		}
-		kept := make(map[string]bool, len(wantSpecs))
-		for _, line := range splitRules(pOut2) {
+		// Delete any misplaced (post-barrier), duplicate, or stale jumps BEFORE
+		// inserting at head, because `ip6tables -D` removes the first matching spec.
+		keptHead := make(map[string]bool, len(wantSpecs))
+		ruleIdx := 0
+		for _, line := range splitRules(pOut) {
 			toks := strings.Fields(line)
-			if len(toks) < 4 || toks[0] != "-A" || toks[1] != parent || jumpTarget(toks) != ChainDNS6Guard {
+			if len(toks) < 3 || toks[0] != "-A" || toks[1] != parent {
+				continue
+			}
+			idx := ruleIdx
+			ruleIdx++
+			if len(toks) < 4 || jumpTarget(toks) != ChainDNS6Guard {
 				continue
 			}
 			canon := canonicalDNS6Rule(toks[2:])
-			if wantSet[canon] && !kept[canon] {
-				kept[canon] = true
+			beforeBarrier := barrier == -1 || idx < barrier
+			if wantSet[canon] && beforeBarrier && !keptHead[canon] {
+				keptHead[canon] = true
 				continue
 			}
 			_, _ = m.backend.ExecFamily(ctx, "ip6tables", append([]string{"-D", parent}, toks[2:]...)...)
+		}
+		for _, want := range wantSpecs {
+			if keptHead[want] {
+				continue
+			}
+			args := append([]string{"-I", parent}, strings.Fields(want)...)
+			if _, err := m.backend.ExecFamily(ctx, "ip6tables", args...); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -774,14 +777,21 @@ func (m *Manager) dns6GuardHealthyLocked(ctx context.Context, _ bool) bool {
 	}
 	for _, parent := range []string{"INPUT", "FORWARD"} {
 		wantSet := jumpsByParent[parent]
+		barrier := firstFilterBarrierIndex(parentOut[parent], parent)
 		seen := make(map[string]bool, len(wantSet))
+		ruleIdx := 0
 		for _, line := range splitRules(parentOut[parent]) {
 			toks := strings.Fields(line)
-			if len(toks) < 4 || toks[0] != "-A" || toks[1] != parent || jumpTarget(toks) != ChainDNS6Guard {
+			if len(toks) < 3 || toks[0] != "-A" || toks[1] != parent {
+				continue
+			}
+			idx := ruleIdx
+			ruleIdx++
+			if len(toks) < 4 || jumpTarget(toks) != ChainDNS6Guard {
 				continue
 			}
 			canon := canonicalDNS6Rule(toks[2:])
-			if !wantSet[canon] || seen[canon] {
+			if !wantSet[canon] || seen[canon] || (barrier != -1 && idx >= barrier) {
 				return false
 			}
 			seen[canon] = true
@@ -852,28 +862,39 @@ func (m *Manager) SetBypassGuards(ctx context.Context, antiDOT, quicReject bool)
 	return nil
 }
 
-// secGuardPorts returns the comma-separated multiport sets protected from
-// non-LAN access: stock custom_webd, the console, and both DNS resolvers.
-func (m *Manager) secGuardPorts() (tcp, udp string) {
-	uniq := func(ports ...int) string {
-		seen := map[int]bool{}
-		out := make([]int, 0, len(ports))
-		for _, p := range ports {
-			if p > 0 && !seen[p] {
-				seen[p] = true
-				out = append(out, p)
-			}
+func uniquePorts(ports ...int) []int {
+	sort.Ints(ports)
+	out := ports[:0]
+	for _, port := range ports {
+		if port > 0 && (len(out) == 0 || port != out[len(out)-1]) {
+			out = append(out, port)
 		}
-		sort.Ints(out)
-		s := make([]string, len(out))
-		for i, p := range out {
-			s[i] = strconv.Itoa(p)
-		}
-		return strings.Join(s, ",")
 	}
-	tcp = uniq(8085, 8086, m.o.ConsolePort, m.o.DNSFakePort, m.o.DNSRealPort, m.o.DNSFilteredPort)
-	udp = uniq(m.o.DNSFakePort, m.o.DNSRealPort, m.o.DNSFilteredPort)
-	return tcp, udp
+	return out
+}
+
+func (m *Manager) stockPorts() []int {
+	if !m.o.DisableDefaultStockPorts {
+		return []int{8085, 8086}
+	}
+	return nil
+}
+
+func (m *Manager) secGuardTCPPorts() []int {
+	ports := append(m.stockPorts(), m.o.ConsolePort, m.o.DNSFakePort, m.o.DNSRealPort, m.o.DNSFilteredPort)
+	return uniquePorts(ports...)
+}
+
+func (m *Manager) secGuardPorts() (tcp, udp string) {
+	format := func(ports []int) string {
+		parts := make([]string, len(ports))
+		for index, port := range ports {
+			parts[index] = strconv.Itoa(port)
+		}
+		return strings.Join(parts, ",")
+	}
+	dnsPorts := uniquePorts(m.o.DNSFakePort, m.o.DNSRealPort, m.o.DNSFilteredPort)
+	return format(m.secGuardTCPPorts()), format(dnsPorts)
 }
 
 // secGuardBody is the exact owned rule set of ZTEPLUS_SEC_GUARD.
@@ -919,8 +940,9 @@ func isSecGuardUDPJump(toks []string, udp string) bool {
 }
 
 // secGuardHealthyLocked reports whether the existing guard is exactly the
-// expected rule set and INPUT jumps (with no stale or duplicate jumps).
-// A healthy guard is never rebuilt, so the 30 s reconciler causes no flush window at all.
+// expected rule set and INPUT jumps (preceding any OpenWrt fw3 / stock zone
+// barrier, with no stale or duplicate jumps). A healthy guard is never rebuilt,
+// so the 30 s reconciler causes no flush window at all.
 func (m *Manager) secGuardHealthyLocked(ctx context.Context) bool {
 	if !m.secGuardBodyHealthyLocked(ctx) {
 		return false
@@ -930,10 +952,21 @@ func (m *Manager) secGuardHealthyLocked(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
+	barrier := firstFilterBarrierIndex(in, "INPUT")
 	tcpCount, udpCount, staleCount := 0, 0, 0
+	ruleIdx := 0
 	for _, line := range splitRules(in) {
 		toks := strings.Fields(line)
+		if len(toks) < 3 || toks[0] != "-A" || toks[1] != "INPUT" {
+			continue
+		}
+		idx := ruleIdx
+		ruleIdx++
 		if jumpTarget(toks) != ChainSecGuard {
+			continue
+		}
+		if barrier != -1 && idx >= barrier {
+			staleCount++
 			continue
 		}
 		switch {
@@ -971,35 +1004,61 @@ func (m *Manager) ensureSecGuardLocked(ctx context.Context) error {
 		}
 	}
 	tcp, udp := m.secGuardPorts()
-	if err := m.ensureJumpLocked(ctx, "filter", "INPUT", ChainSecGuard,
-		[]string{"-p", "tcp", "-m", "multiport", "--dports", tcp}); err != nil {
+	in, err := m.iptCtx(ctx, "filter", "-S", "INPUT")
+	if err != nil {
 		return err
 	}
-	if udp != "" {
-		if err := m.ensureJumpLocked(ctx, "filter", "INPUT", ChainSecGuard,
-			[]string{"-p", "udp", "-m", "multiport", "--dports", udp}); err != nil {
+	barrier := firstFilterBarrierIndex(in, "INPUT")
+	keptTCP, keptUDP := false, false
+	var toDelete [][]string
+	ruleIdx := 0
+	for _, line := range splitRules(in) {
+		toks := strings.Fields(line)
+		if len(toks) < 3 || toks[0] != "-A" || toks[1] != "INPUT" {
+			continue
+		}
+		idx := ruleIdx
+		ruleIdx++
+		if jumpTarget(toks) != ChainSecGuard {
+			continue
+		}
+		beforeBarrier := barrier == -1 || idx < barrier
+		if beforeBarrier && isSecGuardTCPJump(toks, tcp) && !keptTCP {
+			keptTCP = true
+			continue
+		}
+		if beforeBarrier && isSecGuardUDPJump(toks, udp) && !keptUDP {
+			keptUDP = true
+			continue
+		}
+		toDelete = append(toDelete, append([]string(nil), toks[2:]...))
+	}
+	// Delete misplaced identical jumps before inserting at head so -D never
+	// removes the freshly inserted head copy; prune non-matching stale specs
+	// after the new head jumps are live.
+	var postDelete [][]string
+	for _, spec := range toDelete {
+		if isSecGuardTCPJump(spec, tcp) || isSecGuardUDPJump(spec, udp) {
+			if err := m.deleteSpecLocked(ctx, "filter", "INPUT", spec); err != nil {
+				return err
+			}
+		} else {
+			postDelete = append(postDelete, spec)
+		}
+	}
+	if !keptTCP {
+		if _, err := m.iptCtx(ctx, "filter", "-I", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", tcp, "-j", ChainSecGuard); err != nil {
 			return err
 		}
 	}
-	// Prune stale pre-upgrade or duplicate INPUT jumps after the current jumps are live.
-	if in, err := m.iptCtx(ctx, "filter", "-S", "INPUT"); err == nil {
-		keptTCP, keptUDP := false, false
-		for _, line := range splitRules(in) {
-			toks := strings.Fields(line)
-			if len(toks) < 3 || toks[0] != "-A" || toks[1] != "INPUT" || jumpTarget(toks) != ChainSecGuard {
-				continue
-			}
-			if isSecGuardTCPJump(toks, tcp) && !keptTCP {
-				keptTCP = true
-				continue
-			}
-			if isSecGuardUDPJump(toks, udp) && !keptUDP {
-				keptUDP = true
-				continue
-			}
-			if err := m.deleteSpecLocked(ctx, "filter", "INPUT", toks[2:]); err != nil {
-				return err
-			}
+	if udp != "" && !keptUDP {
+		if _, err := m.iptCtx(ctx, "filter", "-I", "INPUT", "-p", "udp", "-m", "multiport", "--dports", udp, "-j", ChainSecGuard); err != nil {
+			return err
+		}
+	}
+	for _, spec := range postDelete {
+		if err := m.deleteSpecLocked(ctx, "filter", "INPUT", spec); err != nil {
+			return err
 		}
 	}
 	m.ensureSecGuard6(ctx)
@@ -1033,10 +1092,21 @@ func (m *Manager) ensureSecGuard6(ctx context.Context) {
 	}
 	tcp, udp := m.secGuardPorts()
 	in, _ := m.backend.ExecFamily(ctx, "ip6tables", "-S", "INPUT")
+	barrier := firstFilterBarrierIndex(in, "INPUT")
 	tcpCount, udpCount, staleCount := 0, 0, 0
+	ruleIdx := 0
 	for _, line := range splitRules(in) {
 		toks := strings.Fields(line)
+		if len(toks) < 3 || toks[0] != "-A" || toks[1] != "INPUT" {
+			continue
+		}
+		idx := ruleIdx
+		ruleIdx++
 		if jumpTarget(toks) != ChainSecGuard {
+			continue
+		}
+		if barrier != -1 && idx >= barrier {
+			staleCount++
 			continue
 		}
 		switch {
@@ -1074,46 +1144,47 @@ func (m *Manager) ensureSecGuard6(ctx context.Context) {
 			_, _ = m.backend.ExecFamily(ctx, "ip6tables", append([]string{"-A", ChainSecGuard}, spec...)...)
 		}
 	}
-	wantedJumps := [][]string{
-		{"-p", "tcp", "-m", "multiport", "--dports", tcp, "-j", ChainSecGuard},
-	}
-	if udp != "" {
-		wantedJumps = append(wantedJumps, []string{"-p", "udp", "-m", "multiport", "--dports", udp, "-j", ChainSecGuard})
-	}
-	for _, j := range wantedJumps {
-		if !jumpSpecPresent(in, j) {
-			_, _ = m.backend.ExecFamily(ctx, "ip6tables", append([]string{"-A", "INPUT"}, j...)...)
-		}
-	}
-	if in2, err := m.backend.ExecFamily(ctx, "ip6tables", "-S", "INPUT"); err == nil {
-		keptTCP, keptUDP := false, false
-		for _, line := range splitRules(in2) {
-			toks := strings.Fields(line)
-			if len(toks) < 3 || toks[0] != "-A" || toks[1] != "INPUT" || jumpTarget(toks) != ChainSecGuard {
-				continue
-			}
-			if isSecGuardTCPJump(toks, tcp) && !keptTCP {
-				keptTCP = true
-				continue
-			}
-			if isSecGuardUDPJump(toks, udp) && !keptUDP {
-				keptUDP = true
-				continue
-			}
-			_, _ = m.backend.ExecFamily(ctx, "ip6tables", append([]string{"-D", "INPUT"}, toks[2:]...)...)
-		}
-	}
-}
-
-func jumpSpecPresent(out string, want []string) bool {
-	w := strings.Join(want, " ")
-	for _, line := range splitRules(out) {
+	keptTCP, keptUDP := false, false
+	var toDelete [][]string
+	ruleIdx = 0
+	for _, line := range splitRules(in) {
 		toks := strings.Fields(line)
-		if len(toks) >= 3 && toks[0] == "-A" && toks[1] == "INPUT" && strings.Join(toks[2:], " ") == w {
-			return true
+		if len(toks) < 3 || toks[0] != "-A" || toks[1] != "INPUT" {
+			continue
+		}
+		idx := ruleIdx
+		ruleIdx++
+		if jumpTarget(toks) != ChainSecGuard {
+			continue
+		}
+		beforeBarrier := barrier == -1 || idx < barrier
+		if beforeBarrier && isSecGuardTCPJump(toks, tcp) && !keptTCP {
+			keptTCP = true
+			continue
+		}
+		if beforeBarrier && isSecGuardUDPJump(toks, udp) && !keptUDP {
+			keptUDP = true
+			continue
+		}
+		toDelete = append(toDelete, append([]string(nil), toks[2:]...))
+	}
+	var postDelete [][]string
+	for _, spec := range toDelete {
+		if isSecGuardTCPJump(spec, tcp) || isSecGuardUDPJump(spec, udp) {
+			_, _ = m.backend.ExecFamily(ctx, "ip6tables", append([]string{"-D", "INPUT"}, spec...)...)
+		} else {
+			postDelete = append(postDelete, spec)
 		}
 	}
-	return false
+	if !keptTCP {
+		_, _ = m.backend.ExecFamily(ctx, "ip6tables", "-I", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", tcp, "-j", ChainSecGuard)
+	}
+	if udp != "" && !keptUDP {
+		_, _ = m.backend.ExecFamily(ctx, "ip6tables", "-I", "INPUT", "-p", "udp", "-m", "multiport", "--dports", udp, "-j", ChainSecGuard)
+	}
+	for _, spec := range postDelete {
+		_, _ = m.backend.ExecFamily(ctx, "ip6tables", append([]string{"-D", "INPUT"}, spec...)...)
+	}
 }
 
 func specHas(toks []string, name, value string) bool {
@@ -1165,15 +1236,65 @@ func (m *Manager) EnsureSecGuard(ctx context.Context) error {
 func (m *Manager) TeardownAll(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.engineBlockedErrLocked(); err != nil {
+		return err
+	}
+	if err := m.backend.VerifyVersion(ctx); err != nil {
+		return err
+	}
 	if err := m.teardownCaptureLocked(ctx); err != nil {
 		return err
 	}
 	m.teardownPending = false
 	m.applied = false
-	if err := m.deleteJumpRulesLocked(ctx, "filter", "INPUT", ChainSecGuard); err != nil {
+	if err := m.removeSecurityGuardLocked(ctx, "iptables"); err != nil {
 		return err
 	}
-	return m.flushAndDeleteChainLocked(ctx, "filter", ChainSecGuard)
+	return m.removeSecurityGuardLocked(ctx, "ip6tables")
+}
+
+func (m *Manager) removeSecurityGuardLocked(ctx context.Context, family string) error {
+	listing, err := m.backend.ExecFamily(ctx, family, "-t", "filter", "-S")
+	if family == "ip6tables" && errors.Is(err, exec.ErrNotFound) {
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	var jumps, rules [][]string
+	var found bool
+	for _, line := range splitRules(listing) {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "-N" {
+			if family == "ip6tables" && fields[1] == ChainDNS6Guard {
+				return fmt.Errorf("dataplane: %s still present after capture teardown", ChainDNS6Guard)
+			}
+			if fields[1] == ChainSecGuard {
+				found = true
+			}
+		}
+		if len(fields) < 3 || fields[0] != "-A" {
+			continue
+		}
+		fields[0] = "-D"
+		switch fields[1] {
+		case "INPUT":
+			if jumpTarget(fields) == ChainSecGuard {
+				jumps = append(jumps, fields)
+			}
+		case ChainSecGuard:
+			rules = append(rules, fields)
+		}
+	}
+	for _, args := range append(jumps, rules...) {
+		if _, err := m.backend.ExecFamily(ctx, family, append([]string{"-t", "filter"}, args...)...); err != nil {
+			return err
+		}
+	}
+	if found {
+		_, err = m.backend.ExecFamily(ctx, family, "-t", "filter", "-X", ChainSecGuard)
+	}
+	return err
 }
 
 // Bypass is the emergency first-crash action.  It keeps SEC_GUARD.
@@ -1291,6 +1412,81 @@ func (m *Manager) ensureChainLocked(ctx context.Context, table, chain string) er
 	return nil
 }
 
+// isFilterBarrier identifies stock/OpenWrt fw3 terminating or zone-dispatch
+// jumps in filter INPUT/FORWARD that ZTEPlus guard chains must precede so they
+// are never shadowed by early ACCEPT/REJECT verdicts.
+func isFilterBarrier(parent, target string) bool {
+	if target == "" {
+		return false
+	}
+	if strings.HasPrefix(target, "zone_") || target == "reject" {
+		return true
+	}
+	switch parent {
+	case "INPUT":
+		return target == "input_rule" || target == "fwinput"
+	case "FORWARD":
+		return target == "forwarding_rule" || target == "fwforward" || target == "IsolateLocalForward" || target == "drop_no_nat"
+	default:
+		return false
+	}
+}
+
+func firstFilterBarrierIndex(out, parent string) int {
+	idx := 0
+	for _, line := range splitRules(out) {
+		toks := strings.Fields(line)
+		if len(toks) < 3 || toks[0] != "-A" || toks[1] != parent {
+			continue
+		}
+		if isFilterBarrier(parent, jumpTarget(toks)) {
+			return idx
+		}
+		idx++
+	}
+	return -1
+}
+
+func (m *Manager) ensureHeadJumpLocked(ctx context.Context, table, parent, chain string, spec []string) error {
+	out, err := m.iptCtx(ctx, table, "-S", parent)
+	if err != nil {
+		return err
+	}
+	want := strings.Join(append(append([]string(nil), spec...), "-j", chain), " ")
+	barrier := firstFilterBarrierIndex(out, parent)
+	kept := false
+	var toDelete [][]string
+	ruleIdx := 0
+	for _, line := range splitRules(out) {
+		toks := strings.Fields(line)
+		if len(toks) < 3 || toks[0] != "-A" || toks[1] != parent {
+			continue
+		}
+		idx := ruleIdx
+		ruleIdx++
+		if jumpTarget(toks) != chain {
+			continue
+		}
+		if (barrier == -1 || idx < barrier) && strings.Join(toks[2:], " ") == want && !kept {
+			kept = true
+			continue
+		}
+		toDelete = append(toDelete, append([]string(nil), toks[2:]...))
+	}
+	for _, old := range toDelete {
+		if err := m.deleteSpecLocked(ctx, table, parent, old); err != nil {
+			return err
+		}
+	}
+	if kept {
+		return nil
+	}
+	args := append([]string{"-I", parent}, spec...)
+	args = append(args, "-j", chain)
+	_, err = m.iptCtx(ctx, table, args...)
+	return err
+}
+
 func (m *Manager) ensureJumpLocked(ctx context.Context, table, parent, chain string, spec []string) error {
 	out, err := m.iptCtx(ctx, table, "-S", parent)
 	if err != nil {
@@ -1402,11 +1598,12 @@ func (m *Manager) removeReservationLocked(ctx context.Context) error {
 
 // CheckResult is the 30 s reconciler input.
 type CheckResult struct {
-	OK        bool     `json:"ok"`
-	Foreign   bool     `json:"foreign_reservation"`
-	Issues    []string `json:"issues,omitempty"`
-	SecGuard  bool     `json:"sec_guard"`
-	IPForward string   `json:"ip_forward"`
+	OK             bool     `json:"ok"`
+	Foreign        bool     `json:"foreign_reservation"`
+	Issues         []string `json:"issues,omitempty"`
+	SecGuard       bool     `json:"sec_guard"`
+	IPForward      string   `json:"ip_forward"`
+	ProtectedPorts []int    `json:"-"`
 }
 
 // Check inspects, without mutating, whether our objects are present and the
@@ -1415,14 +1612,18 @@ type CheckResult struct {
 func (m *Manager) Check(ctx context.Context) CheckResult {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	res := CheckResult{ProtectedPorts: m.stockPorts()}
+	if len(res.ProtectedPorts) == 0 {
+		res.ProtectedPorts = m.secGuardTCPPorts()
+	}
 	if err := m.engineBlockedErrLocked(); err != nil {
-		res := CheckResult{OK: false, Issues: []string{err.Error()}}
+		res.Issues = []string{err.Error()}
 		if v, gerr := m.sys.Get("net.ipv4.ip_forward"); gerr == nil {
 			res.IPForward = strings.TrimSpace(v)
 		}
 		return res
 	}
-	res := CheckResult{OK: true}
+	res.OK = true
 	if !m.secGuardHealthyLocked(ctx) {
 		res.Issues = append(res.Issues, "missing or drifted "+ChainSecGuard)
 	} else {
@@ -1439,8 +1640,19 @@ func (m *Manager) Check(ctx context.Context) CheckResult {
 			if wantedSet[j.Chain] {
 				found := false
 				if err == nil {
+					barrier := -1
+					if j.Table == "filter" {
+						barrier = firstFilterBarrierIndex(out, j.Parent)
+					}
+					ruleIdx := 0
 					for _, line := range splitRules(out) {
-						if jumpTarget(strings.Fields(line)) == j.Chain {
+						toks := strings.Fields(line)
+						if len(toks) < 3 || toks[0] != "-A" || toks[1] != j.Parent {
+							continue
+						}
+						idx := ruleIdx
+						ruleIdx++
+						if jumpTarget(toks) == j.Chain && (barrier == -1 || idx < barrier) {
 							found = true
 							break
 						}
@@ -1623,8 +1835,19 @@ func (m *Manager) standaloneDNSPresentLocked(ctx context.Context) bool {
 			continue
 		}
 		found := false
+		barrier := -1
+		if j.Table == "filter" {
+			barrier = firstFilterBarrierIndex(out, j.Parent)
+		}
+		ruleIdx := 0
 		for _, line := range splitRules(out) {
-			if jumpTarget(strings.Fields(line)) == j.Chain {
+			toks := strings.Fields(line)
+			if len(toks) < 3 || toks[0] != "-A" || toks[1] != j.Parent {
+				continue
+			}
+			idx := ruleIdx
+			ruleIdx++
+			if jumpTarget(toks) == j.Chain && (!wantedSet[j.Chain] || barrier == -1 || idx < barrier) {
 				found = true
 				break
 			}

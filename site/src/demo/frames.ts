@@ -38,7 +38,7 @@ function wrap(title: string, main: string, script = '') {
 function pluginPage(id: string) {
   const p = getPlugin(id)!
   const m = p.item.manifest
-  if (!official.some((i) => i.repo === p.item.market_repo)) {
+  const genericPreview = () => {
     const repo = p.item.market_repo
     return wrap(
       m.name,
@@ -46,6 +46,9 @@ function pluginPage(id: string) {
  <p>在线演示不运行 Linux ARM64 二进制或本地脚本。真机安装并启动带有 Web 界面的插件后，这里会显示原生后台。</p>
  ${repo ? `<a href="https://github.com/${esc(repo)}" rel="noreferrer" target="_blank">${esc(repo)} ↗</a>` : ''}`,
     )
+  }
+  if (!official.some((i) => i.repo === p.item.market_repo)) {
+    return genericPreview()
   }
   switch (id) {
     case 'lan-speed':
@@ -77,13 +80,15 @@ function pluginPage(id: string) {
         `<section>家庭路由器<b>在线</b></section><section>随身手机<b>在线</b></section><section>子网路由 · 192.168.5.0/24<button id="go">启用子网路由</button></section>`,
         `el('go').onclick=()=>{change();el('go').textContent=el('go').textContent.startsWith('启用')?'停用子网路由':'启用子网路由'}`,
       )
-    default:
+    case 'home-dns':
       return wrap(
         '家庭内网域名',
         `<div id="hosts">${dnsConfig.hosts.map((h) => `<section>${esc(h.domain)}<b>${esc(h.ip)}</b></section>`).join('')}</div>
  <form id="add"><input id="name" required placeholder="域名" aria-label="域名"><input id="ip" required placeholder="内网 IP" aria-label="内网 IP"><button id="save" type="button">添加记录</button></form><small>修改同步到演示控制台的内网域名。</small>`,
         `el('save').onclick=()=>{if(!el('add').reportValidity())return;const domain=el('name').value,ip=el('ip').value;const row=document.createElement('section');row.textContent=domain+'　'+ip;el('hosts').append(row);change({domain,ip});el('add').reset()}`,
       )
+    default:
+      return genericPreview()
   }
 }
 const frames = new WeakMap<HTMLIFrameElement, string>()

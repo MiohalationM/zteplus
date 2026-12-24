@@ -8,11 +8,11 @@
 
 中兴原厂路由器的开源开 SSH 工具箱与免刷机增强面板——**全程一部手机即可搞定**，保留原厂 Wi-Fi 7 与硬件加速，带热加载插件市场和原生 AI（MCP）支持，随时一键还原。
 
-<sub>免电脑 · 免网线 · 独立开 SSH 工具箱 · 热加载插件 · 原生 AI (MCP) · <code>v2.0.2</code></sub>
+<sub>免电脑 · 免网线 · 独立开 SSH 工具箱 · 热加载插件 · 原生 AI (MCP)</sub>
 
 <p>
   <a href="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml"><img src="https://github.com/MiohalationM/zteplus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/MiohalationM/zteplus/releases"><img src="https://img.shields.io/badge/release-v2.0.2-0c8f6c" alt="v2.0.2" /></a>
+  <a href="https://github.com/MiohalationM/zteplus/releases"><img src="https://img.shields.io/github/v/release/MiohalationM/zteplus?label=release&color=0c8f6c" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Core-GPL--3.0-2563eb" alt="Core GPL-3.0" /></a>
   <a href="#官方插件生态"><img src="https://img.shields.io/badge/Plugins-MIT-10b981" alt="Official Plugins MIT" /></a>
   <img src="https://img.shields.io/badge/Go-Zero_Deps-00ADD8?logo=go&logoColor=white" alt="Go Pure Stdlib" />
@@ -49,7 +49,7 @@
 - **🧰 独立全平台工具箱**：完全脱离面板，不装控制台也能单独拿去冷备配置、开关 Telnet、固化永久 SSH 和关闭静默升级。
 - **🤖 原生接入 AI（MCP）**：用 AI 直接查路由状态、排障、调原厂无线与硬件加速，装上的第三方插件也能自动接入；仓库还配了 AI 指南，写新插件和适配新机型也能让 AI 帮着干。
 - **⚡ 零刷机，释放多核且保留硬件加速**：不动原厂系统分区，原厂 Wi-Fi 7、硬件转发与官方后台原样保留；自动解除原厂启动器遗留的 CPU0 单核限制，让控制台、加密 DNS 与插件充分利用多核（避开与 CPU0 网卡中断争抢），缓存日志全走内存，异常自动恢复直连。
-- **🧩 热加载插件 & 智能市场**：安装、配置、换图标、启停和卸载全都免重启；市场按机型架构与剩余空间自动匹配版本。
+- **🧩 热加载插件 & 智能市场**：安装、配置、换图标、启停和卸载全都免重启；市场支持 7 大固定分类与近期热度排序、直接粘贴任意 GitHub 仓库链接，全部公开社区仓库均走 SHA-256 验签镜像加速，按机型架构与剩余空间自动匹配版本，并支持弱网自动断点续传与一键取消。
 - **🛡️ 开箱即用的家庭网络工具**：内置加密 DNS、域名过滤、按设备限速、游戏主机直连、远程唤醒与 IPv6 放行等常用功能。
 
 ---
@@ -205,6 +205,8 @@
 | **巡天 AX3000** | `E2631` | `V1.0.0.7B6.8000+` | ✅ 真机验证 | 🧪 Lite (Beta) |
 | **其他中兴机型** | 晴天 / 问天等 | — | 🤝 欢迎适配 | 🤝 支持 AI 辅助 |
 
+> <sub>**巡天 BE3600 Pro（`SR7011`）提示**：采用原厂 `uuplugind` 自启（仅路由模式生效，AP/桥接模式不支持自启）。若已安装原厂网易 UU 加速器（`/Plugin/uuplugin`），`ZTEPlus-Tool` 默认只读保护不覆盖，并提供可选的 **Beta 安全备份 + 链式共存** 开关（彻底还原时自动恢复原厂 UU 文件），详见 [`docs/devices/SR7011.md`](docs/devices/SR7011.md)。</sub>
+>
 > <sub>有未适配机型？直接提交 [新机型适配申请](https://github.com/MiohalationM/zteplus/issues/new?template=device_adaptation.yml)，或对照 [`AI 机型适配指南`](skills/zteplus-device-adapt/SKILL.md) 参与适配 PR。</sub>
 
 <details>
@@ -229,7 +231,7 @@
 所有日常维护与恢复均可在工具箱内一键完成（完整排障见 [`安装与恢复指南`](docs/INSTALL-AND-RESTORE.md)）：
 
 - **忘记面板密码**：在工具箱顶部点 **「重置面板密码」**。
-- **升级 ZTEPlus**：在面板「系统与维护」直接拖入新版固件包（自动验签），或用工具箱保留配置一键升级。
+- **升级 ZTEPlus**：在面板「系统与维护」支持**一键在线更新**（经官方加速源 `dl.zteplus.org` 下载，带实时进度条与内置更新日志预览），也支持本地拖入签名 `.xz` 固件包，或用工具箱保留配置原地升级。
 - **升级中兴官方固件**：**切勿先点彻底还原**；推荐先在工具箱点「标准卸载（保留 SSH）」→ 原厂后台升级 → 补存新版冷备再装回。
 - **多台中兴 / EasyMesh 组网**：日常组网**只装主路由即可覆盖全屋**；如需把副路由当成扩展插件节点分担闪存与内存，先在独立状态下安装再组回 Mesh，并在副路由关闭去广告与自定义 DNS 上游即可零冲突共存（详见 [`多机与 EasyMesh 说明`](docs/INSTALL-AND-RESTORE.md#36-多台中兴路由器与-easymesh-组网)，注：`BE3600 Pro` 桥接/副路由模式不支持原厂自启）。
 - **两档恢复原厂**：工具箱提供 **标准卸载（保留 SSH，秒恢复直连）** 与 **彻底还原原厂（移除 SSH，保留宽带与 Wi-Fi）**。
@@ -261,7 +263,7 @@ REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -v
 | **使用与工具箱** | [`文档总索引`](docs/README.md) · [`安装与恢复`](docs/INSTALL-AND-RESTORE.md) · [`工具箱说明`](companion/README.md) · [`Python 离线脚本`](tools/README.md) |
 | **机型与适配** | [`兼容性矩阵`](docs/COMPATIBILITY.md) · [`硬件档案`](docs/devices/README.md) · [`适配规范`](docs/DEVICE-ADAPTATION.md) · [`AI 适配 Skill`](skills/zteplus-device-adapt/SKILL.md) · [`AGENTS.md`](AGENTS.md) |
 | **架构与插件** | [`总体架构`](docs/design/ARCHITECTURE-DESIGN.md) · [`API 与 MCP 契约`](docs/design/API-CONTRACT.md) · [`插件契约 RPKG v1`](docs/design/RPKG-V1.md) · [`AI 插件 Skill`](skills/zteplus-plugin-adapt/SKILL.md) |
-| **版本与协议** | [`v2.0.5 发行说明`](docs/versions/README.md) · [`路线图`](docs/ROADMAP.md) · [`可复现构建`](SOURCE-OFFER.md) · [`第三方声明`](THIRD_PARTY_NOTICES.md) · [`贡献指南`](CONTRIBUTING.md) |
+| **版本与协议** | [`发行说明与更新日志`](docs/versions/README.md) · [`路线图`](docs/ROADMAP.md) · [`可复现构建`](SOURCE-OFFER.md) · [`第三方声明`](THIRD_PARTY_NOTICES.md) · [`贡献指南`](CONTRIBUTING.md) |
 
 </details>
 

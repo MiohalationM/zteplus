@@ -107,6 +107,14 @@ const ids = [
   ["btn-cloud-fallback-pick", "button"],
   ["cloud-fallback-banner", "div"],
   ["cloud-fallback-msg", "p"],
+  ["qduu-chain-banner", "div"],
+  ["quickChainStockUU", "input"],
+  ["qduu-chain-adv-wrap", "label"],
+  ["chainStockUU", "input"],
+  ["lockUpgrade", "input"],
+  ["keepTelnet", "input"],
+  ["forceKey", "input"],
+  ["autoSsh", "input"],
   ["wizard-pkg-name", "span"],
   ["btn-wizard-pick-pkg", "button"],
   ["btn-wizard-clear-pkg", "button"],
@@ -532,5 +540,154 @@ document.addEventListener("keydown", e => {
 `
 	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
 		t.Fatalf("mobile shell UI check failed: %v\n%s", err, out)
+	}
+}
+
+func TestQDUUChainStockUUBannerAndPayloadWiringJS(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node unavailable")
+	}
+	script := `
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const js = fs.readFileSync("ui/app.js", "utf8");
+
+function makeEl(id, tag = "div") {
+  const attrs = {};
+  const handlers = {};
+  const classes = new Set();
+  return {
+    id, tag, tagName: tag.toUpperCase(),
+    hidden: true, disabled: false, checked: false, open: false, value: "", textContent: "", className: "",
+    style: {}, dataset: {}, children: [],
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, f) { const next = f === undefined ? !classes.has(c) : !!f; if (next) classes.add(c); else classes.delete(c); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k]; },
+    removeAttribute(k) { delete attrs[k]; },
+    appendChild(child) { this.children.push(child); },
+    addEventListener(type, fn) { (handlers[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { handlers[type] = (handlers[type] || []).filter(f => f !== fn); },
+    closest() { return null; },
+    focus() {},
+    scrollIntoView() { this.scrolled = true; },
+    fire(type) { for (const fn of handlers[type] || []) fn({ target: this, preventDefault() {}, stopPropagation() {} }); },
+  };
+}
+
+const byId = new Map();
+function el(id, tag) { if (!byId.has(id)) byId.set(id, makeEl(id, tag)); return byId.get(id); }
+const ids = [
+  "network-change", "rememberPassword", "autoBackup",
+  "qduu-chain-banner", "quickChainStockUU", "qduu-chain-adv-wrap", "chainStockUU",
+  "lockUpgrade", "keepTelnet", "forceKey", "autoSsh", "zteplusXz", "restoreConfig",
+  "restore-config-details", "gateHost", "gateProfile", "sshKey", "gateSshKey",
+  "log", "timeline", "stage-caption", "status", "guide", "guide-pill", "guide-title", "guide-text",
+  "preset-full", "preset-ssh", "confirm-dialog", "dialog-title", "dialog-text", "dialog-plan",
+  "dialog-cancel", "dialog-ok", "run-badge", "bar", "percent", "toast-bar", "reconnect",
+  "btn-quick-full", "btn-quick-ssh", "btn-install", "btn-ssh",
+];
+for (const id of ids) el(id);
+el("gateHost").value = "192.168.5.1";
+el("gateProfile").value = "auto";
+el("lockUpgrade").checked = true;
+el("autoSsh").checked = true;
+el("quickChainStockUU").checked = false;
+el("chainStockUU").checked = false;
+let lastConfirmText = "";
+el("confirm-dialog").showModal = function () {
+  lastConfirmText = el("dialog-text").textContent;
+  this.open = true;
+  this.close("ok");
+};
+el("confirm-dialog").close = function (v) { this.open = false; this.returnValue = v; this.fire("close"); };
+
+const allButtons = [el("btn-quick-full"), el("btn-quick-ssh"), el("btn-install"), el("btn-ssh")];
+const document = {
+  hidden: false,
+  getElementById: id => byId.get(id) || null,
+  createElement: tag => makeEl("", tag),
+  querySelectorAll(sel) {
+    if (sel === "button") return allButtons;
+    if (sel.startsWith("#") && byId.has(sel.slice(1))) return [byId.get(sel.slice(1))];
+    return [];
+  },
+  addEventListener() {},
+};
+const window = { location: { search: "", protocol: "http:", pathname: "/" }, history: { replaceState() {} }, addEventListener() {} };
+
+const seenPosts = [];
+let conflictNext = true;
+let inspectCalls = 0;
+async function fetch(path, opts) {
+  const body = opts && opts.body ? JSON.parse(opts.body) : {};
+  if (path === "/api/inspect") { inspectCalls++; return { ok: true, json: async () => ({ ok: true, data: { web_ok: true, host: "192.168.5.1", profile_id: "sr7011", support_tier: "full", ssh: { open: true, authenticated: true } } }) }; }
+  if (path === "/api/ssh" || path === "/api/install") {
+    seenPosts.push({ path, body });
+    if (conflictNext) {
+      conflictNext = false;
+      return { ok: true, json: async () => ({ ok: false, error: "检测到非 ZTEPlus 的原厂 UU 加速器二进制", error_code: "stock_uu_conflict" }) };
+    }
+    return { ok: true, json: async () => ({ ok: true, data: { installed: true, verified: true } }) };
+  }
+  if (path === "/api/config") return { ok: true, json: async () => ({ ok: true }) };
+  return { ok: true, json: async () => ({ ok: true, data: [] }) };
+}
+
+const instrumented = js.replace(
+  '  document.addEventListener("DOMContentLoaded", init);',
+  '  globalThis.__ui = { state, renderStatus, runAction, showGate, isChainStockUUEnabled, setChainStockUUChecked, syncChainStockUUVisibility };\n  document.addEventListener("DOMContentLoaded", init);'
+);
+const ctx = {
+  document, window, location: window.location, EventSource: class { close() {} }, fetch,
+  setTimeout(fn) { return { fn }; }, clearTimeout() {},
+};
+ctx.globalThis = ctx;
+vm.runInNewContext(instrumented, ctx, { timeout: 1000 });
+const ui = ctx.__ui;
+
+(async () => {
+  // 1) Hidden by default on clean BE5100.
+  ui.renderStatus({ web_ok: true, host: "192.168.5.1", profile_id: "be5100", support_tier: "full", ssh: { open: true, authenticated: true } });
+  assert.equal(el("qduu-chain-banner").hidden, true);
+  assert.equal(el("qduu-chain-adv-wrap").hidden, true);
+
+  // 2) stock_uu_detected shows both Quick banner and Advanced checkbox.
+  ui.renderStatus({ web_ok: true, host: "192.168.5.1", profile_id: "sr7011", support_tier: "full", stock_uu_detected: true, ssh: { open: true, authenticated: true } });
+  assert.equal(el("qduu-chain-banner").hidden, false);
+  assert.equal(el("qduu-chain-adv-wrap").hidden, false);
+
+  // 3) stock_uu_conflict reveals banner without quietInspect and clears needsReview.
+  ui.renderStatus({ web_ok: true, host: "192.168.5.1", profile_id: "sr7011", support_tier: "full", ssh: { open: true, authenticated: true } });
+  assert.equal(el("qduu-chain-banner").hidden, true);
+  assert.equal(el("qduu-chain-adv-wrap").hidden, false);
+  const inspBefore = inspectCalls;
+  await ui.runAction("quick-full");
+  assert.equal(el("qduu-chain-banner").hidden, false);
+  assert.equal(el("run-badge").textContent, "检测到原厂 UU 冲突");
+  assert.equal(inspectCalls, inspBefore);
+  assert.equal(seenPosts[0].body.chain_stock_uu, false);
+
+  // 4) Opting in forwards chain_stock_uu: true across all 5 actions and mentions coexistence in confirm modal.
+  ui.setChainStockUUChecked(true);
+  seenPosts.length = 0;
+  for (const act of ["quick-full", "quick-ssh", "ssh", "install", "upgrade-router"]) {
+    lastConfirmText = "";
+    await ui.runAction(act);
+    assert.match(lastConfirmText, /链式共存（Beta）/, act + " confirm modal must explain UU coexistence");
+  }
+  assert.equal(seenPosts.length, 5);
+  for (const p of seenPosts) {
+    assert.equal(p.body.chain_stock_uu, true, p.path + " missing chain_stock_uu=true");
+  }
+})().catch(err => { console.error(err); process.exitCode = 1; });
+`
+	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+		t.Fatalf("QDUU chain-stock-uu UI check failed: %v\n%s", err, out)
 	}
 }

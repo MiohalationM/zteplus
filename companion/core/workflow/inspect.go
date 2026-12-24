@@ -50,6 +50,8 @@ type InspectResult struct {
 	BadBlocks         int                 `json:"bad_blocks"`
 	Switches          []SwitchFact        `json:"upgrade_switches"`
 	Warnings          []string            `json:"warnings"`
+	StockUUDetected   bool                `json:"stock_uu_detected,omitempty"`
+	StockUUChained    bool                `json:"stock_uu_chained,omitempty"`
 	ThirdPartyPlugins []string            `json:"third_party_plugins,omitempty"`
 	NetworkHints      []string            `json:"network_hints,omitempty"`
 	StockTuning       *InspectStockTuning `json:"stock_tuning,omitempty"`

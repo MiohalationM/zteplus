@@ -49,6 +49,9 @@ type SetupSSHOptions struct {
 	// ForceReinstall skips the multi-device authorized_keys fast-path and forces
 	// full Dropbear runtime redeployment.
 	ForceReinstall bool `json:"force_reinstall,omitempty"`
+	// ChainStockUU opts in to Beta lossless backup & chain-load coexistence
+	// with a pre-existing stock NetEase UU Accelerator on QDUU models (SR7011).
+	ChainStockUU bool `json:"chain_stock_uu,omitempty"`
 }
 
 // SSHResult reports what SetupSSH did.
@@ -137,15 +140,21 @@ func SetupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 // SSH runtime selection and the stock startup mechanism are independent.
 type sshStartup struct {
 	qduu           bool
+	chainStockUU   bool
+	qduuChanges    qduuChanges
 	originalEnable string
 	rows           []PluginInfoRow
 	ready          bool
 }
 
 func inspectSSHStartup(ctx context.Context, tr Transport, profile ztecfg.DeviceProfile, res *SSHResult, emit ProgressFunc) (sshStartup, error) {
-	s := sshStartup{qduu: profile.UsesQDUUAutostart()}
+	return inspectSSHStartupWithOptions(ctx, tr, profile, false, res, emit)
+}
+
+func inspectSSHStartupWithOptions(ctx context.Context, tr Transport, profile ztecfg.DeviceProfile, chainStockUU bool, res *SSHResult, emit ProgressFunc) (sshStartup, error) {
+	s := sshStartup{qduu: profile.UsesQDUUAutostart(), chainStockUU: chainStockUU}
 	if s.qduu {
-		state, conf, err := inspectQDUUHook(ctx, tr)
+		state, conf, err := inspectQDUUHookWithOptions(ctx, tr, chainStockUU)
 		if err != nil {
 			return s, err
 		}
@@ -177,16 +186,19 @@ func inspectSSHStartup(ctx context.Context, tr Transport, profile ztecfg.DeviceP
 	return s, nil
 }
 
-func (s sshStartup) flashBytes() int64 {
+func (s *sshStartup) flashBytes() int64 {
 	if s.qduu {
+		if s.chainStockUU {
+			return int64(len(qduuChainHookScript) + len(QDUUConfContent))
+		}
 		return int64(len(qduuHookScript) + len(QDUUConfContent))
 	}
 	return int64(len(controlFile("ssh32", "1.0.0", "Local")) + len(startWrapper("ssh32")) + len(stopWrapper("ssh32")))
 }
 
-func (s sshStartup) deploy(ctx context.Context, tr Transport, host string) error {
+func (s *sshStartup) deploy(ctx context.Context, tr Transport, host string) error {
 	if s.qduu {
-		return deployQDUUHook(ctx, tr, host)
+		return s.qduuChanges.deployWithOptions(ctx, tr, host, s.chainStockUU)
 	}
 	if _, _, code, err := tr.Run(ctx, "mkdir -p "+SSH32AppDir); err != nil || code != 0 {
 		return fmt.Errorf("无法创建 %s", SSH32AppDir)
@@ -194,8 +206,17 @@ func (s sshStartup) deploy(ctx context.Context, tr Transport, host string) error
 	return uploadSSH32Wrappers(ctx, tr)
 }
 
-func (s sshStartup) activate(ctx context.Context, tr Transport, res *SSHResult, emit ProgressFunc) error {
+func (s *sshStartup) rollback(ctx context.Context, tr Transport) {
 	if s.qduu {
+		s.qduuChanges.rollback(ctx, tr)
+	}
+}
+
+func (s *sshStartup) activate(ctx context.Context, tr Transport, res *SSHResult, emit ProgressFunc) error {
+	if s.qduu {
+		if s.originalEnable != "" && s.originalEnable != "1" {
+			s.qduuChanges.restoreEnable = s.originalEnable
+		}
 		if err := setQDUUEnable(ctx, tr, "1"); err != nil {
 			return err
 		}
@@ -262,7 +283,7 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 	}
 
 	// 2) Establish a write transport (reusing the verified backup if Telnet bootstrap is needed).
-	write, telnetBootstrapped, activeTelnetPW, err := openWriteTransportWithTelnetPassword(ctx, req, deps, backup, emit)
+	write, telnetBootstrapped, telnetNewlyOpened, activeTelnetPW, err := openWriteTransportDetailed(ctx, req, deps, backup, emit)
 	if err != nil {
 		return nil, err
 	}
@@ -285,15 +306,35 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		}
 	}
 	if profile.StaticDropbearARM64 {
-		return setupStaticARM64SSH(ctx, req, deps, opts, profile, backup, write, telnetBootstrapped, preflight, emit)
+		sshRes, sshErr := setupStaticARM64SSH(ctx, req, deps, opts, profile, backup, write, telnetBootstrapped, preflight, emit)
+		if sshErr != nil && errors.Is(sshErr, ErrStockUUConflict) && telnetNewlyOpened {
+			return nil, closeNewlyOpenedTelnetOnStockUUConflict(ctx, write, deps, req.HostOrDefault(), profile, sshErr, emit)
+		}
+		return sshRes, sshErr
 	}
 
 	// 3) Read-only router inspection & dropbear staging BEFORE creating keys or
 	// writing anything to /Plugin.
-	startup, err := inspectSSHStartup(ctx, write, profile, res, emit)
+	startup, err := inspectSSHStartupWithOptions(ctx, write, profile, opts.ChainStockUU, res, emit)
 	if err != nil {
+		if errors.Is(err, ErrStockUUConflict) && telnetNewlyOpened {
+			return nil, closeNewlyOpenedTelnetOnStockUUConflict(ctx, write, deps, req.HostOrDefault(), profile, err, emit)
+		}
 		return nil, err
 	}
+	rbTransport := write
+	var verifyToClose Transport
+	sshCommitted := false
+	defer func() {
+		if !sshCommitted {
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			startup.rollback(rbCtx, rbTransport)
+		}
+		if verifyToClose != nil {
+			_ = verifyToClose.Close()
+		}
+	}()
 	dirOut, _, dirCode, _ := write.Run(ctx, "test -d "+SSH32Dir+" && echo yes || echo no")
 	res.PreExistingDir = dirCode == 0 && strings.TrimSpace(dirOut) == "yes"
 	existingMeta, _ := readSSHCompanionMeta(ctx, write)
@@ -550,7 +591,8 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 			return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v", ErrSSHNotVerified, probeErr)
 		}
 	}
-	defer func() { _ = verify.Close() }()
+	verifyToClose = verify
+	rbTransport = verify
 
 	// Commit the rotated key into keyPath only now that the router accepted it.
 	if pendingKeyPath != "" {
@@ -578,6 +620,7 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 	if err := startup.activate(ctx, write, res, emit); err != nil {
 		return nil, err
 	}
+	sshCommitted = true
 
 	// 8) Lock the silent-upgrade switches and capture their original values.
 	if opts.LockUpgrade {
@@ -660,32 +703,37 @@ func openWriteTransport(ctx context.Context, req Request, deps Deps, preBackup *
 }
 
 func openWriteTransportWithTelnetPassword(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, string, error) {
+	tr, telBoot, _, pw, err := openWriteTransportDetailed(ctx, req, deps, preBackup, emit)
+	return tr, telBoot, pw, err
+}
+
+func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, bool, string, error) {
 	// SSH first: it is the preferred transport.
 	if sshTr, sshErr := deps.openSSH(ctx, req); sshErr == nil && sshTr != nil {
 		Emit(emit, StepSSH, TotalSteps, "使用 SSH 传输", "", LevelInfo, 25)
-		return sshTr, false, "", nil
+		return sshTr, false, false, "", nil
 	} else if errors.Is(sshErr, sshclient.ErrHostKeyChanged) {
 		// Never downgrade to plaintext Telnet when a pinned SSH host key changed.
-		return nil, false, "", fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝回退到明文 Telnet: %w", sshErr)
+		return nil, false, false, "", fmt.Errorf("workflow: SSH 主机指纹已变更，拒绝回退到明文 Telnet: %w", sshErr)
 	}
 	// Telnet second: reuse an already-open LAN Telnet (via caller password or
 	// active credentials extracted from config.bin) without rebooting.
 	if tr, ok, triedCallerPW := tryReuseOpenTelnetWithInfo(ctx, req, deps, preBackup, emit); ok {
-		return tr, true, req.TelnetPassword, nil
+		return tr, true, false, req.TelnetPassword, nil
 	} else if !triedCallerPW && req.TelnetPassword != "" && deps.OpenTelnet != nil {
 		if tr, err := deps.openTelnet(ctx, req); err == nil && tr != nil {
 			Emit(emit, StepSSH, TotalSteps, "使用 Telnet 传输", "", LevelInfo, 25)
-			return tr, true, req.TelnetPassword, nil
+			return tr, true, false, req.TelnetPassword, nil
 		}
 	}
 	// Last resort: unlock Telnet through the stock web path, then dial it.
 	if req.WebPassword == "" {
-		return nil, false, "", fmt.Errorf("workflow: 既没有可用的 SSH/Telnet，也没有原厂管理员密码来开启 Telnet")
+		return nil, false, false, "", fmt.Errorf("workflow: 既没有可用的 SSH/Telnet，也没有原厂管理员密码来开启 Telnet")
 	}
 	Emit(emit, StepTelnet, TotalSteps, "先开启 LAN Telnet", "SSH 尚不可用", LevelInfo, 20)
 	result, err := setTelnet(ctx, req, deps, true, preBackup, emit)
 	if err != nil {
-		return nil, false, "", fmt.Errorf("workflow: 开启 Telnet 失败: %w", err)
+		return nil, false, false, "", fmt.Errorf("workflow: 开启 Telnet 失败: %w", err)
 	}
 	telReq := req
 	if result.TelnetPassword != "" {
@@ -706,7 +754,7 @@ func openWriteTransportWithTelnetPassword(ctx context.Context, req Request, deps
 		tr, telErr = deps.openTelnet(ctx, telReq)
 		if telErr == nil && tr != nil {
 			Emit(emit, StepTelnet, TotalSteps, "Telnet 登录成功", "临时管理通道已就绪", LevelInfo, 32)
-			return tr, true, telReq.TelnetPassword, nil
+			return tr, true, true, telReq.TelnetPassword, nil
 		}
 		if errors.Is(telErr, telnet.ErrAuthFailed) {
 			break
@@ -727,7 +775,7 @@ func openWriteTransportWithTelnetPassword(ctx context.Context, req Request, deps
 			}
 		}
 	}
-	return nil, true, telReq.TelnetPassword, fmt.Errorf("workflow: Telnet 已开启但超时未就绪（已重试 %d 次）: %v", maxTelnetAttempts, telErr)
+	return nil, true, true, telReq.TelnetPassword, fmt.Errorf("workflow: Telnet 已开启但超时未就绪（已重试 %d 次）: %v", maxTelnetAttempts, telErr)
 }
 
 // reconnectOpenTelnet re-dials an already-open LAN Telnet session without

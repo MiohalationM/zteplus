@@ -23,7 +23,10 @@ import (
 	"zteplus/internal/stewards"
 )
 
-const replayMemory = 67379 << 10 // ~65.8 MiB, a synthetic observation, never a threshold
+const (
+	replayMemory     = 67379 << 10 // ~65.8 MiB, typical BE3600 Pro MemAvailable
+	compactLowMemory = 36 << 20    // 36 MiB: above 32 MiB memory_low alert, below 40 MiB compactHeavyMemoryFloor
+)
 
 type replayProc struct {
 	available uint64
@@ -78,22 +81,22 @@ func replayApp(t *testing.T, tier hwprofile.Tier, now *time.Time, calls *atomic.
 }
 
 func TestCompactReplayLegacyAndCandidate(t *testing.T) {
-	for _, avail := range []uint64{61952 << 10, replayMemory, 74240 << 10, (96 << 20) - 1024, 96 << 20, 128 << 20} {
+	for _, avail := range []uint64{32 << 20, compactLowMemory, (40 << 20) - 1024, 40 << 20, 61952 << 10, replayMemory, 74240 << 10, 96 << 20, 128 << 20} {
 		t.Run(fmt.Sprint(avail), func(t *testing.T) {
 			now := clock.BuildEpoch().Add(48 * time.Hour)
 			var probes atomic.Int32
 			a := replayApp(t, hwprofile.TierCompact, &now, &probes)
 			window := replayWindow(a, now, avail)
 			a.inspectHealth()
-			busy := avail < 96<<20
+			busy := avail < compactHeavyMemoryFloor
 			if a.health.busy() != busy {
-				t.Fatalf("legacy busy = %v, want %v", a.health.busy(), busy)
+				t.Fatalf("compact busy = %v, want %v (avail=%d)", a.health.busy(), busy, avail)
 			}
 			if _, codes := a.health.snapshot(); slices.Contains(codes, "cpu_high") || slices.Contains(codes, "memory_low") {
 				t.Fatalf("unexpected overload alert: %v", codes)
 			}
 			_, err := a.Feed(t.Context(), "adblock", server.FeedRequest{Action: "preview", Text: "ad.example.net\n"})
-			if (err != nil) != busy || busy && !strings.Contains(err.Error(), fmt.Sprintf("还差 %d B", (96<<20)-avail)) {
+			if (err != nil) != busy || busy && !strings.Contains(err.Error(), fmt.Sprintf("还差 %d B，需可用 40 MiB", compactHeavyMemoryFloor-avail)) {
 				t.Fatalf("whole-table preview: %v", err)
 			}
 			a.runDNSAutoProbeCycle(t.Context())
@@ -109,8 +112,7 @@ func TestCompactReplayLegacyAndCandidate(t *testing.T) {
 				return
 			}
 
-			// Inject explicit simulated costs. Only this bounded, one-target
-			// stub can execute; no downloads and no production threshold change.
+			// Inject explicit simulated costs on a bounded single-target probe.
 			light := compactBudget{memory: taskResource{reserved: 4 << 20, peak: 1 << 20, floor: 32 << 20}}
 			heavy := light
 			heavy.memory.peak = 40 << 20
@@ -129,8 +131,8 @@ func TestCompactReplayLegacyAndCandidate(t *testing.T) {
 					g.release()
 				}
 			}
-			if probes.Load() != 1 {
-				t.Fatalf("bounded calls = %d, want 1", probes.Load())
+			if probes.Load() != 2 {
+				t.Fatalf("bounded calls = %d, want 2", probes.Load())
 			}
 		})
 	}
@@ -237,7 +239,7 @@ func TestCompactDeferredFeedPreservesRules(t *testing.T) {
 	f := a.feedByKind("adblock")
 	f.status.Error = "原下载错误"
 	f.next = now
-	replayWindow(a, now, replayMemory)
+	replayWindow(a, now, compactLowMemory)
 	for attempt := 1; attempt <= 4; attempt++ {
 		a.feedTick(t.Context())
 		a.feedTick(t.Context())
@@ -250,9 +252,9 @@ func TestCompactDeferredFeedPreservesRules(t *testing.T) {
 			t.Fatalf("attempt %d downloads %d: %+v %v", attempt, downloads, st, err)
 		}
 		now = now.Add(wait)
-		replayWindow(a, now, replayMemory)
+		replayWindow(a, now, compactLowMemory)
 	}
-	replayWindow(a, now, 128<<20)
+	replayWindow(a, now, replayMemory)
 	a.feedTick(t.Context())
 	if downloads != 1 || !strings.Contains(f.delay.message, "内存") {
 		t.Fatalf("stage check: downloads=%d, delay=%q", downloads, f.delay.message)
@@ -271,7 +273,7 @@ func TestCompactDNSScheduleAndStandardIsolation(t *testing.T) {
 	a := replayApp(t, hwprofile.TierCompact, &now, &probes)
 	a.dnsAutoNext = now
 	for attempt := 1; attempt <= 4; attempt++ {
-		replayWindow(a, now, replayMemory)
+		replayWindow(a, now, compactLowMemory)
 		a.runDNSAutoProbeIfDue(t.Context())
 		a.runDNSAutoProbeIfDue(t.Context())
 		st := a.DNS()
@@ -284,7 +286,7 @@ func TestCompactDNSScheduleAndStandardIsolation(t *testing.T) {
 		}
 		now = now.Add(wait)
 	}
-	replayWindow(a, now, 128<<20)
+	replayWindow(a, now, replayMemory)
 	a.runDNSAutoProbeIfDue(t.Context())
 	a.runDNSAutoProbeIfDue(t.Context())
 	if probes.Load() != 1 || a.health.compact.dnsRetry.count != 0 {

@@ -215,7 +215,7 @@ func (g *IPv6Guard) ensureJumpLocked(ctx context.Context) error {
 			continue
 		}
 		target := jumpTo(toks)
-		if target == "fwforward" && fwIdx == -1 {
+		if (target == "fwforward" || target == "zone_wan_forward" || target == "zone_lan_forward" || target == "reject") && fwIdx == -1 {
 			fwIdx = ruleIdx
 		}
 		if target == IPv6Chain {

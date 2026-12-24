@@ -190,6 +190,25 @@ class VerifyRpkgTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verifier.verify_package(pkg_bad_png)
 
+    def test_redirect_cidrs_requires_explicit_numeric_prefix(self):
+        make_net = lambda cidrs: _make_rpkg({
+            "manifest.json": json.dumps({
+                "format": 1,
+                "id": "demo-cidr",
+                "name": "Demo CIDR",
+                "version": "1.0.0",
+                "arch": "any",
+                "kind": "service",
+                "entry": "bin/run.sh",
+                "network": {"redirect_tcp_port": 12345, "redirect_cidrs": cidrs},
+            }).encode("utf-8"),
+            "bin/run.sh": b"#!/bin/sh\necho hi\n",
+        })
+        self.assertEqual(verifier.verify_package(make_net(["10.0.0.0/8", "fd00::/8"]))["id"], "demo-cidr")
+        for bad in (["10.0.0.1"], ["10.0.0.0/255.0.0.0"], ["2001:db8::1"], ["0.0.0.0/0"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                verifier.verify_package(make_net(bad))
+
 
 if __name__ == "__main__":
     unittest.main()

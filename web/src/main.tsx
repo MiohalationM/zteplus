@@ -27,7 +27,15 @@ import {
 } from 'lucide-preact'
 import { api, ApiError, setSession, useRemote, useTelemetry, waitAndReload } from './api'
 import { formatRecoveryAction, t } from './i18n'
-import { resolveScopeBarMode, resolveScopeBarSummary, type Auth, type RememberMode, type Status } from './model'
+import {
+  resolveScopeBarMode,
+  resolveScopeBarSummary,
+  resolveUnreadAlerts,
+  type Auth,
+  type RememberMode,
+  type SeenAlertCursor,
+  type Status,
+} from './model'
 import {
   Badge,
   Brand,
@@ -381,15 +389,62 @@ function Account({ close, leave }: Close & { leave: () => void }) {
   )
 }
 
+const alertsSeenKey = 'zteplus.alerts.seen'
+function loadSeenAlerts(): SeenAlertCursor | null {
+  try {
+    const raw = localStorage.getItem(alertsSeenKey)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object') return null
+    const rec = parsed as { id?: unknown; time?: unknown }
+    const id = typeof rec.id === 'string' && rec.id ? rec.id : undefined
+    const time = typeof rec.time === 'string' && rec.time ? rec.time : undefined
+    if (!id && !time) return null
+    return { ...(id ? { id } : {}), ...(time ? { time } : {}) }
+  } catch {
+    return null
+  }
+}
+function saveSeenAlerts(cursor: SeenAlertCursor) {
+  if (!cursor.id && !cursor.time) return
+  try {
+    localStorage.setItem(alertsSeenKey, JSON.stringify(cursor))
+  } catch {
+    /* ignore storage restrictions */
+  }
+}
+
 const Timeline = lazyPage(() => import('./events'))
-function Events({ status, close }: Close & { status: Status }) {
-  const [alerts, showAlerts] = useState(false)
+function Events({
+  status,
+  initialTab = 'timeline',
+  onMarkAlertsSeen,
+  close,
+}: Close & {
+  status: Status
+  initialTab?: 'timeline' | 'alerts'
+  onMarkAlertsSeen?: () => void
+}) {
+  const [alerts, showAlerts] = useState(initialTab === 'alerts')
+  const latestAlert = status.alerts?.[status.alerts.length - 1]
+  const latestKey = `${latestAlert?.id ?? ''}|${latestAlert?.time ?? ''}|${status.alerts?.length ?? 0}`
+  useEffect(() => {
+    if (alerts) onMarkAlertsSeen?.()
+  }, [alerts, latestKey, onMarkAlertsSeen])
   return (
     <Modal title={t.activityLog} close={close} wide>
       <div class="tabs">
         <Selection value={alerts ? 'alerts' : 'timeline'} />
         <button aria-pressed={!alerts} onClick={() => showAlerts(false)}>操作时间线</button>
-        <button aria-pressed={alerts} onClick={() => showAlerts(true)}>系统提醒 · {status.alerts?.length ?? 0}</button>
+        <button
+          aria-pressed={alerts}
+          onClick={() => {
+            showAlerts(true)
+            onMarkAlertsSeen?.()
+          }}
+        >
+          系统提醒 · {status.alerts?.length ?? 0}
+        </button>
       </div>
       {!alerts && <Suspense fallback={<div class="empty"><LoaderCircle class="spin" /></div>}><Timeline /></Suspense>}
       {alerts && !status.alerts?.length && <p class="empty">{t.noEvents}</p>}
@@ -630,6 +685,8 @@ function Console({ leave }: { leave: () => void }) {
   const [page, setPage] = useState<Page>(currentPage)
   const [tab, setTab] = useState<string | undefined>(currentTab)
   const [overlay, show] = useState<'account' | 'more' | 'alerts' | null>(null)
+  const [eventsInitialTab, setEventsInitialTab] = useState<'timeline' | 'alerts'>('timeline')
+  const [seenAlerts, setSeenAlerts] = useState<SeenAlertCursor | null>(loadSeenAlerts)
   const [wizard, setWizard] = useState(false)
   const [updateRestarting, setUpdateRestarting] = useState(false)
   const [stockPendingState, setStockPendingState] = useState<(StockPendingAlert & { expiresAt: number }) | undefined>()
@@ -664,6 +721,24 @@ function Console({ leave }: { leave: () => void }) {
     return () => clearTimeout(id)
   }, [stockPendingState])
   const telemetry = useTelemetry(status)
+  const latestAlertCursorRef = useRef<SeenAlertCursor>({})
+  const unreadAlerts = resolveUnreadAlerts(status?.alerts, seenAlerts)
+  latestAlertCursorRef.current = unreadAlerts.latest
+  const markAlertsSeen = useCallback((cursor?: SeenAlertCursor) => {
+    const next = cursor ?? latestAlertCursorRef.current
+    if (!next.id && !next.time) return
+    saveSeenAlerts(next)
+    setSeenAlerts((prev) => (prev?.id === next.id && prev?.time === next.time ? prev : next))
+  }, [])
+  const openEvents = () => {
+    if (unreadAlerts.count > 0) {
+      setEventsInitialTab('alerts')
+      markAlertsSeen(unreadAlerts.latest)
+    } else {
+      setEventsInitialTab('timeline')
+    }
+    show('alerts')
+  }
   const lastServer = useRef<{uptime: number; build: string}>()
   useEffect(() => {
     try {
@@ -801,7 +876,7 @@ function Console({ leave }: { leave: () => void }) {
             {moreOrder
               .filter((p) => !mobilePages.includes(p))
               .map((p) => navItem(p, false, true))}
-            <button type="button" onClick={() => show('alerts')}>
+            <button type="button" onClick={openEvents}>
               <History />
               {t.activityLog}
               {alertCount > 0 && <Badge tone={alertSeverity === 'red' ? 'red' : 'amber'}>{alertCount > 9 ? '9+' : alertCount}</Badge>}
@@ -825,12 +900,8 @@ function Console({ leave }: { leave: () => void }) {
   )
   const { storage } = status
   const mobileIndex = mobilePages.indexOf(page)
-  const alertSeverity = status.alerts?.some((a) => a.level === 'error')
-    ? 'red'
-    : status.alerts?.some((a) => a.level === 'warn')
-      ? 'amber'
-      : ''
-  const alertCount = status.alerts?.filter((a) => a.level === 'error' || a.level === 'warn').length || 0
+  const alertSeverity = unreadAlerts.severity
+  const alertCount = unreadAlerts.count
   const scopeMode = resolveScopeBarMode(status)
   const activeHooks = safe ? [] : (status.plugins?.active_hooks ?? [])
   const scopeSummary = resolveScopeBarSummary(scopeMode, activeHooks)
@@ -913,7 +984,7 @@ function Console({ leave }: { leave: () => void }) {
                   icon={<History />}
                   aria-label={alertCount ? `${t.activityLog} · ${t.alerts} (${alertCount})` : t.activityLog}
                   title={t.activityLog}
-                  onClick={() => show('alerts')}
+                  onClick={openEvents}
                 >
                   <span>{t.activityLog}</span>
                   {alertCount > 0 && <i class={`event-badge ${alertSeverity}`} aria-hidden="true">{alertCount > 9 ? '9+' : alertCount}</i>}
@@ -996,7 +1067,14 @@ function Console({ leave }: { leave: () => void }) {
         </Modal>
       )}
       {overlay === 'account' && <Account close={close} leave={leave} />}
-      {overlay === 'alerts' && <Events close={close} status={status} />}
+      {overlay === 'alerts' && (
+        <Events
+          close={close}
+          status={status}
+          initialTab={eventsInitialTab}
+          onMarkAlertsSeen={markAlertsSeen}
+        />
+      )}
       {wizard && (
         <Suspense fallback={null}>
           <OnboardingWizard close={() => { setWizard(false); void reload() }} />

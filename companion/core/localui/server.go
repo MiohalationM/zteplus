@@ -1847,6 +1847,18 @@ func (s *server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
 }
 
+func beginChangeError(req workflow.Request, action string) error {
+	if p, ok := ztecfg.ProfileByID(req.ProfileID); ok && req.ProfileID != "" {
+		c := p.Capabilities()
+		if (action == "ssh" && !c.CanSSH) || (action == "install" && !c.CanInstall) ||
+			(action == "restore-standard" && !c.CanRestoreStandard) || (action == "upgrade-lock" && !c.CanLockUpgrade) ||
+			((action == "authorize" || action == "rollback") && !c.CanStockTuning) {
+			return workflow.ErrPluginPlatformUnsupported
+		}
+	}
+	return errors.New("无法保存本机任务记录，未开始操作")
+}
+
 func (s *server) handleTelnet(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Enable bool `json:"enable"`
@@ -1870,6 +1882,7 @@ func (s *server) handleTelnet(w http.ResponseWriter, r *http.Request) {
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, action)
 	if !ok {
+		opErr = beginChangeError(req, action)
 		return
 	}
 	EnsureDataDirNotice(req.WorkDir)
@@ -1889,6 +1902,7 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 		ForceKey        bool   `json:"force_key"`
 		ForceReinstall  bool   `json:"force_reinstall"`
 		ReplaceAllKeys  bool   `json:"replace_all_keys"`
+		ChainStockUU    bool   `json:"chain_stock_uu"`
 		ResetHostKey    bool   `json:"reset_host_key"`
 		TrustNewHostKey bool   `json:"trust_new_host_key"`
 		DropbearPath    string `json:"dropbear_path"`
@@ -1903,6 +1917,7 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 		ForceKey:       body.ForceKey,
 		ForceReinstall: body.ForceReinstall,
 		ReplaceAllKeys: body.ReplaceAllKeys,
+		ChainStockUU:   body.ChainStockUU,
 	}
 	if body.LockUpgrade != nil {
 		opts.LockUpgrade = *body.LockUpgrade
@@ -1917,6 +1932,7 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, "ssh")
 	if !ok {
+		opErr = beginChangeError(req, "ssh")
 		return
 	}
 	if body.ResetHostKey || body.TrustNewHostKey {
@@ -1934,6 +1950,22 @@ func (s *server) handleSSH(w http.ResponseWriter, r *http.Request) {
 				"error":      workflow.Redact(err.Error()),
 				"error_code": "host_key_changed",
 			})
+			return
+		}
+		if errors.Is(err, workflow.ErrStockUUConflict) {
+			telnetLeftOpen := workflow.IsStockUUConflictTelnetLeftOpen(err)
+			if !telnetLeftOpen {
+				_ = s.clearChange(receipt)
+			}
+			resp := map[string]any{
+				"ok":         false,
+				"error":      workflow.Redact(err.Error()),
+				"error_code": "stock_uu_conflict",
+			}
+			if telnetLeftOpen {
+				resp["telnet_left_open"] = true
+			}
+			writeJSON(w, workflowErrorStatus(err), resp)
 			return
 		}
 		writeError(w, workflowErrorStatus(err), err)
@@ -1961,6 +1993,7 @@ func (s *server) handleLockUpgrade(w http.ResponseWriter, r *http.Request) {
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, "upgrade-lock")
 	if !ok {
+		opErr = beginChangeError(req, "upgrade-lock")
 		return
 	}
 	res, err := workflow.LockUpgradeSwitches(r.Context(), req, s.deps, emit)
@@ -2005,6 +2038,7 @@ func (s *server) handleStockTuningAuthorize(w http.ResponseWriter, r *http.Reque
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, "authorize")
 	if !ok {
+		opErr = beginChangeError(req, "authorize")
 		return
 	}
 	res, err := workflow.AuthorizeStockTuning(r.Context(), req, s.deps, workflow.AuthorizeStockTuningOptions{
@@ -2052,6 +2086,7 @@ func (s *server) handleStockTuningRollback(w http.ResponseWriter, r *http.Reques
 	if !dryRun {
 		receipt, ok = s.beginChange(w, req, "rollback")
 		if !ok {
+			opErr = beginChangeError(req, "rollback")
 			return
 		}
 	}
@@ -2079,6 +2114,7 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		LockUpgrade         *bool  `json:"lock_upgrade"`
 		KeepTelnet          bool   `json:"keep_telnet"`
 		ForceKey            bool   `json:"force_key"`
+		ChainStockUU        bool   `json:"chain_stock_uu"`
 		ResetHostKey        bool   `json:"reset_host_key"`
 		TrustNewHostKey     bool   `json:"trust_new_host_key"`
 		DropbearPath        string `json:"dropbear_path"`
@@ -2111,10 +2147,12 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		MirrorMode:       mirrorMode,
 		MirrorPrefix:     mirrorPrefix,
 		SetupSSHIfNeeded: true,
+		ChainStockUU:     body.ChainStockUU,
 		SSHOptions: workflow.SetupSSHOptions{
 			LockUpgrade:  lockUpgrade,
 			KeepTelnet:   body.KeepTelnet,
 			ForceKey:     body.ForceKey,
+			ChainStockUU: body.ChainStockUU,
 			DropbearPath: firstNonEmpty(body.DropbearPath, s.config().Dropbear),
 		},
 	}
@@ -2130,6 +2168,7 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	req := s.requestFromConfig()
 	receipt, ok := s.beginChange(w, req, "install")
 	if !ok {
+		opErr = beginChangeError(req, "install")
 		return
 	}
 	if body.ResetHostKey || body.TrustNewHostKey {
@@ -2147,6 +2186,22 @@ func (s *server) handleInstall(w http.ResponseWriter, r *http.Request) {
 				"error":      workflow.Redact(err.Error()),
 				"error_code": "host_key_changed",
 			})
+			return
+		}
+		if errors.Is(err, workflow.ErrStockUUConflict) {
+			telnetLeftOpen := workflow.IsStockUUConflictTelnetLeftOpen(err)
+			if !telnetLeftOpen {
+				_ = s.clearChange(receipt)
+			}
+			resp := map[string]any{
+				"ok":         false,
+				"error":      workflow.Redact(err.Error()),
+				"error_code": "stock_uu_conflict",
+			}
+			if telnetLeftOpen {
+				resp["telnet_left_open"] = true
+			}
+			writeJSON(w, workflowErrorStatus(err), resp)
 			return
 		}
 		if strings.TrimSpace(opts.ZteplusXZPath) == "" && isCloudDownloadErr(err) {
@@ -2214,6 +2269,7 @@ func (s *server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	receipt, ok := s.beginChange(w, req, "restore-"+string(opts.Tier))
 	if !ok {
+		opErr = beginChangeError(req, "restore-"+string(opts.Tier))
 		return
 	}
 	res, err := workflow.RestoreStock(r.Context(), req, s.deps, opts, emit)

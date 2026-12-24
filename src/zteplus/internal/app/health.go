@@ -10,10 +10,18 @@ import (
 )
 
 const (
-	healthWindow     = 15
-	busyCPU          = 70
-	heavyMemoryFloor = 96 << 20
+	healthWindow            = 15
+	busyCPU                 = 70
+	heavyMemoryFloor        = 96 << 20
+	compactHeavyMemoryFloor = 40 << 20
 )
+
+func (a *App) heavyMemoryFloor() uint64 {
+	if a.compactTier() {
+		return compactHeavyMemoryFloor
+	}
+	return heavyMemoryFloor
+}
 
 type healthMonitor struct {
 	mu         sync.Mutex
@@ -89,7 +97,7 @@ func (a *App) inspectHealth() {
 		}
 		available := window[len(window)-1].MemAvailable
 		a.health.mu.Lock()
-		a.health.overloaded = cpu > busyCPU*healthWindow || (available > 0 && available < heavyMemoryFloor)
+		a.health.overloaded = cpu > busyCPU*healthWindow || (available > 0 && available < a.heavyMemoryFloor())
 		a.health.mu.Unlock()
 		a.condition("cpu_high", "30 秒平均 CPU 占用超过 85%", cpu > 85*healthWindow)
 		a.condition("memory_low", "可用内存持续低于 32 MiB", low)

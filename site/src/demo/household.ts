@@ -4,7 +4,7 @@ export const MiB = 1024 * 1024
 export const iso = (offset = 0) => new Date(Date.now() + offset * 1000).toISOString()
 export const now = () => Math.floor(Date.now() / 1000)
 export const model = '巡天 BE5100 · ZXSLC SR7100'
-export const version = '2.0.1'
+export const version = '2.0.5'
 export const boot = now() - 319206
 export type Body = Record<string, any>
 export type RequestData = { path: string; method: string; body: Body; query: URLSearchParams }

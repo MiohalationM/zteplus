@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -29,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"zteplus/internal/config"
@@ -42,12 +44,15 @@ const (
 	maxSelfUpdatePackage     = 5 << 20
 	maxSelfUpdateBinary      = 24 << 20
 	maxUpdateManifestBytes   = 64 << 10
+	maxUpdateNotesRunes      = 4000
 	updateConfirmTTL         = 10 * time.Minute
 	defaultUpdateAutoConfirm = 35 * time.Second
 	defaultUpdateCheckDelay  = 2 * time.Minute
 	defaultUpdateCheckPeriod = 24 * time.Hour
 	maxUpdateRedirects       = 3
 	updateTmpfsHeadroomBytes = 4 << 20 // 4 MiB tmpfs headroom
+	updateSpeedWindow        = 3 * time.Second
+	updateSpeedSampleCap     = 64
 )
 
 type updatePending struct {
@@ -93,14 +98,16 @@ var (
 		"https://edgeone.gh-proxy.org/",
 		"https://gh-proxy.com/",
 	}
-	updateMirrorPrefixes        = defaultUpdateMirrorPrefixes
-	updateManifestDirectTimeout = 5 * time.Second
-	updateManifestProxyTimeout  = 10 * time.Second
-	updateManifestMirrorTimeout = 6 * time.Second
-	updateMirrorHedgeDelay      = 1500 * time.Millisecond
-	updatePackageDirectTimeout  = 15 * time.Second
-	updatePackageProxyTimeout   = 45 * time.Second
-	updatePackageMirrorTimeout  = 30 * time.Second
+	updateMirrorPrefixes             = defaultUpdateMirrorPrefixes
+	updateManifestDirectTimeout      = 5 * time.Second
+	updateManifestProxyTimeout       = 10 * time.Second
+	updateManifestMirrorTimeout      = 6 * time.Second
+	updateMirrorHedgeDelay           = 1500 * time.Millisecond
+	updatePackageDirectTimeout       = 15 * time.Second
+	updatePackageProxyTimeout        = 45 * time.Second
+	updatePackageMirrorTimeout       = 30 * time.Second
+	updatePackageIdleTimeout         = 30 * time.Second
+	updatePackageCandidateMaxTimeout = 240 * time.Second
 )
 
 func (a *App) updatePackagePath() string { return filepath.Join(a.binDir, "zteplus.xz") }
@@ -1003,8 +1010,77 @@ type remoteFetchOpts struct {
 	validateURL           func(string) error
 	directTLS             *tls.Config
 	directTimeout         time.Duration
+	idleTimeout           time.Duration
 	tlsHandshakeTimeout   time.Duration
 	responseHeaderTimeout time.Duration
+	onProgress            func(downloaded, total, speedBps int64, gotBytes bool)
+}
+
+type updateSpeedSample struct {
+	at    time.Time
+	bytes int64
+}
+
+type updateSpeedTracker struct {
+	samples      [updateSpeedSampleCap]updateSpeedSample
+	head         int
+	count        int
+	lastAppendAt time.Time
+	lastEmit     time.Time
+	lastBytes    int64
+}
+
+func (t *updateSpeedTracker) reset(now time.Time) {
+	t.head = 1
+	t.count = 1
+	t.lastAppendAt = now
+	t.lastEmit = now
+	t.lastBytes = 0
+	t.samples[0] = updateSpeedSample{at: now, bytes: 0}
+}
+
+func (t *updateSpeedTracker) record(now time.Time, total int64) {
+	if t.count == 0 {
+		t.samples[0] = updateSpeedSample{at: now, bytes: total}
+		t.head = 1
+		t.count = 1
+		t.lastAppendAt = now
+		return
+	}
+	lastIdx := (t.head - 1 + updateSpeedSampleCap) % updateSpeedSampleCap
+	if t.count >= 2 && now.Sub(t.lastAppendAt) < 100*time.Millisecond {
+		t.samples[lastIdx] = updateSpeedSample{at: now, bytes: total}
+		return
+	}
+	t.samples[t.head] = updateSpeedSample{at: now, bytes: total}
+	t.head = (t.head + 1) % updateSpeedSampleCap
+	if t.count < updateSpeedSampleCap {
+		t.count++
+	}
+	t.lastAppendAt = now
+}
+
+func (t *updateSpeedTracker) speedBps(now time.Time) int64 {
+	if t.count < 2 {
+		return 0
+	}
+	cutoff := now.Add(-updateSpeedWindow)
+	newestIdx := (t.head - 1 + updateSpeedSampleCap) % updateSpeedSampleCap
+	newest := t.samples[newestIdx]
+	oldestPos := (t.head - t.count + updateSpeedSampleCap) % updateSpeedSampleCap
+	anchor := t.samples[oldestPos]
+	for i := 1; i < t.count-1; i++ {
+		idx := (oldestPos + i) % updateSpeedSampleCap
+		if t.samples[idx].at.After(cutoff) {
+			break
+		}
+		anchor = t.samples[idx]
+	}
+	dt := newest.at.Sub(anchor.at)
+	if dt < 100*time.Millisecond || newest.bytes <= anchor.bytes {
+		return 0
+	}
+	return int64(float64(newest.bytes-anchor.bytes) / dt.Seconds())
 }
 
 func dialPublicWithTimeout(perIP time.Duration) func(context.Context, string, string) (net.Conn, error) {
@@ -1061,7 +1137,15 @@ func (a *App) updateCAPath() string {
 	return filepath.Join(filepath.Dir(a.store.Path()), "ca-certificates.crt")
 }
 
-func (a *App) fetchRemoteAttempt(ctx context.Context, client *http.Client, raw string, limit int64, dst io.Writer) (int64, bool, error) {
+func (a *App) fetchRemoteAttempt(
+	ctx context.Context,
+	client *http.Client,
+	raw string,
+	limit int64,
+	dst io.Writer,
+	idleTimeout time.Duration,
+	onProgress func(downloaded, total, speedBps int64, gotBytes bool),
+) (int64, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
 		return 0, false, errors.New("地址格式无效")
@@ -1076,23 +1160,112 @@ func (a *App) fetchRemoteAttempt(ctx context.Context, client *http.Client, raw s
 		if errors.Is(err, errFeedPolicy) {
 			return 0, false, err
 		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return 0, false, context.Canceled
+		}
 		return 0, true, errors.New("下载失败，请检查路由器联网、DNS、时间及 HTTPS 证书")
 	}
-	defer resp.Body.Close()
+	var (
+		closeOnce sync.Once
+		stalled   atomic.Bool
+	)
+	closeBody := func() {
+		closeOnce.Do(func() {
+			_ = resp.Body.Close()
+		})
+	}
+	defer closeBody()
+
+	stopCtxClose := context.AfterFunc(ctx, closeBody)
+	defer stopCtxClose()
+
 	if resp.StatusCode != http.StatusOK {
 		return 0, false, fmt.Errorf("远端返回 HTTP %d", resp.StatusCode)
 	}
 	if resp.ContentLength > limit {
 		return 0, false, fmt.Errorf("远端文件超过 %d 字节限制", limit)
 	}
-	n, err := io.Copy(dst, io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return n, true, errors.New("下载中断")
+
+	var idleTimer *time.Timer
+	if idleTimeout > 0 {
+		idleTimer = time.AfterFunc(idleTimeout, func() {
+			stalled.Store(true)
+			closeBody()
+		})
+		defer idleTimer.Stop()
 	}
-	if n > limit {
-		return n, false, fmt.Errorf("远端文件超过 %d 字节限制", limit)
+
+	totalExpected := resp.ContentLength
+	if totalExpected < 0 {
+		totalExpected = 0
 	}
-	return n, false, nil
+	var tracker updateSpeedTracker
+	tracker.reset(time.Now())
+	if onProgress != nil {
+		onProgress(0, totalExpected, 0, false)
+	}
+
+	buf := make([]byte, 32<<10)
+	var totalRead int64
+	hadFirstByte := false
+	for {
+		remaining := (limit + 1) - totalRead
+		if remaining <= 0 {
+			return totalRead, false, fmt.Errorf("远端文件超过 %d 字节限制", limit)
+		}
+		chunk := buf
+		if int64(len(chunk)) > remaining {
+			chunk = chunk[:remaining]
+		}
+		n, rerr := resp.Body.Read(chunk)
+		now := time.Now()
+		gotBytes := n > 0
+		firstBytes := false
+		if gotBytes {
+			if idleTimer != nil && !stalled.Load() {
+				idleTimer.Reset(idleTimeout)
+			}
+			written, werr := dst.Write(chunk[:n])
+			totalRead += int64(written)
+			if werr != nil {
+				return totalRead, true, errors.New("写入暂存文件失败")
+			}
+			tracker.record(now, totalRead)
+			if !hadFirstByte {
+				hadFirstByte = true
+				firstBytes = true
+			}
+		}
+		if onProgress != nil && (firstBytes || rerr != nil || totalRead-tracker.lastBytes >= 64<<10 || now.Sub(tracker.lastEmit) >= 120*time.Millisecond) {
+			tracker.lastEmit = now
+			tracker.lastBytes = totalRead
+			onProgress(totalRead, totalExpected, tracker.speedBps(now), gotBytes)
+		}
+		if totalRead > limit {
+			return totalRead, false, fmt.Errorf("远端文件超过 %d 字节限制", limit)
+		}
+		if rerr == io.EOF {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return totalRead, false, context.Canceled
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return totalRead, true, errors.New("下载升级包超时")
+			}
+			return totalRead, false, nil
+		}
+		if rerr != nil {
+			if stalled.Load() {
+				return totalRead, true, errors.New("下载停滞超时")
+			}
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return totalRead, false, context.Canceled
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return totalRead, true, errors.New("下载升级包超时")
+			}
+			return totalRead, true, errors.New("下载中断")
+		}
+	}
 }
 
 func (a *App) fetchRemoteWithOpts(ctx context.Context, raw string, limit int64, dst io.Writer, opts remoteFetchOpts) (int64, error) {
@@ -1127,16 +1300,20 @@ func (a *App) fetchRemoteWithOpts(ctx context.Context, raw string, limit int64, 
 		ResponseHeaderTimeout: clampFetchTimeout(opts.responseHeaderTimeout, 12*time.Second, directTimeout),
 	}
 	defer directTr.CloseIdleConnections()
+	clientTimeout := directTimeout
+	if opts.idleTimeout > 0 {
+		clientTimeout = 0
+	}
 	directClient := &http.Client{
 		Transport: directTr,
-		Timeout:   directTimeout,
+		Timeout:   clientTimeout,
 		CheckRedirect: a.remoteCheckRedirect(func(_ context.Context, next string) error {
 			return validateURL(next)
 		}),
 	}
 	directCtx, directCancel := context.WithTimeout(ctx, directTimeout)
 	defer directCancel()
-	n, _, err := a.fetchRemoteAttempt(directCtx, directClient, raw, limit, dst)
+	n, _, err := a.fetchRemoteAttempt(directCtx, directClient, raw, limit, dst, opts.idleTimeout, opts.onProgress)
 	return n, err
 }
 
@@ -1147,7 +1324,7 @@ func (a *App) fetchRemote(ctx context.Context, raw string, limit int64, dst io.W
 	if a.opts.UpdateHTTPClient != nil {
 		tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		n, _, err := a.fetchRemoteAttempt(tctx, a.remoteHTTPClient(), raw, limit, dst)
+		n, _, err := a.fetchRemoteAttempt(tctx, a.remoteHTTPClient(), raw, limit, dst, 0, nil)
 		return n, err
 	}
 	return a.fetchRemoteWithOpts(ctx, raw, limit, dst, remoteFetchOpts{
@@ -1186,11 +1363,16 @@ func (a *App) manifestMirrorFetchOpts() remoteFetchOpts {
 }
 
 func (a *App) packageCandidateFetchOpts(cand updateMirrorCandidate) remoteFetchOpts {
+	maxTimeout := updatePackageCandidateMaxTimeout
+	if maxTimeout <= 0 {
+		maxTimeout = 240 * time.Second
+	}
 	if cand.mirror != "" {
 		return remoteFetchOpts{
 			caPath:                a.updateCAPath(),
 			validateURL:           a.validateRemoteURL,
-			directTimeout:         updatePackageMirrorTimeout,
+			directTimeout:         maxTimeout,
+			idleTimeout:           updatePackageIdleTimeout,
 			tlsHandshakeTimeout:   6 * time.Second,
 			responseHeaderTimeout: 12 * time.Second,
 		}
@@ -1199,15 +1381,70 @@ func (a *App) packageCandidateFetchOpts(cand updateMirrorCandidate) remoteFetchO
 		return remoteFetchOpts{
 			caPath:                a.updateCAPath(),
 			validateURL:           a.validateRemoteURL,
-			directTimeout:         updatePackageDirectTimeout,
+			directTimeout:         maxTimeout,
+			idleTimeout:           updatePackageIdleTimeout,
 			tlsHandshakeTimeout:   6 * time.Second,
 			responseHeaderTimeout: 10 * time.Second,
 		}
 	}
 	return remoteFetchOpts{
-		caPath:        a.updateCAPath(),
-		validateURL:   a.validateRemoteURL,
-		directTimeout: 20 * time.Second,
+		caPath:                a.updateCAPath(),
+		validateURL:           a.validateRemoteURL,
+		directTimeout:         maxTimeout,
+		idleTimeout:           updatePackageIdleTimeout,
+		tlsHandshakeTimeout:   6 * time.Second,
+		responseHeaderTimeout: 12 * time.Second,
+	}
+}
+
+func updateMirrorLabel(mirror string) string {
+	m := strings.TrimSpace(mirror)
+	if m == "" {
+		return "GitHub 直连"
+	}
+	host := m
+	if u, err := url.Parse(m); err == nil && u.Host != "" {
+		host = u.Host
+	} else if !strings.Contains(m, "://") {
+		if u, err := url.Parse("https://" + m); err == nil && u.Host != "" {
+			host = u.Host
+		}
+	}
+	if strings.EqualFold(host, "dl.zteplus.org") {
+		return "官方加速 dl.zteplus.org"
+	}
+	return "镜像 " + host
+}
+
+func packageProgressCallback(ctx context.Context, manifestSize int64) func(downloaded, total, speedBps int64, gotBytes bool) {
+	hooks := server.UpdateProgressFromContext(ctx)
+	if hooks.Update == nil && hooks.MarkByteAt == nil {
+		return nil
+	}
+	return func(downloaded, total, speedBps int64, gotBytes bool) {
+		if gotBytes && hooks.MarkByteAt != nil {
+			hooks.MarkByteAt(time.Now())
+		}
+		if hooks.Update != nil {
+			hooks.Update(func(p *server.UpdateProgress) {
+				p.Active = true
+				p.Phase = "downloading"
+				if total > 0 {
+					p.TotalBytes = total
+				} else if manifestSize > 0 {
+					p.TotalBytes = manifestSize
+				}
+				shown := downloaded
+				if p.TotalBytes > 0 && shown > p.TotalBytes {
+					shown = p.TotalBytes
+				}
+				p.DownloadedBytes = shown
+				p.SpeedBps = speedBps
+				if gotBytes {
+					p.StalledSec = 0
+				}
+			})
+		}
 	}
 }
 
@@ -1226,10 +1463,44 @@ func (a *App) fetchManifestMirror(ctx context.Context, mirroredURL string, dst i
 }
 
 func (a *App) fetchPackageCandidateWithLimit(ctx context.Context, cand updateMirrorCandidate, limit int64, dst io.Writer) (int64, error) {
+	return a.fetchPackageCandidateWithMeta(ctx, cand, limit, 0, dst)
+}
+
+func (a *App) fetchPackageCandidateWithMeta(ctx context.Context, cand updateMirrorCandidate, limit, manifestSize int64, dst io.Writer) (int64, error) {
+	opts := a.packageCandidateFetchOpts(cand)
+	opts.onProgress = packageProgressCallback(ctx, manifestSize)
 	if a.opts.UpdateHTTPClient != nil {
-		return a.fetchRemote(ctx, cand.url, limit, dst)
+		if err := a.validateRemoteURL(cand.url); err != nil {
+			return 0, err
+		}
+		cp := *a.opts.UpdateHTTPClient
+		cp.Timeout = 0
+		cp.CheckRedirect = a.remoteCheckRedirect(func(_ context.Context, next string) error {
+			return a.validateRemoteURL(next)
+		})
+		candTimeout := opts.directTimeout
+		if candTimeout <= 0 {
+			candTimeout = updatePackageCandidateMaxTimeout
+		}
+		candCtx, candCancel := context.WithTimeout(ctx, candTimeout)
+		defer candCancel()
+		n, _, err := a.fetchRemoteAttempt(candCtx, &cp, cand.url, limit, dst, opts.idleTimeout, opts.onProgress)
+		return n, err
 	}
-	return a.fetchRemoteWithOpts(ctx, cand.url, limit, dst, a.packageCandidateFetchOpts(cand))
+	return a.fetchRemoteWithOpts(ctx, cand.url, limit, dst, opts)
+}
+
+func sanitizeUpdateNotes(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if r := []rune(s); len(r) > maxUpdateNotesRunes {
+		return string(r[:maxUpdateNotesRunes-1]) + "…"
+	}
+	return s
 }
 
 func parseUpdateManifest(raw []byte) (server.UpdateManifest, error) {
@@ -1267,6 +1538,7 @@ func parseUpdateManifest(raw []byte) (server.UpdateManifest, error) {
 	if len(man.Notes) > maxUpdateManifestBytes {
 		return man, errors.New("发布清单说明过长")
 	}
+	man.Notes = sanitizeUpdateNotes(man.Notes)
 	for i := range man.Files {
 		man.Files[i].Name = strings.TrimSpace(man.Files[i].Name)
 		man.Files[i].Kind = strings.TrimSpace(man.Files[i].Kind)
@@ -1689,16 +1961,70 @@ func (a *App) fetchVerifiedManifestFromMirrors(ctx context.Context, rawURL, pubK
 	return server.UpdateManifest{}, "", directErr
 }
 
-// fetchVerifiedUpdateManifest fetches and verifies an update manifest. It tries
-// the canonical rawURL directly first. Only
-// when the canonical fetch fails with a non-policy network/HTTP error for an
-// official GitHub Releases URL does it fall back to updateMirrorPrefixes via
-// hedged concurrent probes, where every mirror response MUST carry a valid
-// Ed25519 manifest_signature.
+func hasOfficialUpdateCDN(prefixes []string) string {
+	for _, rawPrefix := range prefixes {
+		if strings.EqualFold(normalizeUpdateMirrorPrefix(rawPrefix), defaultOfficialUpdateCDNBase) {
+			return defaultOfficialUpdateCDNBase
+		}
+	}
+	return ""
+}
+
+// fetchVerifiedUpdateManifest fetches and verifies an update manifest. For
+// official GitHub Releases URLs, when defaultOfficialUpdateCDNBase is present
+// in updateMirrorPrefixes, it tries the official CDN first (requiring a valid
+// Ed25519 manifest_signature). If that fails or is unsigned, it falls back to
+// the canonical rawURL directly, and finally hedges across any remaining
+// mirrors in updateMirrorPrefixes.
 func (a *App) fetchVerifiedUpdateManifest(ctx context.Context, rawURL, pubKeyPath string) (server.UpdateManifest, string, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if err := a.validateRemoteURL(rawURL); err != nil {
 		return server.UpdateManifest{}, "", err
+	}
+
+	var triedCDN string
+	var cdnSigErr error
+	if isOfficialGitHubReleaseURL(rawURL) {
+		if cdn := hasOfficialUpdateCDN(updateMirrorPrefixes); cdn != "" {
+			if cdnURL, ok := buildUpdateMirrorURL(cdn, rawURL); ok {
+				triedCDN = cdn
+				var cdnBuf bytes.Buffer
+				if _, err := a.fetchManifestMirror(ctx, cdnURL, &cdnBuf); err != nil {
+					if ctx.Err() != nil {
+						return server.UpdateManifest{}, "", ctx.Err()
+					}
+					if a.log != nil {
+						a.log.Printf("update: official CDN manifest %s fetch failed: %v", cdn, err)
+					}
+				} else {
+					man, err := parseUpdateManifest(cdnBuf.Bytes())
+					if err != nil {
+						if a.log != nil {
+							a.log.Printf("update: official CDN manifest %s parse failed: %v", cdn, err)
+						}
+					} else if strings.TrimSpace(man.ManifestSignature) == "" {
+						cdnSigErr = errors.New("官方加速返回的发布清单缺少 Ed25519 签名（manifest_signature）")
+						if a.log != nil {
+							a.log.Printf("update: official CDN manifest %s rejected: missing manifest_signature", cdn)
+						}
+					} else if err := verifyManifestSignature(man, pubKeyPath); err != nil {
+						cdnSigErr = err
+						if a.log != nil {
+							a.log.Printf("update: official CDN manifest %s rejected: %v", cdn, err)
+						}
+					} else if err := a.validateRemoteURL(man.URL); err != nil {
+						if a.log != nil {
+							a.log.Printf("update: official CDN manifest %s rejected invalid package url: %v", cdn, err)
+						}
+					} else {
+						if a.log != nil {
+							a.log.Printf("update: manifest verified via mirror %s", cdn)
+						}
+						return man, cdn, nil
+					}
+				}
+			}
+		}
 	}
 
 	var buf bytes.Buffer
@@ -1725,13 +2051,16 @@ func (a *App) fetchVerifiedUpdateManifest(ctx context.Context, rawURL, pubKeyPat
 	prefixes := make([]string, 0, len(updateMirrorPrefixes))
 	for _, rawPrefix := range updateMirrorPrefixes {
 		prefix := normalizeUpdateMirrorPrefix(rawPrefix)
-		if prefix == "" || seen[prefix] {
+		if prefix == "" || seen[prefix] || (triedCDN != "" && strings.EqualFold(prefix, triedCDN)) {
 			continue
 		}
 		seen[prefix] = true
 		prefixes = append(prefixes, prefix)
 	}
 	if len(prefixes) == 0 {
+		if cdnSigErr != nil {
+			return server.UpdateManifest{}, "", cdnSigErr
+		}
 		return server.UpdateManifest{}, "", directErr
 	}
 	return a.fetchVerifiedManifestFromMirrors(ctx, rawURL, pubKeyPath, prefixes, directErr)
@@ -1747,13 +2076,18 @@ type updateMirrorCandidate struct {
 // expectedSHA, resetting dst before each retry and rejecting any mirror payload
 // whose SHA-256 does not match expectedSHA.
 func (a *App) fetchUpdatePackageWithMirrors(ctx context.Context, targetURL, expectedSHA, preferredMirror string, dst *os.File) (int64, error) {
-	return a.fetchUpdatePackageWithMirrorsAndLimit(ctx, targetURL, expectedSHA, preferredMirror, maxSelfUpdatePackage, dst)
+	return a.fetchUpdatePackageWithMirrorsAndMeta(ctx, targetURL, expectedSHA, preferredMirror, maxSelfUpdatePackage, 0, dst)
 }
 
 func (a *App) fetchUpdatePackageWithMirrorsAndLimit(ctx context.Context, targetURL, expectedSHA, preferredMirror string, limit int64, dst *os.File) (int64, error) {
+	return a.fetchUpdatePackageWithMirrorsAndMeta(ctx, targetURL, expectedSHA, preferredMirror, limit, 0, dst)
+}
+
+func (a *App) fetchUpdatePackageWithMirrorsAndMeta(ctx context.Context, targetURL, expectedSHA, preferredMirror string, limit, manifestSize int64, dst *os.File) (int64, error) {
 	targetURL = strings.TrimSpace(targetURL)
 	expectedSHA = strings.ToLower(strings.TrimSpace(expectedSHA))
 	preferredMirror = normalizeUpdateMirrorPrefix(preferredMirror)
+	hooks := server.UpdateProgressFromContext(ctx)
 
 	var candidates []updateMirrorCandidate
 	seen := make(map[string]bool, len(updateMirrorPrefixes)+2)
@@ -1769,6 +2103,9 @@ func (a *App) fetchUpdatePackageWithMirrorsAndLimit(ctx context.Context, targetU
 	if isOfficialGitHubReleaseURL(targetURL) && isSHA256Hex(expectedSHA) {
 		if preferredMirror != "" {
 			addCandidate(preferredMirror)
+		}
+		if cdn := hasOfficialUpdateCDN(updateMirrorPrefixes); cdn != "" {
+			addCandidate(cdn)
 		}
 		addCandidate("")
 		for _, rawPrefix := range updateMirrorPrefixes {
@@ -1787,6 +2124,9 @@ func (a *App) fetchUpdatePackageWithMirrorsAndLimit(ctx context.Context, targetU
 	)
 	for i, cand := range candidates {
 		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return 0, context.Canceled
+			}
 			break
 		}
 		if i > 0 {
@@ -1794,8 +2134,26 @@ func (a *App) fetchUpdatePackageWithMirrorsAndLimit(ctx context.Context, targetU
 				return 0, errors.New("无法重置升级包暂存文件")
 			}
 		}
-		n, err := a.fetchPackageCandidateWithLimit(ctx, cand, limit, dst)
+		if hooks.MarkByteAt != nil {
+			hooks.MarkByteAt(time.Time{})
+		}
+		if hooks.Update != nil {
+			label := updateMirrorLabel(cand.mirror)
+			hooks.Update(func(p *server.UpdateProgress) {
+				p.Active = true
+				p.Phase = "downloading"
+				p.Source = label
+				p.DownloadedBytes = 0
+				p.TotalBytes = manifestSize
+				p.SpeedBps = 0
+				p.StalledSec = 0
+			})
+		}
+		n, err := a.fetchPackageCandidateWithMeta(ctx, cand, limit, manifestSize, dst)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				return 0, context.Canceled
+			}
 			lastErr = err
 			if cand.mirror == "" {
 				directErr = err
@@ -1905,7 +2263,7 @@ func (a *App) CheckUpdate(ctx context.Context, manifestURL string) (server.Updat
 	check := server.UpdateCheck{
 		CurrentVersion: curVer, CurrentBuild: buildStamp,
 		ManifestURL: rawURL, LatestVersion: man.Version, LatestBuild: man.Build,
-		PublishedAt: man.PublishedAt, Notes: man.Notes, URL: man.URL, SHA256: man.SHA256,
+		PublishedAt: man.PublishedAt, Notes: sanitizeUpdateNotes(man.Notes), URL: man.URL, SHA256: man.SHA256,
 		Size: man.Size, Signature: man.Signature, HasUpdate: cmp > 0, Comparison: cmp,
 		CheckedAt: time.Now().UTC().Format(time.RFC3339),
 	}
@@ -2223,12 +2581,13 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 		versionStr = strings.TrimSpace(req.Version)
 		build = strings.TrimSpace(req.Build)
 		publishedAt = strings.TrimSpace(req.PublishedAt)
-		notes = req.Notes
+		notes = sanitizeUpdateNotes(req.Notes)
 		source = "upload"
 	case "fetch":
 		if !cfg.Update.OnlineEnabledOrDefault() {
 			return server.UpdatePreview{}, errors.New("已关闭在线更新，请先开启「启用在线更新」或使用本地离线升级包")
 		}
+		hooks := server.UpdateProgressFromContext(ctx)
 		rawManifest := strings.TrimSpace(req.ManifestURL)
 		if rawManifest == "" {
 			rawManifest = cfg.Update.EffectiveManifestURL()
@@ -2239,8 +2598,22 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 			if rawManifest == "" {
 				return server.UpdatePreview{}, errors.New("缺少发布清单或安装包地址")
 			}
+			if hooks.Update != nil {
+				hooks.Update(func(p *server.UpdateProgress) {
+					p.Active = true
+					p.Phase = "manifest"
+					p.Source = ""
+					p.DownloadedBytes = 0
+					p.TotalBytes = 0
+					p.SpeedBps = 0
+					p.StalledSec = 0
+				})
+			}
 			man, usedMirror, err := a.fetchVerifiedUpdateManifest(ctx, rawManifest, a.updatePublicKeyPath(cfg))
 			if err != nil {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return server.UpdatePreview{}, context.Canceled
+				}
 				return server.UpdatePreview{}, err
 			}
 			preferredMirror = usedMirror
@@ -2261,7 +2634,7 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 			}
 			build = firstNonEmpty(strings.TrimSpace(req.Build), man.Build)
 			publishedAt = firstNonEmpty(strings.TrimSpace(req.PublishedAt), man.PublishedAt)
-			notes = firstNonEmpty(req.Notes, man.Notes)
+			notes = sanitizeUpdateNotes(firstNonEmpty(req.Notes, man.Notes))
 			manifestURL = rawManifest
 		} else {
 			if !isSHA256Hex(strings.ToLower(strings.TrimSpace(req.SHA256))) {
@@ -2272,7 +2645,7 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 			versionStr = strings.TrimSpace(req.Version)
 			build = strings.TrimSpace(req.Build)
 			publishedAt = strings.TrimSpace(req.PublishedAt)
-			notes = req.Notes
+			notes = sanitizeUpdateNotes(req.Notes)
 			manifestURL = strings.TrimSpace(req.ManifestURL)
 		}
 		if err := a.validateRemoteURL(targetURL); err != nil {
@@ -2285,12 +2658,29 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 		if err := a.checkUpdateTmpfsSpace(cfg.RuntimeDir, pkgEst); err != nil {
 			return server.UpdatePreview{}, err
 		}
+		fileName := "zteplus.xz"
+		if u, err := url.Parse(targetURL); err == nil {
+			if base := path.Base(u.Path); base != "" && base != "." && base != "/" {
+				fileName = base
+			}
+		}
+		if hooks.Update != nil {
+			hooks.Update(func(p *server.UpdateProgress) {
+				p.Active = true
+				p.Phase = "downloading"
+				p.FileName = fileName
+				p.DownloadedBytes = 0
+				p.TotalBytes = manifestSize
+				p.SpeedBps = 0
+				p.StalledSec = 0
+			})
+		}
 		f, err := os.CreateTemp(tmpDir, "update-pkg-*.xz")
 		if err != nil {
 			return server.UpdatePreview{}, err
 		}
 		pkgPath = f.Name()
-		n, err := a.fetchUpdatePackageWithMirrors(ctx, targetURL, expectedSHA, preferredMirror, f)
+		n, err := a.fetchUpdatePackageWithMirrorsAndMeta(ctx, targetURL, expectedSHA, preferredMirror, maxSelfUpdatePackage, manifestSize, f)
 		if err != nil {
 			_ = f.Close()
 			return server.UpdatePreview{}, err
@@ -2307,6 +2697,24 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 		}
 		if n > maxSelfUpdatePackage {
 			return server.UpdatePreview{}, errors.New("升级包超过 5 MiB 限制")
+		}
+		if hooks.BeforeVerify != nil {
+			if err := hooks.BeforeVerify(); err != nil {
+				return server.UpdatePreview{}, err
+			}
+		}
+		if hooks.MarkByteAt != nil {
+			hooks.MarkByteAt(time.Time{})
+		}
+		if hooks.Update != nil {
+			hooks.Update(func(p *server.UpdateProgress) {
+				p.Active = true
+				p.Phase = "verifying"
+				p.DownloadedBytes = n
+				p.TotalBytes = n
+				p.SpeedBps = 0
+				p.StalledSec = 0
+			})
 		}
 		source = "fetch"
 	default:

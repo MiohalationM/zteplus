@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1029,6 +1031,10 @@ func saveMarketKnobs(t *testing.T) {
 	origInstall := marketInstallTimeout
 	origRetries := marketMaxResumeAttempts
 	origBackoff := marketRetryBackoff
+	origMirrors := marketMirrorPrefixes
+	origMirrorHdr := marketMirrorHeaderTimeout
+	origMirrorIdle := marketMirrorIdleTimeout
+	origPubTTL := marketPubKeyCacheTTL
 	t.Cleanup(func() {
 		marketCacheTTL = origTTL
 		marketMetaTimeout = origMeta
@@ -1038,6 +1044,10 @@ func saveMarketKnobs(t *testing.T) {
 		marketInstallTimeout = origInstall
 		marketMaxResumeAttempts = origRetries
 		marketRetryBackoff = origBackoff
+		marketMirrorPrefixes = origMirrors
+		marketMirrorHeaderTimeout = origMirrorHdr
+		marketMirrorIdleTimeout = origMirrorIdle
+		marketPubKeyCacheTTL = origPubTTL
 	})
 }
 
@@ -1268,10 +1278,10 @@ func TestMarketReadConcurrentWithDownload(t *testing.T) {
 		close(gated.release)
 		t.Fatalf("concurrent release lookup failed: %d %s", rw.Code, rw.Body.String())
 	}
-	// Download fetched releases/latest once, and release lookup fetched it fresh (not served from package path).
-	if releaseLookups.Load() != 2 {
+	// Download fetched releases/latest once and populated marketCache, so the concurrent release lookup reuses it without hitting GitHub again.
+	if releaseLookups.Load() != 1 {
 		close(gated.release)
-		t.Fatalf("expected 2 release lookups (download never caches/populates), got %d", releaseLookups.Load())
+		t.Fatalf("expected 1 release lookup (download populates marketCache), got %d", releaseLookups.Load())
 	}
 
 	close(gated.release)
@@ -2474,7 +2484,8 @@ func TestPrepareMarketClientsHeaderTimeout(t *testing.T) {
 		t.Fatalf("bad meta client: timeout=%v tr=%+v", meta.Timeout, meta.Transport)
 	}
 	dlTr, ok := dl.Transport.(*http.Transport)
-	if !ok || dlTr == origTr || dlTr.ResponseHeaderTimeout < 30*time.Second || dl.Timeout != 0 || dl.CheckRedirect == nil {
+	if !ok || dlTr == origTr || dlTr.ResponseHeaderTimeout < 30*time.Second || dl.Timeout != 0 || dl.CheckRedirect == nil ||
+		dlTr.DisableKeepAlives || dlTr.MaxIdleConnsPerHost < 4 || dlTr.IdleConnTimeout < 30*time.Second {
 		t.Fatalf("bad download client: timeout=%v tr=%+v", dl.Timeout, dl.Transport)
 	}
 	if origTr.ResponseHeaderTimeout != 12*time.Second {
@@ -3300,5 +3311,473 @@ func TestMarketTerminalFinalizedBeforeHTTPWrite(t *testing.T) {
 	}
 	if !strings.Contains(progressDuringWrite, `"phase":"done"`) || !strings.Contains(progressDuringWrite, `"active":false`) {
 		t.Fatalf("expected progress during HTTP Write to already be done/inactive, got %s", progressDuringWrite)
+	}
+}
+
+func sha256HexBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestMarketAssetMetadataParsingAndMirrorHelpers(t *testing.T) {
+	saveMarketKnobs(t)
+
+	goodHex := strings.Repeat("a1", 32)
+	if got := parseGitHubAssetSHA256("SHA256:" + strings.ToUpper(goodHex)); got != goodHex {
+		t.Fatalf("parseGitHubAssetSHA256 uppercase = %q, want %q", got, goodHex)
+	}
+	for _, bad := range []string{"", "md5:" + goodHex, "sha256:" + goodHex[:63], "sha256:" + goodHex + "0", "sha256:" + strings.Repeat("zz", 32)} {
+		if got := parseGitHubAssetSHA256(bad); got != "" {
+			t.Fatalf("parseGitHubAssetSHA256(%q) = %q, want empty", bad, got)
+		}
+	}
+
+	const repo = "Owner/Demo-Plugin"
+	goodURL := "https://github.com/owner/demo-plugin/releases/download/v1.2.3/demo-arm64.rpkg"
+	if got := validMarketReleaseDownloadURL(repo, goodURL); got != goodURL {
+		t.Fatalf("validMarketReleaseDownloadURL valid = %q, want %q", got, goodURL)
+	}
+	for _, bad := range []string{
+		"",
+		"http://github.com/Owner/Demo-Plugin/releases/download/v1/demo.rpkg",
+		"https://evil.example/Owner/Demo-Plugin/releases/download/v1/demo.rpkg",
+		"https://user:pass@github.com/Owner/Demo-Plugin/releases/download/v1/demo.rpkg",
+		"https://github.com/other/Demo-Plugin/releases/download/v1/demo.rpkg",
+		"https://github.com/Owner/Demo-Plugin/releases/download/v1/demo.rpkg?x=1",
+		"https://github.com/Owner/Demo-Plugin/releases/download/v1/demo.rpkg#frag",
+		"https://github.com/Owner/Demo-Plugin/releases/download/v1/../demo.rpkg",
+		"https://github.com/Owner/Demo-Plugin/releases/download/../v1/demo.rpkg",
+		"https://github.com/Owner/Demo-Plugin/releases/download/v1/sub/demo.rpkg",
+		"https://github.com/Owner/Demo-Plugin/releases/download/v1%2fsub/demo.rpkg",
+		"https://github.com/Owner/Demo-Plugin/releases/download/v1/demo.rpkg#",
+	} {
+		if got := validMarketReleaseDownloadURL(repo, bad); got != "" {
+			t.Fatalf("validMarketReleaseDownloadURL(%q) = %q, want empty", bad, got)
+		}
+	}
+
+	if got := marketMirrorSourceLabel(""); got != "GitHub 直连" {
+		t.Fatalf("marketMirrorSourceLabel(\"\") = %q", got)
+	}
+	if got := marketMirrorSourceLabel("https://edgeone.gh-proxy.org/"); got != "镜像 edgeone.gh-proxy.org" {
+		t.Fatalf("marketMirrorSourceLabel = %q", got)
+	}
+
+	// Verify mirror redirect policy and header stripping cross-host.
+	redir := marketMirrorRedirect("mirror.example.test")
+	prevReq, _ := http.NewRequest(http.MethodGet, "https://mirror.example.test/start", nil)
+	for _, allowed := range []string{
+		"https://mirror.example.test/hop2",
+		"https://github.com/a/b/releases/download/v1/x.rpkg",
+		"https://release-assets.githubusercontent.com/abc",
+		"https://objects.githubusercontent.com/abc",
+	} {
+		nextReq, _ := http.NewRequest(http.MethodGet, allowed, nil)
+		nextReq.Header.Set("Referer", "https://mirror.example.test/")
+		nextReq.Header.Set("Authorization", "Bearer secret")
+		nextReq.Header.Set("Cookie", "sid=1")
+		if err := redir(nextReq, []*http.Request{prevReq}); err != nil {
+			t.Fatalf("expected redirect to %s allowed, got %v", allowed, err)
+		}
+		if nextReq.URL.Host != "mirror.example.test" {
+			if nextReq.Header.Get("Referer") != "" || nextReq.Header.Get("Authorization") != "" || nextReq.Header.Get("Cookie") != "" {
+				t.Fatalf("sensitive headers not stripped redirecting to %s: %+v", allowed, nextReq.Header)
+			}
+		}
+	}
+	for _, blocked := range []string{
+		"http://mirror.example.test/insecure",
+		"https://evil.example.test/phish",
+		"https://user@github.com/a/b",
+	} {
+		nextReq, _ := http.NewRequest(http.MethodGet, blocked, nil)
+		if err := redir(nextReq, []*http.Request{prevReq}); err == nil {
+			t.Fatalf("expected redirect to %s blocked", blocked)
+		}
+	}
+	tooMany, _ := http.NewRequest(http.MethodGet, "https://mirror.example.test/hop7", nil)
+	if err := redir(tooMany, make([]*http.Request, 6)); err == nil {
+		t.Fatal("expected >5 redirects blocked")
+	}
+
+	// Verify fetchMarketRelease captures digest & browser_download_url internally without leaking them in JSON.
+	rawURL := "https://github.com/a/demo/releases/download/v1/demo.rpkg"
+	body := fmt.Sprintf(`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":128,"digest":"sha256:%s","browser_download_url":%q}]}`, goodHex, rawURL)
+	c := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+	})}
+	rel, err := fetchMarketRelease(t.Context(), c, "a/demo", nil)
+	if err != nil {
+		t.Fatalf("fetchMarketRelease: %v", err)
+	}
+	if len(rel.Assets) != 1 || rel.Assets[0].sha256Hex != goodHex || rel.Assets[0].downloadURL != rawURL {
+		t.Fatalf("internal asset metadata not captured: %+v", rel.Assets)
+	}
+	encoded, err := json.Marshal(annotateMarketRelease(rel, unknownMarketHost()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"digest", "browser_download_url", goodHex, rawURL} {
+		if strings.Contains(string(encoded), leak) {
+			t.Fatalf("public release JSON leaked %q: %s", leak, encoded)
+		}
+	}
+}
+
+func TestMarketDownloadWithMirrorsFallbackAndSHA256(t *testing.T) {
+	saveMarketKnobs(t)
+	marketRetryBackoff = 5 * time.Millisecond
+	marketMirrorHeaderTimeout = 200 * time.Millisecond
+	marketMirrorIdleTimeout = 300 * time.Millisecond
+
+	const (
+		repo    = "a/demo"
+		pkgURL  = "https://github.com/a/demo/releases/download/v1/demo.rpkg"
+		mirror1 = "https://m1.example.test/"
+		mirror2 = "https://m2.example.test/"
+	)
+	pkgBytes, _ := makeMarketDemoRPKG(t)
+	pkgSHA := sha256HexBytes(pkgBytes)
+	poisoned := append([]byte(nil), pkgBytes...)
+	poisoned[0] ^= 0xff
+
+	marketMirrorPrefixes = []string{mirror1, mirror2}
+
+	newTmp := func(t *testing.T) *os.File {
+		t.Helper()
+		f, err := os.CreateTemp(t.TempDir(), "dl-*.rpkg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		return f
+	}
+
+	// 1. Poisoned mirror 1 rejected by SHA-256 -> resets temp file -> mirror 2 succeeds.
+	t.Run("poisoned_mirror_falls_back_to_valid_mirror", func(t *testing.T) {
+		var order []string
+		var sources []string
+		c := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case mirror1 + pkgURL:
+				order = append(order, "m1")
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(poisoned)), ContentLength: int64(len(poisoned)), Request: req}, nil
+			case mirror2 + pkgURL:
+				order = append(order, "m2")
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkgBytes)), ContentLength: int64(len(pkgBytes)), Request: req}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})}
+		obs := &marketObserver{onUpdate: func(fn func(*marketProgress)) {
+			var p marketProgress
+			fn(&p)
+			if p.Source != "" {
+				sources = append(sources, p.Source)
+			}
+		}}
+		tmp := newTmp(t)
+		pkg := marketAsset{ID: 4, Name: "demo.rpkg", Size: int64(len(pkgBytes)), sha256Hex: pkgSHA, downloadURL: pkgURL}
+		n, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, tmp, true, obs)
+		if err != nil || n != int64(len(pkgBytes)) {
+			t.Fatalf("download failed: n=%d err=%v", n, err)
+		}
+		if got, err := os.ReadFile(tmp.Name()); err != nil || !bytes.Equal(got, pkgBytes) {
+			t.Fatalf("downloaded bytes mismatch: err=%v len=%d", err, len(got))
+		}
+		if strings.Join(order, ",") != "m1,m2" {
+			t.Fatalf("order=%v want m1,m2", order)
+		}
+		if len(sources) != 2 || sources[0] != "镜像 m1.example.test" || sources[1] != "镜像 m2.example.test" {
+			t.Fatalf("sources=%v", sources)
+		}
+	})
+
+	// 2. All mirrors poisoned -> falls back to direct GitHub; if direct also mismatches SHA-256 -> returns marketChanged.
+	t.Run("all_mirrors_bad_falls_back_to_direct_and_checks_direct_sha", func(t *testing.T) {
+		var order []string
+		directPayload := pkgBytes
+		c := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case mirror1 + pkgURL:
+				order = append(order, "m1")
+				return &http.Response{StatusCode: 502, Body: io.NopCloser(strings.NewReader("bad")), Request: req}, nil
+			case mirror2 + pkgURL:
+				order = append(order, "m2")
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(poisoned)), ContentLength: int64(len(poisoned)), Request: req}, nil
+			case "https://api.github.com/repos/a/demo/releases/assets/4":
+				order = append(order, "direct")
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(directPayload)), ContentLength: int64(len(directPayload)), Request: req}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})}
+		pkg := marketAsset{ID: 4, Name: "demo.rpkg", Size: int64(len(pkgBytes)), sha256Hex: pkgSHA, downloadURL: pkgURL}
+		tmp1 := newTmp(t)
+		n, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, tmp1, true, nil)
+		if err != nil || n != int64(len(pkgBytes)) || strings.Join(order, ",") != "m1,m2,direct" {
+			t.Fatalf("direct fallback got n=%d err=%v order=%v", n, err, order)
+		}
+
+		order = nil
+		directPayload = poisoned
+		tmp2 := newTmp(t)
+		if _, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, tmp2, true, nil); !errors.Is(err, marketChanged) {
+			t.Fatalf("expected marketChanged when direct SHA-256 mismatches, got %v", err)
+		}
+		if strings.Join(order, ",") != "m1,m2,direct" {
+			t.Fatalf("order=%v want m1,m2,direct", order)
+		}
+	})
+
+	// 3. Assets without a GitHub SHA-256 digest always use direct GitHub (even
+	// when a .pub signature asset exists), so an unverified same-size mirror
+	// response can never exit the candidate loop without falling back.
+	t.Run("eligibility_requires_digest", func(t *testing.T) {
+		var hits []string
+		c := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+			hits = append(hits, req.URL.Host)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkgBytes)), ContentLength: int64(len(pkgBytes)), Request: req}, nil
+		})}
+		pkg := marketAsset{ID: 4, Name: "demo.rpkg", Size: int64(len(pkgBytes)), downloadURL: pkgURL}
+		if _, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkg, newTmp(t), true, nil); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(hits, ",") != "api.github.com" {
+			t.Fatalf("missing digest must use direct GitHub only, got %v", hits)
+		}
+
+		// With digest + downloadURL, mirror is tried first and verified by SHA-256.
+		hits = nil
+		pkgWithDigest := pkg
+		pkgWithDigest.sha256Hex = pkgSHA
+		if _, err := downloadMarketAssetWithMirrors(t.Context(), c, repo, pkgWithDigest, newTmp(t), true, nil); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(hits, ",") != "m1.example.test" {
+			t.Fatalf("digest-pinned asset with downloadURL should try mirror first, got %v", hits)
+		}
+	})
+}
+
+func TestMarketPubKeyMirrorCacheAndParallel(t *testing.T) {
+	saveMarketKnobs(t)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+	t.Setenv("TMPDIR", t.TempDir())
+
+	const (
+		repo   = "a/demo"
+		pkgURL = "https://github.com/a/demo/releases/download/v1/demo.rpkg"
+		keyURL = "https://github.com/a/demo/releases/download/v1/demo.pub"
+		mirror = "https://m1.example.test/"
+	)
+	marketMirrorPrefixes = []string{mirror}
+	marketCacheTTL = 5 * time.Second
+	marketPubKeyCacheTTL = 10 * time.Minute
+
+	pkgBytes, keyText := makeMarketDemoRPKG(t)
+	pkgSHA := sha256HexBytes(pkgBytes)
+	keyBytes := []byte(keyText)
+	keySHA := sha256HexBytes(keyBytes)
+
+	// 1. Pubkey with SHA-256 rejects tampered mirror, falls back to direct, then caches (0 hits on second call).
+	var cache marketCache
+	var pubHits []string
+	tamperedKey := []byte(strings.Repeat("x", len(keyBytes)))
+	c1 := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case mirror + keyURL:
+			pubHits = append(pubHits, "mirror")
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(tamperedKey)), ContentLength: int64(len(tamperedKey)), Request: req}, nil
+		case "https://api.github.com/repos/a/demo/releases/assets/5":
+			pubHits = append(pubHits, "direct")
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(keyBytes)), ContentLength: int64(len(keyBytes)), Request: req}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL.String())
+			return nil, nil
+		}
+	})}
+	keyWithSHA := marketAsset{ID: 5, Name: "demo.pub", Size: int64(len(keyBytes)), sha256Hex: keySHA, downloadURL: keyURL}
+	if _, err := fetchMarketPubKey(t.Context(), c1, repo, keyWithSHA, &cache, nil); err != nil {
+		t.Fatalf("fetchMarketPubKey fallback: %v", err)
+	}
+	if strings.Join(pubHits, ",") != "mirror,direct" {
+		t.Fatalf("pubHits=%v want mirror,direct", pubHits)
+	}
+	pubHits = nil
+	if _, err := fetchMarketPubKey(t.Context(), c1, repo, keyWithSHA, &cache, nil); err != nil {
+		t.Fatalf("fetchMarketPubKey cached: %v", err)
+	}
+	if len(pubHits) != 0 {
+		t.Fatalf("expected pubkey cache hit (0 requests), got %v", pubHits)
+	}
+
+	// 2. Pubkey WITHOUT SHA-256 NEVER hits mirror.
+	pubHits = nil
+	keyNoSHA := marketAsset{ID: 6, Name: "demo.pub", Size: int64(len(keyBytes)), downloadURL: keyURL}
+	c2 := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://api.github.com/repos/a/demo/releases/assets/6":
+			pubHits = append(pubHits, "direct")
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(keyBytes)), ContentLength: int64(len(keyBytes)), Request: req}, nil
+		default:
+			t.Fatalf("unsigned pubkey without sha256 touched unexpected URL: %s", req.URL.String())
+			return nil, nil
+		}
+	})}
+	if _, err := fetchMarketPubKey(t.Context(), c2, repo, keyNoSHA, &cache, nil); err != nil {
+		t.Fatalf("fetchMarketPubKey no sha: %v", err)
+	}
+	if strings.Join(pubHits, ",") != "direct" {
+		t.Fatalf("pubHits=%v want direct only", pubHits)
+	}
+
+	// 3. Pubkey LRU cap at 24 entries.
+	var lruCache marketCache
+	sampleKey, _ := rpkg.ParsePublicKey(keyText)
+	for i := 0; i < marketPubKeyMaxEntries+4; i++ {
+		lruCache.putPubKey(fmt.Sprintf("k-%d", i), sampleKey)
+	}
+	lruCache.mu.Lock()
+	gotLen := len(lruCache.pubkeys)
+	lruCache.mu.Unlock()
+	if gotLen != marketPubKeyMaxEntries {
+		t.Fatalf("pubkey cache size=%d want %d", gotLen, marketPubKeyMaxEntries)
+	}
+
+	// 4. Parallel .pub + .rpkg: .rpkg finishes BEFORE .pub; phase transitions to "pubkey" only after .rpkg finishes.
+	pkgDone := make(chan struct{})
+	releasePub := make(chan struct{})
+	var phaseMu sync.Mutex
+	var phases []string
+	var rpkgSawPubPending atomic.Bool
+	relJSON := fmt.Sprintf(
+		`{"tag_name":"v1","assets":[{"state":"uploaded","id":4,"name":"demo.rpkg","size":%d,"digest":"sha256:%s","browser_download_url":%q},{"state":"uploaded","id":5,"name":"demo.pub","size":%d,"digest":"sha256:%s","browser_download_url":%q}]}`,
+		len(pkgBytes), pkgSHA, pkgURL, len(keyBytes), keySHA, keyURL,
+	)
+	var metaCalls atomic.Int32
+	cPar := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://api.github.com/repos/a/demo/releases/latest":
+			metaCalls.Add(1)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(relJSON)), ContentLength: int64(len(relJSON)), Request: req}, nil
+		case mirror + keyURL:
+			<-releasePub
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(keyBytes)), ContentLength: int64(len(keyBytes)), Request: req}, nil
+		case mirror + pkgURL:
+			select {
+			case <-releasePub:
+			default:
+				rpkgSawPubPending.Store(true)
+			}
+			go func() {
+				<-pkgDone
+				close(releasePub)
+			}()
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkgBytes)), ContentLength: int64(len(pkgBytes)), Request: req}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL.String())
+			return nil, nil
+		}
+	})}
+	obs := &marketObserver{onUpdate: func(fn func(*marketProgress)) {
+		var p marketProgress
+		fn(&p)
+		phaseMu.Lock()
+		if p.Phase != "" && (len(phases) == 0 || phases[len(phases)-1] != p.Phase) {
+			phases = append(phases, p.Phase)
+			if p.Phase == "pubkey" {
+				close(pkgDone)
+			}
+		}
+		phaseMu.Unlock()
+	}}
+	w := httptest.NewRecorder()
+	var parCache marketCache
+	err := serveMarketInternal(t.Context(), w, cPar, marketQuery{Repo: repo, Package: 4, Key: 5}, nil, unknownMarketHost(), obs, &parCache, nil)
+	if err != nil {
+		t.Fatalf("parallel serveMarketInternal: %v", err)
+	}
+	if !rpkgSawPubPending.Load() {
+		t.Fatal("expected .rpkg download to start concurrently while .pub was still pending")
+	}
+	if !strings.Contains(w.Body.String(), `"verified"`) {
+		t.Fatalf("expected verified inspect result, got %s", w.Body.String())
+	}
+	phaseMu.Lock()
+	gotPhases := strings.Join(phases, ",")
+	phaseMu.Unlock()
+	if gotPhases != "metadata,downloading,pubkey,installing" {
+		t.Fatalf("phases=%q want metadata,downloading,pubkey,installing", gotPhases)
+	}
+
+	// 5. Fast .pub failure cancels blocked .rpkg promptly and returns pubkey error.
+	rpkgCanceled := make(chan struct{})
+	cFailPub := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://api.github.com/repos/a/demo/releases/assets/5":
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("missing")), Request: req}, nil
+		case "https://api.github.com/repos/a/demo/releases/assets/4":
+			<-req.Context().Done()
+			close(rpkgCanceled)
+			return nil, req.Context().Err()
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL.String())
+			return nil, nil
+		}
+	})}
+	cachedNoSHARel := marketRelease{
+		Tag: "v1",
+		Assets: []marketAsset{
+			{ID: 4, Name: "demo.rpkg", Size: int64(len(pkgBytes)), State: "uploaded"},
+			{ID: 5, Name: "demo.pub", Size: int64(len(keyBytes)), State: "uploaded"},
+		},
+	}
+	err = serveMarketInternal(t.Context(), httptest.NewRecorder(), cFailPub, marketQuery{Repo: repo, Package: 4, Key: 5}, nil, unknownMarketHost(), &marketObserver{}, nil, &cachedNoSHARel)
+	if err == nil || !strings.Contains(err.Error(), "未找到") {
+		t.Fatalf("expected pubkey 404 error, got %v", err)
+	}
+	select {
+	case <-rpkgCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("blocked .rpkg download was not canceled after .pub failure")
+	}
+
+	// 6. handleMarket reuses cached marketRelease when q.Package > 0 matches (no second /releases/latest call).
+	var handleMetaCalls atomic.Int32
+	cHandle := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://api.github.com/repos/a/demo/releases/latest":
+			handleMetaCalls.Add(1)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(relJSON)), ContentLength: int64(len(relJSON)), Request: req}, nil
+		case mirror + keyURL:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(keyBytes)), ContentLength: int64(len(keyBytes)), Request: req}, nil
+		case mirror + pkgURL:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkgBytes)), ContentLength: int64(len(pkgBytes)), Request: req}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL.String())
+			return nil, nil
+		}
+	})}
+	s := &Server{
+		be:  &marketGateStubBackend{client: cHandle},
+		log: log.New(io.Discard, "", 0),
+	}
+	rwMeta := httptest.NewRecorder()
+	s.handleMarket(rwMeta, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo"}`)))
+	if rwMeta.Code != http.StatusOK || handleMetaCalls.Load() != 1 {
+		t.Fatalf("metadata fetch code=%d calls=%d", rwMeta.Code, handleMetaCalls.Load())
+	}
+	rwInst := httptest.NewRecorder()
+	s.handleMarket(rwInst, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"a/demo","package":4,"key":5}`)))
+	if rwInst.Code != http.StatusOK || !strings.Contains(rwInst.Body.String(), `"verified"`) {
+		t.Fatalf("install/inspect using cached release failed: code=%d body=%s", rwInst.Code, rwInst.Body.String())
+	}
+	if handleMetaCalls.Load() != 1 {
+		t.Fatalf("expected cached release reuse (1 metadata call), got %d", handleMetaCalls.Load())
 	}
 }

@@ -104,6 +104,7 @@ func TestExtrasEndpointsDiagnosticsMigrationSSHKeysAndUpdates(t *testing.T) {
 		"version":            "1.2.0",
 		"build":              "abc1234",
 		"published_at":       "2026-12-18T00:00:00Z",
+		"notes":              "## ZTEPlus v1.2.0\r\n- **下载进度**：实时速度与进度条\r\n",
 		"url":                "https://github.com/MiohalationM/zteplus/releases/download/v1.2.0/zteplus.xz",
 		"sha256":             fakeSHA,
 		"size":               1024,
@@ -206,6 +207,10 @@ func TestExtrasEndpointsDiagnosticsMigrationSSHKeysAndUpdates(t *testing.T) {
 	}
 	if !updResp.Data.ToolUpdateAvailable || !updResp.Data.RouterUpdateAvailable || updResp.Data.LatestVersion != "1.2.0" {
 		t.Fatalf("unexpected update result: %+v", updResp.Data)
+	}
+	wantNotes := "## ZTEPlus v1.2.0\n- **下载进度**：实时速度与进度条"
+	if updResp.Data.Notes != wantNotes {
+		t.Fatalf("updates check notes = %q, want %q", updResp.Data.Notes, wantNotes)
 	}
 
 	// 5) Migration bundle export -> import into another server's workDir.

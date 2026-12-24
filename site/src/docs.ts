@@ -268,7 +268,7 @@ function renderDocsHub(search: SearchItem[]): { html: string; toc: string; descr
     <h1>ZTEPlus 文档中心</h1>
     <p class="hub-lead">面向自有中兴原厂路由器的安装手册、机型硬件档案、插件生态与架构规范。先从下方常用入口出发，或直接搜索关键词。</p>
     <button type="button" class="hub-search" data-search>
-      ${icon('search')}<span>搜索 40 篇文档、机型型号、错误提示或命令…</span><kbd>⌘ K</kbd>
+      ${icon('search')}<span>搜索 ${pages.length} 篇文档、机型型号、错误提示或命令…</span><kbd>⌘ K</kbd>
     </button>
     <div class="doc-paths">${quickCards
       .map(
@@ -287,7 +287,7 @@ function renderDocsHub(search: SearchItem[]): { html: string; toc: string; descr
       .join('')}</div>
 
     <h2 id="dev-specs">开发者与技术规范<a class="hash" aria-label="链接到本节" href="#dev-specs">#</a></h2>
-    <p class="hub-sub">面向插件作者、新机型适配贡献者与架构审查者。左侧栏底部可随时展开全部 40 篇技术档案。</p>
+    <p class="hub-sub">面向插件作者、新机型适配贡献者与架构审查者。左侧栏底部可随时展开全部 ${pages.length} 篇技术档案。</p>
     <div class="hub-dev-grid">${devGroups
       .map(
         (g) => `<section class="hub-dev-card">

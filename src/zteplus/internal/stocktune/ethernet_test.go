@@ -48,6 +48,23 @@ func TestEthernetProjection(t *testing.T) {
 	if stable := ethernetLinks(f); len(stable) != 1 || stable[0].Interface != "eth1" {
 		t.Fatal("unstable carrier reported")
 	}
+
+	// Administratively down interfaces on Linux 6.1 return EINVAL on carrier
+	// while exposing operstate=down/lowerlayerdown. Keep them with Carrier=false
+	// without inventing speed/duplex.
+	downFS := &telemetryFS{data: map[string]string{
+		dir + "eth0/carrier":   "1\n",
+		dir + "eth0/speed":     "2500\n",
+		dir + "eth1/operstate": "down\n",
+		dir + "eth2/operstate": "lowerlayerdown\n",
+		dir + "eth3/operstate": "unknown\n",
+	}}
+	downLinks := ethernetLinks(downFS)
+	if len(downLinks) != 3 || downLinks[0].Interface != "eth0" || !downLinks[0].Carrier || downLinks[0].SpeedMbps != 2500 ||
+		downLinks[1].Interface != "eth1" || downLinks[1].Carrier || downLinks[1].SpeedMbps != 0 ||
+		downLinks[2].Interface != "eth2" || downLinks[2].Carrier {
+		t.Fatalf("unexpected operstate fallback links: %+v", downLinks)
+	}
 }
 func TestDefaultRouteV4(t *testing.T) {
 	const header = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"

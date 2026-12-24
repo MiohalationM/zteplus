@@ -417,6 +417,8 @@ func New(opts Options) (*App, error) {
 	})
 	a.applyDNSHosts(cfg)
 	a.devs = stewards.NewDeviceRegistry("/proc/net/arp", "/tmp/dhcp.leases", cfg.Devices, time.Now)
+	a.devs.SetLANBridge(cfg.Dataplane.BrIface)
+	a.devs.SetLANCIDR(cfg.Dataplane.LanCIDR)
 	a.devs.SetCommandRunner(commandRunner{})
 	a.mon = stewards.NewMonitor(stewards.OSProcReader{}, cfg.Dataplane.WanIface, time.Now, func(e model.Event) {
 		a.notifyEvent(e)
@@ -1417,7 +1419,15 @@ func (a *App) secGuardSteward() model.StewardStatus {
 		return st
 	}
 	st.State = "active"
-	st.Summary = fmt.Sprintf("封堵 8085/8086 非 LAN 访问（上次检测 %s）", checkedAt)
+	if len(last.ProtectedPorts) == 0 {
+		st.Summary = fmt.Sprintf("安全护盾已启用（上次检测 %s）", checkedAt)
+		return st
+	}
+	ports := make([]string, len(last.ProtectedPorts))
+	for index, port := range last.ProtectedPorts {
+		ports[index] = strconv.Itoa(port)
+	}
+	st.Summary = fmt.Sprintf("封堵 %s 非 LAN 访问（上次检测 %s）", strings.Join(ports, "/"), checkedAt)
 	return st
 }
 
@@ -2390,6 +2400,9 @@ func (a *App) IPv6Rules() []config.IPv6Rule { return a.store.Get().IPv6 }
 // the rule is persisted first and rolled back if ip6tables rejects it, and the
 // previously applied rule set is restored if persistence fails.
 func (a *App) AddIPv6Rule(ctx context.Context, r config.IPv6Rule) (config.IPv6Rule, error) {
+	if err := a.dpEngineBlockedErr(); err != nil {
+		return r, err
+	}
 	a.ip6Mu.Lock()
 	defer a.ip6Mu.Unlock()
 	old := a.store.Get().IPv6
@@ -2440,6 +2453,9 @@ func (a *App) nextIPv6RuleID() string {
 // UpdateIPv6Rule implements server.Backend.  Fields omitted from patch preserve
 // their current values; invalid edits or ip6tables failures roll back cleanly.
 func (a *App) UpdateIPv6Rule(ctx context.Context, id string, patch server.IPv6RulePatch) (config.IPv6Rule, error) {
+	if err := a.dpEngineBlockedErr(); err != nil {
+		return config.IPv6Rule{}, err
+	}
 	a.ip6Mu.Lock()
 	defer a.ip6Mu.Unlock()
 	old := a.store.Get().IPv6
@@ -2492,6 +2508,9 @@ func (a *App) UpdateIPv6Rule(ctx context.Context, id string, patch server.IPv6Ru
 
 // DeleteIPv6Rule implements server.Backend.
 func (a *App) DeleteIPv6Rule(ctx context.Context, id string) error {
+	if err := a.dpEngineBlockedErr(); err != nil {
+		return err
+	}
 	a.ip6Mu.Lock()
 	defer a.ip6Mu.Unlock()
 	cur := a.store.Get().IPv6

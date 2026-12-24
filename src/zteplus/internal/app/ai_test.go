@@ -300,3 +300,23 @@ func TestAppObservabilityHelpers(t *testing.T) {
 		t.Fatalf("FilterDNSLogs did not find recorded query: %+v", entries)
 	}
 }
+
+func TestResolveCaptureIfaceMapsAliasesToConfiguredBridge(t *testing.T) {
+	cases := []struct {
+		req, br, want string
+	}{
+		{"", "br-lan", "br-lan"},
+		{"lan", "br-lan", "br-lan"},
+		{"br0", "br-lan", "br-lan"},
+		{"BR0", "br-lan", "br-lan"},
+		{"eth0.4", "br-lan", "eth0.4"},
+		{"any", "br-lan", "any"},
+		{"", "", "br0"},
+		{"br0", "br0", "br0"},
+	}
+	for _, tc := range cases {
+		if got := resolveCaptureIface(tc.req, tc.br); got != tc.want {
+			t.Errorf("resolveCaptureIface(%q, %q) = %q, want %q", tc.req, tc.br, got, tc.want)
+		}
+	}
+}

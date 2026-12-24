@@ -60,6 +60,35 @@ func TestSanitizeDiagnosticTextAndErrorClassification(t *testing.T) {
 		t.Fatalf("sanitizeDiagnosticText over-redacted useful context: %q", clean)
 	}
 
+	urlAndSpaceRaw := `Get "https://user:pass@example.com/pkg/zteplus.xz?key=SECRETKEY&sig=abc123&jwt=eyJ.abc.def#fragsecret": ` +
+		`frag=https://example.com/release#access_token=toksecret ` +
+		`win="C:\Users\Alice Smith\Downloads\file.bin" ` +
+		`mac='/Users/alice smith/my router/cfg' ` +
+		"lin=`/home/bob jones/backup dir/a.bin`"
+	urlAndSpaceClean := sanitizeDiagnosticText(urlAndSpaceRaw)
+	for _, leak := range []string{
+		"user:pass", "SECRETKEY", "abc123", "eyJ.abc.def", "fragsecret",
+		"access_token", "toksecret",
+		"Alice Smith", "Downloads", "file.bin",
+		"alice smith", "my router",
+		"bob jones", "backup dir",
+	} {
+		if strings.Contains(urlAndSpaceClean, leak) {
+			t.Fatalf("sanitizeDiagnosticText leaked %q in %q", leak, urlAndSpaceClean)
+		}
+	}
+	for _, want := range []string{
+		`https://<cred>@example.com/pkg/zteplus.xz?<redacted>`,
+		`https://example.com/release#<redacted>`,
+		`win="<path>"`,
+		`mac='<path>'`,
+		"lin=`<path>`",
+	} {
+		if !strings.Contains(urlAndSpaceClean, want) {
+			t.Fatalf("sanitizeDiagnosticText missing %q in %q", want, urlAndSpaceClean)
+		}
+	}
+
 	cases := []struct {
 		err  error
 		want string

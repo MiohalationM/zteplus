@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"regexp"
 	"sort"
@@ -27,6 +28,8 @@ type DeviceRegistry struct {
 	mu         sync.Mutex
 	arpPath    string
 	leasesPath string
+	lanBridge  string
+	lanPrefix  netip.Prefix
 	cmd        CommandRunner
 	now        func() time.Time
 	overrides  map[string]config.DeviceOverride
@@ -58,6 +61,29 @@ func NewDeviceRegistry(arpPath, leasesPath string, overrides map[string]config.D
 	return r
 }
 
+// SetLANBridge restricts ARP discovery to the configured LAN bridge on
+// non-br0 platforms (such as OpenWrt "br-lan") so WAN VLANs and VPN tunnels
+// never leak into the LAN device list.
+func (r *DeviceRegistry) SetLANBridge(iface string) {
+	r.mu.Lock()
+	r.lanBridge = strings.TrimSpace(iface)
+	r.mu.Unlock()
+}
+
+// SetLANCIDR restricts /tmp/dhcp.leases discovery to the configured LAN subnet
+// when paired with a non-br0 bridge, preventing sibling VLAN bridges (such as
+// guest or IoT bridges sharing dnsmasq) from leaking into the main LAN.
+func (r *DeviceRegistry) SetLANCIDR(cidr string) {
+	pfx, err := netip.ParsePrefix(strings.TrimSpace(cidr))
+	r.mu.Lock()
+	if err == nil {
+		r.lanPrefix = pfx.Masked()
+	} else {
+		r.lanPrefix = netip.Prefix{}
+	}
+	r.mu.Unlock()
+}
+
 // SetCommandRunner installs an optional sendcmd runner for ZTE 4B8 DHCPSHostInfo
 // and AccessDev lookups.
 func (r *DeviceRegistry) SetCommandRunner(c CommandRunner) {
@@ -81,20 +107,29 @@ func (r *DeviceRegistry) Refresh() []model.Device {
 	cmd := r.cmd
 	arpPath := r.arpPath
 	leasesPath := r.leasesPath
+	lanBridge := r.lanBridge
+	lanPrefix := r.lanPrefix
 	r.mu.Unlock()
 
 	arp := map[string]model.Device{}
 	if arpPath != "" {
 		if b, err := os.ReadFile(arpPath); err == nil {
-			for _, d := range ParseARP(b) {
+			for _, d := range ParseARPForBridge(b, lanBridge) {
 				arp[d.MAC] = d
 			}
 		}
 	}
 	leases := map[string]dhcpInfo{}
+	strictBridge := lanBridge != "" && lanBridge != "br0"
 	if leasesPath != "" {
 		if b, err := os.ReadFile(leasesPath); err == nil {
 			for _, d := range ParseDHCPLeases(b) {
+				if strictBridge && lanPrefix.IsValid() {
+					ip, err := netip.ParseAddr(d.IP)
+					if err != nil || !lanPrefix.Contains(ip.Unmap()) {
+						continue
+					}
+				}
 				leases[d.MAC] = dhcpInfo{dev: d}
 			}
 		}
@@ -381,12 +416,30 @@ func (r *DeviceRegistry) ReplaceOverrides(overrides map[string]config.DeviceOver
 	}
 }
 
+func isWirelessDeviceIface(iface string) bool {
+	if strings.HasPrefix(iface, "wlan") || strings.HasPrefix(iface, "ath") || strings.HasPrefix(iface, "ra") || strings.HasPrefix(iface, "rai") {
+		return true
+	}
+	if strings.HasPrefix(iface, "wl") && len(iface) > 2 {
+		for _, ch := range iface[2:] {
+			if ch < '0' || ch > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // SetTraffic applies net-monitor estimates to the device snapshot.
 func (r *DeviceRegistry) SetTraffic(devices []model.Device) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, e := range devices {
 		if d, ok := r.devices[e.MAC]; ok {
+			if e.Interface != "" && (d.Interface == "" || d.Interface == "br0" || d.Interface == "br-lan" || strings.HasPrefix(d.Interface, "br-") || isWirelessDeviceIface(e.Interface)) {
+				d.Interface = e.Interface
+			}
 			d.ConnCount = e.ConnCount
 			d.RateSource, d.RxBps, d.TxBps = e.RateSource, e.RxBps, e.TxBps
 			d.Signal, d.LinkMbps, d.WiFiMode = e.Signal, e.LinkMbps, e.WiFiMode
@@ -433,6 +486,15 @@ func isWANARPInterface(iface string) bool {
 // ParseARP parses /proc/net/arp, returning only complete, valid unicast MACs
 // on LAN interfaces (filtering out WAN/uplink ARP entries such as nbif0/eth0).
 func ParseARP(b []byte) []model.Device {
+	return ParseARPForBridge(b, "")
+}
+
+// ParseARPForBridge parses /proc/net/arp. When lanBridge is set to a non-br0
+// bridge (e.g. "br-lan"), only entries on that bridge are accepted; otherwise
+// legacy ZTE br0/wlan* filtering applies.
+func ParseARPForBridge(b []byte, lanBridge string) []model.Device {
+	lanBridge = strings.TrimSpace(lanBridge)
+	strictBridge := lanBridge != "" && lanBridge != "br0"
 	var out []model.Device
 	sc := bufio.NewScanner(strings.NewReader(string(b)))
 	first := true
@@ -451,7 +513,11 @@ func ParseARP(b []byte) []model.Device {
 		if err != nil || flags&2 == 0 {
 			continue // incomplete
 		}
-		if isWANARPInterface(f[5]) {
+		if strictBridge {
+			if f[5] != lanBridge {
+				continue
+			}
+		} else if isWANARPInterface(f[5]) {
 			continue
 		}
 		mac, err := util.NormalizeMAC(f[3])

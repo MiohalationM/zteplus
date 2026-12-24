@@ -111,6 +111,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	keepTelnet := fs.Bool("keep-telnet", false, "ssh 子命令：保留明文 Telnet（调试）")
 	noLockUpgrade := fs.Bool("no-lock-upgrade", false, "ssh 子命令：不锁定静默升级开关")
 	forceKey := fs.Bool("force-key", false, "ssh 子命令：重新生成新的 SSH 私钥（旧密钥自动备份）")
+	chainStockUU := fs.Bool("chain-stock-uu", false, "ssh / install 子命令：BE3600 Pro 与原厂网易 UU 加速器无损备份并链式共存（Beta）")
 	autoSSH := fs.Bool("auto-ssh", true, "install 子命令：SSH 不可用时自动固化")
 	panelPassword := fs.String("panel-password", "", "reset-panel-password 子命令：新面板密码（也可用 ZTEPLUS_NEW_PW 环境变量）")
 	clearPanelPassword := fs.Bool("clear-panel-password", false, "reset-panel-password 子命令：清空面板密码以便重新设置")
@@ -164,6 +165,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			KeepTelnet:           *keepTelnet,
 			LockUpgrade:          !*noLockUpgrade,
 			ForceKey:             *forceKey,
+			ChainStockUU:         *chainStockUU,
 			AutoSSH:              *autoSSH,
 			PanelPassword:        firstNonEmpty(*panelPassword, os.Getenv("ZTEPLUS_NEW_PW")),
 			ClearPanelPassword:   *clearPanelPassword,
