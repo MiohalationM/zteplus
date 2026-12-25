@@ -172,6 +172,7 @@ See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and [`docs/devices/README.m
 | **[ZTE BE7200 Max](docs/devices/SR7420.md)** | `SR7420` | `V1.0.0.2B4.8000` | Backup and SSH tested | Full install and restart tested, uninstall pending |
 | **ZTE BE7200 Pro+** | `SR7410` | `V1.0.0.7B4.8000+` | ✅ Verified | ✅ Full |
 | **ZTE BE6800 Pro+** | `SR7310` | `V1.0.0.4B8.8000+` | ✅ Verified | ✅ Full |
+| **[ZTE Xingyun MAX (Wired 5×2.5G)](docs/devices/SR1010.md)** | `SR1010` | `V1.0.0.2B7.8000+` | ✅ Verified | ✅ Full |
 | **ZTE BE5100 Pro+** | `SR7110` | `V1.0.0.4B8.8000+` | ✅ Verified | ✅ Full |
 | **ZTE BE5100** | `SR7100` | `V1.0.0.4B8.8000+` | ✅ Verified | ✅ Full |
 | **ZTE BE3600 Pro** | `SR7011` | `V1.0.0.2B4.8000+` | ✅ Verified | ✅ Compact |

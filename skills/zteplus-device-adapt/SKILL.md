@@ -22,12 +22,52 @@ Choose the operating depth based on who is running the adaptation:
 
 ---
 
+## Industrialized 7-Phase Maintainer Bench Pipeline
+
+> **Scope**: **Maintainer / Full-Auto Bench Mode only** (reflects lessons learned across 8 verified ZTE models, including the wired-only `ZXSLC SR1010` with USB 3.0). **Community Contributor PRs stay lightweight** — contributors only need Steps 1–6 (read-only triage, minimal `DeviceProfile`/`hwprofile` edits, offline CI, and the standard Tier 1/2 live checklist).
+
+| Phase | Stage & Safety Gate | Checklist & Key Commands |
+| :--- | :--- | :--- |
+| **Phase 0** | **Offline Cold Backup & Key Discovery** *(WAN unplugged)* | Assert stock Web `ModelName` / `WEBTitle` before any write → export virgin `config.bin` into local `.gitignore`d `work/<BOARD>/` → verify Type-4 key & `byte_identical=true` → inspect sanitized CSP tables (`TelnetCfg`, `PortControl`, `PluginInfo`, `QDCfg`, `CloudServer`/`TimeUpgrade`/`Upgrade`, `WLANBase.VirtualCard`, `USBFuncCfg`/`SambaCfg`). |
+| **Phase 1** | **Read-Only Hardware & Kernel Probe** | Unlock temporary LAN Telnet → run BusyBox-v1.17-safe read-only probe: `boardtype`, `cpuinfo`, `meminfo`, `mtd` + `bad_blocks`, `df -Pk`, `mounts`, `ethernetmac`, `portinfo`, `ffeinfo`, `iptables`/`ip6tables`, `cgroups`, `ld-linux`, `/sys/class/ieee80211`, `/sys/bus/usb/devices`, `/lxc/nativeC.conf`. |
+| **Phase 2** | **Tier 1 SSH Closure** | Run `workflow.SetupSSH` (lock silent upgrades + close Telnet) → **cold reboot** → prove key-based SSH survives (`HostKey` unchanged) & verify `:23` is actually closed on the router via `netstat -ltn` (essential behind a port-forwarding relay). |
+| **Phase 3** | **Factory Firmware Archive & Offline Reverse Audit** | Run `python3 tools/fw_archive_audit.py pull` (pass `--port <SSH_PORT>` when behind a relay) into `.gitignore`d `work/<BOARD>/fw-<VER>/` with strict `/Plugin` `0 B` write verification and automatic `reverse-summary.md` generation. |
+| **Phase 4** | **Tier 2 Feature Matrix & Cold Reboot** | Install `zteplus.xz` → verify `/api/v1/system/info`, CPU0 unlock (`0-1`), `/Plugin >= 2.5 MiB`, `bad_blocks=0`; run the wired-only vs Wi-Fi check, Level-3 3-table rollback, `.rpkg` smoke test + cold reboot, and USB external storage live check (details below). |
+| **Phase 5** | **Standardized Pure-`tmpfs` Stress Baseline (`cmd/hwbench`)** | Cross-compile `src/zteplus/cmd/hwbench`, upload to router `/tmp`, run DNS/HTTP/SPI-NAND read-only stress baseline, confirm `df -Pk /Plugin` `0 B` delta before/after, then delete `/tmp/hwbench` (exact commands below). |
+| **Phase 6** | **Official Cloud OTA Check** *(plug WAN ONLY here)* | Keep persistent SSH intact → query `vue_cloudupload_data` → if newer firmware exists, upgrade and run `fw_archive_audit.py pull` + `diff`, then re-verify A/B slot persistence (`/Plugin`, SSH, `:9099`, upgrade locks) and Type-4 round-trip. |
+| **Phase 7** | **Two-Tier Zero-Residue Restore Closure** | Unplug WAN → run `RestoreStandard` (confirm SSH survives and all `ZTEPLUS_*` chains & `/Plugin/zteplus` are removed) → run `RestoreFull` + upload virgin `config.bin` + **cold reboot** → confirm stock Web recovers cleanly and SSH / Telnet / `:9099` are closed. |
+
+### Phase 4 & Phase 5 Execution Notes (Maintainer Bench)
+
+- **Phase 4 · Wired-only vs. Wi-Fi guard**: If `WLANBase` rows carry `VirtualCard="1"` and `/sys/class/ieee80211` is empty (e.g. `ZXSLC SR1010`), verify `stock_wifi_status` reports `virtual: true` and `stock_wifi_tune` (`dry_run: true` and `false`) fails closed with `unsupported_on_device`.
+- **Phase 4 · Level-3 3-table rollback**: Exercise safe micro-writes on `LEDCfg`, `DHCP4sStaticAddr`, and `NatPtMapping` (plus port-22 redline rejection) with immediate `/api/v1/ai/stock-tuning/cancel` rollback, then disable AI MCP and revoke the token.
+- **Phase 4 · `.rpkg` plugin smoke test**: Install official `zteplus-box` plus a lightweight plugin (or minimal inline script), verify start/stop and **cold-reboot** persistence, then clean up cleanly.
+- **Phase 4 · USB external storage live check** *(when `/api/v1/system/info` reports `hardware.usb.present == true` and a test USB drive is attached)*:
+  1. Read-only inspect `/proc/mounts` (**never** format the drive and **never** `umount` stock firmware mounts);
+  2. Query `GET /api/v1/rpkg/usb` → bind the volume (`POST /api/v1/rpkg/usb/bind`, creating `.zteplus/volume-id`);
+  3. Install & start a test plugin with `storage=usb` → **cold reboot** and verify automatic volume reattach & plugin recovery;
+  4. Run safe `EjectUSB` (`POST /api/v1/rpkg/usb/eject`), unbind (`POST /api/v1/rpkg/usb/unbind`), and remove the test `.zteplus/` directory before unplugging.
+- **Phase 5 · Pure-`tmpfs` `cmd/hwbench` baseline** (zero `/Plugin` writes):
+  ```bash
+  # Build on host (from src/zteplus)
+  (cd src/zteplus && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/hwbench ./cmd/hwbench)
+  # Copy to router /tmp (tmpfs), record df -Pk /Plugin before & after, run benchmark, then remove /tmp/hwbench
+  # Router side:
+  df -Pk /Plugin
+  /tmp/hwbench -dns 127.0.0.1:1054 -http http://127.0.0.1:9099/api/v1/auth/state
+  # Plus read-only SPI-NAND sequential read check (e.g. dd if=/dev/mtdblock<N> of=/dev/null bs=1M count=8)
+  df -Pk /Plugin   # MUST show 0 B delta
+  rm -f /tmp/hwbench
+  ```
+
+---
+
 ## Step 1: Read Reference Files First
 
 Before touching any file, read:
 1. `docs/DEVICE-ADAPTATION.md` — Tier 1 / Tier 2 criteria and BusyBox-safe read-only probe commands.
-2. `docs/devices/README.md`, `docs/devices/CASE-STUDY-SR7410.md`, `docs/devices/SR7310.md`, `docs/devices/SR7110.md`, `docs/devices/SR7011.md`, and `docs/devices/E2631.md` — Real-world multi-model adaptation references across MTK Wi-Fi 7 (`BE5100`, `BE5100 Pro+` `SR7110` / `E3710P`, `BE6800 Pro+` `SR7310` shared-key siblings, and `BE3600 Pro` `SR7011` 256M Compact Direct-ELF + `QDCfg`), Qualcomm Wi-Fi 7 (`BE7200 Pro+` `SR7410`), and legacy 32-bit ARMv7 Wi-Fi 6 without `/Plugin` (`AX3000` `ZXHN E2631` / `E1630` `ZTEPlus-Lite Beta`).
-3. `companion/core/ztecfg/profile.go` & `keys.go` — Registered `DeviceProfile` entries (`be5100`, `sr7410`, `sr7310`, `sr7110`, `sr7011`, `e2631`), `Aliases`, `NoPluginPlatform`, `LitePlatform`, `AutostartMode`, `UsesQDUUAutostart()`, boundary-aware longest-token matching, `AcceptsKey`, and key discovery order; plus `companion/core/workflow/device.go` (`ResolveContainerProfile`) for shared-key sibling isolation via XML `DevInfo` (`ModelName` / `ProductClass` / `HostName`).
+2. `docs/devices/README.md`, `docs/devices/CASE-STUDY-SR7410.md`, `docs/devices/SR7420.md`, `docs/devices/SR7310.md`, `docs/devices/SR7110.md`, `docs/devices/SR7011.md`, `docs/devices/SR1010.md`, and `docs/devices/E2631.md` — Real-world multi-model adaptation references across all 8 verified ZTE models: MTK Wi-Fi 7 (`BE5100`, `BE5100 Pro+` `SR7110` / `E3710P`, `BE6800 Pro+` `SR7310` shared-key siblings, and `BE3600 Pro` `SR7011` 256M Compact Direct-ELF + `QDCfg`), Qualcomm Wi-Fi 7 (`BE7200 Pro+` `SR7410` and `BE7200 Max` `SR7420`), wired-only 5×2.5G + USB 3.0 (`星云 MAX` `ZXSLC SR1010`, 40 MiB `/Plugin`, `WLANBase.VirtualCard=1` EasyMesh virtual radio guard), and legacy 32-bit ARMv7 Wi-Fi 6 without `/Plugin` (`AX3000` `ZXHN E2631` / `E1630` `ZTEPlus-Lite Beta`).
+3. `companion/core/ztecfg/profile.go` & `keys.go` — Registered `DeviceProfile` entries (`be5100`, `sr7410`, `sr7310`, `sr7110`, `sr7011`, `e2631`, `sr7420`, `sr1010`), `Aliases`, `NoPluginPlatform`, `LitePlatform`, `AutostartMode`, `UsesQDUUAutostart()`, boundary-aware longest-token matching, `AcceptsKey`, and key discovery order; plus `companion/core/workflow/device.go` (`ResolveContainerProfile`) for shared-key sibling isolation via XML `DevInfo` (`ModelName` / `ProductClass` / `HostName`).
 4. `src/zteplus/internal/hwprofile/hwprofile.go` — Only if Tier 2 needs hardware-tier or board overrides.
 
 ---
@@ -56,6 +96,9 @@ When adapting a brand-new or factory-reset router on a local bench:
    - **Why offline first**: Keeping WAN unplugged prevents stock cloud silent upgrades from mutating the factory firmware before the virgin backup is secured (and on cascaded ZTE benches, prevents EasyMesh auto-pairing).
    - **Same-subnet safety (double-NAT bench only)**: While a fresh ZTE router is still on default `192.168.5.1` on a secondary NIC (e.g. USB Ethernet `en7`), ALWAYS bind sockets strictly to that interface (`IP_BOUND_IF`) and assert the stock Web `ModelName` / `WEBTitle` before any HTTP write so a home main router on `192.168.5.1` can never be touched.
 2. **Plug WAN ONLY at the very end (Step 7)** solely to run the official stock cloud OTA check (`vue_cloudupload_data`) and any post-OTA cross-firmware verification; on cascaded ZTE benches, unplug WAN again before running final factory stock restore so EasyMesh cannot re-pair on reboot.
+3. **Relayed bench tip (when the test PC has no Ethernet port)**:
+   - When connecting through a TCP relay (`netsh interface portproxy` or SSH port forward), always verify `:23` closure **directly on the router** via `netstat -ltn` — a local TCP relay accepts the client `SYN` before the upstream router refuses it, causing false-positive open-port readings from the host.
+   - Pass `--port <RELAY_SSH_PORT>` to `python3 tools/fw_archive_audit.py pull` (and keep forwarded targets pinned strictly to the lab router).
 
 ---
 
@@ -130,7 +173,7 @@ AI cannot substitute for real-router verification. Hand the user the exact check
 - **`ZTEPlus-Lite (Beta)` (`lite_beta`)**: Cold backup + `byte_identical` (confirm `/Plugin` install is blocked) → deploy static ARMv5 Dropbear SSH & `/owdptsplugin/bin/owdpts` hook → install `zteplus-lite-arm5.xz` (`/status ≥ 2.50 MiB` free) → verify DoT DNS, domain filtering, `:9099` panel, and **cold-reboot auto-start** → verify `ZTEPlus-Tool` plugin rescue SSH connectivity → *(optional)* single-slot `.rpkg` plugin smoke check (minimal script or ARMv5 package + cold reboot + rescue disable/remove) → run `standard` / `full` zero-residue restore.
 - **Tier 2**: Install ZTEPlus → verify `:9099`, `/Plugin ≥ 2.5 MiB`, encrypted DNS & privacy/malicious/tracking domain filtering, stock Wi-Fi & FFE direct path → **reboot router and verify auto-start** → verify `ZTEPlus-Tool` plugin rescue SSH connectivity → *(optional)* `.rpkg` plugin smoke check (an official marketplace plugin or inline shell script + cold reboot + rescue disable/remove) → run standard uninstall cleanly with no network drop.
 - **Zero-Flash-Wear Hardware Stress Baseline** (**required in Maintainer / Full-Auto Bench Mode; optional suggestion for Community Contributors**):
-  - Run strictly in RAM (`/tmp` or `/var/run/zteplus` `tmpfs`, verifying `/Plugin` `df -k` used/free bytes remain **0 B delta** before and after, MTD `bad_blocks=0`, FFE `overflow_cnt=0`), and clean up all temporary `/tmp` / cgroup artifacts afterward:
+  - Run strictly in RAM (`/tmp` or `/var/run/zteplus` `tmpfs`, verifying `/Plugin` `df -Pk` used/free bytes remain **0 B delta** before and after, MTD `bad_blocks=0`, FFE `overflow_cnt=0`), prefer the standardized `src/zteplus/cmd/hwbench` binary (see **Phase 5** above), and clean up all temporary `/tmp` / cgroup artifacts afterward:
     1. **Hardware baseline**: L1/L2/DRAM bandwidth, SPI-NAND sequential read-only throughput (`/dev/mtdblock*`), Go TLS 1.2 ChaCha20 vs AES-GCM (1T/2T), wired/Wi-Fi slow-path TCP (`CPU0` vs `CPU1`), SoC/Wi-Fi idle-to-peak temperature;
     2. **Go control plane & domain-filter ceiling**: Production `dnsguard` rule sweep around the tier's `AdblockMaxRules` / `GOMEMLIMIT` (load, hot-reload, RSS, lookup P50/P99, `gc_max`), plus live `:1054` (`:1055` on Lite) DNS QPS and `:9099` HTTP API QPS with FD/RSS leak check;
     3. **Level-3 stock tuning micro-write/rollback**: Safe reversible write + immediate `cancel` rollback on `LEDCfg`, `DHCP4sStaticAddr`, and `NatPtMapping` (plus port-22 redline rejection), then disable AI MCP / write switches;
@@ -149,8 +192,9 @@ AI cannot substitute for real-router verification. Hand the user the exact check
    - Run the zero-dependency developer helper:
      ```bash
      python3 tools/fw_archive_audit.py pull \
-       --host <ROUTER_IP> --ssh-user <SSH_USER> --ssh-key <KEY_PATH>
+       --host <ROUTER_IP> --port <SSH_PORT> --ssh-user <SSH_USER> --ssh-key <KEY_PATH>
      ```
+     *(Omit `--port` when connecting directly on default port `22`; set `--port` when behind a TCP relay.)*
      If board detection fails, specify `--board` or a new or empty `--out-dir`. The tool streams the detected bootloader, the active kernel/rootfs MTD slot (skipped with a warning if ambiguous), and read-only rootfs directories (`etc`, `kmodule`, `lxc`, `sbin`, `root`, `bin`, `home`, `lib`, `usr`, `linuxrc`) directly to `.gitignore`d `work/<board>/fw-<ver>/` with a strict `/Plugin` `0 B` write guard, writes `SHA256SUMS` + sanitized `metadata.json`, and **automatically runs an offline reverse-engineering audit** (`reverse-summary.md` & `reverse-summary.json`) covering:
      - Key ELF binaries (`pluginmgr`, `lxcmgr`, `cspd`, `custom_webd`, `telnetd`, `dropbear`, `busybox`, `iptables`/`ip6tables`, `iw`/`wlanconfig`/`apstats`, `sendcmd`, `upgradetest`) — arch, bits, static/dynamic linkage, BusyBox version;
      - Kernel modules (`.ko`) grouped by Wi-Fi chipset, hardware acceleration (`FFE`/`HWNAT`/`PPE`/`NPU`), and Netfilter (`xt_TPROXY`/`xt_REDIRECT`/`xt_FULLCONENAT`/`ip6t_*`);
