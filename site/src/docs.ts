@@ -43,7 +43,7 @@ const groups: DocGroup[] = [
     glyph: 'router',
     shelf: 'guide',
     defaultOpen: true,
-    nestedLabel: '单机硬件实测档案（10 款）',
+    nestedLabel: '单机硬件实测档案（11 款）',
     entries: [
       { file: 'docs/COMPATIBILITY.md', title: '兼容性矩阵', summary: '核对路由器型号、最低固件版本与支持档位' },
       { file: 'docs/devices/README.md', title: '硬件档案总览', summary: '芯片、内存、闪存与无线方案横向对照' },

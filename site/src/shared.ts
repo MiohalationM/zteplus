@@ -118,7 +118,7 @@ export const devices = hardware.map((row) => {
         : grade.includes('紧凑')
           ? '紧凑完整版'
           : '完整版'
-  const compatRow = compatRows.find((line) => line.includes(board)) ?? ''
+  const compatRow = compatRows.find((line) => new RegExp(`\\b${board}\\b`).test(line)) ?? ''
   const verified = !compatRow.includes('🟡')
   const statusLabel = verified ? tier : `${tier} · 卸载待验`
   return {

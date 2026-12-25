@@ -57,7 +57,7 @@ for (const [path, title, content, desc] of [
     '/devices/',
     '支持机型',
     devicePage(),
-    '查询 ZTEPlus 已支持的中兴路由器型号与板号（问天 BE7200 Max / BE7200 Pro+ / BE6800 Pro+、星云 MAX、巡天 BE5100 Pro+ / BE5100 / BE3600 Pro / AX3000 Pro+ / AX3000 / 巡天青春版 AX1500）、最低固件版本与真机实测数据。',
+    '查询 ZTEPlus 已支持的中兴路由器型号与板号（问天 BE7200 Max / BE7200 Pro+ / BE6800 Pro+、星云 MAX、巡天 BE5100 Pro+ / BE5100 / BE3600 Pro / AX3000 Pro+ / AX3000 / AX3000T / 巡天青春版 AX1500）、最低固件版本与真机实测数据。',
   ],
   [
     '/plugins/',

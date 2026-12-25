@@ -44,6 +44,7 @@ docs/
 │   ├── SR6110.md                      # 中兴巡天 AX3000 Pro+（ZXSLC SR6110 · ZTEPlus-Lite ARM64 Beta）
 │   ├── E2631.md                       # 中兴巡天 AX3000（ZXHN E2631 · ZTEPlus-Lite Beta）
 │   ├── SR6001T.md                     # 中兴巡天青春版 AX1500（ZXSLC SR6001_T · Tier 1 仅基础工具箱）
+│   ├── E2631T.md                      # 中兴巡天 AX3000T（ZXHN E2631_T · Tier 1 仅基础工具箱）
 │   ├── CASE-STUDY-SR7410.md           # 问天 BE7200 Pro+ 双阶段适配与三层架构实战案例
 │   └── profiles-contract.json         # 机型公开白名单契约（供离线一致性校验）
 │
