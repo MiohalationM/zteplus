@@ -223,15 +223,21 @@ func TestV11ScheduledTaskZeroResidentMemory(t *testing.T) {
 	if item.NextRunAt == "" {
 		t.Fatal("expected NextRunAt to be scheduled")
 	}
-	// Wait for the initial immediate run to finish before advancing to the next scheduled tick.
-	waitFirst := time.Now().Add(3 * time.Second)
+	// Wait for the initial immediate run to finish (and reap via Tick if it exceeded
+	// waitReady's 600ms grace window under -race load) before advancing to tick #2.
+	waitFirst := time.Now().Add(5 * time.Second)
 	for time.Now().Before(waitFirst) {
 		m.mu.Lock()
 		p := m.plugins["cron-ddns"]
+		needReap := p != nil && p.proc != nil && !p.proc.alive() && p.startDone == nil
 		idle := p != nil && p.proc == nil && p.startDone == nil
 		m.mu.Unlock()
 		if idle {
 			break
+		}
+		if needReap {
+			m.Tick(context.Background())
+			continue
 		}
 		time.Sleep(15 * time.Millisecond)
 	}

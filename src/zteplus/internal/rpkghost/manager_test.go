@@ -1866,6 +1866,14 @@ func TestTightFlashInPlaceRAMBackupMandatoryAndFullRestore(t *testing.T) {
 	}
 
 	// (b) Failure after livePkg deletion & v2 mutating config/values restores pkg/ + config/ + values.json.
+	// Bind an ephemeral port (never served by corruptRun) so waitReady deterministically waits
+	// for exit 1 instead of racing the 600ms empty-target grace window under heavy -race load.
+	failLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failPort := failLn.Addr().(*net.TCPAddr).Port
+	_ = failLn.Close()
 	corruptV2Manifest := `{
   "format": 1,
   "id": "inplace-strict",
@@ -1874,6 +1882,7 @@ func TestTightFlashInPlaceRAMBackupMandatoryAndFullRestore(t *testing.T) {
   "arch": "any",
   "kind": "service",
   "entry": "bin/run.sh",
+  "web_ui": {"port": ` + strconv.Itoa(failPort) + `, "path": "/"},
   "config_files": [
     {"name": "config.yaml", "default": "mode: v2\n"},
     {"name": "v2-extra.yaml", "default": "extra: true\n"}
