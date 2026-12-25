@@ -73,7 +73,7 @@ All 8 official plugins and the official common runtime are open-sourced in stand
 
 | Plugin | Description | Lightweight Size | Hardware Verified |
 | :--- | :--- | :---: | :--- |
-| [**Official Common Runtime `zteplus-box`**](https://github.com/MiohalationM/zteplus-plugin-box) | 8-in-1 official common runtime; install once and share across all 8 official plugins (~82% less flash, ~60% less PSS RAM) | `~2.84 MiB`<br /><sub>install once · shared</sub> | ✅ Offline & dual-verified |
+| [**Official Common Runtime `zteplus-box`**](https://github.com/MiohalationM/zteplus-plugin-box) | 8-in-1 official common runtime; install once and share across all 8 official plugins (~82% less flash, ~60% less PSS RAM) | `~2.89 MiB`<br /><sub>install once · shared</sub> | ✅ BE5100 |
 | [**`lan-speed`**](https://github.com/MiohalationM/zteplus-plugin-lan-speed) | Browser-based LAN Wi-Fi throughput, latency/jitter benchmark & room comparison | **`~15 KiB`** | ✅ BE5100 |
 | [**`ddns`**](https://github.com/MiohalationM/zteplus-plugin-ddns) | Multi-provider DDNS with IPv6 dynamic prefix composition & instant reconnect sync | **`~15 KiB`** | ✅ BE5100 |
 | [**`wireguard`**](https://github.com/MiohalationM/zteplus-plugin-wireguard) | Userspace WireGuard home-VPN server with phone QR codes, keeping FFE intact | **`~30 KiB`** | ✅ BE5100 |
@@ -81,14 +81,14 @@ All 8 official plugins and the official common runtime are open-sourced in stand
 | [**`home-dns`**](https://github.com/MiohalationM/zteplus-plugin-home-dns) | Custom LAN hostnames for NAS/homelab, wildcard split-DNS & family protection | **`~15 KiB`** | ✅ BE5100 |
 | [**`net-capture`**](https://github.com/MiohalationM/zteplus-plugin-net-capture) | Pure-Go `AF_PACKET` + BPF whole-LAN capture, per-device domain insights & PCAP export | **`~9 KiB`** | ✅ BE5100 running |
 | [**`smart-qos`**](https://github.com/MiohalationM/zteplus-plugin-smart-qos) | Pure-Go HTB + kernel `fq_codel` upload SQM, game/ACK priority & per-device rate limits | **`~12 KiB`** | 🧪 Offline verified |
-| [**`ssh-tunnel`**](https://github.com/MiohalationM/zteplus-plugin-ssh-tunnel) | Agentless SSH reverse tunnel gateway with 3-step setup wizard, single-port wildcard ingress, optional TOTP 2FA & timed auto-close | **`~19.5 KiB`** | 🧪 `rpkg dev` / CI signed |
+| [**`ssh-tunnel`**](https://github.com/MiohalationM/zteplus-plugin-ssh-tunnel) | Agentless SSH reverse tunnel gateway with 3-step setup wizard, single-port wildcard ingress, optional TOTP 2FA & timed auto-close | **`~20 KiB`** | ✅ BE5100 |
 
 > <sub>Note: Sizes above show the lightweight incremental download when paired with the official common runtime (`tailscale` includes its slim core). Full standalone packages remain available on each plugin's GitHub Releases as an optional fallback.</sub>
 
 **Low-barrier plugin development (RPKG v1.2 · AI-assisted workflows warmly welcomed):**
 
 - **No firmware SDK & zero-router local dev**: A plugin is just `manifest.json` + a static binary (or even plain HTML / shell). Auth, reverse proxy, theme sync, dynamic ports, host capability bridge (`RPKG_HOST_API`), and AI MCP exposure are handled by the host; use `rpkg init` and `rpkg dev` to scaffold and preview plugins locally without a router.
-- **Official common runtime & USB storage (`v2.1+`)**: Pair lightweight official plugins (`9–30 KiB` for pure-Go plugins, `~3.65 MiB` for `tailscale` slim core) with [`zteplus-box`](https://github.com/MiohalationM/zteplus-plugin-box) (`~2.84 MiB`, installed once and shared by all 8 official plugins) while keeping per-plugin process/cgroup isolation; build `zteplus-compact` for tiny-flash routers, or bind USB external storage (Beta, up to `128 MiB`/pkg, never touching stock Samba/FTP mounts). See [`RPKG-V1.md`](docs/design/RPKG-V1.md) and [`MULTICALL-PLUGIN-BOX-POC.md`](docs/design/MULTICALL-PLUGIN-BOX-POC.md).
+- **Official common runtime & USB storage (`v2.1+`)**: Pair lightweight official plugins (`9–30 KiB` for pure-Go plugins, `~3.65 MiB` for `tailscale` slim core) with [`zteplus-box`](https://github.com/MiohalationM/zteplus-plugin-box) (`~2.89 MiB`, installed once and shared by all 8 official plugins) while keeping per-plugin process/cgroup isolation; build `zteplus-compact` for tiny-flash routers, or bind USB external storage (Beta, up to `128 MiB`/pkg, never touching stock Samba/FTP mounts). See [`RPKG-V1.md`](docs/design/RPKG-V1.md) and [`MULTICALL-PLUGIN-BOX-POC.md`](docs/design/MULTICALL-PLUGIN-BOX-POC.md).
 - **Ready for AI coding agents**: Feed [`skills/zteplus-plugin-adapt/SKILL.md`](skills/zteplus-plugin-adapt/SKILL.md), the starter templates ([`ui-starter`](plugins/ui-starter/README.md) / [`home-note`](plugins/home-note/README.md)), and any MIT official plugin above to your AI agent to wrap existing open-source tools and run offline verification automatically.
 - **Self-hosted distribution**: Publish `.rpkg` releases in your own GitHub repo and users can install/update straight from the Plugin Market — no central approval needed. Share what you build in [Discussions](https://github.com/MiohalationM/zteplus/discussions)!
 

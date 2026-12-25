@@ -1920,7 +1920,7 @@ func TestReAuditM4H3H4H5H7H9M5M12M15M17L2(t *testing.T) {
 			Entry:       "bin/run.sh",
 			ConfigFiles: []rpkg.ConfigFile{{Name: "app.conf", Default: "mode=good\n"}},
 		}, map[string]string{
-			"bin/run.sh":     "#!/bin/sh\nif grep -q 'mode=bad' \"$RPKG_CONFIG_DIR/app.conf\" 2>/dev/null; then exit 7; fi\nexec sleep 30\n",
+			"bin/run.sh":     "#!/bin/sh\nif grep -q 'mode=bad' \"$RPKG_CONFIG_DIR/app.conf\" 2>/dev/null; then exit 7; fi\necho ok > \"$RPKG_DATA_DIR/ready\"\nexec sleep 30\n",
 			"ui-schema.json": `{"fields":[{"key":"label","label":"Label","type":"text","default":"old"}]}`,
 		}, false)
 		if _, err := m.Install(t.Context(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0); err != nil {
@@ -1929,6 +1929,16 @@ func TestReAuditM4H3H4H5H7H9M5M12M15M17L2(t *testing.T) {
 		it0, err := m.Start(t.Context(), "tx-cfg")
 		if err != nil {
 			t.Fatal(err)
+		}
+		readyPath := filepath.Join(root, "tx-cfg", "data", "ready")
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			if _, err := os.Stat(readyPath); err == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if _, err := os.Stat(readyPath); err != nil {
+			t.Fatalf("expected initial tx-cfg script to pass config check before Configure: %v", err)
 		}
 
 		// Restart=true where new config breaks startup -> full rollback + restart old service!
