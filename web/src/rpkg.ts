@@ -162,6 +162,7 @@ export type PluginItem = {
   rss_bytes?: number
   disk_bytes?: number
   prev_bytes?: number
+  internal_prev_bytes?: number
   cgroup_active?: boolean
   started_at?: string
   last_error?: string
@@ -266,8 +267,8 @@ export const OFFICIAL_RUNTIME_REPO = 'MiohalationM/zteplus-plugin-box'
 
 export const CATEGORY_OWNED_PLUGINS: Readonly<Record<string, 'remote'>> = {
   'ssh-tunnel': 'remote',
-  'wg-panel': 'remote',
-  'tailscale-ui': 'remote',
+  wireguard: 'remote',
+  tailscale: 'remote',
 }
 
 export function menuPlacements(list: Placement[]): Placement[] {
@@ -292,11 +293,14 @@ export function isSpaceShortageError(err?: string): boolean {
 }
 
 export type RuntimeOutdatedInfo = {
+  kind: 'outdated' | 'unavailable'
+  reason?: string
   message: string
   requiredId?: string
   requiredMinVersion?: string
   installedVersion?: string
   requiredRepo?: string
+  canAutoChainOfficial: boolean
 }
 
 export function parseRuntimeOutdatedError(err: unknown): RuntimeOutdatedInfo | undefined {
@@ -304,14 +308,32 @@ export function parseRuntimeOutdatedError(err: unknown): RuntimeOutdatedInfo | u
   const e = err as { code?: unknown; message?: unknown; details?: Record<string, unknown> }
   const code = typeof e.code === 'string' ? e.code : ''
   const detailErr = typeof e.details?.error === 'string' ? e.details.error : ''
-  if (code !== 'runtime_outdated' && detailErr !== 'runtime_outdated') return undefined
+  const tag = code === 'runtime_unavailable' || detailErr === 'runtime_unavailable'
+    ? 'unavailable'
+    : code === 'runtime_outdated' || detailErr === 'runtime_outdated'
+      ? 'outdated'
+      : ''
+  if (!tag) return undefined
   const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
+  const requiredId = str(e.details?.required_id)
+  const requiredRepo = str(e.details?.required_repo)
+  const reason = str(e.details?.reason)
+  const canAutoChainOfficial =
+    tag === 'outdated' &&
+    requiredId === OFFICIAL_RUNTIME_ID &&
+    requiredRepo?.toLowerCase() === OFFICIAL_RUNTIME_REPO.toLowerCase()
+  const fallbackMsg = tag === 'unavailable'
+    ? '依赖的公共组件当前不可用，请检查 USB 存储连接或插件状态'
+    : '依赖的公共组件版本过低或未安装'
   return {
-    message: typeof e.message === 'string' && e.message.trim() ? e.message.trim() : '官方公共组件版本过低或未安装',
-    requiredId: str(e.details?.required_id),
+    kind: tag,
+    reason,
+    message: typeof e.message === 'string' && e.message.trim() ? e.message.trim() : fallbackMsg,
+    requiredId,
     requiredMinVersion: str(e.details?.required_min_version),
     installedVersion: str(e.details?.installed_version),
-    requiredRepo: str(e.details?.required_repo) ?? OFFICIAL_RUNTIME_REPO,
+    requiredRepo,
+    canAutoChainOfficial,
   }
 }
 

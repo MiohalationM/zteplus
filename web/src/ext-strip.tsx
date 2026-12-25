@@ -2,7 +2,7 @@ import { lazy, Suspense } from 'preact/compat'
 import { useState } from 'preact/hooks'
 import { ArrowRight, Download, Play, Puzzle } from 'lucide-preact'
 import { api, useRemote } from './api'
-import { CATEGORY_OWNED_PLUGINS, type PluginInventory, type PluginItem } from './rpkg'
+import { CATEGORY_OWNED_PLUGINS, OFFICIAL_RUNTIME_ID, type PluginInventory, type PluginItem } from './rpkg'
 import { Badge, Button, useConsole } from './ui'
 
 const ReleaseModal = lazy(() => import('./plugin-market').then((m) => ({ default: m.ReleaseModal })))
@@ -114,6 +114,7 @@ export function ExtensionStrip({
         <Suspense fallback={null}>
           <ReleaseModal
             repo={installRepo}
+            runtimeStorage={installed.find((i) => i.id === OFFICIAL_RUNTIME_ID)?.storage_location}
             close={() => setInstallRepo(undefined)}
             onInstalled={refresh}
             onOpenImport={() => {

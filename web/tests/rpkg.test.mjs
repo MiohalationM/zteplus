@@ -2564,13 +2564,13 @@ test('A5: ReleaseModal defaults to usb when upgrading an installed USB plugin an
 test('CATEGORY_OWNED_PLUGINS deduplicates remote-access plugins from sidebar menu while keeping community plugins', () => {
   assert.deepEqual(CATEGORY_OWNED_PLUGINS, {
     'ssh-tunnel': 'remote',
-    'wg-panel': 'remote',
-    'tailscale-ui': 'remote',
+    wireguard: 'remote',
+    tailscale: 'remote',
   })
   const mounted = menuPlacements([
     { id: 'ssh-tunnel', title: 'SSH 内网穿透', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/ssh-tunnel/', running: true, kind: 'service' },
-    { id: 'wg-panel', title: 'WireGuard', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/wg-panel/', running: true, kind: 'service' },
-    { id: 'tailscale-ui', title: 'Tailscale', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/tailscale-ui/', running: true, kind: 'service' },
+    { id: 'wireguard', title: 'WireGuard', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/wireguard/', running: true, kind: 'service' },
+    { id: 'tailscale', title: 'Tailscale', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/tailscale/', running: true, kind: 'service' },
     { id: 'community-tool', title: '社区工具', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/community-tool/', running: true, kind: 'service' },
     { id: 'static-page', title: '静态页', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/static-page/', running: false, kind: 'page' },
     { id: 'stopped-svc', title: '已停止', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/stopped-svc/', running: false, kind: 'service' },
@@ -2681,6 +2681,7 @@ test('smart install plan, light-variant eligibility, space shortage detection, a
       message: '请先升级官方公共组件',
       details: {
         error: 'runtime_outdated',
+        reason: 'outdated',
         required_id: 'zteplus-box',
         required_min_version: '2.2.0',
         installed_version: '2.1.0',
@@ -2688,11 +2689,59 @@ test('smart install plan, light-variant eligibility, space shortage detection, a
       },
     }),
     {
+      kind: 'outdated',
+      reason: 'outdated',
       message: '请先升级官方公共组件',
       requiredId: 'zteplus-box',
       requiredMinVersion: '2.2.0',
       installedVersion: '2.1.0',
       requiredRepo: OFFICIAL_RUNTIME_REPO,
+      canAutoChainOfficial: true,
+    },
+  )
+  // H2: third-party dependency or runtime_unavailable must NOT allow official auto-chaining
+  assert.deepEqual(
+    parseRuntimeOutdatedError({
+      code: 'runtime_outdated',
+      message: '缺少第三方运行时',
+      details: {
+        error: 'runtime_outdated',
+        reason: 'missing',
+        required_id: 'third-party-rt',
+        required_repo: 'other/runtime',
+      },
+    }),
+    {
+      kind: 'outdated',
+      reason: 'missing',
+      message: '缺少第三方运行时',
+      requiredId: 'third-party-rt',
+      requiredMinVersion: undefined,
+      installedVersion: undefined,
+      requiredRepo: 'other/runtime',
+      canAutoChainOfficial: false,
+    },
+  )
+  assert.deepEqual(
+    parseRuntimeOutdatedError({
+      code: 'runtime_unavailable',
+      message: '公共组件所在 U 盘未接入',
+      details: {
+        error: 'runtime_unavailable',
+        reason: 'usb_detached',
+        required_id: OFFICIAL_RUNTIME_ID,
+        required_repo: OFFICIAL_RUNTIME_REPO,
+      },
+    }),
+    {
+      kind: 'unavailable',
+      reason: 'usb_detached',
+      message: '公共组件所在 U 盘未接入',
+      requiredId: OFFICIAL_RUNTIME_ID,
+      requiredMinVersion: undefined,
+      installedVersion: undefined,
+      requiredRepo: OFFICIAL_RUNTIME_REPO,
+      canAutoChainOfficial: false,
     },
   )
   assert.equal(parseRuntimeOutdatedError({ code: 'other', message: 'boom' }), undefined)
@@ -2957,6 +3006,7 @@ test('ReleaseModal performs 2-step chained install and shows inline SpaceCleanup
     let dropStep1OpId = ''
     let step1Done = false
     let fetchCount = 0
+    const stepCalls = []
     globalThis.__pmApi = {
       ...globalThis.__pmApi,
       marketRelease: async (repo) => {
@@ -2965,7 +3015,7 @@ test('ReleaseModal performs 2-step chained install and shows inline SpaceCleanup
           return {
             tag_name: 'v2.2.0',
             recommended_package_id: 920,
-            assets: [{ id: 920, name: 'zteplus-box-arm64.rpkg', size: 2.8 * 1024 * 1024, arch_match: true, fits_storage: true }],
+            assets: [{ id: 920, name: 'zteplus-box-arm64.rpkg', size: 2.8 * 1024 * 1024, arch_match: true, fits_storage: true, fits_usb: true }],
           }
         }
         return {
@@ -2977,12 +3027,13 @@ test('ReleaseModal performs 2-step chained install and shows inline SpaceCleanup
           shared_runtime_matched: step1Done,
           plugin_budget_bytes: 6 * 1024 * 1024,
           assets: [
-            { id: 501, name: 'demo-shared.rpkg', size: 120 * 1024, variant: 'shared', arch_match: true, fits_storage: true },
-            { id: 502, name: 'demo-full.rpkg', size: 3 * 1024 * 1024, variant: 'full', arch_match: true, fits_storage: true },
+            { id: 501, name: 'demo-shared.rpkg', size: 120 * 1024, variant: 'shared', arch_match: true, fits_storage: true, fits_usb: true },
+            { id: 502, name: 'demo-full.rpkg', size: 3 * 1024 * 1024, variant: 'full', arch_match: true, fits_storage: true, fits_usb: true },
           ],
         }
       },
-      marketInstall: async (repo, _pkgId, _keyId, opts) => {
+      marketInstall: async (repo, pkgId, _keyId, opts) => {
+        stepCalls.push([repo, pkgId, opts?.storage])
         if (repo === OFFICIAL_RUNTIME_REPO) {
           dropStep1OpId = opts?.opId ?? ''
           step1Done = true
@@ -3000,9 +3051,9 @@ test('ReleaseModal performs 2-step chained install and shows inline SpaceCleanup
         total_bytes: 100,
       }),
     }
-    let closedAfterStep1 = false
+    let closedAfterChain = false
     const chainDropRunner = createHookRunner(ReleaseModal)
-    const baseProps = { ...props, close: () => { closedAfterStep1 = true } }
+    const baseProps = { ...props, close: () => { closedAfterChain = true } }
     chainDropRunner.render(baseProps)
     await new Promise((r) => setImmediate(r))
     chainDropRunner.render(baseProps)
@@ -3016,15 +3067,159 @@ test('ReleaseModal performs 2-step chained install and shows inline SpaceCleanup
     chainBtn.props.onClick()
     await new Promise((r) => setImmediate(r))
     await new Promise((r) => setImmediate(r))
-    chainDropRunner.render({ ...baseProps, preferredVariant: 'shared' })
-    assert.equal(closedAfterStep1, false, 'step 1 runtime done must not falsely close modal as if plugin installed')
-    const failureNode = collectNodes(
-      chainDropRunner.getTree(),
-      (n) => n.props?.error === '官方公共组件已安装，请点击重试完成插件安装',
-    )[0]
-    assert.ok(failureNode, 'expected Failure error message after step-1 recovery')
-    assert.match(flattenText(chainDropRunner.getTree()), /安装轻量版/)
+    await new Promise((r) => setImmediate(r))
+    // Step 1 drop reconciled as done MUST advance automatically into step 2 target install and then close!
+    assert.deepEqual(stepCalls, [
+      [OFFICIAL_RUNTIME_REPO, 920, undefined],
+      ['MiohalationM/zteplus-plugin-ssh-tunnel', 501, undefined],
+    ])
+    assert.equal(closedAfterChain, true)
     chainDropRunner.unmount()
+
+    // 5. H1: step 1 failure keeps retry targeting step 1 (runtime), NOT skipping to step 2!
+    //    M2: when runtimeStorage='internal' and target is USB, step 1 preserves 'internal'.
+    const retryCalls = []
+    let failStep1Once = true
+    globalThis.__pmApi = {
+      ...globalThis.__pmApi,
+      marketRelease: async (repo) => {
+        if (repo === OFFICIAL_RUNTIME_REPO) {
+          return {
+            tag_name: 'v2.3.0',
+            recommended_package_id: 930,
+            assets: [{ id: 930, name: 'zteplus-box-arm64.rpkg', size: 2.8 * 1024 * 1024, arch_match: true, fits_storage: true, fits_usb: true }],
+          }
+        }
+        return {
+          tag_name: 'v1.0.0',
+          usb_bound: true,
+          usb_free_bytes: 128 * 1024 * 1024,
+          shared_runtime_repo: OFFICIAL_RUNTIME_REPO,
+          shared_package_id: 601,
+          shared_runtime_matched: false,
+          assets: [{ id: 601, name: 'ssh-tunnel-shared.rpkg', size: 120 * 1024, variant: 'shared', arch_match: true, fits_storage: true, fits_usb: true }],
+        }
+      },
+      marketInstall: async (repo, pkgId, _keyId, opts) => {
+        retryCalls.push([repo, pkgId, opts?.storage])
+        if (repo === OFFICIAL_RUNTIME_REPO && failStep1Once) {
+          failStep1Once = false
+          throw new BundledApiError('insufficient_space', '可用闪存空间不足', 0, 409)
+        }
+        return { id: 'ssh-tunnel', manifest: { name: 'SSH 内网穿透', kind: 'service' } }
+      },
+    }
+    const retryRunner = createHookRunner(ReleaseModal)
+    const usbProps = {
+      ...props,
+      runtimeStorage: 'internal',
+      installed: { id: 'ssh-tunnel', storage_location: 'usb', manifest: { version: '1.0.0' } },
+    }
+    retryRunner.render(usbProps)
+    await new Promise((r) => setImmediate(r))
+    retryRunner.render(usbProps)
+    collectNodes(retryRunner.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0].props.onClick()
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    retryRunner.render(usbProps)
+    const cleanupNode = collectNodes(
+      retryRunner.getTree(),
+      (n) => typeof n.type === 'function' && n.type.name === 'SpaceCleanupPanel',
+    )[0]
+    assert.ok(cleanupNode, 'expected inline SpaceCleanupPanel on step-1 space shortage')
+    cleanupNode.props.onRetry()
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(retryCalls, [
+      [OFFICIAL_RUNTIME_REPO, 930, 'internal'],
+      [OFFICIAL_RUNTIME_REPO, 930, 'internal'],
+      ['MiohalationM/zteplus-plugin-ssh-tunnel', 601, 'usb'],
+    ])
+    retryRunner.unmount()
+
+    // 6. H1: background stale op_id polling stops after bounded retry cap (15 polls)
+    const bgTimers = new Map()
+    let bgTid = 1
+    globalThis.window.setTimeout = (fn) => {
+      const id = bgTid++
+      bgTimers.set(id, fn)
+      return id
+    }
+    globalThis.window.clearTimeout = (id) => { bgTimers.delete(id) }
+    let capOpId = ''
+    let progressCalls = 0
+    globalThis.__pmApi = {
+      ...globalThis.__pmApi,
+      marketRelease: async () => ({
+        tag_name: 'v1.0.0',
+        recommended_package_id: 701,
+        assets: [{ id: 701, name: 'demo.rpkg', size: 2048, arch_match: true, fits_storage: true }],
+      }),
+      marketInstall: async (_repo, _pkgId, _keyId, opts) => {
+        capOpId = opts?.opId ?? ''
+        throw new Error('请求超时')
+      },
+      marketProgress: async () => {
+        progressCalls += 1
+        return {
+          active: true,
+          op_id: progressCalls === 1 ? capOpId : 'unrelated-op',
+          phase: 'installing',
+          downloaded_bytes: 0,
+          total_bytes: 0,
+        }
+      },
+    }
+    const capRunner = createHookRunner(ReleaseModal)
+    capRunner.render(props)
+    await new Promise((r) => setImmediate(r))
+    capRunner.render(props)
+    collectNodes(capRunner.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0].props.onClick()
+    await new Promise((r) => setImmediate(r))
+    capRunner.render(props)
+    // Wait until bounded poll triggers error
+    for (let i = 0; i < 20 && bgTimers.size > 0; i++) {
+      const entries = [...bgTimers.entries()]
+      bgTimers.clear()
+      for (const [, fn] of entries) await fn()
+      await new Promise((r) => setImmediate(r))
+      capRunner.render(props)
+    }
+    assert.ok(
+      collectNodes(capRunner.getTree(), (n) => n.props?.error === '无法确认后台安装进度，请刷新「已安装」列表确认').length > 0,
+      'stale op_id polling must stop after bounded cap',
+    )
+    capRunner.unmount()
+
+    // 7. H2: third-party required_repo and runtime_unavailable never show official auto-chain button
+    for (const [code, details] of [
+      ['runtime_outdated', { error: 'runtime_outdated', required_id: 'third-party-rt', required_repo: 'someone/rt' }],
+      ['runtime_unavailable', { error: 'runtime_unavailable', reason: 'usb_detached', required_id: OFFICIAL_RUNTIME_ID, required_repo: OFFICIAL_RUNTIME_REPO }],
+    ]) {
+      globalThis.__pmApi = {
+        ...globalThis.__pmApi,
+        marketRelease: async () => ({
+          tag_name: 'v1.0.0',
+          recommended_package_id: 801,
+          assets: [{ id: 801, name: 'demo.rpkg', size: 2048, arch_match: true, fits_storage: true }],
+        }),
+        marketInstall: async () => { throw new BundledApiError(code, '依赖异常', 0, 409, details) },
+      }
+      const h2Runner = createHookRunner(ReleaseModal)
+      h2Runner.render(props)
+      await new Promise((r) => setImmediate(r))
+      h2Runner.render(props)
+      collectNodes(h2Runner.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0].props.onClick()
+      await new Promise((r) => setImmediate(r))
+      h2Runner.render(props)
+      assert.equal(
+        collectNodes(h2Runner.getTree(), (n) => n.type === 'button' && flattenText(n) === '升级官方公共组件并继续安装').length,
+        0,
+        `must not offer official auto-chain for ${code}`,
+      )
+      h2Runner.unmount()
+    }
   } finally {
     globalThis.window = origWindow
     globalThis.__pmApi = origPmApi
@@ -3135,6 +3330,15 @@ test('SpaceCleanupPanel cleans system backup, plugin rollback, sorts by disk_byt
               depended_by: ['small-svc'],
               rollback_available: false,
             },
+            {
+              id: 'usb-only',
+              storage_location: 'usb',
+              manifest: { format: 1, id: 'usb-only', name: 'USB 插件', version: '1.0.0', arch: 'arm64', kind: 'service' },
+              disk_bytes: 10 * 1024 * 1024,
+              rollback_available: true,
+              prev_bytes: 5 * 1024 * 1024,
+              internal_prev_bytes: 0,
+            },
           ],
         }
       }
@@ -3163,6 +3367,8 @@ test('SpaceCleanupPanel cleans system backup, plugin rollback, sorts by disk_byt
     assert.match(text, /主程序旧版备份/)
     assert.match(text, /清理旧版备份/)
     assert.match(text, /清理回滚备份/)
+    // L3: internal flash cleanup MUST hide USB-only plugin with zero internal_prev_bytes!
+    assert.doesNotMatch(text, /USB 插件/)
     // Sorted by disk_bytes descending: 官方公共组件 (3 MiB) before 小插件 (300 KiB)
     assert.ok(text.lastIndexOf('官方公共组件') < text.lastIndexOf('小插件'))
 
@@ -3200,8 +3406,178 @@ test('SpaceCleanupPanel cleans system backup, plugin rollback, sorts by disk_byt
     retryBtn.props.onClick()
     assert.equal(retried, true)
     runner.unmount()
+
+    // L3: USB shortage view omits internal system backup and internal plugins, showing USB plugin only
+    const usbRunner = createHookRunner(SpaceCleanupPanel)
+    const usbProps = { targetStorage: 'usb', freeBytes: 512 * 1024 }
+    usbRunner.render(usbProps)
+    await new Promise((r) => setImmediate(r))
+    usbRunner.render(usbProps)
+    const usbText = flattenText(usbRunner.getTree())
+    assert.match(usbText, /快速释放 USB 空间/)
+    assert.match(usbText, /USB 插件/)
+    assert.doesNotMatch(usbText, /主程序旧版备份/)
+    assert.doesNotMatch(usbText, /小插件/)
+    usbRunner.unmount()
   } finally {
     delete globalThis.__scApi
     globalThis.__pmHarness = origPmHarness
+  }
+})
+
+test('H7: ImportModal preserves install_only choice when retrying after space cleanup', async () => {
+  const entry = fileURLToPath(new URL('../src/plugins.tsx', import.meta.url))
+  const built = await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    jsx: 'automatic',
+    jsxImportSource: 'preact',
+    plugins: [
+      {
+        name: 'stub-h7',
+        setup(build) {
+          build.onResolve(
+            { filter: /^(preact\/hooks|preact\/jsx-runtime|lucide-preact|\.\/api|\.\/plugin-market|\.\/rpkg-api|\.\/space-cleanup|\.\/ui)$/ },
+            (args) => ({ path: args.path, namespace: 'stub' }),
+          )
+          build.onLoad({ filter: /^preact\/hooks$/, namespace: 'stub' }, () => ({
+            contents: `
+              export const useCallback = (fn) => fn
+              export const useState = (init) => globalThis.__pmHarness.useState(init)
+              export const useRef = (init) => globalThis.__pmHarness.useRef(init)
+              export const useEffect = (fn, deps) => globalThis.__pmHarness.useEffect(fn, deps)
+            `,
+            loader: 'js',
+          }))
+          build.onLoad({ filter: /^preact\/jsx-runtime$/, namespace: 'stub' }, () => ({
+            contents: `
+              export const Fragment = 'Fragment'
+              export const jsx = (type, props) => ({ type, props })
+              export const jsxs = (type, props) => ({ type, props })
+            `,
+            loader: 'js',
+          }))
+          build.onLoad({ filter: /^lucide-preact$/, namespace: 'stub' }, () => ({
+            contents: `
+              const Icon = (name) => (props) => ({ type: name, props })
+              export const ArrowLeft = Icon('ArrowLeft'), ArrowUpRight = Icon('ArrowUpRight'), FileUp = Icon('FileUp'), HardDrive = Icon('HardDrive'), LoaderCircle = Icon('LoaderCircle'), MoreHorizontal = Icon('MoreHorizontal'), Package = Icon('Package'), Play = Icon('Play'), RefreshCw = Icon('RefreshCw'), RotateCcw = Icon('RotateCcw'), Settings = Icon('Settings'), Square = Icon('Square'), Store = Icon('Store'), Terminal = Icon('Terminal'), Trash2 = Icon('Trash2'), Unplug = Icon('Unplug'), Zap = Icon('Zap')
+            `,
+            loader: 'js',
+          }))
+          build.onLoad({ filter: /^\.\/api$/, namespace: 'stub' }, () => ({
+            contents: `export const api = (...args) => globalThis.__h7Api.api(...args); export const useRemote = () => ({ data: undefined, error: '', reload: async () => {} })`,
+            loader: 'js',
+          }))
+          build.onLoad({ filter: /^\.\/plugin-market$/, namespace: 'stub' }, () => ({
+            contents: `export const Marketplace = (props) => ({ type: 'Marketplace', props }); export const ReleaseModal = (props) => ({ type: 'ReleaseModal', props })`,
+            loader: 'js',
+          }))
+          build.onLoad({ filter: /^\.\/space-cleanup$/, namespace: 'stub' }, () => ({
+            contents: `export const SpaceCleanupPanel = (props) => ({ type: 'SpaceCleanupPanel', props })`,
+            loader: 'js',
+          }))
+          build.onLoad({ filter: /^\.\/rpkg-api$/, namespace: 'stub' }, () => ({
+            contents: `
+              export const applyBackupPluginRecipe = () => {}, bindUSBVolume = () => {}, clearBackupPluginRecipes = () => {}, configurePlugin = () => {}, deletePluginIcon = () => {}, ejectUSBVolume = () => {}, fetchPluginConfig = () => {}, fetchPluginLogs = () => {}, runCustomAction = () => {}, unbindUSBVolume = () => {}, uploadPluginIcon = () => {}
+              export const inspectPackage = (...args) => globalThis.__h7Api.inspectPackage(...args)
+              export const installPackage = (...args) => globalThis.__h7Api.installPackage(...args)
+              export const pluginControl = (...args) => globalThis.__h7Api.pluginControl(...args)
+            `,
+            loader: 'js',
+          }))
+          build.onLoad({ filter: /^\.\/ui$/, namespace: 'stub' }, () => ({
+            contents: `
+              const comp = (name) => (props) => ({ type: name, props })
+              export const Badge = comp('Badge'), Button = comp('Button'), Card = comp('Card'), Confirm = comp('Confirm'), Failure = comp('Failure'), Loader = comp('Loader'), Modal = comp('Modal'), Password = comp('Password'), Select = comp('Select'), Selection = comp('Selection'), Toggle = comp('Toggle')
+              export const bytes = (v) => String(v ?? 0) + ' B'
+              export const useAction = () => ({
+                busy: false,
+                error: globalThis.__h7Api.actionError || '',
+                clear: () => { globalThis.__h7Api.actionError = '' },
+                run: async (fn) => {
+                  try { globalThis.__h7Api.actionError = ''; await fn() }
+                  catch (e) { globalThis.__h7Api.actionError = e?.message || String(e) }
+                },
+              })
+              export const useConsole = () => ({ status: {}, tab: '', reload: async () => {}, notify: () => {} })
+              export const useModalClose = (fallback) => fallback
+            `,
+            loader: 'js',
+          }))
+        },
+      },
+    ],
+  })
+  const { ImportModal } = await import(
+    `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, 'utf8').toString('base64')}`
+  )
+  const origHarness = globalThis.__pmHarness
+  const origWindow = globalThis.window
+  const ctrlCalls = []
+  let failOnce = true
+  globalThis.window = {
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+  }
+  globalThis.__h7Api = {
+    actionError: '',
+    api: async () => ({}),
+    inspectPackage: async () => ({
+      manifest: { format: 1, id: 'demo-svc', name: 'Demo Svc', version: '1.0.0', arch: 'arm64', kind: 'service' },
+      files: [],
+      package_bytes: 1024,
+      expanded_bytes: 2048,
+      package_sha256: 'abc',
+      signature_status: 'verified',
+      warnings: [],
+    }),
+    installPackage: async () => {
+      if (failOnce) {
+        failOnce = false
+        throw new Error('可用闪存空间不足')
+      }
+      return { id: 'demo-svc', running: false, manifest: { format: 1, id: 'demo-svc', name: 'Demo Svc', version: '1.0.0', arch: 'arm64', kind: 'service' } }
+    },
+    pluginControl: async (id, act) => {
+      ctrlCalls.push([id, act])
+      return { ok: true }
+    },
+  }
+  try {
+    const runner = createHookRunner(ImportModal)
+    const props = {
+      close: () => {},
+      items: [],
+      reload: async () => {},
+      initialFile: { name: 'demo-svc.rpkg', size: 1024 },
+    }
+    runner.render(props)
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+    const installOnlyBtn = collectNodes(
+      runner.getTree(),
+      (n) => typeof n.type === 'function' && flattenText(n) === '仅安装',
+    )[0]
+    assert.ok(installOnlyBtn, 'expected 仅安装 button')
+    installOnlyBtn.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+    const cleanup = collectNodes(
+      runner.getTree(),
+      (n) => typeof n.type === 'function' && n.type.name === 'SpaceCleanupPanel',
+    )[0]
+    assert.ok(cleanup, 'expected SpaceCleanupPanel in ImportModal')
+    cleanup.props.onRetry()
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(ctrlCalls, [], 'retrying failed 仅安装 must NOT start plugin')
+    runner.unmount()
+  } finally {
+    delete globalThis.__h7Api
+    globalThis.__pmHarness = origHarness
+    globalThis.window = origWindow
   }
 })

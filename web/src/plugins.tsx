@@ -107,6 +107,7 @@ export function ImportModal({
   const [inspecting, setInspecting] = useState(false)
   const [inspectError, setInspectError] = useState('')
   const [runtimeOutdated, setRuntimeOutdated] = useState<RuntimeOutdatedInfo>()
+  const [failedOp, setFailedOp] = useState<'' | 'inspect' | 'install_only' | 'install_start'>('')
   const [busyOp, setBusyOp] = useState<'' | 'install' | 'install_start'>('')
   const [transferStage, setTransferStage] = useState<'' | 'inspect' | 'install' | 'start'>('')
   const [uploadState, setUploadState] = useState<UploadProgress>({ loaded: 0, total: 0, speedBps: 0 })
@@ -145,6 +146,7 @@ export function ImportModal({
     setReport(undefined)
     setInspectError('')
     setRuntimeOutdated(undefined)
+    setFailedOp('')
     if (!file) {
       setInspecting(false)
       setTransferStage('')
@@ -169,6 +171,7 @@ export function ImportModal({
       }
     } catch (e) {
       if (reqIdRef.current === reqId) {
+        setFailedOp('inspect')
         setInspectError(e instanceof Error ? e.message : String(e))
       }
     } finally {
@@ -181,6 +184,7 @@ export function ImportModal({
 
   function selectPkg(file: File | null) {
     setPkgFile(file)
+    setFailedOp('')
     action.clear()
     void runInspect(file, requestStorage)
   }
@@ -189,6 +193,7 @@ export function ImportModal({
     if (next === effectiveStorage) return
     manualStorageRef.current = true
     setStorage(next)
+    setFailedOp('')
     action.clear()
     if (pkgFile) void runInspect(pkgFile, next)
   }
@@ -202,6 +207,7 @@ export function ImportModal({
     setBusyOp(startNow ? 'install_start' : 'install')
     setTransferStage('install')
     setRuntimeOutdated(undefined)
+    setFailedOp('')
     setUploadState({ loaded: 0, total: pkgFile.size, speedBps: 0 })
     try {
       const installed = await installPackage(pkgFile, (p) => setUploadState(p), requestStorage)
@@ -229,6 +235,7 @@ export function ImportModal({
         startErr ? 'warn' : 'ok',
       )
     } catch (e) {
+      setFailedOp(startNow ? 'install_start' : 'install_only')
       const outdated = parseRuntimeOutdatedError(e)
       if (outdated) setRuntimeOutdated(outdated)
       throw e
@@ -407,7 +414,7 @@ export function ImportModal({
         )}
 
         <Failure error={inspectError || action.error}>
-          {runtimeOutdated?.requiredRepo && onOpenMarketRepo && !action.busy && (
+          {runtimeOutdated?.canAutoChainOfficial && runtimeOutdated.requiredRepo && onOpenMarketRepo && !action.busy && (
             <div class="market-err-actions">
               <button
                 type="button"
@@ -418,13 +425,31 @@ export function ImportModal({
               </button>
             </div>
           )}
+          {runtimeOutdated && !runtimeOutdated.canAutoChainOfficial && runtimeOutdated.kind === 'unavailable' && (
+            <small class="amber">
+              {runtimeOutdated.reason === 'usb_detached'
+                ? '请先插回绑定了该公共组件的 U 盘后再重试。'
+                : `依赖组件 ${runtimeOutdated.requiredId || ''} 当前不可用，请检查其状态。`}
+            </small>
+          )}
         </Failure>
         {(isSpaceShortageError(inspectError || action.error) || !!report?.warnings?.some(isSpaceShortageError)) && !action.busy && (
           <SpaceCleanupPanel
+            targetStorage={effectiveStorage}
             onFreed={() => reload()}
             onRetry={() => {
-              if (inspectError && pkgFile) void runInspect(pkgFile, requestStorage)
-              else if (canInstall) void action.run(() => doInstall(!isNonRunnable))
+              if (failedOp === 'inspect' || (inspectError && !report)) {
+                if (pkgFile) void runInspect(pkgFile, requestStorage)
+                return
+              }
+              if (!canInstall) return
+              if (failedOp === 'install_only') {
+                void action.run(() => doInstall(false))
+              } else if (failedOp === 'install_start') {
+                void action.run(() => doInstall(true))
+              } else {
+                void action.run(() => doInstall(!isNonRunnable))
+              }
             }}
             onSwitchLight={onOpenMarketRepo ? (repo) => onOpenMarketRepo(repo, 'shared') : undefined}
           />
@@ -2096,6 +2121,7 @@ export default function PluginsPage() {
           repo={dialog.repo}
           preferredVariant={dialog.preferredVariant}
           installed={items.find((i) => i.market_repo?.toLowerCase() === dialog.repo.toLowerCase())}
+          runtimeStorage={boxItem?.storage_location}
           close={() => setDialog(undefined)}
           onInstalled={refreshAfterInstall}
           onOpenImport={() => setDialog({ kind: 'import' })}

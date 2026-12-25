@@ -772,7 +772,7 @@ function Console({ leave }: { leave: () => void }) {
       .catch(() => {})
   }, [status?.uptime_seconds, status?.build])
   const close = () => show(null)
-  function notify(message: string, tone: 'ok' | 'warn' = 'ok') {
+  const notify = useCallback((message: string, tone: 'ok' | 'warn' = 'ok') => {
     clearTimeout(timer.current)
     clearTimeout(leaveTimer.current)
     const id = ++toastId.current
@@ -783,7 +783,7 @@ function Console({ leave }: { leave: () => void }) {
         setToast((cur) => (cur && cur.id === id ? undefined : cur))
       }, 150)
     }, 2600)
-  }
+  }, [])
   useEffect(() => {
     const change = () => {
       close()

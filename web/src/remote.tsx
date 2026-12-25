@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { ArrowUpRight, Download, Globe, Network, Play, Plus, ShieldCheck } from 'lucide-preact'
 import { useRemote } from './api'
 import { ReleaseModal } from './plugin-market'
-import type { PluginInventory, PluginItem } from './rpkg'
+import { OFFICIAL_RUNTIME_ID, type PluginInventory, type PluginItem } from './rpkg'
 import { pluginControl } from './rpkg-api'
 import { Badge, Button, Card, Failure, Loader, Selection, useAction, useConsole } from './ui'
 
@@ -25,13 +25,13 @@ export const REMOTE_ACCESS_CATALOG: readonly RemoteCatalogItem[] = [
     recommended: true,
   },
   {
-    id: 'wg-panel',
+    id: 'wireguard',
     repo: 'MiohalationM/zteplus-plugin-wireguard',
     name: 'WireGuard 组网',
     desc: '轻量点对点加密隧道，适合有公网 IP 或中转节点的手机、电脑直连回家。',
   },
   {
-    id: 'tailscale-ui',
+    id: 'tailscale',
     repo: 'MiohalationM/zteplus-plugin-tailscale',
     name: 'Tailscale 组网',
     desc: '免公网 IP 异地组网，扫码登录后即可安全访问家里局域网设备。',
@@ -39,8 +39,8 @@ export const REMOTE_ACCESS_CATALOG: readonly RemoteCatalogItem[] = [
 ]
 
 function CatalogIcon({ id }: { id: string }) {
-  if (id === 'wg-panel') return <ShieldCheck size={19} />
-  if (id === 'tailscale-ui') return <Network size={19} />
+  if (id === 'wireguard') return <ShieldCheck size={19} />
+  if (id === 'tailscale') return <Network size={19} />
   return <Globe size={19} />
 }
 
@@ -86,6 +86,9 @@ export default function RemoteAccessPage() {
 
   useEffect(() => {
     setFrameHeight(null)
+  }, [activeItem?.id])
+
+  useEffect(() => {
     if (!activeItem?.id) return
     const onMessage = (e: MessageEvent) => {
       if (e.origin !== window.location.origin) return
@@ -256,6 +259,7 @@ export default function RemoteAccessPage() {
         <ReleaseModal
           repo={installRepo}
           installed={allItems.find((i) => i.market_repo?.toLowerCase() === installRepo.toLowerCase())}
+          runtimeStorage={allItems.find((i) => i.id === OFFICIAL_RUNTIME_ID)?.storage_location}
           close={() => setInstallRepo(undefined)}
           onInstalled={refreshAll}
           onOpenImport={() => {

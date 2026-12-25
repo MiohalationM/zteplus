@@ -21,6 +21,7 @@ import {
   mergeMarketProgress,
   mergeReleaseStats,
   newMarketOpId,
+  OFFICIAL_RUNTIME_ID,
   parseMarketRepoInput,
   parseRuntimeOutdatedError,
   pickRecommendedPackage,
@@ -148,10 +149,29 @@ function MarketReleaseNotes({ notes }: { notes?: string }) {
   )
 }
 
+const MAX_STALE_BG_POLLS = 15
+
+type ChainInstallState = {
+  phase: 'runtime' | 'target'
+  opId: string
+  repo: string
+  pkgId: number
+  targetPkgId: number
+  runtimeRepo?: string
+}
+
+type BgInstallState = {
+  phase: 'runtime' | 'target'
+  opId: string
+  targetPkgId: number
+  runtimeRepo?: string
+}
+
 export function ReleaseModal({
   repo,
   repoMeta,
   installed,
+  runtimeStorage,
   preferredVariant,
   close,
   onInstalled,
@@ -162,6 +182,7 @@ export function ReleaseModal({
   repo: string
   repoMeta?: MarketRepo
   installed?: PluginItem
+  runtimeStorage?: StorageTarget
   preferredVariant?: 'shared'
   close: () => void
   onInstalled: (item?: PluginItem) => Promise<void>
@@ -177,9 +198,8 @@ export function ReleaseModal({
   const reqIdRef = useRef(0)
   const releaseAbortRef = useRef<AbortController | null>(null)
   const installAbortRef = useRef<AbortController | null>(null)
-  const activeOpIdRef = useRef('')
-  const bgOpIdRef = useRef('')
-  const installPkgIdRef = useRef(0)
+  const activeChainRef = useRef<ChainInstallState | null>(null)
+  const pendingRetryRef = useRef<{ phase: 'runtime' | 'target'; targetPkgId: number; runtimeRepo?: string } | null>(null)
   const canceledByUserRef = useRef(false)
   const mountedRef = useRef(true)
   const [release, setRelease] = useState<MarketRelease>()
@@ -189,13 +209,18 @@ export function ReleaseModal({
   const [keyId, setKeyId] = useState(0)
   const [storageTarget, setStorageTarget] = useState<StorageTarget>('internal')
   const [installing, setInstalling] = useState(false)
-  const [backgroundInstalling, setBackgroundInstalling] = useState(false)
+  const [pollTarget, setPollTarget] = useState<{ opId: string; repo: string; pkgId: number } | null>(null)
+  const [bgState, setBgState] = useState<BgInstallState | null>(null)
   const [canceling, setCanceling] = useState(false)
   const [installError, setInstallError] = useState('')
   const [runtimeOutdated, setRuntimeOutdated] = useState<RuntimeOutdatedInfo>()
   const [chainLabel, setChainLabel] = useState('')
   const [progress, setProgress] = useState<MarketProgress>()
   const [elapsedSec, setElapsedSec] = useState(0)
+  const doInstallRef = useRef<
+    (overridePkgId?: number, chainRuntimeRepo?: string, startPhase?: 'runtime' | 'target', resumeFromBg?: boolean) => Promise<void>
+  >(async () => {})
+  const backgroundInstalling = bgState !== null
 
   useEffect(() => {
     mountedRef.current = true
@@ -205,15 +230,14 @@ export function ReleaseModal({
   }, [])
 
   useEffect(() => {
-    if (!installing) {
+    if (!installing || !pollTarget) {
       setProgress(undefined)
       setElapsedSec(0)
       return
     }
     let cancelled = false
     let pollTimer: number | undefined
-    const opId = activeOpIdRef.current
-    const opPkgId = installPkgIdRef.current
+    const { opId, repo: pollRepo, pkgId: opPkgId } = pollTarget
     const pollAbort = new AbortController()
     const started = Date.now()
     const scheduleNext = () => {
@@ -224,8 +248,8 @@ export function ReleaseModal({
       if (cancelled) return
       try {
         const snap = await marketProgress({ signal: pollAbort.signal })
-        if (cancelled || activeOpIdRef.current !== opId) return
-        setProgress((prev) => mergeMarketProgress(prev, snap, { opId, repo, pkgId: opPkgId }))
+        if (cancelled || activeChainRef.current?.opId !== opId) return
+        setProgress((prev) => mergeMarketProgress(prev, snap, { opId, repo: pollRepo, pkgId: opPkgId }))
       } catch {
         /* transient poll error or aborted on cleanup while router is busy downloading */
       } finally {
@@ -242,13 +266,14 @@ export function ReleaseModal({
       if (pollTimer !== undefined) clearTimeout(pollTimer)
       clearInterval(tickTimer)
     }
-  }, [installing, repo])
+  }, [installing, pollTarget?.opId, pollTarget?.repo, pollTarget?.pkgId])
 
   useEffect(() => {
-    if (!backgroundInstalling) return
-    const opId = bgOpIdRef.current
+    if (!bgState) return
+    const { opId, phase, targetPkgId } = bgState
     if (!opId) return
     let cancelled = false
+    let stalePolls = 0
     let pollTimer: number | undefined
     const pollAbort = new AbortController()
     const { name: repoName } = splitRepo(repo)
@@ -259,18 +284,27 @@ export function ReleaseModal({
       if (cancelled) return
       pollTimer = window.setTimeout(() => void poll(), 1000)
     }
+    const stopStale = () => {
+      setBgState(null)
+      setInstallError('无法确认后台安装进度，请刷新「已安装」列表确认')
+    }
     const poll = async () => {
       if (cancelled) return
       try {
         const snap = await marketProgress({ signal: pollAbort.signal })
-        if (cancelled || bgOpIdRef.current !== opId) return
+        if (cancelled) return
         if (snap.op_id !== opId) {
+          stalePolls += 1
+          if (stalePolls >= MAX_STALE_BG_POLLS) {
+            stopStale()
+            return
+          }
           scheduleNext()
           return
         }
+        stalePolls = 0
         if (snap.phase === 'done') {
-          bgOpIdRef.current = ''
-          setBackgroundInstalling(false)
+          setBgState(null)
           setInstallError('')
           try {
             await onInstalled()
@@ -278,25 +312,35 @@ export function ReleaseModal({
             /* install completed on router; ignore transient list refresh failure */
           }
           if (cancelled || !mountedRef.current) return
+          if (phase === 'runtime') {
+            pendingRetryRef.current = { phase: 'target', targetPkgId }
+            await refreshReleaseSilently()
+            if (cancelled || !mountedRef.current) return
+            void doInstallRef.current(targetPkgId, undefined, 'target', true)
+            return
+          }
+          pendingRetryRef.current = null
           dismissRef.current()
           notify(successMessage, 'ok')
           return
         }
         if (snap.phase === 'error') {
-          bgOpIdRef.current = ''
-          setBackgroundInstalling(false)
+          setBgState(null)
           setInstallError(snap.error || '后台安装失败，请刷新「已安装」列表确认')
           return
         }
         if (snap.phase === 'canceled') {
-          bgOpIdRef.current = ''
-          setBackgroundInstalling(false)
+          setBgState(null)
           setInstallError('')
           notify('已取消下载')
           return
         }
       } catch {
-        /* keep polling gently while router finishes installing */
+        stalePolls += 1
+        if (stalePolls >= MAX_STALE_BG_POLLS) {
+          stopStale()
+          return
+        }
       }
       scheduleNext()
     }
@@ -306,7 +350,7 @@ export function ReleaseModal({
       pollAbort.abort()
       if (pollTimer !== undefined) clearTimeout(pollTimer)
     }
-  }, [backgroundInstalling, repo, installed])
+  }, [bgState?.opId, bgState?.phase, bgState?.targetPkgId, repo, installed])
 
   const repoMetaTopicsKnown = Boolean(
     repoMeta && (repoMeta.topics_known === true || (repoMeta.topics?.length ?? 0) > 0),
@@ -317,8 +361,10 @@ export function ReleaseModal({
     const controller = new AbortController()
     releaseAbortRef.current = controller
     const reqId = ++reqIdRef.current
-    bgOpIdRef.current = ''
-    setBackgroundInstalling(false)
+    activeChainRef.current = null
+    pendingRetryRef.current = null
+    setBgState(null)
+    setPollTarget(null)
     setLoading(true)
     setLoadError('')
     setInstallError('')
@@ -470,13 +516,14 @@ export function ReleaseModal({
             : '下载并安装'
 
   async function handleCancelDownload() {
-    const opId = activeOpIdRef.current
-    if (!installing || canceling || cancelLocked || !opId) return
+    const active = activeChainRef.current
+    if (!installing || canceling || cancelLocked || !active?.opId) return
+    const { opId, repo: activeRepo, pkgId: activePkgId } = active
     const controller = installAbortRef.current
     setCanceling(true)
     try {
       const res = await marketCancel(opId)
-      if (!mountedRef.current || activeOpIdRef.current !== opId) return
+      if (!mountedRef.current || activeChainRef.current?.opId !== opId) return
       if (res.canceled === true) {
         canceledByUserRef.current = true
         controller?.abort()
@@ -488,8 +535,8 @@ export function ReleaseModal({
             ...(prev ?? {
               active: true,
               op_id: opId,
-              repo,
-              package_id: installPkgIdRef.current,
+              repo: activeRepo,
+              package_id: activePkgId,
               downloaded_bytes: 0,
               total_bytes: 0,
             }),
@@ -505,25 +552,33 @@ export function ReleaseModal({
         notify('未能确认取消当前下载，正在等待路由器返回状态，可稍后再试', 'warn')
       }
     } catch {
-      if (!mountedRef.current || activeOpIdRef.current !== opId) return
+      if (!mountedRef.current || activeChainRef.current?.opId !== opId) return
       setCanceling(false)
       notify('取消请求通信异常，正在等待路由器返回实际状态…', 'warn')
     }
   }
 
-  async function doInstall(overridePkgId?: number, chainRuntimeRepo?: string) {
+  async function doInstall(
+    overridePkgId?: number,
+    chainRuntimeRepo?: string,
+    startPhase: 'runtime' | 'target' = 'runtime',
+    resumeFromBg = false,
+  ) {
     const targetPkgId = overridePkgId ?? pkgId
     const targetAsset = pkgs.find((a) => a.id === targetPkgId)
-    if (!canInstallMarketPackage(targetAsset, effectiveStorage) || installing || backgroundInstalling) return
-    const opId = newMarketOpId()
+    if (!canInstallMarketPackage(targetAsset, effectiveStorage) || installing || (!resumeFromBg && backgroundInstalling)) return
+    const shouldChainRuntime = Boolean(chainRuntimeRepo && startPhase === 'runtime')
     const successMessage = installed
       ? `${name} 已更新，可在「已安装」中查看`
       : `${name} 已安装，可在「已安装」中配置并启动`
-    activeOpIdRef.current = opId
-    bgOpIdRef.current = ''
-    installPkgIdRef.current = targetPkgId
+    const targetOpId = newMarketOpId()
+    const boxStorage: StorageTarget = runtimeStorage ?? effectiveStorage
+    const boxRequestStorage: StorageTarget | undefined =
+      runtimeStorage !== undefined && (release?.usb_bound || runtimeStorage === 'usb')
+        ? runtimeStorage
+        : requestStorage
+    setBgState(null)
     canceledByUserRef.current = false
-    setBackgroundInstalling(false)
     setCanceling(false)
     setProgress(undefined)
     setInstalling(true)
@@ -532,43 +587,104 @@ export function ReleaseModal({
     setChainLabel('')
     const controller = new AbortController()
     installAbortRef.current = controller
+    let runtimeAdvanced = false
     try {
-      if (chainRuntimeRepo) {
-        setChainLabel('1/2 正在安装官方公共组件…')
+      if (shouldChainRuntime && chainRuntimeRepo) {
+        pendingRetryRef.current = { phase: 'runtime', targetPkgId, runtimeRepo: chainRuntimeRepo }
         const boxOpId = newMarketOpId()
-        activeOpIdRef.current = boxOpId
+        activeChainRef.current = {
+          phase: 'runtime',
+          opId: boxOpId,
+          repo: chainRuntimeRepo,
+          pkgId: 0,
+          targetPkgId,
+          runtimeRepo: chainRuntimeRepo,
+        }
+        setPollTarget({ opId: boxOpId, repo: chainRuntimeRepo, pkgId: 0 })
+        setChainLabel('1/2 正在安装官方公共组件…')
         const boxRel = await marketRelease(chainRuntimeRepo, { signal: controller.signal, refresh: true })
-        const boxPkgId = pickRecommendedPackage(boxRel, effectiveStorage)
+        const boxPkgId = pickRecommendedPackage(boxRel, boxStorage)
         if (!boxPkgId) {
           throw new Error('官方公共组件暂无适配本机或当前空间的版本，请先释放闪存空间')
         }
         const boxKeys = boxRel.assets.filter((a) => a.name.toLowerCase().endsWith('.pub'))
         const boxKeyId = boxKeys.length === 1 ? boxKeys[0].id : 0
-        installPkgIdRef.current = boxPkgId
-        await marketInstall(chainRuntimeRepo, boxPkgId, boxKeyId, {
-          signal: controller.signal,
+        activeChainRef.current = {
+          phase: 'runtime',
           opId: boxOpId,
-          storage: requestStorage,
-        })
+          repo: chainRuntimeRepo,
+          pkgId: boxPkgId,
+          targetPkgId,
+          runtimeRepo: chainRuntimeRepo,
+        }
+        setPollTarget({ opId: boxOpId, repo: chainRuntimeRepo, pkgId: boxPkgId })
+        try {
+          await marketInstall(chainRuntimeRepo, boxPkgId, boxKeyId, {
+            signal: controller.signal,
+            opId: boxOpId,
+            storage: boxRequestStorage,
+          })
+        } catch (step1Err) {
+          if (!mountedRef.current) return
+          if (isRequestAborted(step1Err) || isApiDownloadCanceled(step1Err) || canceledByUserRef.current || step1Err instanceof ApiError) {
+            throw step1Err
+          }
+          let snap: MarketProgress | undefined
+          try {
+            snap = await marketProgress()
+          } catch {
+            /* router unreachable during reconciliation; fall back to original error */
+          }
+          if (!mountedRef.current) return
+          const outcome = reconcileAmbiguousInstallError(boxOpId, snap, step1Err)
+          if (outcome.kind === 'done') {
+            runtimeAdvanced = true
+            try {
+              await onInstalled()
+            } catch {
+              /* runtime install completed; continue with target plugin */
+            }
+          } else if (outcome.kind === 'installing') {
+            setBgState({ phase: 'runtime', opId: boxOpId, targetPkgId, runtimeRepo: chainRuntimeRepo })
+            setInstallError('官方公共组件正在后台安装，完成后将自动继续安装插件')
+            return
+          } else if (outcome.kind === 'canceled') {
+            setInstallError('')
+            notify('已取消下载')
+            return
+          } else {
+            throw new Error(outcome.error)
+          }
+        }
         if (!mountedRef.current) return
         setChainLabel('2/2 正在安装轻量版插件…')
         setProgress(undefined)
-        activeOpIdRef.current = opId
-        installPkgIdRef.current = targetPkgId
       }
+      pendingRetryRef.current = { phase: 'target', targetPkgId }
+      activeChainRef.current = {
+        phase: 'target',
+        opId: targetOpId,
+        repo,
+        pkgId: targetPkgId,
+        targetPkgId,
+        runtimeRepo: shouldChainRuntime ? chainRuntimeRepo : undefined,
+      }
+      setPollTarget({ opId: targetOpId, repo, pkgId: targetPkgId })
       const installedItem = await marketInstall(repo, targetPkgId, keyId, {
         signal: controller.signal,
-        opId,
+        opId: targetOpId,
         storage: requestStorage,
       })
+      pendingRetryRef.current = null
       await onInstalled(installedItem)
       if (!mountedRef.current) return
       dismissRef.current()
-      notify(chainRuntimeRepo ? `${name} 及官方公共组件已安装` : successMessage, 'ok')
+      notify(shouldChainRuntime || runtimeAdvanced ? `${name} 及官方公共组件已安装` : successMessage, 'ok')
     } catch (e) {
       if (!mountedRef.current) return
-      const currentOpId = activeOpIdRef.current || opId
-      const isRuntimeStep = Boolean(chainRuntimeRepo && currentOpId !== opId)
+      const active = activeChainRef.current
+      const activeOpId = active?.opId || targetOpId
+      const activePhase = active?.phase || (shouldChainRuntime ? 'runtime' : 'target')
       if (isRequestAborted(e) || isApiDownloadCanceled(e) || canceledByUserRef.current) {
         setInstallError('')
         notify('已取消下载')
@@ -580,7 +696,7 @@ export function ReleaseModal({
           /* router unreachable during reconciliation; fall back to original error */
         }
         if (!mountedRef.current) return
-        const outcome = reconcileAmbiguousInstallError(currentOpId, snap, e)
+        const outcome = reconcileAmbiguousInstallError(activeOpId, snap, e)
         if (outcome.kind === 'done') {
           try {
             await onInstalled()
@@ -588,18 +704,24 @@ export function ReleaseModal({
             /* install completed on router; ignore transient list refresh failure */
           }
           if (!mountedRef.current) return
-          if (isRuntimeStep) {
+          if (activePhase === 'runtime') {
+            pendingRetryRef.current = { phase: 'target', targetPkgId }
             await refreshReleaseSilently()
             if (!mountedRef.current) return
             setInstallError('官方公共组件已安装，请点击重试完成插件安装')
             notify('官方公共组件已安装，可继续安装插件', 'ok')
           } else {
+            pendingRetryRef.current = null
             dismissRef.current()
             notify(successMessage, 'ok')
           }
         } else if (outcome.kind === 'installing') {
-          bgOpIdRef.current = currentOpId
-          setBackgroundInstalling(true)
+          setBgState({
+            phase: activePhase,
+            opId: activeOpId,
+            targetPkgId,
+            runtimeRepo: activePhase === 'runtime' ? chainRuntimeRepo : undefined,
+          })
           setInstallError(outcome.error)
         } else if (outcome.kind === 'canceled') {
           setInstallError('')
@@ -613,16 +735,36 @@ export function ReleaseModal({
         setInstallError(e.message)
       }
     } finally {
-      const currentOpId = activeOpIdRef.current
-      if (installAbortRef.current === controller) installAbortRef.current = null
-      if (currentOpId === opId || installAbortRef.current === null) activeOpIdRef.current = ''
+      if (installAbortRef.current === controller) {
+        installAbortRef.current = null
+        activeChainRef.current = null
+      }
       if (mountedRef.current) {
         setCanceling(false)
         setChainLabel('')
+        setPollTarget(null)
         setInstalling(false)
       }
     }
   }
+
+  function triggerRetry() {
+    if (needRefreshRelease) {
+      void fetchRelease(true)
+      return
+    }
+    const pending = pendingRetryRef.current
+    if (pending) {
+      void doInstall(pending.targetPkgId, pending.phase === 'runtime' ? pending.runtimeRepo : undefined, pending.phase)
+      return
+    }
+    void doInstall(
+      pkgId,
+      isChainMode ? smartPlan.sharedRuntimeRepo : (runtimeOutdated?.canAutoChainOfficial ? runtimeOutdated.requiredRepo : undefined),
+      'runtime',
+    )
+  }
+  doInstallRef.current = doInstall
 
   return (
     <Modal title={name} close={close} busy={installing} wide>
@@ -827,19 +969,36 @@ export function ReleaseModal({
               error={installError}
               retry={
                 installError && !installing && !waitBackgroundInstall
-                  ? () => void (needRefreshRelease ? fetchRelease(true) : doInstall())
+                  ? () => triggerRetry()
                   : undefined
               }
             >
               <div class="market-err-actions">
-                {runtimeOutdated?.requiredRepo && !installing && !waitBackgroundInstall && (
+                {runtimeOutdated?.canAutoChainOfficial && runtimeOutdated.requiredRepo && !installing && !waitBackgroundInstall && (
                   <button
                     type="button"
                     class="market-err-action"
-                    onClick={() => void doInstall(pkgId, runtimeOutdated.requiredRepo)}
+                    onClick={() => void doInstall(pkgId, runtimeOutdated.requiredRepo, 'runtime')}
                   >
                     升级官方公共组件并继续安装
                   </button>
+                )}
+                {runtimeOutdated && !runtimeOutdated.canAutoChainOfficial && runtimeOutdated.kind === 'unavailable' && (
+                  <small class="amber">
+                    {runtimeOutdated.reason === 'usb_detached'
+                      ? '请先插回绑定了该公共组件的 U 盘后再重试。'
+                      : `依赖组件 ${runtimeOutdated.requiredId || ''} 当前不可用，请先在插件中心检查其状态。`}
+                  </small>
+                )}
+                {runtimeOutdated && !runtimeOutdated.canAutoChainOfficial && runtimeOutdated.kind === 'outdated' && runtimeOutdated.requiredRepo && (
+                  <a
+                    class="market-err-link"
+                    href={marketReleasePageUrl(runtimeOutdated.requiredRepo)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    查看依赖组件 {runtimeOutdated.requiredId || runtimeOutdated.requiredRepo} <ArrowUpRight size={13} />
+                  </a>
                 )}
                 {releaseUrl && (
                   <a
@@ -865,9 +1024,10 @@ export function ReleaseModal({
             </Failure>
             {showSpaceCleanup && !installing && (
               <SpaceCleanupPanel
-                freeBytes={release.plugin_free_bytes}
+                targetStorage={effectiveStorage}
+                freeBytes={effectiveStorage === 'usb' ? release.usb_free_bytes : release.plugin_free_bytes}
                 onFreed={() => Promise.all([onInstalled(), refreshReleaseSilently()]).then(() => undefined)}
-                onRetry={() => void doInstall(pkgId, isChainMode ? smartPlan.sharedRuntimeRepo : runtimeOutdated?.requiredRepo)}
+                onRetry={triggerRetry}
                 onSwitchLight={onSwitchRepo}
               />
             )}
@@ -1335,6 +1495,7 @@ export function Marketplace({
           repoMeta={selected.meta}
           preferredVariant={selected.preferredVariant}
           installed={installedByRepo.get(selected.repo.toLowerCase())}
+          runtimeStorage={installedItems.find((i) => i.id === OFFICIAL_RUNTIME_ID)?.storage_location}
           close={() => setSelected(undefined)}
           onInstalled={onInstalled}
           onOpenImport={onOpenImport}

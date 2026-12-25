@@ -6,6 +6,7 @@ import {
   OFFICIAL_RUNTIME_ID,
   type PluginInventory,
   type PluginItem,
+  type StorageTarget,
 } from './rpkg'
 import { clearPluginRollback, pluginControl } from './rpkg-api'
 import { Badge, Button, bytes, Failure, useConsole } from './ui'
@@ -16,12 +17,14 @@ type UpdateBackupInfo = {
 }
 
 export function SpaceCleanupPanel({
+  targetStorage = 'internal',
   freeBytes,
   onFreed,
   onRetry,
   onSwitchLight,
   retryLabel = '重试安装',
 }: {
+  targetStorage?: StorageTarget
   freeBytes?: number
   onFreed?: () => Promise<void> | void
   onRetry?: () => void
@@ -73,19 +76,31 @@ export function SpaceCleanupPanel({
     }
   }
 
+  const isUsb = targetStorage === 'usb'
   const hasBoxInstalled = items.some((i) => i.id === OFFICIAL_RUNTIME_ID)
-  const rollbackItems = items.filter((i) => i.rollback_available || (i.prev_bytes ?? 0) > 0)
-  const sortedItems = items.slice().sort((a, b) => (b.disk_bytes ?? 0) - (a.disk_bytes ?? 0))
-  const hasBackup = !!updateInfo?.backup?.exists
-  const liveFree = freeBytes ?? status?.storage?.plugin_free_bytes
+  const rollbackItems = items.filter((i) => {
+    const itemIsUsb = i.storage_location === 'usb'
+    if (isUsb) {
+      return itemIsUsb && (i.rollback_available || (i.prev_bytes ?? 0) > 0)
+    }
+    if (itemIsUsb) return (i.internal_prev_bytes ?? 0) > 0
+    return i.rollback_available || (i.prev_bytes ?? 0) > 0
+  })
+  const sortedItems = items
+    .filter((i) => (isUsb ? i.storage_location === 'usb' : i.storage_location !== 'usb'))
+    .slice()
+    .sort((a, b) => (b.disk_bytes ?? 0) - (a.disk_bytes ?? 0))
+  const hasBackup = !isUsb && !!updateInfo?.backup?.exists
+  const liveFree = freeBytes ?? (isUsb ? undefined : status?.storage?.plugin_free_bytes)
   const hasAnyRow = hasBackup || rollbackItems.length > 0 || sortedItems.length > 0
+  const heading = isUsb ? '快速释放 USB 空间' : '快速释放闪存空间'
 
   return (
-    <div class="inset space-cleanup" role="region" aria-label="快速释放闪存空间">
+    <div class="inset space-cleanup" role="region" aria-label={heading}>
       <div class="row wrap between rpkg-gap-xs">
         <div class="row rpkg-gap-xs">
           <HardDrive size={15} class="amber" />
-          <b>快速释放闪存空间</b>
+          <b>{heading}</b>
           {typeof liveFree === 'number' && liveFree >= 0 && (
             <small class="muted">当前剩余 {bytes(liveFree)}</small>
           )}
@@ -146,37 +161,40 @@ export function SpaceCleanupPanel({
             </div>
           )}
 
-          {rollbackItems.map((item) => (
-            <div class="space-cleanup-row" key={`rb-${item.id}`}>
-              <div class="space-cleanup-info">
-                <div class="row wrap rpkg-gap-xs">
-                  <b>{item.manifest.name}</b>
-                  <Badge tone="muted">回滚备份</Badge>
+          {rollbackItems.map((item) => {
+            const rbBytes = !isUsb && item.storage_location === 'usb' ? (item.internal_prev_bytes ?? 0) : (item.prev_bytes ?? 0)
+            return (
+              <div class="space-cleanup-row" key={`rb-${item.id}`}>
+                <div class="space-cleanup-info">
+                  <div class="row wrap rpkg-gap-xs">
+                    <b>{item.manifest.name}</b>
+                    <Badge tone="muted">回滚备份</Badge>
+                  </div>
+                  <small class="muted">
+                    {[
+                      item.previous_version ? `旧版 v${item.previous_version}` : '',
+                      rbBytes > 0 ? bytes(rbBytes) : '保留回滚文件',
+                    ].filter(Boolean).join(' · ')}
+                  </small>
                 </div>
-                <small class="muted">
-                  {[
-                    item.previous_version ? `旧版 v${item.previous_version}` : '',
-                    (item.prev_bytes ?? 0) > 0 ? bytes(item.prev_bytes) : '保留回滚文件',
-                  ].filter(Boolean).join(' · ')}
-                </small>
+                <Button
+                  class="inline-btn"
+                  busy={busyKey === `rb:${item.id}`}
+                  disabled={!!busyKey}
+                  onClick={() =>
+                    void runCleanup(`rb:${item.id}`, async () => {
+                      const res = await clearPluginRollback(item.id)
+                      return res.freed_bytes > 0
+                        ? `已清理 ${item.manifest.name} 回滚备份，释放 ${bytes(res.freed_bytes)}`
+                        : `已清理 ${item.manifest.name} 回滚备份`
+                    })
+                  }
+                >
+                  清理回滚备份
+                </Button>
               </div>
-              <Button
-                class="inline-btn"
-                busy={busyKey === `rb:${item.id}`}
-                disabled={!!busyKey}
-                onClick={() =>
-                  void runCleanup(`rb:${item.id}`, async () => {
-                    const res = await clearPluginRollback(item.id)
-                    return res.freed_bytes > 0
-                      ? `已清理 ${item.manifest.name} 回滚备份，释放 ${bytes(res.freed_bytes)}`
-                      : `已清理 ${item.manifest.name} 回滚备份`
-                  })
-                }
-              >
-                清理回滚备份
-              </Button>
-            </div>
-          ))}
+            )
+          })}
 
           {sortedItems.length > 0 && (
             <div class="space-cleanup-sub">
