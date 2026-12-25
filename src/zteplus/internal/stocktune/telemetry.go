@@ -425,13 +425,14 @@ func (e *Engine) InspectWiFi(ctx context.Context, hw hwprofile.Profile) (WiFiSta
 		if hasBase {
 			detail.Enabled = br.Fields["RadioStatus"] != "0"
 			detail.AutoChannel = br.Fields["AutoChannelEnabled"] == "1"
+			detail.Virtual = strings.TrimSpace(br.Fields["VirtualCard"]) == "1"
 			if detail.Channel == 0 {
 				detail.Channel, _ = strconv.Atoi(br.Fields["Channel"])
 			}
 			detail.WidthSetting = formatCSPBandWidth(br.Fields["BandWidth"])
 			detail.TxPowerMode = formatCSPTxPower(br.Fields["PowerEnhance"], br.Fields["TxPower"])
 		}
-		if e.caps.HasWlanMgr && e.cmd != nil {
+		if !detail.Virtual && e.caps.HasWlanMgr && e.cmd != nil {
 			if raw, _, err := e.cmd.Run(ctx, "sendcmd", "1", "wlan_mgr", "get_channel_list", strconv.Itoa(cardIdx)); err == nil {
 				detail.LegalChannels = parseLegalChannels(raw)
 			}

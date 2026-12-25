@@ -1650,6 +1650,9 @@ func (e *Engine) WiFiTune(ctx context.Context, req WiFiTuneRequest) (ActionResul
 	if row == nil {
 		return ActionResult{}, fmt.Errorf("unsupported_on_device: 未找到 %s 对应的 WLANBase 行", band)
 	}
+	if strings.TrimSpace(row.Fields["VirtualCard"]) == "1" {
+		return ActionResult{}, fmt.Errorf("unsupported_on_device: 当前机型为纯有线路由器（%s 仅含 EasyMesh 虚拟配置 VirtualCard=1），无本地 Wi-Fi 射频可调", band)
+	}
 	rowNo := row.No
 
 	var changes []ChangeItem

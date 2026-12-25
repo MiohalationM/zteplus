@@ -464,6 +464,10 @@ func TestListBackupsSharedKeyAndStaleManifests(t *testing.T) {
 	if !ok {
 		t.Fatal("sr7410 profile missing")
 	}
+	sr10Prof, ok := ztecfg.ProfileByID("sr1010")
+	if !ok {
+		t.Fatal("sr1010 profile missing")
+	}
 
 	base := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
 	cases := []struct {
@@ -526,6 +530,21 @@ func TestListBackupsSharedKeyAndStaleManifests(t *testing.T) {
 			wantID:      "sr7420",
 			wantModel:   "中兴问天 BE7200 Max（ZXSLC SR7420）",
 		},
+		{
+			dir:         "20261220-010008-sr1010-stale-be5100",
+			manifestID:  "be5100",
+			manifestMod: beProf.DisplayName,
+			blob:        syntheticConfigBlob(t, sr10Prof.Keys[0], ""),
+			wantID:      "sr1010",
+			wantModel:   sr10Prof.DisplayName,
+		},
+		{
+			dir:        "20261220-010009-sr1010-xml",
+			manifestID: "auto",
+			blob:       syntheticConfigBlob(t, sr10Prof.Keys[0], `<DM name="HostName" val="ZXSLC SR1010-test"/>`),
+			wantID:     "sr1010",
+			wantModel:  sr10Prof.DisplayName,
+		},
 	}
 
 	for i, tc := range cases {
@@ -565,6 +584,10 @@ func TestFindExistingVerifiedBackupForProfileIsolatesSharedKeySiblings(t *testin
 	sr74Prof, ok := ztecfg.ProfileByID("sr7410")
 	if !ok {
 		t.Fatal("sr7410 profile missing")
+	}
+	sr10Prof, ok := ztecfg.ProfileByID("sr1010")
+	if !ok {
+		t.Fatal("sr1010 profile missing")
 	}
 	sharedKP := sr73Prof.Keys[0]
 	const host = "192.168.5.1"
@@ -646,6 +669,21 @@ func TestFindExistingVerifiedBackupForProfileIsolatesSharedKeySiblings(t *testin
 		got, _, ok := findExistingVerifiedBackupForProfile(wd, host, "sr7410")
 		if !ok || got != dir {
 			t.Fatalf("sr7410 lookup = (%q, %v), want (%q, true)", got, ok, dir)
+		}
+	})
+
+	t.Run("stale be5100 manifest with sr1010 key isolates to sr1010", func(t *testing.T) {
+		wd := t.TempDir()
+		dir := seedBackupDir(t, wd, "20261220-010000-stock", syntheticConfigBlob(t, sr10Prof.Keys[0], ""), workflow.Manifest{
+			Host:      host,
+			ProfileID: "be5100",
+		}, true)
+		if got, _, ok := findExistingVerifiedBackupForProfile(wd, host, "be5100"); ok {
+			t.Fatalf("be5100 lookup unexpectedly matched sr1010-key backup %q", got)
+		}
+		got, _, ok := findExistingVerifiedBackupForProfile(wd, host, "sr1010")
+		if !ok || got != dir {
+			t.Fatalf("sr1010 lookup = (%q, %v), want (%q, true)", got, ok, dir)
 		}
 	})
 }

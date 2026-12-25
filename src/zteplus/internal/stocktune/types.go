@@ -166,6 +166,7 @@ type WiFiRadioDetail struct {
 	ClientCount   int     `json:"client_count"`
 	LegalChannels []int   `json:"legal_channels,omitempty"`
 	MLO           bool    `json:"mlo,omitempty"`
+	Virtual       bool    `json:"virtual,omitempty"`
 }
 
 type WiFiStationDetail struct {

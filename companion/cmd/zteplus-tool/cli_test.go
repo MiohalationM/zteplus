@@ -94,7 +94,7 @@ func TestCLIProfiles(t *testing.T) {
 	for _, p := range env.Data {
 		byID[p.ID] = profileSnap{p.Model, p.BoardType, p.NoPluginPlatform, p.LitePlatform, p.SupportTier, p.Capabilities}
 	}
-	for _, id := range []string{"be5100", "sr7410", "sr7310", "sr7110", "e2631", "sr7420", "sr1010"} {
+	for _, id := range []string{"be5100", "sr7410", "sr7310", "sr7110", "e2631", "sr7011", "sr7420", "sr1010"} {
 		if _, ok := byID[id]; !ok {
 			t.Fatalf("missing profile %q in %s", id, out.String())
 		}
@@ -102,7 +102,7 @@ func TestCLIProfiles(t *testing.T) {
 	if got := byID["sr7420"]; got.BoardType != "SR7420" || got.Model != "BE7200 Max / ZXSLC SR7420" || got.Capabilities.InstallProduct != "zteplus" {
 		t.Fatalf("unexpected BE7200 Max profile: %+v", got)
 	}
-	if got := byID["sr1010"]; got.BoardType != "SR1010" || got.Model != "星云 MAX / ZXSLC SR1010" || got.Capabilities.InstallProduct != "zteplus" {
+	if got := byID["sr1010"]; got.BoardType != "SR1010" || got.Model != "星云 MAX / ZXSLC SR1010" || got.SupportTier != "full" || got.Capabilities.InstallProduct != "zteplus" {
 		t.Fatalf("unexpected SR1010 profile: %+v", got)
 	}
 	if got := byID["e2631"]; got.BoardType != "E1630" || !got.NoPluginPlatform || !got.LitePlatform || got.SupportTier != "lite_beta" || got.Model == "" {
@@ -418,8 +418,32 @@ func TestCLIFlagsAfterSubcommandHelpAndExplicitHostGuard(t *testing.T) {
 	if err := run([]string{"--cli", "profiles", "--json"}, &out, &errOut); err != nil {
 		t.Fatalf("--cli profiles --json: %v", err)
 	}
-	if !strings.Contains(out.String(), `"ok": true`) || !strings.Contains(out.String(), "sr7310") || !strings.Contains(out.String(), "sr7110") || !strings.Contains(out.String(), "e2631") {
+	if !strings.Contains(out.String(), `"ok": true`) || !strings.Contains(out.String(), "sr7310") || !strings.Contains(out.String(), "sr7110") || !strings.Contains(out.String(), "e2631") || !strings.Contains(out.String(), "sr1010") {
 		t.Fatalf("unexpected --cli profiles --json output: %s", out.String())
+	}
+	var profEnv struct {
+		OK   bool `json:"ok"`
+		Data []struct {
+			ID           string                     `json:"id"`
+			BoardType    string                     `json:"board_type"`
+			SupportTier  string                     `json:"support_tier"`
+			Capabilities ztecfg.ProfileCapabilities `json:"capabilities"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &profEnv); err != nil {
+		t.Fatalf("decode --cli profiles --json: %v", err)
+	}
+	foundSR1010 := false
+	for _, p := range profEnv.Data {
+		if p.ID == "sr1010" {
+			foundSR1010 = true
+			if p.BoardType != "SR1010" || p.SupportTier != "full" || p.Capabilities.InstallProduct != "zteplus" {
+				t.Fatalf("--cli profiles --json sr1010 = %+v", p)
+			}
+		}
+	}
+	if !foundSR1010 {
+		t.Fatalf("--cli profiles --json missing sr1010: %s", out.String())
 	}
 
 	// 4. Extra positional args fail closed.

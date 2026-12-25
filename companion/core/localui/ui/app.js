@@ -405,7 +405,11 @@
     var name = String(p.display_name || "").trim();
     if (name) {
       name = name.replace(/[（(].*$/, "").trim();
-      name = name.replace(/^中兴[^\s]+\s+/, "").trim();
+      if (/^中兴[^\s]+\s+(?:BE|AX|AC|E\d|SR\d)/i.test(name)) {
+        name = name.replace(/^中兴[^\s]+\s+/, "").trim();
+      } else {
+        name = name.replace(/^中兴/, "").trim();
+      }
       if (name) { return name; }
     }
     return String(p.board_type || p.id || "").trim();

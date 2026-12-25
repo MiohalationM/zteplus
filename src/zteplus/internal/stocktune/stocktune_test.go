@@ -1830,3 +1830,166 @@ func TestSystemPrefsSyncsLedTimerCfgAndRollsBack(t *testing.T) {
 		t.Fatalf("after rollback: EnableLEDCfg=%q LedSchedule=%q, want 1/1", gotLED, gotSched)
 	}
 }
+
+func TestVirtualCardWiredOnlyGuard(t *testing.T) {
+	t.Run("wired_only_inspect_and_tune_fail_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		fs := newMemFS()
+		csp := newFakeCSP()
+		csp.tables["WLANBase"] = []map[string]string{
+			{"ViewName": "DEV.WIFI.RD1", "Band": "0", "VirtualCard": "1", "RadioStatus": "1", "Channel": "0", "AutoChannelEnabled": "1", "BandWidth": "2", "PowerEnhance": "0", "TxPower": "1"},
+			{"ViewName": "DEV.WIFI.RD2", "Band": "1", "VirtualCard": "1", "RadioStatus": "1", "Channel": "0", "AutoChannelEnabled": "1", "BandWidth": "2", "PowerEnhance": "0", "TxPower": "1"},
+		}
+		csp.tables["WLANAD"] = nil
+
+		eng := NewEngine(Options{
+			ConfigDir: dir,
+			FS:        fs,
+			Cmd:       csp,
+			Capabilities: &Capabilities{
+				HasSendcmd:    true,
+				HasIW:         false,
+				HasWlanMgr:    true,
+				WiFiApplyMode: "wlan_mgr_hot",
+				CSPTables:     map[string]bool{"WLANBase": true, "WLANAD": true},
+			},
+		})
+		defer eng.Close()
+
+		// a) InspectWiFi marks both 2.4G and 5G entries Virtual: true and skips wlan_mgr get_channel_list.
+		rep, err := eng.InspectWiFi(context.Background(), hwprofile.Profile{BoardType: "SR1010", WiFiVendor: "generic"})
+		if err != nil {
+			t.Fatalf("InspectWiFi on wired-only VirtualCard=1 failed: %v", err)
+		}
+		if len(rep.Radios) != 2 {
+			t.Fatalf("expected 2 virtual radio entries, got %d: %+v", len(rep.Radios), rep.Radios)
+		}
+		for i, wantBand := range []string{"2.4G", "5G"} {
+			r := rep.Radios[i]
+			if r.Band != wantBand || !r.Virtual || len(r.LegalChannels) != 0 {
+				t.Fatalf("radio[%d] = %+v, want band=%s Virtual=true empty LegalChannels", i, r, wantBand)
+			}
+		}
+		csp.mu.Lock()
+		for _, c := range csp.calls {
+			if strings.Contains(c, "wlan_mgr get_channel_list") {
+				csp.mu.Unlock()
+				t.Fatalf("InspectWiFi should skip wlan_mgr get_channel_list for VirtualCard=1, calls=%v", csp.calls)
+			}
+		}
+		csp.calls = nil
+		csp.mu.Unlock()
+
+		// b) WiFiTune fails closed with unsupported_on_device for both DryRun=true and DryRun=false,
+		// without executing any sendcmd DB set or starting a transaction.
+		ch24 := 6
+		ch5 := 149
+		for _, tc := range []struct {
+			band   string
+			ch     int
+			dryRun bool
+		}{
+			{"2.4g", ch24, true},
+			{"2.4g", ch24, false},
+			{"5g", ch5, true},
+			{"5g", ch5, false},
+		} {
+			ch := tc.ch
+			_, err := eng.WiFiTune(context.Background(), WiFiTuneRequest{
+				DryRun:  tc.dryRun,
+				Band:    tc.band,
+				Channel: &ch,
+			})
+			if err == nil {
+				t.Fatalf("WiFiTune(band=%s, dryRun=%v) unexpectedly succeeded on VirtualCard=1", tc.band, tc.dryRun)
+			}
+			if !strings.Contains(err.Error(), "unsupported_on_device") || !strings.Contains(err.Error(), "VirtualCard=1") {
+				t.Fatalf("WiFiTune(band=%s, dryRun=%v) err = %q, want unsupported_on_device + VirtualCard=1", tc.band, tc.dryRun, err.Error())
+			}
+			if eng.Status().Pending != nil {
+				t.Fatalf("WiFiTune(band=%s, dryRun=%v) left unexpected pending tx: %+v", tc.band, tc.dryRun, eng.Status().Pending)
+			}
+		}
+		csp.mu.Lock()
+		defer csp.mu.Unlock()
+		for _, c := range csp.calls {
+			if strings.Contains(c, "DB set") || strings.Contains(c, "wlansetall") || strings.Contains(c, "get_channel_list") {
+				t.Fatalf("WiFiTune on VirtualCard=1 executed forbidden command %q (all calls: %v)", c, csp.calls)
+			}
+		}
+		if csp.dbSaves != 0 || len(csp.reloads) != 0 {
+			t.Fatalf("WiFiTune on VirtualCard=1 mutated router state: dbSaves=%d reloads=%v", csp.dbSaves, csp.reloads)
+		}
+	})
+
+	t.Run("normal_wireless_virtualcard_zero_or_omitted", func(t *testing.T) {
+		for _, vc := range []string{"0", ""} {
+			label := "omitted"
+			if vc != "" {
+				label = "zero"
+			}
+			t.Run(label, func(t *testing.T) {
+				dir := t.TempDir()
+				fs := newMemFS()
+				csp := newFakeCSP()
+				if vc != "" {
+					csp.tables["WLANBase"][0]["VirtualCard"] = vc
+					csp.tables["WLANBase"][1]["VirtualCard"] = vc
+				}
+				eng := NewEngine(Options{
+					ConfigDir: dir,
+					FS:        fs,
+					Cmd:       csp,
+					Capabilities: &Capabilities{
+						HasSendcmd:    true,
+						HasIW:         true,
+						IWPath:        "/sbin/iw",
+						HasWlanMgr:    true,
+						WiFiApplyMode: "wlan_mgr_hot",
+						CSPTables:     map[string]bool{"WLANBase": true, "WLANAD": true},
+					},
+					Timing: &TimingPolicy{
+						PollInterval:      10 * time.Millisecond,
+						WiFiReadyGuard:    200 * time.Millisecond,
+						WiFiConfirmWindow: 200 * time.Millisecond,
+					},
+					ReadyProbe: func(context.Context, int) bool { return true },
+				})
+				defer eng.Close()
+
+				rep, err := eng.InspectWiFi(context.Background(), hwprofile.Profile{WiFiVendor: "qualcomm"})
+				if err != nil {
+					t.Fatalf("InspectWiFi failed: %v", err)
+				}
+				if len(rep.Radios) != 2 {
+					t.Fatalf("expected 2 radios, got %+v", rep.Radios)
+				}
+				for i, r := range rep.Radios {
+					if r.Virtual {
+						t.Fatalf("radio[%d] unexpectedly marked Virtual=true: %+v", i, r)
+					}
+					if len(r.LegalChannels) == 0 {
+						t.Fatalf("radio[%d] missing LegalChannels: %+v", i, r)
+					}
+				}
+				rawJSON, err := json.Marshal(rep.Radios)
+				if err != nil || strings.Contains(string(rawJSON), `"virtual"`) {
+					t.Fatalf("non-virtual radios should omit virtual JSON field: %s (err=%v)", rawJSON, err)
+				}
+
+				ch := 149
+				dryRes, err := eng.WiFiTune(context.Background(), WiFiTuneRequest{DryRun: true, Band: "5g", Channel: &ch})
+				if err != nil || !dryRes.DryRun || len(dryRes.Changes) == 0 {
+					t.Fatalf("WiFiTune dry-run failed on normal wireless router: err=%v res=%+v", err, dryRes)
+				}
+				res, err := eng.WiFiTune(context.Background(), WiFiTuneRequest{Band: "5g", Channel: &ch})
+				if err != nil || !res.Applied || res.TransactionID == "" {
+					t.Fatalf("WiFiTune apply failed on normal wireless router: err=%v res=%+v", err, res)
+				}
+				if _, err := eng.Cancel(context.Background(), res.TransactionID); err != nil {
+					t.Fatalf("Cancel WiFiTune failed: %v", err)
+				}
+			})
+		}
+	})
+}

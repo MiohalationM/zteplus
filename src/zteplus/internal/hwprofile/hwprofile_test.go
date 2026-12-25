@@ -409,31 +409,84 @@ func TestProbeSR7420ProPorts(t *testing.T) {
 	}
 }
 
-func TestProbeSR1010WiredStandardPorts(t *testing.T) {
+func TestProbeSR1010WiredOnly5x25GAndUSB3(t *testing.T) {
 	fs := &fakeFS{
 		files: map[string]string{
-			"/proc/capability/boardtype": "type: SR1010\ncpuname: ZX279133\ncpuprocess: 2\ntotalram: 512M\nflashsize: 128M\n",
-			"/proc/meminfo":              "MemTotal: 456972 kB\n",
+			"/proc/capability/boardtype": "type       : SR1010\n" +
+				"flag       : 1\n" +
+				"vid        : 23\n" +
+				"cpuname    : ZX279133\n" +
+				"cpumanu    : ZTE\n" +
+				"cpuprocess : 2\n" +
+				"cpufrequen : 1000MHZ\n" +
+				"totalram   : 512M\n" +
+				"rammanu    : Winbond\n" +
+				"flashsize  : 128M\n",
+			"/proc/meminfo": "MemTotal:         456972 kB\nMemAvailable:     290000 kB\n",
+			"/proc/sys/net/netfilter/nf_conntrack_max": "20000\n",
+			"/proc/zte/sys/ffe/ffeinfo":                "version:3.6.6\nenable:1\nmax flow:40000\nnpuinfo:\nenable:1\n",
+			"/proc/capability/portinfo":                "wan : 1\nlan : 4\nusb : 1\nwifi : 2\n",
 			"/proc/capability/ethernetmac": "IfName Speed Duplex\n" +
-				"eth0 2500Mbps full\neth1 2500Mbps full\neth2 2500Mbps full\neth3 2500Mbps full\neth4 2500Mbps full\nwan_lport: 0\n",
-			"/proc/capability/portinfo":   "wan : 16\nlan : 3\nusb : 1\n",
+				"eth0 2500Mbps full\n" +
+				"eth1 2500Mbps full\n" +
+				"eth2 2500Mbps full\n" +
+				"eth3 2500Mbps full\n" +
+				"eth4 2500Mbps full\n" +
+				"wan_lport: 0\n",
+			"/proc/modules":               "usbcore 123456 1 xhci_hcd, Live 0x00000000\n",
 			"/sys/class/net/eth0/carrier": "1\n",
+			"/sys/class/net/eth1/carrier": "1\n",
+			"/sys/class/net/eth2/carrier": "0\n",
+			"/sys/class/net/eth3/carrier": "0\n",
+			"/sys/class/net/eth4/carrier": "0\n",
+		},
+		dirs: map[string][]string{
+			"/sys/class/ieee80211": {},
+			"/sys/bus/usb/devices": {"usb1", "usb2", "1-0:1.0", "2-0:1.0"},
 		},
 	}
+
 	p := Probe(context.Background(), fs, nil)
-	if p.BoardType != "SR1010" || p.Tier != TierStandard || p.WiFiVendor != "generic" || p.HasMLO || !p.USB.Present {
-		t.Fatalf("unexpected SR1010 hardware profile: %+v", p)
+	if p.BoardType != "SR1010" || p.CPUName != "ZX279133" || p.CPUCores != 2 || p.RAMMB != 512 || p.FlashMB != 128 {
+		t.Fatalf("SR1010 identity mismatch: %+v", p)
 	}
-	if len(p.Ports) != 5 {
-		t.Fatalf("SR1010 ports: %+v", p.Ports)
+	if p.Tier != TierStandard {
+		t.Fatalf("SR1010 tier = %q, want standard", p.Tier)
 	}
-	for i := range p.Ports {
-		if p.Ports[i].MaxSpeedMbps != 2500 {
-			t.Errorf("SR1010 port %d: got %d Mbps, want 2500", i, p.Ports[i].MaxSpeedMbps)
+	if p.Limits != LimitsForTier(TierStandard) {
+		t.Fatalf("SR1010 limits = %+v, want %+v", p.Limits, LimitsForTier(TierStandard))
+	}
+	if p.FFEMaxFlows != 40000 {
+		t.Fatalf("SR1010 FFEMaxFlows = %d, want 40000", p.FFEMaxFlows)
+	}
+	if p.WiFiVendor != "generic" || p.HasMLO {
+		t.Fatalf("SR1010 wired-only wifi mismatch: vendor=%q mlo=%v", p.WiFiVendor, p.HasMLO)
+	}
+	if !p.USB.Present || p.USB.Ports != 1 || p.USB.ConnectedDevices != 0 {
+		t.Fatalf("SR1010 USB mismatch: %+v", p.USB)
+	}
+	wantPorts := []EthPort{
+		{Name: "eth0", MaxSpeedMbps: 2500, Role: "wan", LinkUp: true},
+		{Name: "eth1", MaxSpeedMbps: 2500, Role: "lan", LinkUp: true},
+		{Name: "eth2", MaxSpeedMbps: 2500, Role: "lan", LinkUp: false},
+		{Name: "eth3", MaxSpeedMbps: 2500, Role: "lan", LinkUp: false},
+		{Name: "eth4", MaxSpeedMbps: 2500, Role: "lan", LinkUp: false},
+	}
+	if len(p.Ports) != len(wantPorts) {
+		t.Fatalf("SR1010 port count = %d, want %d: %+v", len(p.Ports), len(wantPorts), p.Ports)
+	}
+	for i, want := range wantPorts {
+		if p.Ports[i] != want {
+			t.Fatalf("SR1010 port[%d] = %+v, want %+v", i, p.Ports[i], want)
 		}
 	}
 	if !p.HasCapability(Cap25G) || !p.HasCapability(CapUSB) {
-		t.Fatalf("SR1010 missing expected capabilities: %+v", p.Capabilities)
+		t.Fatalf("SR1010 missing expected 25g/usb caps: %v", p.Capabilities)
+	}
+	for _, forbidden := range []string{CapWiFiQualcomm, CapWiFiMediaTek, CapMLO, CapProRAM} {
+		if p.HasCapability(forbidden) {
+			t.Fatalf("SR1010 should not advertise %q capability: %v", forbidden, p.Capabilities)
+		}
 	}
 }
 
