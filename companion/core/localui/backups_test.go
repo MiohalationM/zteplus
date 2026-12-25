@@ -476,6 +476,10 @@ func TestListBackupsSharedKeyAndStaleManifests(t *testing.T) {
 	if !ok {
 		t.Fatal("sr6001t profile missing")
 	}
+	e2631tProf, ok := ztecfg.ProfileByID("e2631t")
+	if !ok {
+		t.Fatal("e2631t profile missing")
+	}
 
 	base := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
 	cases := []struct {
@@ -583,6 +587,21 @@ func TestListBackupsSharedKeyAndStaleManifests(t *testing.T) {
 			wantID:     "sr6001t",
 			wantModel:  sr6001tProf.DisplayName,
 		},
+		{
+			dir:         "20261220-010014-e2631t-stale-be5100",
+			manifestID:  "be5100",
+			manifestMod: beProf.DisplayName,
+			blob:        syntheticConfigBlob(t, e2631tProf.Keys[0], ""),
+			wantID:      "e2631t",
+			wantModel:   e2631tProf.DisplayName,
+		},
+		{
+			dir:        "20261220-010015-e2631t-xml",
+			manifestID: "auto",
+			blob:       syntheticConfigBlob(t, e2631tProf.Keys[0], `<DM name="ModelName" val="ZXHN E2631_T"/>`),
+			wantID:     "e2631t",
+			wantModel:  e2631tProf.DisplayName,
+		},
 	}
 
 	for i, tc := range cases {
@@ -634,6 +653,10 @@ func TestFindExistingVerifiedBackupForProfileIsolatesSharedKeySiblings(t *testin
 	sr6001tProf, ok := ztecfg.ProfileByID("sr6001t")
 	if !ok {
 		t.Fatal("sr6001t profile missing")
+	}
+	e2631tProf, ok := ztecfg.ProfileByID("e2631t")
+	if !ok {
+		t.Fatal("e2631t profile missing")
 	}
 	sharedKP := sr73Prof.Keys[0]
 	const host = "192.168.5.1"
@@ -768,6 +791,27 @@ func TestFindExistingVerifiedBackupForProfileIsolatesSharedKeySiblings(t *testin
 			t.Fatalf("sr6001t lookup = (%q, %v), want (%q, true)", got, ok, dir)
 		}
 	})
+
+	t.Run("stale be5100 manifest with e2631t key isolates to e2631t", func(t *testing.T) {
+		wd := t.TempDir()
+		dir := seedBackupDir(t, wd, "20261220-010000-stock", syntheticConfigBlob(t, e2631tProf.Keys[0], ""), workflow.Manifest{
+			Host:      host,
+			ProfileID: "be5100",
+		}, true)
+		if got, _, ok := findExistingVerifiedBackupForProfile(wd, host, "be5100"); ok {
+			t.Fatalf("be5100 lookup unexpectedly matched e2631t-key backup %q", got)
+		}
+		if got, _, ok := findExistingVerifiedBackupForProfile(wd, host, "e2631"); ok {
+			t.Fatalf("e2631 lookup unexpectedly matched e2631t-key backup %q", got)
+		}
+		if got, _, ok := findExistingVerifiedBackupForProfile(wd, host, "sr6001t"); ok {
+			t.Fatalf("sr6001t lookup unexpectedly matched e2631t-key backup %q", got)
+		}
+		got, _, ok := findExistingVerifiedBackupForProfile(wd, host, "e2631t")
+		if !ok || got != dir {
+			t.Fatalf("e2631t lookup = (%q, %v), want (%q, true)", got, ok, dir)
+		}
+	})
 }
 
 func TestConnectRejectsPinnedProPlusOnMaxWithoutAutoBackup(t *testing.T) {
@@ -826,7 +870,11 @@ func TestUIContainsSR7310FallbackProfileOptions(t *testing.T) {
 	if got := strings.Count(html, wantOpt6001T); got != 1 {
 		t.Fatalf("expected 1 sr6001t fallback option in index.html, got %d", got)
 	}
-	const wantAuto = `<option value="auto">自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000 / AX3000 Pro+ / 巡天青春版 AX1500）</option>`
+	const wantOptE2631T = `<option value="e2631t">中兴巡天 AX3000T（ZXHN E2631_T · 仅基础工具箱）</option>`
+	if got := strings.Count(html, wantOptE2631T); got != 1 {
+		t.Fatalf("expected 1 e2631t fallback option in index.html, got %d", got)
+	}
+	const wantAuto = `<option value="auto">自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000 / AX3000 Pro+ / 巡天青春版 AX1500 / 巡天 AX3000T）</option>`
 	if got := strings.Count(html, wantAuto); got != 1 {
 		t.Fatalf("expected 1 updated auto option in index.html, got %d", got)
 	}
@@ -849,8 +897,11 @@ func TestUIContainsSR7310FallbackProfileOptions(t *testing.T) {
 	if !strings.Contains(string(jsBytes), "巡天青春版 AX1500") {
 		t.Fatal("app.js auto option fallback missing 巡天青春版 AX1500")
 	}
-	if !strings.Contains(string(jsBytes), `rawSel === "sr6001t"`) {
-		t.Fatal("app.js resolveEffectiveCapabilities missing explicit sr6001t branch")
+	if !strings.Contains(string(jsBytes), "巡天 AX3000T") {
+		t.Fatal("app.js auto option fallback missing 巡天 AX3000T")
+	}
+	if !strings.Contains(string(jsBytes), `rawSel === "sr6001t" || rawSel === "e2631t"`) {
+		t.Fatal("app.js resolveEffectiveCapabilities missing explicit sr6001t/e2631t branch")
 	}
 }
 
@@ -1053,6 +1104,7 @@ func TestTier1ConfigOnlyUIAndAPIContract(t *testing.T) {
 	foundE2631 := false
 	foundBE5100 := false
 	foundSR6001T := false
+	foundE2631T := false
 	for _, p := range profiles {
 		if p.ID == "e2631" {
 			foundE2631 = true
@@ -1076,9 +1128,19 @@ func TestTier1ConfigOnlyUIAndAPIContract(t *testing.T) {
 				t.Fatalf("sr6001t profile option = %+v", p)
 			}
 		}
+		if p.ID == "e2631t" {
+			foundE2631T = true
+			if p.SupportTier != "tier1_config" || p.BoardType != "E2631T" || p.AutostartMode != "none" ||
+				p.Capabilities.Tier != "tier1_config" || p.Capabilities.CanSSH || p.Capabilities.CanManageSSHKeys ||
+				p.Capabilities.CanInstall || p.Capabilities.InstallProduct != "" ||
+				p.Capabilities.CanLockUpgrade || p.Capabilities.CanRestoreStandard ||
+				p.Capabilities.CanStockTuning || p.Capabilities.CanResetPanelPassword {
+				t.Fatalf("e2631t profile option = %+v", p)
+			}
+		}
 	}
-	if !foundE2631 || !foundBE5100 || !foundSR6001T {
-		t.Fatalf("missing expected profiles: foundE2631=%v foundBE5100=%v foundSR6001T=%v", foundE2631, foundBE5100, foundSR6001T)
+	if !foundE2631 || !foundBE5100 || !foundSR6001T || !foundE2631T {
+		t.Fatalf("missing expected profiles: foundE2631=%v foundBE5100=%v foundSR6001T=%v foundE2631T=%v", foundE2631, foundBE5100, foundSR6001T, foundE2631T)
 	}
 
 	// 2. app.js wires capability-driven gating, isLiteBeta, isTier1ConfigOnly, and applyTier1ControlState in setBusy(false).
@@ -1148,8 +1210,8 @@ func TestTier1ConfigOnlyUIAndAPIContract(t *testing.T) {
 	srv.mu.Unlock()
 	h := srv.routes()
 	hdrs := map[string]string{"X-ZTEPlus-Token": srv.token}
-	// Stock tuning remains strictly blocked (HTTP 400) on Lite-Beta e2631/sr6110 and tier1_config sr6001t.
-	for _, blockedID := range []string{"e2631", "sr6110", "sr6001t"} {
+	// Stock tuning remains strictly blocked (HTTP 400) on Lite-Beta e2631/sr6110 and tier1_config sr6001t/e2631t.
+	for _, blockedID := range []string{"e2631", "sr6110", "sr6001t", "e2631t"} {
 		srv.mu.Lock()
 		srv.cfg.ProfileID = blockedID
 		srv.mu.Unlock()
@@ -1162,22 +1224,24 @@ func TestTier1ConfigOnlyUIAndAPIContract(t *testing.T) {
 			t.Fatalf("POST /api/stock-tuning/rollback on %s = %d (%s), want 400", blockedID, recRB.Code, recRB.Body.String())
 		}
 	}
-	// sr6001t (tier1_config) also blocks SSH/install/lock-upgrade/restore-standard with HTTP 400.
-	srv.mu.Lock()
-	srv.cfg.ProfileID = "sr6001t"
-	srv.mu.Unlock()
-	for _, ep := range []struct {
-		path string
-		body string
-	}{
-		{"/api/ssh", `{}`},
-		{"/api/install", `{}`},
-		{"/api/lock-upgrade", `{}`},
-		{"/api/restore", `{"tier":"standard"}`},
-	} {
-		rec := do(t, h, http.MethodPost, ep.path, strings.NewReader(ep.body), hdrs)
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("POST %s on sr6001t = %d (%s), want 400", ep.path, rec.Code, rec.Body.String())
+	// sr6001t and e2631t (tier1_config) also block SSH/install/lock-upgrade/restore-standard with HTTP 400.
+	for _, tier1ID := range []string{"sr6001t", "e2631t"} {
+		srv.mu.Lock()
+		srv.cfg.ProfileID = tier1ID
+		srv.mu.Unlock()
+		for _, ep := range []struct {
+			path string
+			body string
+		}{
+			{"/api/ssh", `{}`},
+			{"/api/install", `{}`},
+			{"/api/lock-upgrade", `{}`},
+			{"/api/restore", `{"tier":"standard"}`},
+		} {
+			rec := do(t, h, http.MethodPost, ep.path, strings.NewReader(ep.body), hdrs)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("POST %s on %s = %d (%s), want 400", ep.path, tier1ID, rec.Code, rec.Body.String())
+			}
 		}
 	}
 }

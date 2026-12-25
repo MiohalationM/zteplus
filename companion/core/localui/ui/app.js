@@ -430,7 +430,7 @@
     });
     autoOpt.textContent = autoModels.length
       ? "自动识别（推荐 · 支持 " + autoModels.join(" / ") + "）"
-      : "自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000 / AX3000 Pro+ / 巡天青春版 AX1500）";
+      : "自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000 / AX3000 Pro+ / 巡天青春版 AX1500 / 巡天 AX3000T）";
     sel.appendChild(autoOpt);
     (Array.isArray(profiles) ? profiles : []).forEach(function (p) {
       if (!p || !p.id) { return; }
@@ -1091,7 +1091,7 @@
       rawSel = state.profile.active_profile_id;
     }
     if (rawSel) {
-      if (rawSel === "sr6001t") {
+      if (rawSel === "sr6001t" || rawSel === "e2631t") {
         return defaultCapabilitiesForTier("tier1_config", rawSel);
       }
       if (rawSel === "e2631" || rawSel === "sr6110") {

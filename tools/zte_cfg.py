@@ -192,6 +192,22 @@ DEVICE_PROFILES = [
         "lite_platform": False,
         "autostart_mode": "none",
     },
+    {
+        "id": "e2631t",
+        "display_name": "中兴巡天 AX3000T（ZXHN E2631_T）",
+        "model": "巡天 AX3000T / ZXHN E2631_T",
+        "board_type": "E2631T",
+        "aliases": ["E2631_T", "巡天AX3000T", "AX3000T"],
+        "keys": [("E2631Key80268031", "E2631Iv80268031")],
+        "chunk_size": 65536,
+        "firmware_min": "V1.0.0.8B6.8000",
+        "telnet_table": "TelnetCfg",
+        "port_control_table": "PortControl",
+        "port_control_server": "TELNET",
+        "no_plugin_platform": True,
+        "lite_platform": False,
+        "autostart_mode": "none",
+    },
 ]
 
 _EXPLICIT_BOARD_RE = re.compile(r"\b(?:SR|E)\d{4}(?:[A-Z0-9]|_[A-Z0-9])*\b", re.ASCII)

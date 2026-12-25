@@ -101,6 +101,18 @@
       "min_firmware": "V1.0.0.4B3.8000",
       "support_tier": "tier1_config",
       "autostart": "none"
+    },
+    {
+      "id": "e2631t",
+      "board": "E2631T",
+      "aliases": [
+        "E2631_T",
+        "巡天AX3000T",
+        "AX3000T"
+      ],
+      "min_firmware": "V1.0.0.8B6.8000",
+      "support_tier": "tier1_config",
+      "autostart": "none"
     }
   ]
 }

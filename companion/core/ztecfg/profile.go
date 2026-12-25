@@ -383,6 +383,21 @@ var defaultProfiles = []DeviceProfile{
 		LitePlatform:     false,
 		AutostartMode:    "none",
 	},
+	{
+		ID:          "e2631t",
+		DisplayName: "中兴巡天 AX3000T（ZXHN E2631_T）",
+		Model:       "巡天 AX3000T / ZXHN E2631_T",
+		BoardType:   "E2631T",
+		Aliases:     []string{"E2631_T", "巡天AX3000T", "AX3000T"},
+		Keys: []KeyPair{
+			{Key: "E2631Key80268031", IV: "E2631Iv80268031"},
+		},
+		ChunkSize:        64 * 1024,
+		FirmwareMin:      "V1.0.0.8B6.8000",
+		NoPluginPlatform: true,
+		LitePlatform:     false,
+		AutostartMode:    "none",
+	},
 }
 
 // DefaultProfiles returns the built-in profile registry. The first entry is the

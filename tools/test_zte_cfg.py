@@ -892,5 +892,134 @@ class SR6001TContainerRoundTripTests(unittest.TestCase):
         )
 
 
+class E2631TContainerRoundTripTests(unittest.TestCase):
+    def test_e2631t_profile_lookup_and_key_isolation(self):
+        e2631t = zte_cfg.profile_by_id("e2631t")
+        self.assertIsNotNone(e2631t)
+        self.assertEqual(e2631t["board_type"], "E2631T")
+        self.assertEqual(e2631t["aliases"], ["E2631_T", "巡天AX3000T", "AX3000T"])
+        self.assertEqual(e2631t["firmware_min"], "V1.0.0.8B6.8000")
+        self.assertEqual(e2631t["chunk_size"], 65536)
+        self.assertEqual(
+            e2631t["keys"],
+            [("E2631Key80268031", "E2631Iv80268031")],
+        )
+        self.assertEqual(zte_cfg._support_tier(e2631t), "tier1_config")
+        self.assertEqual(zte_cfg._autostart_mode(e2631t), "none")
+        self.assertTrue(e2631t.get("no_plugin_platform"))
+        self.assertFalse(e2631t.get("lite_platform"))
+        self.assertFalse(e2631t.get("qd_boot_platform"))
+
+        be5100 = zte_cfg.profile_by_id("be5100")
+        e2631 = zte_cfg.profile_by_id("e2631")
+        sr6001t = zte_cfg.profile_by_id("sr6001t")
+        self.assertNotIn(("E2631Key80268031", "E2631Iv80268031"), be5100["keys"])
+        self.assertIn(("E2631Key80268031", "E2631Iv80268031"), zte_cfg.keys_for_profile(None))
+
+        for model, board in [
+            ("", "E2631T"),
+            ("", "E2631_T"),
+            ("ZXHN E2631_T", ""),
+            ("ZXHN E2631_T-test", ""),
+            ("E2631T", ""),
+            ("巡天AX3000T", ""),
+            ("巡天 AX3000T", ""),
+            ("中兴巡天 AX3000T", ""),
+            ("AX3000T", ""),
+            ("巡天 AX3000T / ZXHN E2631_T", ""),
+        ]:
+            hit = zte_cfg.profile_by_board_or_model(model, board)
+            self.assertIsNotNone(hit, (model, board))
+            self.assertEqual(hit["id"], "e2631t", (model, board))
+
+        # Non-collision with e2631 (ZXHN E2631 / E1630 / AX3000).
+        for model, board in [
+            ("ZXHN E2631", ""),
+            ("E2631", ""),
+            ("AX3000", ""),
+            ("", "E1630"),
+            ("", "E2631"),
+        ]:
+            hit = zte_cfg.profile_by_board_or_model(model, board)
+            self.assertIsNotNone(hit, (model, board))
+            self.assertEqual(hit["id"], "e2631", (model, board))
+
+        for model, board in [
+            ("ZXHN E2631_X", ""),
+            ("E2631A", ""),
+            ("E2631_TA", ""),
+            ("E2631_T_X", ""),
+            ("", "E2631_X"),
+            ("", "E2631_T_X"),
+            ("AX3000T / ZXHN E2631_X", ""),
+        ]:
+            self.assertIsNone(zte_cfg.profile_by_board_or_model(model, board), (model, board))
+
+        self.assertEqual(
+            zte_cfg.profile_by_board_or_model("AX3000T / ZXSLC SR7410", "")["id"],
+            "sr7410",
+        )
+
+        self.assertEqual(zte_cfg.profile_by_key("E2631Key80268031")["id"], "e2631t")
+        self.assertEqual(zte_cfg.profile_by_key("E2631Key13515211")["id"], "e2631")
+        self.assertTrue(zte_cfg.profile_accepts_key(e2631t, "E2631Key80268031"))
+        self.assertFalse(zte_cfg.profile_accepts_key(e2631t, "E2631Key13515211"))
+        self.assertFalse(zte_cfg.profile_accepts_key(e2631, "E2631Key80268031"))
+        self.assertTrue(zte_cfg.profile_accepts_key(e2631, "E2631Key13515211"))
+        self.assertFalse(zte_cfg.profile_accepts_key(be5100, "E2631Key80268031"))
+        self.assertFalse(zte_cfg.profile_accepts_key(sr6001t, "E2631Key80268031"))
+        self.assertFalse(zte_cfg.profile_accepts_key(e2631t, "SR7110Key80718010"))
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.0.8B6.8000", e2631t["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.8B5.8000", e2631t["firmware_min"]))
+
+    def test_e2631t_auto_discover_and_roundtrip_report(self):
+        e2631t = zte_cfg.profile_by_id("e2631t")
+        key_str, iv_str = e2631t["keys"][0]
+        xml = SYNTHETIC_STOCK_XML.replace(
+            b"</DB>",
+            b'<Tbl name="DevInfo"><Row No="0"><DM name="ModelName" val="ZXHN E2631_T"/></Row></Tbl></DB>',
+        )
+        blob = zte_cfg.encode(xml, key_str, iv_str, e2631t["chunk_size"])
+
+        self.assertEqual(zte_cfg.discover_key(blob), (key_str, iv_str))
+        self.assertEqual(zte_cfg.discover_key(blob, profile_id="e2631t"), (key_str, iv_str))
+
+        report, decoded_xml = zte_cfg.roundtrip_report(blob)
+        self.assertTrue(report["byte_identical"])
+        self.assertEqual(report["profile_id"], "e2631t")
+        self.assertEqual(report["support_tier"], "tier1_config")
+        self.assertEqual(report["autostart_mode"], "none")
+        self.assertTrue(report["no_plugin_platform"])
+        self.assertFalse(report["lite_platform"])
+        self.assertFalse(report["qd_boot_platform"])
+        self.assertEqual(report["key"], "E2631Key80268031")
+        self.assertEqual(report["iv"], "E2631Iv80268031")
+        self.assertEqual(report["chunk_size"], 65536)
+        self.assertEqual(decoded_xml, xml)
+
+        pinned_report, _ = zte_cfg.roundtrip_report(blob, profile_id="e2631t")
+        self.assertTrue(pinned_report["byte_identical"])
+        self.assertEqual(pinned_report["profile_id"], "e2631t")
+
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(blob, profile_id="be5100")
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(blob, profile_id="e2631")
+
+        e26_key, e26_iv = zte_cfg.profile_by_id("e2631")["keys"][0]
+        e26_blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, e26_key, e26_iv, 65536)
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(e26_blob, profile_id="e2631t")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = zte_cfg.main(["--list-profiles"])
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            "e2631t\tE2631T\tV1.0.0.8B6.8000\t巡天 AX3000T / ZXHN E2631_T\ttier1_config",
+            buf.getvalue(),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
