@@ -123,7 +123,7 @@ class ReleaseDryRunTests(unittest.TestCase):
                 self.assertIn("persist-credentials: false", step.split("\n      - ", 1)[0])
 
     def test_every_build_job_checks_out_the_pinned_sha(self):
-        for job in ("web", "go", "companion", "companion-desktop", "companion-android", "tools"):
+        for job in ("web", "go", "go-test-heavy", "companion", "companion-desktop", "companion-android", "tools"):
             with self.subTest(job=job):
                 body = CI.split(f"\n  {job}:\n", 1)[1]
                 body = re.split(r"\n  [a-z-]+:\n", body, 1)[0]

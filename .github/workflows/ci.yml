@@ -135,7 +135,7 @@ jobs:
           if grep -qE '^(companion/android/|companion/core/|companion/go\.(mod|sum)$|companion/scripts/build-android\.sh$)' <<< "$CHANGED"; then
             companion_android=true
           fi
-          if grep -qE '^(tools/|src/zteplus/(cmd/rpkg/|internal/rpkg)|docs/devices/profiles-contract\.json$)' <<< "$CHANGED"; then
+          if grep -qE '^(tools/|companion/core/ztecfg/profile\.go$|src/zteplus/(cmd/rpkg/|internal/rpkg)|docs/devices/profiles-contract\.json$)' <<< "$CHANGED"; then
             tools=true
           fi
 
@@ -236,7 +236,8 @@ jobs:
       - name: Run race tests (non-heavy packages)
         run: |
           set -euo pipefail
-          mapfile -t PKGS < <(go list ./... | grep -vE '/internal/(app|rpkghost|server)$')
+          PKGS_OUT="$(go list ./...)"
+          mapfile -t PKGS < <(grep -vE '/internal/(app|rpkghost|server)$' <<< "$PKGS_OUT")
           test "${#PKGS[@]}" -gt 0
           CGO_ENABLED=1 go test -race -count=1 "${PKGS[@]}"
       - name: Cross-compile static ARM64 binary

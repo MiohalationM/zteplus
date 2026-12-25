@@ -611,6 +611,21 @@ class ParserTests(SecretAssertions):
         )
         self.assert_no_secrets(json.dumps(tables))
 
+    def test_parse_tables_keeps_inline_dm_values_separate(self):
+        xml = (
+            '<Tbl name="CloudServer">\n<Row No="0">\n'
+            f'<DM val="{SECRET_TLSPW}" name="TLSPW"/>'
+            '<DM name="AutoUpgrade" val="0"/><DM val="1" name="ScheduledUpgrade"/>'
+            '\n</Row>\n</Tbl>'
+        )
+        tables = health_check.parse_tables(
+            xml, {"CloudServer": {"AutoUpgrade", "ScheduledUpgrade"}}
+        )
+        self.assert_no_secrets(json.dumps(tables))
+        self.assertEqual(
+            tables["CloudServer"], [{"AutoUpgrade": "0", "ScheduledUpgrade": "1"}]
+        )
+
     def test_detect_generation(self):
         self.assertEqual(
             health_check.detect_generation("V1.0.0.3B7.8000", {"owdplugind": "1"}),

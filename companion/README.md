@@ -366,7 +366,7 @@ val url = server.url() // http://127.0.0.1:<port>/?token=<token>
 
 ### 5.2 Release 流水线（`.github/workflows/release.yml`）与 Secrets
 
-推送 `v*` 标签或手动触发 `workflow_dispatch` 时，工作流会一次性产出并发布全部 12 个清爽文件（路由器 ARM64 `zteplus.xz`、ARMv5 软浮点轻量守护 `zteplus-lite-arm5.xz`、`manifest.json` + `.sig`、许可证包、Windows / macOS arm64 & amd64 / Linux amd64 & arm64 共 5 个桌面 `ZTEPlus-Tool` 产物、Android ARM64 APK，以及统一汇总的 `SHA256SUMS.txt`）。
+正式发布时，工作流共发布 13 个文件（路由器 ARM64 `zteplus.xz`、ARMv5 软浮点轻量守护 `zteplus-lite-arm5.xz`、ARM64 轻量守护 `zteplus-lite-arm64.xz`、`manifest.json` + `.sig`、许可证包、Windows / macOS arm64 & amd64 / Linux amd64 & arm64 共 5 个桌面 `ZTEPlus-Tool` 产物、Android ARM64 APK，以及覆盖其余 12 个文件的 `SHA256SUMS.txt`）。
 
 仓库 **Settings → Secrets and variables → Actions** 可选配置以下 Secrets：
 

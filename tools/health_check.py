@@ -42,8 +42,9 @@ STATUSES = ("PASS", "WARN", "FAIL", "INFO")
 SECTION_RE = re.compile(r"^===HC:([a-z0-9_]+)===$")
 TBL_RE = re.compile(r'<Tbl\s+name="([^"]+)"')
 ROW_RE = re.compile(r'<Row\s+No="(\d+)"')
-DM_RE = re.compile(r'<DM\s+name="([^"]+)"')
-VAL_RE = re.compile(r'\bval="([^"]*)"')
+DM_RE = re.compile(r'<DM\b[^>]*>')
+NAME_RE = re.compile(r'\sname="([^"]+)"')
+VAL_RE = re.compile(r'\sval="([^"]*)"')
 MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
 WIN_PATH_RE = re.compile(r"(?i)\b[a-z]:\\[^\s]+")
 NIX_PATH_RE = re.compile(r"(?i)(?:/home|/users|/tmp|/private|/var/folders)/[^\s]+")
@@ -438,19 +439,17 @@ def parse_tables(text, whitelist_map):
             row = {}
             tables[current].append(row)
             continue
-        dm_match = DM_RE.search(line)
-        if not dm_match:
-            continue
-        field = dm_match.group(1)
-        if field not in whitelist_map.get(current, set()):
-            continue
-        value_match = VAL_RE.search(line)
-        if not value_match:
-            continue
-        if row is None:
-            row = {}
-            tables[current].append(row)
-        row[field] = value_match.group(1)
+        for dm in DM_RE.findall(line):
+            name_match = NAME_RE.search(dm)
+            if not name_match or name_match.group(1) not in whitelist_map[current]:
+                continue
+            value_match = VAL_RE.search(dm)
+            if not value_match:
+                continue
+            if row is None:
+                row = {}
+                tables[current].append(row)
+            row[name_match.group(1)] = value_match.group(1)
     return tables
 
 

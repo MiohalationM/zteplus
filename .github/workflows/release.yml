@@ -1537,7 +1537,9 @@ jobs:
             echo "::error::Tag ${TAG} moved (${LIVE_SHA} != pinned ${TARGET_SHA}); refusing to publish."
             exit 1
           fi
-          if EXISTING_JSON="$(gh release view "${TAG}" --repo "${REPO}" --json isDraft 2>/dev/null)"; then
+          VIEW_ERR="$(mktemp)"
+          trap 'rm -f "$VIEW_ERR"' EXIT
+          if EXISTING_JSON="$(gh release view "${TAG}" --repo "${REPO}" --json isDraft 2>"$VIEW_ERR")"; then
             IS_DRAFT="$(python3 -c 'import json, sys; print(str(json.loads(sys.stdin.read()).get("isDraft", False)).lower())' <<< "${EXISTING_JSON}")"
             if [ "${IS_DRAFT}" != "true" ]; then
               echo "::error::Release ${TAG} is already published (non-draft); refusing to overwrite existing release assets."
@@ -1545,6 +1547,12 @@ jobs:
             fi
             echo "Found existing draft release ${TAG}; allowed to update draft."
           else
+            status=$?
+            if ! grep -Eiq 'release not found|HTTP 404([^0-9]|$)' "$VIEW_ERR"; then
+              echo "::error::gh release view failed for ${TAG} (exit $status)."
+              cat "$VIEW_ERR" >&2
+              exit 1
+            fi
             echo "No existing GitHub Release for ${TAG}; ready to create."
           fi
 

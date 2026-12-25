@@ -14,7 +14,7 @@
 | 组件 | 版本 / 锁定点 | 许可证 | 分发形态 | 结论 |
 |---|---|---|---|---|
 | ROM `BusyBox` | 设备自带（如 `v1.35.0` / `v1.17.2`） | **GPL-2.0** | **不随包分发**，运行时调用设备自带 | ✅ 无需分发源码（非本项目分发物） |
-| `dropbear`（SSH） | `2026.94`（`/Plugin` ARM32：`dropbear.gz` raw `191,020 B` SHA-256 `5951a6d5…`；精简 BusyBox ARM64 静态版：`dropbear-arm64.xz` `153,616 B` SHA-256 `eb18b4da…`；`Lite Beta` 软浮点静态版：`dropbear-arm5.xz` `135,392 B` SHA-256 `9e3a83e3…`） | MIT-style（`dropbear-arm64.xz` 与 `dropbear-arm5.xz` 另静态链接 **MIT `musl libc`**） | **经 `companion/core/workflow/assets/dropbear.gz`、`dropbear-arm64.xz` 与 `dropbear-arm5.xz` 以 `go:embed` 内嵌进 `ZTEPlus-Tool` 用于离线 SSH 引导**；**不打包入路由器 `zteplus.xz` 或 `zteplus-lite-arm5.xz`** | ✅ 保留 MIT-style / MIT 声明与全文（见 §2.2、§2.4） |
+| `dropbear`（SSH） | `2026.94`（`/Plugin` ARM32：`dropbear.gz` raw `191,020 B` SHA-256 `5951a6d5…`；精简 BusyBox ARM64 静态版：`dropbear-arm64.xz` `153,616 B` SHA-256 `eb18b4da…`；`Lite Beta` 软浮点静态版：`dropbear-arm5.xz` `135,392 B` SHA-256 `9e3a83e3…`） | MIT-style（`dropbear-arm64.xz` 与 `dropbear-arm5.xz` 另静态链接 **MIT `musl libc`**） | **经 `companion/core/workflow/assets/dropbear.gz`、`dropbear-arm64.xz` 与 `dropbear-arm5.xz` 以 `go:embed` 内嵌进 `ZTEPlus-Tool` 用于离线 SSH 引导**；**不打包入路由器 `zteplus.xz`、`zteplus-lite-arm5.xz` 或 `zteplus-lite-arm64.xz`** | ✅ 保留 MIT-style / MIT 声明与全文（见 §2.2、§2.4） |
 | `musl libc`（静态链接至 `dropbear-arm64.xz` 与 `dropbear-arm5.xz`） | 随 Zig `0.17.1` 工具链（`aarch64-linux-musl` / `arm-linux-musleabi`） | **MIT** | 静态链接入 `companion/core/workflow/assets/dropbear-arm64.xz` 与 `dropbear-arm5.xz` | ✅ 保留 MIT 版权与许可全文（[`docs/licenses/LICENSE-musl-MIT.txt`](docs/licenses/LICENSE-musl-MIT.txt)） |
 | `socat` / `realm` | 见 §2.3 | GPL-2.0 / MIT | 历史通用模板（仓库不含二进制；插件平台 v2 重构中） | ⚠️ 若自行分发 `socat` 须提供其源码指针 |
 | `iperf3` | `3.17.1` | BSD-3-Clause | 通用诊断插件模板（仓库不含二进制；插件平台 v2 重构中） | ✅ 保留声明 |
@@ -51,7 +51,7 @@ License:  MIT (see docs/licenses/LICENSE-musl-MIT.txt)
   * `companion/core/workflow/assets/dropbear.gz`（gzip `104,648 B`，SHA-256 `045cc283f04dd2d6f47bacfaf674d705c3b576c0742eed8c321e2811daf2bf5f`；原始 ELF `191,020 B`，SHA-256 `5951a6d5d820cb906728b6f6c98e63e387b328294fa66d313c08a414f1fdbeca`）：面向具备 `/Plugin` 与 `/lib/ld-linux.so.3` 的 4B8+/7B4+ 机型，部署于 `/Plugin/ssh32/`；
   * `companion/core/workflow/assets/dropbear-arm64.xz`（xz `153,616 B` / `150.0 KiB`，SHA-256 `eb18b4da9f55672bb9e20d4ed2fbaa9a8bd2de84c208d553ce30ab8ac0421716`；原始 ELF `350,424 B`，SHA-256 `a7cfc231779dc808c497500844fb98ec12757e4d41a039f8821d5c83e6de96df`）：由 [`tools/build_dropbear_arm64.sh`](tools/build_dropbear_arm64.sh) 使用 Zig `0.17.1`（`aarch64-linux-musl -mcpu=generic`）静态链接 **MIT `musl libc`** 构建，零 `PT_INTERP`、纯 LZMA2 + CRC32；
   * `companion/core/workflow/assets/dropbear-arm5.xz`（xz `135,392 B` / `132.2 KiB`，SHA-256 `9e3a83e352f828fafd0b01bfbb4f5ab6dedda38fb17ff83decffc48b25ca7559`；原始 ELF `314,064 B`，SHA-256 `174c43b13e1ad85291ba97eab1dd38861aa0ae78731997c0bf8c5588687ca41e`）：由 [`tools/build_dropbear_arm5.sh`](tools/build_dropbear_arm5.sh) 使用 Zig `0.17.1`（`arm-linux-musleabi -mcpu=generic+v6+soft_float`）静态链接 **MIT `musl libc`** 构建，零 VFP/NEON 指令、无外部动态库依赖。
-* 三项资产均仅通过 `go:embed` 内嵌进 `ZTEPlus-Tool`，**不打包入路由器本体 `zteplus.xz` 或 `zteplus-lite-arm5.xz`**；运行时均使用**每用户新建**的 Ed25519 密钥，绝不内置或共用私钥。
+* 三项资产均仅通过 `go:embed` 内嵌进 `ZTEPlus-Tool`，**不打包入路由器本体 `zteplus.xz`、`zteplus-lite-arm5.xz` 或 `zteplus-lite-arm64.xz`**；运行时均使用**每用户新建**的 Ed25519 密钥，绝不内置或共用私钥。
 * `docs/licenses/LICENSE-musl-MIT.txt` 为取自锁定 Zig `0.17.1` 工具链（`libc/musl/COPYRIGHT`）的完整 `musl libc` 版权与 MIT 许可全文（含内部引用的 ARM/AArch64 memcpy/memset、math 与 regex 第三方许可声明），随每次发行打包入 `ZTEPlus-LICENSES-<tag>.tar.gz`。
 
 ### 2.3 通用扩展插件模板依赖（仓库不含二进制，v2 平台重构中）
@@ -145,7 +145,7 @@ License:  MIT (see docs/licenses/LICENSE-musl-MIT.txt)
 
 详见 [`SOURCE-OFFER.md`](SOURCE-OFFER.md) §2：
 
-- `zteplus.xz` 与 `zteplus-lite-arm5.xz`：`src/zteplus/` 纯 Go 标准库交叉编译 + `xz --check=crc32`；
+- `zteplus.xz`、`zteplus-lite-arm5.xz` 与 `zteplus-lite-arm64.xz`：`src/zteplus/` 纯 Go 标准库交叉编译 + `xz --check=crc32`；
 - `dropbear-arm64.xz` / `dropbear-arm5.xz`：[`tools/build_dropbear_arm64.sh`](tools/build_dropbear_arm64.sh) 与 [`tools/build_dropbear_arm5.sh`](tools/build_dropbear_arm5.sh)（Zig `0.17.1` + 静态 `musl libc`）；
 - `ZTEPlus-Tool`：`companion/` 与 `companion/scripts/package-macos-app.sh`、`companion/scripts/build-android.sh`。
 
@@ -153,22 +153,23 @@ License:  MIT (see docs/licenses/LICENSE-musl-MIT.txt)
 
 ## 5. 源码分发与校验
 
-### 5.1 GitHub Releases 自动发布产物表（正式签发共 12 个文件，与 `.github/workflows/release.yml` 一致）
+### 5.1 GitHub Releases 自动发布产物表（正式签发共 13 个文件，与 `.github/workflows/release.yml` 一致）
 
 | # | Release 文件名 | 平台 / 用途 | 校验 / 签名 |
 |---:|---|---|---|
 | 1 | `zteplus.xz` | 路由器端静态 ARM64 控制面（CRC32 xz） | 正式 tag 发布强制内嵌 80 字节 `ZTEPSIG1` Ed25519 签名尾标，哈希见 `SHA256SUMS.txt` |
 | 2 | `zteplus-lite-arm5.xz` | 无 `/Plugin` 软浮点机型（如 `ZXHN E2631`）`ZTEPlus-Lite (Beta)` 静态 ARMv5 轻量守护（CRC32 xz `dict=2MiB`，≤ `1.65 MiB`） | 正式 tag 发布强制内嵌 80 字节 `ZTEPSIG1` Ed25519 签名尾标，哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
-| 3 | `manifest.json` | 路由器在线自更新与工具箱在线安装/原地升级元数据清单（`files` 包含 `zteplus.xz`、`zteplus-lite-arm5.xz` 与全部工具箱产物） | `ZTEPlus-Tool` 核验内联 `manifest_signature`（V1）与存在 V2 字段时的 `manifest_signature_v2`（V2）；哈希已纳入 `SHA256SUMS.txt` |
-| 4 | `manifest.json.sig` | `manifest.json` 规范载荷（`ZTEPLUS-MANIFEST-V1`）独立 Ed25519 Base64 签名文件（供外部独立核验；`ZTEPlus-Tool` 不读取该独立文件） | Ed25519 验签（与内联 `manifest_signature` 一致）；哈希已纳入 `SHA256SUMS.txt` |
-| 5 | `ZTEPlus-LICENSES-<tag>.tar.gz` | 全套许可证合规包（含 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`SOURCE-OFFER.md`、`web-licenses.txt`、`geist-license.txt`、`dropbear-LICENSE.txt`、`LICENSE-musl-MIT.txt`、`mozilla-ca-MPL-2.0.txt`、`golang-x-BSD-3-Clause.txt`） | 哈希见 `SHA256SUMS.txt` |
-| 6 | `ZTEPlus-Tool-windows-amd64.exe` | Windows x86_64 工具箱（GUI + `--cli` + `ctl`/`mcp`，内嵌 Dropbear 2026.94 与 `musl libc` 静态资产） | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
-| 7 | `ZTEPlus-Tool-darwin-arm64.zip` | macOS Apple Silicon 工具箱启动包 | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
-| 8 | `ZTEPlus-Tool-darwin-amd64.zip` | macOS Intel 工具箱启动包 | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
-| 9 | `ZTEPlus-Tool-linux-amd64` | Linux x86_64 静态工具箱 | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
-| 10 | `ZTEPlus-Tool-linux-arm64` | Linux ARM64 静态工具箱 | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
-| 11 | `ZTEPlus-Tool-android-arm64.apk` | Android ARM64 (API 26+) 正式签名工具箱应用（不含 iOS；手动 `workflow_dispatch` 未配置签名密钥时改名为 `ZTEPlus-Tool-android-debug-preview.apk` 并仅产预览产物） | 正式 tag 发布强制要求 Release Keystore 签名（`apksigner` 校验 fail-closed），哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
-| 12 | `SHA256SUMS.txt` | 上述全部 **11** 个发布文件（含 `manifest.json` 与 `manifest.json.sig`，仅排除自身）的统一 SHA-256 校验汇总清单 | `sha256sum -c SHA256SUMS.txt` |
+| 3 | `zteplus-lite-arm64.xz` | 无 `/Plugin` ARM64 机型（如 `ZXSLC SR6110`）`ZTEPlus-Lite (Beta)` 静态 ARM64 轻量守护（CRC32 xz `dict=2MiB`，≤ `1.65 MiB`） | 正式 tag 发布强制内嵌 80 字节 `ZTEPSIG1` Ed25519 签名尾标，哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
+| 4 | `manifest.json` | 路由器在线自更新与工具箱在线安装/原地升级元数据清单（`files` 包含 `zteplus.xz`、`zteplus-lite-arm5.xz`、`zteplus-lite-arm64.xz` 与全部工具箱产物） | `ZTEPlus-Tool` 核验内联 `manifest_signature`（V1）与存在 V2 字段时的 `manifest_signature_v2`（V2）；哈希已纳入 `SHA256SUMS.txt` |
+| 5 | `manifest.json.sig` | `manifest.json` 规范载荷（`ZTEPLUS-MANIFEST-V1`）独立 Ed25519 Base64 签名文件（供外部独立核验；`ZTEPlus-Tool` 不读取该独立文件） | Ed25519 验签（与内联 `manifest_signature` 一致）；哈希已纳入 `SHA256SUMS.txt` |
+| 6 | `ZTEPlus-LICENSES-<tag>.tar.gz` | 全套许可证合规包（含 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`SOURCE-OFFER.md`、`web-licenses.txt`、`geist-license.txt`、`dropbear-LICENSE.txt`、`LICENSE-musl-MIT.txt`、`mozilla-ca-MPL-2.0.txt`、`golang-x-BSD-3-Clause.txt`） | 哈希见 `SHA256SUMS.txt` |
+| 7 | `ZTEPlus-Tool-windows-amd64.exe` | Windows x86_64 工具箱（GUI + `--cli` + `ctl`/`mcp`，内嵌 Dropbear 2026.94 与 `musl libc` 静态资产） | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
+| 8 | `ZTEPlus-Tool-darwin-arm64.zip` | macOS Apple Silicon 工具箱启动包 | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
+| 9 | `ZTEPlus-Tool-darwin-amd64.zip` | macOS Intel 工具箱启动包 | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
+| 10 | `ZTEPlus-Tool-linux-amd64` | Linux x86_64 静态工具箱 | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
+| 11 | `ZTEPlus-Tool-linux-arm64` | Linux ARM64 静态工具箱 | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
+| 12 | `ZTEPlus-Tool-android-arm64.apk` | Android ARM64 (API 26+) 正式签名工具箱应用（不含 iOS；手动 `workflow_dispatch` 未配置签名密钥时改名为 `ZTEPlus-Tool-android-debug-preview.apk` 并仅产预览产物） | 正式 tag 发布强制要求 Release Keystore 签名（`apksigner` 校验 fail-closed），哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
+| 13 | `SHA256SUMS.txt` | 上述全部 **12** 个发布文件（含 `manifest.json` 与 `manifest.json.sig`，仅排除自身）的统一 SHA-256 校验汇总清单 | `sha256sum -c SHA256SUMS.txt` |
 
 > 正式 tag 推送（`push` `v*`）强制先通过全套 CI 门禁（`release_mode: true`）、仅在最终 `publish-release` 作业授予 `contents: write` 权限，并拒绝覆盖已发布的非草稿 Release；手动 `workflow_dispatch` 默认 `publish_release: false`（仅上传预览产物）。
 

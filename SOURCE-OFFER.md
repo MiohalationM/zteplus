@@ -1,6 +1,6 @@
 # 源码提供与可复现构建（SOURCE OFFER）
 
-> 本文件是 `ZTEPlus` 发布物（`zteplus.xz`、`zteplus-lite-arm5.xz`、`ZTEPlus-Tool` 等）的 **GPL-3.0
+> 本文件是 `ZTEPlus` 发布物（`zteplus.xz`、`zteplus-lite-arm5.xz`、`zteplus-lite-arm64.xz`、`ZTEPlus-Tool` 等）的 **GPL-3.0
 > 对应源码（Corresponding Source）获取说明**，随每个发行版更新。
 >
 > 本项目整体以 **GNU GPL v3.0** 发布，完整许可证见仓库根 [`LICENSE`](LICENSE)。
@@ -15,6 +15,7 @@
 |---|---|---|---|---|
 | `zteplus.xz`（路由器控制面） | <https://github.com/MiohalationM/zteplus> | 随各 Release tag 锁定 | GPL-3.0 | 本仓库 `src/zteplus/`（纯 Go 标准库零第三方依赖，见 §2.1） |
 | `zteplus-lite-arm5.xz`（`ZTEPlus-Lite Beta` 轻量守护，面向无 `/Plugin` 软浮点机型如 `ZXHN E2631`） | <https://github.com/MiohalationM/zteplus> | 随各 Release tag 锁定 | GPL-3.0 | 本仓库 `src/zteplus/cmd/zteplus-lite/`（纯 Go 标准库零第三方依赖，`GOARCH=arm GOARM=5` 静态编译，`xz --lzma2=dict=2MiB --check=crc32` ≤ `1.65 MiB`） |
+| `zteplus-lite-arm64.xz`（`ZTEPlus-Lite Beta` 轻量守护，面向无 `/Plugin` ARM64 机型如 `ZXSLC SR6110`） | <https://github.com/MiohalationM/zteplus> | 随各 Release tag 锁定 | GPL-3.0 | 本仓库 `src/zteplus/cmd/zteplus-lite/`（纯 Go 标准库零第三方依赖，`GOARCH=arm64` 静态编译，`xz --lzma2=dict=2MiB --check=crc32` ≤ `1.65 MiB`） |
 | `ZTEPlus-Tool`（四端工具箱：Windows / macOS / Linux / Android，不含 iOS） | <https://github.com/MiohalationM/zteplus> | 随各 Release tag 锁定 | GPL-3.0（依赖 `golang.org/x/crypto` BSD-3-Clause；内嵌下述 `dropbear.gz`、`dropbear-arm64.xz`、`dropbear-arm5.xz` 与 `ca-certificates.crt`） | 本仓库 `companion/`（见 §2.3） |
 | `companion/core/workflow/assets/dropbear.gz`（工具箱内嵌 Dropbear 2026.94 离线 SSH 引导二进制，ARM32 `/Plugin` 机型） | <https://github.com/mkj/dropbear> | Dropbear `2026.94`（raw ELF `191,020 B`，SHA-256 `5951a6d5d820cb906728b6f6c98e63e387b328294fa66d313c08a414f1fdbeca`；gzip `104,648 B`） | MIT-style | `go:embed` 打入 `ZTEPlus-Tool` 用于离线引导 `/Plugin/ssh32/`（**不打包入路由器 `zteplus.xz`**） |
 | `companion/core/workflow/assets/dropbear-arm64.xz`（工具箱内嵌 Dropbear 2026.94 + 静态链接 `musl libc` AArch64 离线 SSH 引导二进制，如 `ZXSLC SR7011`） | <https://github.com/mkj/dropbear> · <https://musl.libc.org/>（随 Zig `0.17.1` 工具链静态链接） | Dropbear `2026.94`（raw ELF `350,424 B`，SHA-256 `a7cfc231779dc808c497500844fb98ec12757e4d41a039f8821d5c83e6de96df`；xz `153,616 B` / `150.0 KiB`，SHA-256 `eb18b4da9f55672bb9e20d4ed2fbaa9a8bd2de84c208d553ce30ab8ac0421716`） | MIT-style（Dropbear）+ MIT（`musl libc`，见 [`docs/licenses/LICENSE-musl-MIT.txt`](docs/licenses/LICENSE-musl-MIT.txt)） | 由 [`tools/build_dropbear_arm64.sh`](tools/build_dropbear_arm64.sh) 可复现构建（`aarch64-linux-musl -mcpu=generic`，纯 LZMA2 + CRC32，零 `PT_INTERP`），`go:embed` 打入 `ZTEPlus-Tool` |
@@ -48,10 +49,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
     -X zteplus/internal/clock.BuildEpochUnix=$(date +%s)" \
   -o ../../dist/zteplus .
 
-# （可选）编译纯静态 ARMv5 软浮点 ZTEPlus-Lite (Beta)
+# 编译 ARMv5 软浮点与 ARM64 两版 ZTEPlus-Lite (Beta)
+LITE_VERSION="$(tr -d '\r\n' < cmd/zteplus-lite/VERSION)"
+LITE_FLAGS="-s -w -X main.Version=$LITE_VERSION -X main.BuildEpochUnix=$(date +%s)"
 CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 \
-  go build -trimpath -ldflags "-s -w -X main.Version=$(tr -d '\r\n' < cmd/zteplus-lite/VERSION)" \
-  -o ../../dist/zteplus-lite-arm5 ./cmd/zteplus-lite
+  go build -trimpath -ldflags "$LITE_FLAGS" -o ../../dist/zteplus-lite-arm5 ./cmd/zteplus-lite
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+  go build -trimpath -ldflags "$LITE_FLAGS" -o ../../dist/zteplus-lite-arm64 ./cmd/zteplus-lite
 
 # 2. 官方 Release 在压缩前向原始 ELF 末尾追加 80 字节内嵌 Ed25519 签名尾标：
 #    "ZTEPSIG1" (8 B) + Ed25519_Sign(priv, raw_elf) (64 B) + "ZTEPSIG1" (8 B)
@@ -62,7 +66,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 \
 # 3. 使用 CRC32 校验压缩（原厂 BusyBox xzcat 硬性要求 --check=crc32）
 xz -9e --lzma2=dict=4MiB --check=crc32 -c ../../dist/zteplus > ../../dist/zteplus.xz
 xz -9 --lzma2=dict=2MiB --check=crc32 -c ../../dist/zteplus-lite-arm5 > ../../dist/zteplus-lite-arm5.xz
-(cd ../../dist && sha256sum zteplus zteplus.xz zteplus-lite-arm5 zteplus-lite-arm5.xz)
+xz -9 --lzma2=dict=2MiB --check=crc32 -c ../../dist/zteplus-lite-arm64 > ../../dist/zteplus-lite-arm64.xz
+(cd ../../dist && sha256sum zteplus zteplus.xz zteplus-lite-arm5 zteplus-lite-arm5.xz zteplus-lite-arm64 zteplus-lite-arm64.xz)
 ```
 
 * 静态 Dropbear 资产分别由 [`tools/build_dropbear_arm5.sh`](tools/build_dropbear_arm5.sh) 与 [`tools/build_dropbear_arm64.sh`](tools/build_dropbear_arm64.sh) 经 Zig `0.17.1` + `SOURCE_DATE_EPOCH` + `-Wl,--build-id=none` 可复现构建（静态链接 `musl libc`，许可证原文见 [`docs/licenses/LICENSE-musl-MIT.txt`](docs/licenses/LICENSE-musl-MIT.txt)）。
@@ -149,14 +154,14 @@ bash companion/scripts/build-android.sh dist/ZTEPlus-Tool-android-arm64.apk "${V
 ## 5. 校验与签名说明
 
 ```bash
-# GitHub Releases 正式签发共 12 个发布文件（见 THIRD_PARTY_NOTICES.md §5.1）。
-# SHA256SUMS.txt 覆盖其余全部 11 个文件（含 manifest.json 与 manifest.json.sig）。
+# GitHub Releases 正式签发共 13 个发布文件（见 THIRD_PARTY_NOTICES.md §5.1）。
+# SHA256SUMS.txt 覆盖其余全部 12 个文件（含 manifest.json 与 manifest.json.sig）。
 (cd dist/release && sha256sum -c SHA256SUMS.txt)
 ```
 
 各产物分别验签。
 
-1. **路由器自更新（`zteplus.xz` / `zteplus-lite-arm5.xz`）**：核验压缩前写入 ELF 末尾的 80 字节 `ZTEPSIG1` Ed25519 签名尾标，以及在线 `manifest.json` 中的 `signature` 与 `sha256` 字段。
+1. **路由器自更新（`zteplus.xz` / `zteplus-lite-arm5.xz` / `zteplus-lite-arm64.xz`）**：核验压缩前写入 ELF 末尾的 80 字节 `ZTEPSIG1` Ed25519 签名尾标，以及在线 `manifest.json` 中的 `signature` 与 `sha256` 字段。
 2. **`ZTEPlus-Tool` 客户端验签**：读取并核验 `manifest.json` 内联的 **`manifest_signature`**（覆盖 `ZTEPLUS-MANIFEST-V1` 规范载荷）；当清单包含 V2 扩展字段（`lite_version` / 文件项 `version` / `manifest_signature_v2`）时，同步强制核验内联 **`manifest_signature_v2`**（覆盖 `ZTEPLUS-MANIFEST-V2` 规范载荷）。**`ZTEPlus-Tool` 不读取独立的 `manifest.json.sig` 文件。**
 3. **独立签名文件 `manifest.json.sig`**：保存与内联 `manifest_signature` 相同的 `ZTEPLUS-MANIFEST-V1` Ed25519 Base64 签名，供第三方脚本或人工独立验签使用，且其 SHA-256 已纳入 `SHA256SUMS.txt`。
 4. **官方独立插件**：5 款官方插件均在各自独立仓库发布（MIT 协议）并附带独立 Ed25519 公钥 `zteplus-official-plugins.pub`，不打入主仓 Release 与宿主自动更新清单。
