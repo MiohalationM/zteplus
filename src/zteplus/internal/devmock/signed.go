@@ -42,7 +42,15 @@ func (b *SignedRouter) RPKGInspect(ctx context.Context, r io.ReaderAt, n int64, 
 	return rpkg.Inspect(ctx, r, n, k)
 }
 func (b *SignedRouter) RPKGInstall(ctx context.Context, r io.ReaderAt, n int64, k ed25519.PublicKey, repo string, asset int64) (rpkghost.Item, error) {
-	item, err := b.Host.Install(ctx, r, n, k, repo, asset)
+	item, err := b.Host.InstallWithOptions(ctx, r, n, k, repo, asset, rpkghost.InstallOptions{CheckDeps: true})
+	if err == nil {
+		b.Events.Append("plugin.install", "success")
+	}
+	return item, err
+}
+func (b *SignedRouter) RPKGInstallWithOptions(ctx context.Context, r io.ReaderAt, n int64, k ed25519.PublicKey, repo string, asset int64, opts rpkghost.InstallOptions) (rpkghost.Item, error) {
+	opts.CheckDeps = true
+	item, err := b.Host.InstallWithOptions(ctx, r, n, k, repo, asset, opts)
 	if err == nil {
 		b.Events.Append("plugin.install", "success")
 	}

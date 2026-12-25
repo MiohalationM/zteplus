@@ -569,9 +569,194 @@ func TestRPKGClearRollbackAndRuntimeOutdatedAPI(t *testing.T) {
 	if err := json.Unmarshal(data, &errOut); err != nil {
 		t.Fatal(err)
 	}
-	if errOut["error"] != "runtime_outdated" || errOut["required_id"] != "zteplus-box" ||
+	if errOut["error"] != "runtime_outdated" || errOut["reason"] != "outdated" || errOut["required_id"] != "zteplus-box" ||
 		errOut["required_min_version"] != "2.0.0" || errOut["installed_version"] != "1.0.0" ||
 		errOut["required_repo"] != "MiohalationM/zteplus-plugin-box" {
 		t.Fatalf("unexpected runtime_outdated JSON: %+v", errOut)
+	}
+}
+
+func TestRPKGPublicInstallDependencyGatesAndReasons(t *testing.T) {
+	be, err := devmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(be.Close)
+	hash, _ := auth.HashPassword("test-password-123")
+	_ = be.SetPasswordHash(hash)
+
+	usbDir := t.TempDir()
+	const volID = "11112222333344445555666677779999"
+	metaDir := filepath.Join(usbDir, ".zteplus")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(metaDir, "volume-id"), []byte(volID+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	usbMounted := true
+
+	rpkgRoot := filepath.Join(t.TempDir(), "rpkg")
+	rpkgRun := filepath.Join(t.TempDir(), "run")
+	host, err := rpkghost.New(rpkghost.Options{
+		Root:    rpkgRoot,
+		Runtime: rpkgRun,
+		Floor:   1024,
+		Free:    func(string) (int64, error) { return 50 << 20, nil },
+		USBFree: func(string) (int64, error) { return 256 << 20, nil },
+		USBActiveVolume: func() (string, string, bool) {
+			if !usbMounted {
+				return "", "", false
+			}
+			return usbDir, volID, true
+		},
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host.StopAll(context.Background()) })
+
+	router := &devmock.SignedRouter{Backend: be, Host: host}
+	srv := server.New(router, server.Config{SessionTTL: 0, DevMock: true})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	c := newClient(t, ts)
+	c.login()
+
+	pack := func(id, kind, ver string, reqPkg *rpkg.PackageDependency) []byte {
+		src := t.TempDir()
+		mb, _ := json.Marshal(rpkg.Manifest{
+			Format:      1,
+			ID:          id,
+			Name:        id,
+			Version:     ver,
+			Arch:        rpkg.ArchAny,
+			Kind:        kind,
+			Entry:       "bin/run.sh",
+			RequiresPkg: reqPkg,
+		})
+		_ = os.MkdirAll(filepath.Join(src, "bin"), 0o755)
+		_ = os.WriteFile(filepath.Join(src, "manifest.json"), mb, 0o644)
+		_ = os.WriteFile(filepath.Join(src, "bin", "run.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755)
+		var buf bytes.Buffer
+		if _, err := rpkg.Pack(context.Background(), src, &buf, rpkg.PackOptions{Format: "tar.gz"}); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	uploadInstall := func(path string, raw []byte) (*http.Response, map[string]any) {
+		t.Helper()
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, _ := mw.CreateFormFile("package", "pkg.rpkg")
+		_, _ = fw.Write(raw)
+		_ = mw.Close()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set(auth.CSRFHeader, c.csrf)
+		for _, ck := range c.jar {
+			req.AddCookie(ck)
+		}
+		res, err := c.hc.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		return res, m
+	}
+
+	// 1. Missing runtime blocks public install with 409 runtime_outdated / reason=missing.
+	thin := pack("thin-gate", rpkg.KindTask, "1.0.0", &rpkg.PackageDependency{
+		ID: "zteplus-box", MinVersion: "2.0.0", Repo: "MiohalationM/zteplus-plugin-box",
+	})
+	resp, body := uploadInstall("/api/v1/rpkg/install", thin)
+	if resp.StatusCode != http.StatusConflict || body["error"] != "runtime_outdated" || body["reason"] != "missing" {
+		t.Fatalf("missing runtime install = %d %+v", resp.StatusCode, body)
+	}
+	// Verify flash was NOT mutated.
+	if len(host.List().Items) != 0 {
+		t.Fatalf("rejected install mutated registry: %+v", host.List().Items)
+	}
+
+	// 2. Optional runtime still installs cleanly (200).
+	optPlug := pack("opt-gate", rpkg.KindTask, "1.0.0", &rpkg.PackageDependency{
+		ID: "zteplus-box", MinVersion: "2.0.0", Repo: "MiohalationM/zteplus-plugin-box", Optional: true,
+	})
+	resp, body = uploadInstall("/api/v1/rpkg/install", optPlug)
+	if resp.StatusCode != http.StatusOK || body["id"] != "opt-gate" {
+		t.Fatalf("optional runtime install = %d %+v", resp.StatusCode, body)
+	}
+
+	// 3. Outdated runtime blocks public install with 409 runtime_outdated / reason=outdated.
+	oldUSBBox := pack("zteplus-box", rpkg.KindRuntime, "1.0.0", nil)
+	if _, err := host.InstallWithOptions(context.Background(), bytes.NewReader(oldUSBBox), int64(len(oldUSBBox)), nil, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB}); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = uploadInstall("/api/v1/rpkg/install?storage=internal", thin)
+	if resp.StatusCode != http.StatusConflict || body["error"] != "runtime_outdated" || body["reason"] != "outdated" {
+		t.Fatalf("outdated runtime install = %d %+v", resp.StatusCode, body)
+	}
+
+	// 4. Compatible USB runtime that is detached returns 409 runtime_unavailable / reason=usb_detached.
+	newUSBBox := pack("zteplus-box", rpkg.KindRuntime, "2.0.0", nil)
+	if _, err := host.InstallWithOptions(context.Background(), bytes.NewReader(newUSBBox), int64(len(newUSBBox)), nil, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB}); err != nil {
+		t.Fatal(err)
+	}
+	usbMounted = false
+	resp, body = uploadInstall("/api/v1/rpkg/install", thin)
+	if resp.StatusCode != http.StatusConflict || body["error"] != "runtime_unavailable" || body["reason"] != "usb_detached" {
+		t.Fatalf("usb_detached runtime install = %d %+v", resp.StatusCode, body)
+	}
+
+	// 5. Compatible USB runtime that is quarantined returns 409 runtime_unavailable / reason=quarantined.
+	usbMounted = true
+	if err := os.WriteFile(filepath.Join(usbDir, ".zteplus", "plugins", "zteplus-box", "pkg", "bin", "run.sh"), []byte("#!/bin/sh\necho tampered\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	host2, err := rpkghost.New(rpkghost.Options{
+		Root:            rpkgRoot,
+		Runtime:         rpkgRun,
+		Floor:           1024,
+		Free:            func(string) (int64, error) { return 50 << 20, nil },
+		USBFree:         func(string) (int64, error) { return 256 << 20, nil },
+		USBActiveVolume: func() (string, string, bool) { return usbDir, volID, true },
+		DisableCgroup:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host2.StopAll(context.Background()) })
+	router2 := &devmock.SignedRouter{Backend: be, Host: host2}
+	srv2 := server.New(router2, server.Config{SessionTTL: 0, DevMock: true})
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+	c2 := newClient(t, ts2)
+	c2.login()
+	var body2 bytes.Buffer
+	mw2 := multipart.NewWriter(&body2)
+	fw2, _ := mw2.CreateFormFile("package", "pkg.rpkg")
+	_, _ = fw2.Write(thin)
+	_ = mw2.Close()
+	req2, _ := http.NewRequest(http.MethodPost, ts2.URL+"/api/v1/rpkg/install", &body2)
+	req2.Header.Set("Content-Type", mw2.FormDataContentType())
+	req2.Header.Set(auth.CSRFHeader, c2.csrf)
+	for _, ck := range c2.jar {
+		req2.AddCookie(ck)
+	}
+	res2, err := c2.hc.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, _ := io.ReadAll(res2.Body)
+	res2.Body.Close()
+	var m2 map[string]any
+	_ = json.Unmarshal(raw2, &m2)
+	if res2.StatusCode != http.StatusConflict || m2["error"] != "runtime_unavailable" || m2["reason"] != "quarantined" {
+		t.Fatalf("quarantined runtime install = %d %s", res2.StatusCode, raw2)
 	}
 }

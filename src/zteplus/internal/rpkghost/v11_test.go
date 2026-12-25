@@ -877,7 +877,7 @@ func TestV11MissingDependencyErrorAndUpdateOrder(t *testing.T) {
 	if !errors.Is(err, ErrDependencyMissing) || !errors.As(err, &depErr) {
 		t.Fatalf("expected MissingDependencyError wrapping ErrDependencyMissing, got %v", err)
 	}
-	if depErr.ID != "zteplus-box" || depErr.MinVersion != "2.0.0" || depErr.InstalledVersion != "" || depErr.Repo != "MiohalationM/zteplus-plugin-box" {
+	if depErr.ID != "zteplus-box" || depErr.MinVersion != "2.0.0" || depErr.InstalledVersion != "" || depErr.Repo != "MiohalationM/zteplus-plugin-box" || depErr.Reason != "missing" {
 		t.Fatalf("unexpected missing depErr: %+v", depErr)
 	}
 
@@ -906,7 +906,7 @@ func TestV11MissingDependencyErrorAndUpdateOrder(t *testing.T) {
 	if !errors.Is(err, ErrDependencyMissing) || !errors.As(err, &depErr) {
 		t.Fatalf("expected outdated MissingDependencyError on Start, got %v", err)
 	}
-	if depErr.ID != "zteplus-box" || depErr.MinVersion != "2.0.0" || depErr.InstalledVersion != "1.0.0" || depErr.Repo != "MiohalationM/zteplus-plugin-box" {
+	if depErr.ID != "zteplus-box" || depErr.MinVersion != "2.0.0" || depErr.InstalledVersion != "1.0.0" || depErr.Repo != "MiohalationM/zteplus-plugin-box" || depErr.Reason != "outdated" {
 		t.Fatalf("unexpected outdated depErr: %+v", depErr)
 	}
 
@@ -1041,11 +1041,69 @@ func TestV11ClearRollbackInternalAndUSB(t *testing.T) {
 			t.Fatalf("expected USB rollback snapshot with PrevBytes>0: %+v", item)
 		}
 		freed, cleared, err := m.ClearRollback("usb-rb")
-		if err != nil || freed != item.PrevBytes || freed <= 0 || cleared.RollbackAvailable || cleared.PrevBytes != 0 {
-			t.Fatalf("USB ClearRollback failed: freed=%d err=%v item=%+v", freed, err, cleared)
+		if err != nil || freed != item.PrevBytes+item.InternalPrevBytes || freed <= 0 || item.InternalPrevBytes <= 0 || cleared.RollbackAvailable || cleared.PrevBytes != 0 || cleared.InternalPrevBytes != 0 {
+			t.Fatalf("USB ClearRollback failed: freed=%d err=%v before=%+v after=%+v", freed, err, item, cleared)
 		}
 		if _, serr := os.Stat(filepath.Join(usbMount, ".zteplus", "plugins", "usb-rb", "pkg.prev")); !os.IsNotExist(serr) {
 			t.Fatalf("expected USB pkg.prev removed, err=%v", serr)
+		}
+	})
+
+	t.Run("save_failure_rolls_back_metadata_and_allows_retry", func(t *testing.T) {
+		root := t.TempDir()
+		run := t.TempDir()
+		failFree := false
+		m, err := New(Options{
+			Root:    root,
+			Runtime: run,
+			LANIP:   netip.MustParseAddr("127.0.0.1"),
+			Free: func(string) (int64, error) {
+				if failFree {
+					return 0, nil
+				}
+				return 64 << 20, nil
+			},
+			DisableCgroup: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+
+		packVer := func(ver string) []byte {
+			return packTestPlugin(t, rpkg.Manifest{
+				Format:  1,
+				ID:      "rb-retry",
+				Name:    "RB Retry",
+				Version: ver,
+				Arch:    rpkg.ArchAny,
+				Kind:    rpkg.KindTask,
+				Entry:   "bin/run.sh",
+			}, map[string]string{"bin/run.sh": "#!/bin/sh\necho " + ver + "\n"}, false)
+		}
+		v1 := packVer("1.0.0")
+		v2 := packVer("2.0.0")
+		if _, err := m.Install(context.Background(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		before, err := m.Install(context.Background(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		failFree = true
+		if _, _, err := m.ClearRollback("rb-retry"); !errors.Is(err, ErrSpace) {
+			t.Fatalf("expected ErrSpace when saveLocked fails, got %v", err)
+		}
+		afterFail := m.List().Items[0]
+		if afterFail.PreviousVersion != "1.0.0" || afterFail.ETag != before.ETag {
+			t.Fatalf("ClearRollback did not restore metadata/etag on save failure: before=%+v after=%+v", before, afterFail)
+		}
+
+		// Retry after space returns succeeds and clears persisted metadata.
+		failFree = false
+		if _, cleared, err := m.ClearRollback("rb-retry"); err != nil || cleared.PreviousVersion != "" || cleared.RollbackAvailable {
+			t.Fatalf("retry ClearRollback failed: err=%v cleared=%+v", err, cleared)
 		}
 	})
 }

@@ -540,45 +540,25 @@ func (m *Manager) refreshUSBSchemaLocked(p *managedPlugin) {
 	p.schema = nil
 }
 
-func (m *Manager) reclaimableBytesLocked(id string) int64 {
-	if p := m.plugins[id]; p != nil && isUSBRecord(p.rec) {
-		mnt, _, _, ok := m.usbActiveForLocked(p.rec)
-		if !ok {
-			return 0
-		}
-		metaRoot, pluginsRoot, pluginRoot, err := openUSBPluginRoot(mnt, p.rec.USBVolumeID, id, false)
-		if err != nil {
-			return 0
-		}
-		defer metaRoot.Close()
-		defer pluginsRoot.Close()
-		defer pluginRoot.Close()
-		var total int64
-		for _, sub := range []string{"pkg", "pkg.prev"} {
-			if sr, serr := openSubdirNoSymlink(pluginRoot, sub, false); serr == nil {
-				total += dirSizeBytesInRoot(sr)
-				_ = sr.Close()
-			}
-		}
-		return total
-	}
-	if m.o.Root == "" {
-		return 0
-	}
-	return util.DirSizeBytes(m.pkgDir(id)) + util.DirSizeBytes(m.prevPkgDir(id))
-}
-
-func (m *Manager) prevBytesLocked(rec *pluginRecord) int64 {
+func (m *Manager) storageBytesLocked(rec *pluginRecord) (diskBytes, prevBytes, internalPrevBytes int64) {
 	if rec == nil || m.o.Root == "" {
-		return 0
+		return 0, 0, 0
 	}
-	var total int64
 	internalRoot := m.pluginRoot(rec.ID)
+	intCfgValsPrev := util.DirSizeBytes(filepath.Join(internalRoot, "config.prev"))
+	if info, err := os.Stat(filepath.Join(internalRoot, "values.json.prev")); err == nil && info.Mode().IsRegular() {
+		intCfgValsPrev += info.Size()
+	}
 	if isUSBRecord(rec) {
+		var usbPkg, usbPrev int64
 		if mnt, _, _, ok := m.usbActiveForLocked(rec); ok {
 			if metaRoot, pluginsRoot, pluginRoot, err := openUSBPluginRoot(mnt, rec.USBVolumeID, rec.ID, false); err == nil {
+				if sr, serr := openSubdirNoSymlink(pluginRoot, "pkg", false); serr == nil {
+					usbPkg = dirSizeBytesInRoot(sr)
+					_ = sr.Close()
+				}
 				if pr, perr := openSubdirNoSymlink(pluginRoot, "pkg.prev", false); perr == nil {
-					total += dirSizeBytesInRoot(pr)
+					usbPrev = dirSizeBytesInRoot(pr)
 					_ = pr.Close()
 				}
 				_ = pluginRoot.Close()
@@ -586,14 +566,12 @@ func (m *Manager) prevBytesLocked(rec *pluginRecord) int64 {
 				_ = metaRoot.Close()
 			}
 		}
-	} else {
-		total += util.DirSizeBytes(m.prevPkgDir(rec.ID))
+		return usbPkg + usbPrev, usbPrev, intCfgValsPrev
 	}
-	total += util.DirSizeBytes(filepath.Join(internalRoot, "config.prev"))
-	if info, err := os.Stat(filepath.Join(internalRoot, "values.json.prev")); err == nil && info.Mode().IsRegular() {
-		total += info.Size()
-	}
-	return total
+	pkgBytes := util.DirSizeBytes(m.pkgDir(rec.ID))
+	prevPkgBytes := util.DirSizeBytes(m.prevPkgDir(rec.ID))
+	totalPrev := prevPkgBytes + intCfgValsPrev
+	return pkgBytes + prevPkgBytes, totalPrev, totalPrev
 }
 
 func (m *Manager) hostPluginsLocked() []HostPluginSummary {
@@ -1050,6 +1028,7 @@ func (m *Manager) itemLocked(p *managedPlugin) Item {
 		}
 		rtSummary = &cp
 	}
+	diskBytes, prevBytes, internalPrevBytes := m.storageBytesLocked(rec)
 	return Item{
 		ID:                rec.ID,
 		Manifest:          manifest,
@@ -1094,8 +1073,9 @@ func (m *Manager) itemLocked(p *managedPlugin) Item {
 		MarketRepo:        rec.MarketRepo,
 		AutoUpdate:        rec.AutoUpdate,
 		UpdateStatus:      p.updateStatus,
-		DiskBytes:         m.reclaimableBytesLocked(rec.ID),
-		PrevBytes:         m.prevBytesLocked(rec),
+		DiskBytes:         diskBytes,
+		PrevBytes:         prevBytes,
+		InternalPrevBytes: internalPrevBytes,
 		RollbackAvailable: prevAvailable,
 		PreviousVersion:   rec.PreviousVersion,
 		InstalledAt:       rec.InstalledAt,
@@ -3344,6 +3324,8 @@ func (m *Manager) ClearRollback(id string) (freed int64, item Item, err error) {
 		return 0, Item{}, serr
 	}
 	if hadMeta || freed > 0 {
+		prevRec := *rec
+		prevETag := p.etag
 		rec.PreviousVersion = ""
 		rec.PreviousSHA = ""
 		rec.PrevEntrySHA256 = ""
@@ -3355,6 +3337,8 @@ func (m *Manager) ClearRollback(id string) (freed int64, item Item, err error) {
 		rec.PreviousSource = packageSource{}
 		p.etag = newNonce()
 		if err := m.saveLocked(); err != nil {
+			*rec = prevRec
+			p.etag = prevETag
 			return freed, m.itemLocked(p), err
 		}
 		m.publishLocked()
@@ -4860,13 +4844,14 @@ func (m *Manager) UpdateTargets() []UpdateTarget {
 		if p == nil || p.rec.MarketRepo == "" {
 			continue
 		}
+		diskBytes, _, _ := m.storageBytesLocked(p.rec)
 		out = append(out, UpdateTarget{
 			ID:                    id,
 			Repo:                  p.rec.MarketRepo,
 			AssetID:               p.rec.MarketAssetID,
 			Auto:                  p.rec.AutoUpdate && p.rec.trustedMarket(),
 			Verified:              p.rec.trustedMarket(),
-			DiskBytes:             m.reclaimableBytesLocked(id),
+			DiskBytes:             diskBytes,
 			StorageLocation:       normalizeStorageLocation(p.rec.StorageLocation),
 			RequiresSharedRuntime: p.rec.Manifest.RequiresPkg != nil && !p.rec.Manifest.RequiresPkg.Optional,
 			IsRuntime:             p.rec.Manifest.Kind == rpkg.KindRuntime,

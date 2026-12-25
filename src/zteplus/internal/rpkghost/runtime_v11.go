@@ -507,7 +507,7 @@ func (m *Manager) checkDependencyErrLocked(manifest rpkg.Manifest) (dep *managed
 	if m.builtinSatisfiesDepLocked(manifest.ID, req) {
 		return nil, nil
 	}
-	miss := func(installedVer, msg string) (*managedPlugin, *MissingDependencyError) {
+	miss := func(installedVer, reason, msg string) (*managedPlugin, *MissingDependencyError) {
 		if req.Optional {
 			return nil, nil
 		}
@@ -516,35 +516,36 @@ func (m *Manager) checkDependencyErrLocked(manifest rpkg.Manifest) (dep *managed
 			MinVersion:       req.MinVersion,
 			InstalledVersion: installedVer,
 			Repo:             req.Repo,
+			Reason:           reason,
 			Detail:           msg,
 		}
 	}
 	cand := m.plugins[req.ID]
 	if cand == nil {
 		if req.MinVersion != "" {
-			return miss("", fmt.Sprintf("%s (>= %s)", req.ID, req.MinVersion))
+			return miss("", "missing", fmt.Sprintf("%s (>= %s)", req.ID, req.MinVersion))
 		}
-		return miss("", req.ID)
+		return miss("", "missing", req.ID)
 	}
 	candVer := cand.rec.Manifest.Version
 	if cand.rec.Manifest.Kind != rpkg.KindRuntime {
-		return miss(candVer, fmt.Sprintf("%s (非共享运行时)", req.ID))
+		return miss(candVer, "missing", fmt.Sprintf("%s (非共享运行时)", req.ID))
 	}
 	if req.MinVersion != "" {
 		if cmp, ok := rpkg.CompareSemver(candVer, req.MinVersion); ok {
 			if cmp < 0 {
-				return miss(candVer, fmt.Sprintf("%s (>= %s, 当前 %s)", req.ID, req.MinVersion, candVer))
+				return miss(candVer, "outdated", fmt.Sprintf("%s (>= %s, 当前 %s)", req.ID, req.MinVersion, candVer))
 			}
 		} else if candVer != req.MinVersion {
-			return miss(candVer, fmt.Sprintf("%s (%s, 当前 %s)", req.ID, req.MinVersion, candVer))
+			return miss(candVer, "outdated", fmt.Sprintf("%s (%s, 当前 %s)", req.ID, req.MinVersion, candVer))
 		}
 	}
 	if isUSBRecord(cand.rec) {
 		if _, _, _, ok := m.usbActiveForLocked(cand.rec); !ok {
-			return miss(candVer, fmt.Sprintf("%s (USB 存储未挂载)", req.ID))
+			return miss(candVer, "usb_detached", fmt.Sprintf("%s (USB 存储未挂载)", req.ID))
 		}
 		if cand.usbQuarantined {
-			return miss(candVer, fmt.Sprintf("%s (USB 插件内容校验失败)", req.ID))
+			return miss(candVer, "quarantined", fmt.Sprintf("%s (USB 插件内容校验失败)", req.ID))
 		}
 	}
 	return cand, nil
@@ -628,6 +629,7 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 			MinVersion:       manifest.RequiresPkg.MinVersion,
 			InstalledVersion: dep.rec.Manifest.Version,
 			Repo:             manifest.RequiresPkg.Repo,
+			Reason:           "usb_detached",
 			Detail:           fmt.Sprintf("%s (USB 存储未挂载)", dep.rec.ID),
 		}
 	}

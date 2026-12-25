@@ -334,6 +334,7 @@ func (a *App) RPKGInstallWithOptions(ctx context.Context, r io.ReaderAt, size in
 		return rpkghost.Item{}, rpkghost.ErrUnavailable
 	}
 	defer a.invalidateStorage()
+	opts.CheckDeps = true
 	item, err := m.InstallWithOptions(ctx, r, size, key, repo, assetID, opts)
 	a.recordOutcome("plugin.install", err)
 	return item, err

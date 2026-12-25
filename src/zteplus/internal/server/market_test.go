@@ -983,7 +983,7 @@ func TestMarketRuntimeOutdated409(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if out["error"] != "runtime_outdated" || out["required_id"] != "zteplus-box" ||
+	if out["error"] != "runtime_outdated" || out["reason"] != "outdated" || out["required_id"] != "zteplus-box" ||
 		out["required_min_version"] != "2.0.0" || out["installed_version"] != "1.0.0" ||
 		out["required_repo"] != "MiohalationM/zteplus-plugin-box" {
 		t.Fatalf("unexpected market runtime_outdated body: %+v", out)

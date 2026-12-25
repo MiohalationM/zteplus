@@ -59,6 +59,7 @@ type Guard struct {
 const (
 	defaultCheckStartupSNTPTimeout = 6 * time.Second
 	defaultPerServerSNTPTimeout    = 1500 * time.Millisecond
+	sntpSyncTolerance              = 2 * time.Second
 )
 
 var defaultSNTPServers = []string{
@@ -123,6 +124,14 @@ func (g *Guard) CheckStartup(ctx context.Context) StartupResult {
 					cur = t
 					res.SNTPOK = true
 					res.SNTPTime = t
+				}
+			} else if cur.Sub(t) <= sntpSyncTolerance {
+				// Already synchronized within tolerance: stay strictly forward-only,
+				// mark synced, and avoid repeated 2-minute retry loops.
+				res.SNTPOK = true
+				res.SNTPTime = t
+				if !res.Clamped && res.Error != "" && len(res.Error) >= 6 && res.Error[:6] == "sntp: " {
+					res.Error = ""
 				}
 			} else {
 				// A backward SNTP answer is recorded but never applied.

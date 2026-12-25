@@ -386,3 +386,46 @@ func TestNeverJumpsBackwardAfterSlowSNTPQuery(t *testing.T) {
 		t.Fatalf("res.After = %v, want liveNow %v", res.After, now)
 	}
 }
+
+func TestSNTPWithinToleranceMarksSyncedWithoutBackwardJump(t *testing.T) {
+	base := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		offset time.Duration
+		wantOK bool
+	}{
+		{"exact", 0, true},
+		{"minus 500ms", -500 * time.Millisecond, true},
+		{"minus 2s boundary", -2 * time.Second, true},
+		{"minus 2s1ns outside tolerance", -2*time.Second - time.Nanosecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := base
+			var sets []time.Time
+			g := &Guard{
+				Now: func() time.Time { return now },
+				Set: func(v time.Time) error {
+					sets = append(sets, v)
+					now = v
+					return nil
+				},
+				SNTP: func(context.Context) (time.Time, error) {
+					return base.Add(tc.offset), nil
+				},
+			}
+			res := g.CheckStartup(context.Background())
+			if len(sets) != 0 {
+				t.Fatalf("clock stepped backward: sets=%v", sets)
+			}
+			if res.SNTPOK != tc.wantOK {
+				t.Fatalf("SNTPOK=%v want %v (res=%+v)", res.SNTPOK, tc.wantOK, res)
+			}
+			if tc.wantOK && res.Error != "" {
+				t.Fatalf("unexpected error when synced within tolerance: %q", res.Error)
+			}
+			if !res.After.Equal(base) {
+				t.Fatalf("After=%v want %v", res.After, base)
+			}
+		})
+	}
+}

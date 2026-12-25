@@ -46,6 +46,7 @@ type MissingDependencyError struct {
 	MinVersion       string
 	InstalledVersion string
 	Repo             string
+	Reason           string // "missing" | "outdated" | "usb_detached" | "quarantined"
 	Detail           string
 }
 
@@ -251,6 +252,7 @@ type Item struct {
 	UpdateStatus      string            `json:"update_status,omitempty"`
 	DiskBytes         int64             `json:"disk_bytes,omitempty"`
 	PrevBytes         int64             `json:"prev_bytes,omitempty"`
+	InternalPrevBytes int64             `json:"internal_prev_bytes,omitempty"`
 	RollbackAvailable bool              `json:"rollback_available"`
 	PreviousVersion   string            `json:"previous_version,omitempty"`
 	InstalledAt       string            `json:"installed_at,omitempty"`

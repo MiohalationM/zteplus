@@ -64,8 +64,21 @@ func writeMissingDependencyError(w http.ResponseWriter, err error) bool {
 	if !errors.As(err, &depErr) {
 		return false
 	}
+	reason := depErr.Reason
+	if reason == "" {
+		if depErr.InstalledVersion != "" {
+			reason = "outdated"
+		} else {
+			reason = "missing"
+		}
+	}
+	errCode := "runtime_outdated"
+	if reason == "usb_detached" || reason == "quarantined" {
+		errCode = "runtime_unavailable"
+	}
 	writeJSON(w, http.StatusConflict, map[string]any{
-		"error":                "runtime_outdated",
+		"error":                errCode,
+		"reason":               reason,
 		"message":              depErr.Error(),
 		"required_id":          depErr.ID,
 		"required_min_version": depErr.MinVersion,
@@ -546,13 +559,13 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 	switch storageTarget {
 	case rpkghost.StorageUSB:
 		if optBe, ok := s.be.(rpkgInstallOptsBackend); ok {
-			item, ierr = optBe.RPKGInstallWithOptions(r.Context(), tmp, pkgSize, pubKey, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB})
+			item, ierr = optBe.RPKGInstallWithOptions(r.Context(), tmp, pkgSize, pubKey, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB, CheckDeps: true})
 		} else {
 			ierr = rpkghost.ErrUSBUnavailable
 		}
 	case rpkghost.StorageInternal:
 		if optBe, ok := s.be.(rpkgInstallOptsBackend); ok {
-			item, ierr = optBe.RPKGInstallWithOptions(r.Context(), tmp, pkgSize, pubKey, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageInternal})
+			item, ierr = optBe.RPKGInstallWithOptions(r.Context(), tmp, pkgSize, pubKey, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageInternal, CheckDeps: true})
 		} else {
 			item, ierr = b.RPKGInstall(r.Context(), tmp, pkgSize, pubKey, "", 0)
 		}

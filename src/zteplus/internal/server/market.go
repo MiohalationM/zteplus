@@ -3410,7 +3410,7 @@ func serveMarketWithBackend(ctx context.Context, w http.ResponseWriter, c *http.
 		switch effectiveStorage {
 		case rpkghost.StorageUSB:
 			if optBe, ok := hostBe.(rpkgInstallOptsBackend); ok {
-				item, err = optBe.RPKGInstallWithOptions(installCtx, tmp, n, pubKey, q.Repo, pkg.ID, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB})
+				item, err = optBe.RPKGInstallWithOptions(installCtx, tmp, n, pubKey, q.Repo, pkg.ID, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB, CheckDeps: true})
 			} else if storage == "" && rb != nil {
 				item, err = rb.RPKGInstall(installCtx, tmp, n, pubKey, q.Repo, pkg.ID)
 			} else {
@@ -3418,7 +3418,7 @@ func serveMarketWithBackend(ctx context.Context, w http.ResponseWriter, c *http.
 			}
 		case rpkghost.StorageInternal:
 			if optBe, ok := hostBe.(rpkgInstallOptsBackend); ok {
-				item, err = optBe.RPKGInstallWithOptions(installCtx, tmp, n, pubKey, q.Repo, pkg.ID, rpkghost.InstallOptions{Storage: rpkghost.StorageInternal})
+				item, err = optBe.RPKGInstallWithOptions(installCtx, tmp, n, pubKey, q.Repo, pkg.ID, rpkghost.InstallOptions{Storage: rpkghost.StorageInternal, CheckDeps: true})
 			} else {
 				if rb == nil {
 					return errors.New("插件宿主尚未就绪")
