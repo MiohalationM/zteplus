@@ -22,6 +22,7 @@ const officialCategoryTopics: Record<string, string[]> = {
   'home-dns': ['zteplus-cat-dns', 'dns'],
   'net-capture': ['zteplus-cat-monitor', 'pcap', 'traffic'],
   'smart-qos': ['zteplus-cat-network', 'qos', 'sqm'],
+  'ssh-tunnel': ['zteplus-cat-network', 'ssh', 'tunnel'],
 }
 const validRepo = (r: string) => /^[\w-]+\/[\w.-]+$/.test(r) && !r.endsWith('/..') && !r.endsWith('/.')
 const repositories = new Map<string, Repo>(
@@ -54,25 +55,34 @@ async function github<T>(path: string): Promise<T | undefined> {
 }
 function fallback(plugin: CatalogItem): MarketRelease {
   const isBox = plugin.id === 'box'
+  const ver = isBox ? '2.2.0' : plugin.id === 'ssh-tunnel' ? '1.0.0' : '1.1.0'
+  const exactStandalone: Record<string, number> = {
+    box: 2980352,
+    'ssh-tunnel': 2504192,
+  }
+  const exactShared: Record<string, number> = {
+    tailscale: Math.round(3.65 * MiB),
+    'ssh-tunnel': 19968,
+  }
   const assets: MarketAsset[] = plugin.sizes.map((size, i) => ({
     id: i + 1,
     name: isBox
-      ? 'zteplus-box-2.1.0-arm64.rpkg'
-      : plugin.id + '-1.1.0-arm64' + (!i && plugin.sizes.length > 1 ? '-slim' : '') + '.rpkg',
-    size: Math.round(size * MiB),
+      ? `zteplus-box-${ver}-arm64.rpkg`
+      : `${plugin.id}-${ver}-arm64${!i && plugin.sizes.length > 1 ? '-slim' : ''}.rpkg`,
+    size: exactStandalone[plugin.id] ?? Math.round(size * MiB),
     download_count: 0,
   }))
   if (!isBox) {
     assets.push({
       id: assets.length + 1,
-      name: plugin.id + '-1.1.0-arm64-shared.rpkg',
-      size: plugin.id === 'tailscale' ? Math.round(3.65 * MiB) : 15360,
+      name: `${plugin.id}-${ver}-arm64-shared.rpkg`,
+      size: exactShared[plugin.id] ?? 15360,
       download_count: 0,
     })
   }
   assets.push({ id: assets.length + 1, name: 'zteplus-official-plugins.pub', size: 80 })
   return {
-    tag_name: isBox ? 'v2.1.0' : 'v1.1.0',
+    tag_name: `v${ver}`,
     name: plugin.name,
     body: plugin.description + '（离线演示目录）',
     assets,

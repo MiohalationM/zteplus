@@ -97,8 +97,8 @@ export const plugins: [string, string, string, string, string, string?][] = [
     'box',
     '共享运行时',
     'box',
-    '官方 7 合 1 Multi-call 共享 Go 运行时，配合下方薄壳插件共享代码页，节省约 81% 闪存与 60% 物理内存。',
-    '2.54 MiB',
+    '官方 8 合 1 Multi-call 共享 Go 运行时（v2.2.0），配合下方薄壳插件共享代码页，节省约 82% 闪存与 60% 物理内存。',
+    '2.84 MiB',
     '共享基座',
   ],
   [
@@ -157,14 +157,22 @@ export const plugins: [string, string, string, string, string, string?][] = [
     '2.1 MiB',
     '薄壳 12 KiB',
   ],
+  [
+    'key-round',
+    'SSH 内网穿透',
+    'ssh-tunnel',
+    '免服务端安装 SSH 反向穿透网关（配合 VPS / Cloudflare Tunnel / Caddy / Nginx / 1Panel 或本地跳板），远程访问面板、原厂后台、SSH、NAS 与 HA，支持 TOTP 2FA、限时自动关门、Unix Socket 零端口与 wan_changed 秒级重连。',
+    '2.39 MiB',
+    '薄壳 19.5 KiB',
+  ],
 ]
 
 function pluginCards(full = false) {
   return `<div class="plugin-grid ${full ? 'complete' : ''}">${plugins
     .map(
       ([glyph, name, id, text, size, sharedNote]) =>
-        `<a href="${github}-plugin-${id}" class="plugin-card"><span class="glyph">${icon(glyph)}</span><div><h3>${name}</h3><small>${id === 'box' ? 'zteplus-box' : id}</small></div>
-    ${full ? `<p>${text}</p><div class="row meta"><span class="pkg">ARM64　${size}${sharedNote ? ` · ${sharedNote}` : ''}</span><span class="repo">${githubIcon}GitHub ${icon('arrow-up-right')}</span></div>` : ''}</a>`,
+        `<a href="${github}-plugin-${id}" class="plugin-card${id === 'box' ? ' is-runtime' : ''}"><span class="glyph">${icon(glyph)}</span><div><h3>${name}</h3><small>${id === 'box' ? 'zteplus-box' : id}</small></div>
+    ${full ? `<p>${text}</p><div class="row meta"><span class="pkg">ARM64　${size}${sharedNote ? ` · ${sharedNote}` : ''}</span><span class="repo">${githubIcon}GitHub ${icon('arrow-up-right')}</span></div>` : id === 'box' ? `<span class="runtime-summary">8 合 1 Multi-call 共享基座 · v2.2.0 · ${size} · 省约 82% 闪存与 60% 物理内存</span>` : ''}</a>`,
     )
     .join('')}
     ${full ? `<a class="author" href="/docs/plugins/"><span class="glyph">${icon('code-xml')}</span><h3>发布你的插件</h3><p>使用 RPKG v1 / v1.1 打包，在独立仓库添加 zteplus-plugin 与 zteplus-cat-* 分类话题，上传 Release 后即可按分类进入市场。</p><span class="author-cta">查看上架指南${icon('arrow-right')}</span></a>` : ''}</div>`
@@ -260,12 +268,12 @@ const pluginDevPillars: [string, string, string][] = [
   [
     'box',
     'RPKG v1.1 与共享运行时省空间',
-    '官方已发布 2.54 MiB 的 zteplus-box 7 合 1 共享运行时与 9–30 KiB 薄壳包（Flash 省约 81%、5 进程并发内存 PSS -60%），同时保留独立进程、权限与 cgroup 隔离，并支持只读发现的 USB 外置存储（Beta）。',
+    '官方已发布 2.84 MiB 的 zteplus-box v2.2.0 8 合 1 共享运行时与 9–30 KiB 薄壳包（较 v2.1.0 仅 +0.30 MiB，Flash 省约 82%、5 进程并发内存 PSS -60%），同时保留独立进程、权限与 cgroup 隔离，并支持只读发现的 USB 外置存储（Beta）。',
   ],
   [
     'sparkles',
     'rpkg init / dev 零路由器开发',
-    '内置 rpkg init（script / go / page / runtime）脚手架与 rpkg dev 本地模拟宿主，不连路由器也能调试 SDK、CSP 与宿主能力桥；配齐 Skill 与 7 款 MIT 官方插件源码供 AI 辅助封装。',
+    '内置 rpkg init（script / go / page / runtime）脚手架与 rpkg dev 本地模拟宿主，不连路由器也能调试 SDK、CSP 与宿主能力桥；配齐 Skill 与 8 款 MIT 官方插件源码供 AI 辅助封装。',
   ],
   [
     'share-2',
@@ -349,7 +357,7 @@ export function pluginPage() {
     <p>在控制台打开「插件 → 探索市场」，按 7 大固定分类与近期热度浏览或直接粘贴任意 GitHub 仓库链接安装。全部公开社区仓库均走 SHA-256 验签镜像加速，自动匹配架构、共享运行时薄壳（-shared.rpkg）与目标存储（内置 /Plugin 或 USB 外置卷），并支持弱网自动断点续传与一键取消。</p></div>
     <div class="row"><h2>官方插件 <small>MIT</small></h2>${textLink('/docs/plugin-beta/', '安装与救援手册')}</div>
     ${pluginCards(true)}
-    <aside class="notice">${icon('info')}<div>官方插件与共享运行时面向 <a href="/devices/">ARM64 完整版机型</a>，不适用于 Lite。ZTEPlus <code>v2.1.0</code> 现已正式支持 RPKG v1.1、官方 7 合 1 共享运行时（<code>zteplus-box</code>）与全部 7 款官方 <code>v1.1.0</code> 薄壳包、外接 USB 扩展存储（Beta）及 <code>rpkg init / dev</code> 零路由器开发流；BE5100 已真机验证其中 5 款完整插件及 Tailscale 精简版，Tailscale 完整版与智能流控（smart-qos）持续补测中。安装社区插件前请核对来源、签名和权限。</div></aside>
+    <aside class="notice">${icon('info')}<div>官方插件与共享运行时面向 <a href="/devices/">ARM64 完整版机型</a>，不适用于 Lite。ZTEPlus <code>v2.1.0</code> 现已正式支持 RPKG v1.1、外接 USB 扩展存储（Beta）及 <code>rpkg init / dev</code> 零路由器开发流；官方共享运行时已升级至 <code>zteplus-box v2.2.0</code>（8 合 1，<code>2.84 MiB</code>），覆盖全部 8 款官方薄壳包（含新增 <code>ssh-tunnel v1.0.0</code>，薄壳 <code>19.5 KiB</code>）。BE5100 已真机验证其中 5 款完整插件及 Tailscale 精简版，Tailscale 完整版、智能流控（smart-qos）与 SSH 内网穿透（ssh-tunnel）已完成离线 / <code>rpkg dev</code> 及 CI 验签，待真机补测。安装社区插件前请核对来源、签名和权限。</div></aside>
     <section class="split developer"><div>
       <div class="eyebrow">${icon('code-xml')}RPKG v1.1 · 低门槛开发 · 欢迎用 AI 辅助</div>
       <h2>自己做插件其实很简单</h2>

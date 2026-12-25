@@ -64,7 +64,7 @@ const groups: DocGroup[] = [
     entries: [
       { file: 'docs/PLUGIN-BETA.md', title: '插件安装与救援', summary: '通过市场或本地包安装插件，含 USB 外置存储、配置配方恢复与一键救援' },
       { file: 'skills/zteplus-router/SKILL.md', title: 'AI 运维与 MCP 接入', summary: '3 步接入 AI 客户端，只读诊断与授权调优路由器' },
-      { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '7 款 MIT 官方插件源码、共享运行时薄壳与社区市场发布指南' },
+      { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '8 款 MIT 官方插件源码、共享运行时薄壳与社区市场发布指南' },
       { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
     ],
   },
@@ -75,7 +75,7 @@ const groups: DocGroup[] = [
     entries: [
       { file: 'skills/zteplus-plugin-adapt/SKILL.md', title: 'AI 辅助封装插件', summary: '把现有静态二进制或网页封装为 .rpkg 插件' },
       { file: 'docs/design/RPKG-V1.md', title: 'RPKG v1 / v1.1 契约', summary: '清单字段、共享运行时、USB 外置存储、宿主能力桥与 Web 登录态契约' },
-      { file: 'docs/design/MULTICALL-PLUGIN-BOX-POC.md', title: '多调用共享运行时', summary: 'zteplus-box 7 合 1 实测体积与 PSS 内存对比及薄壳演进方案' },
+      { file: 'docs/design/MULTICALL-PLUGIN-BOX-POC.md', title: '多调用共享运行时', summary: 'zteplus-box 共享运行时实测体积与 PSS 内存对比及薄壳演进方案' },
       { file: 'docs/design/PLUGIN-ECOSYSTEM.md', title: '生态与长期兼容', summary: '插件身份、签名信任、版本演进与兼容策略' },
       { file: 'docs/design/PLUGIN-DESIGN.md', title: '宿主设计', summary: '完整版多插件与 Lite 单槽隔离、重启与恢复机制' },
       { file: 'docs/design/PLUGIN-RISK-AND-UI.md', title: '权限与自定义界面', summary: '同源反代、界面 SDK、权限预览与只读 MCP 暴露' },

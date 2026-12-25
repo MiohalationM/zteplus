@@ -702,6 +702,21 @@ p a,
 .plugin-grid:not(.complete) {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
+.plugin-grid a.is-runtime {
+  grid-column: 1 / -1;
+  background: var(--soft);
+}
+.plugin-grid:not(.complete) a.is-runtime {
+  padding: 18px 22px;
+  flex-direction: row;
+  text-align: left;
+}
+.plugin-grid:not(.complete) .runtime-summary {
+  margin-left: auto;
+  font-size: 14px;
+  color: var(--muted);
+  text-align: right;
+}
 .plugin-grid a,
 .model,
 .platforms section,
@@ -979,6 +994,23 @@ footer {
   grid-template-columns: auto 1fr;
   gap: 16px;
   padding: 26px;
+}
+.plugin-grid.complete a.is-runtime {
+  grid-template-columns: auto minmax(140px, auto) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px 24px;
+  padding: 20px 26px;
+}
+.plugin-grid.complete a.is-runtime p {
+  grid-column: auto;
+  align-self: center;
+}
+.plugin-grid.complete a.is-runtime .meta {
+  grid-column: auto;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  white-space: nowrap;
 }
 .complete h3 {
   font-size: 20px;
@@ -1294,6 +1326,26 @@ dialog::backdrop {
     flex-direction: column;
     text-align: center;
   }
+  .plugin-grid:not(.complete) a.is-runtime {
+    flex-direction: row;
+    text-align: left;
+  }
+  .plugin-grid.complete a.is-runtime {
+    grid-template-columns: auto 1fr;
+    gap: 12px 16px;
+  }
+  .plugin-grid.complete a.is-runtime p {
+    grid-column: 1 / -1;
+  }
+  .plugin-grid.complete a.is-runtime .meta {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: center;
+    white-space: normal;
+  }
+  .plugin-grid.complete .author {
+    grid-column: 1 / -1;
+  }
   .shot-tabs button {
     padding-inline: 10px;
   }
@@ -1539,7 +1591,18 @@ dialog::backdrop {
     padding: 15px 8px;
     gap: 8px;
   }
-  .plugin-grid:not(.complete) a:last-child:nth-child(odd) {
+  .plugin-grid:not(.complete) a.is-runtime {
+    flex-wrap: wrap;
+    padding: 16px;
+    gap: 8px 12px;
+  }
+  .plugin-grid:not(.complete) .runtime-summary {
+    width: 100%;
+    margin-left: 0;
+    text-align: left;
+    font-size: 13px;
+  }
+  .plugin-grid:not(.complete) a:not(.is-runtime):last-child:nth-child(even) {
     grid-column: 1/-1;
     flex-direction: row;
     justify-content: center;

@@ -87,6 +87,14 @@ function pluginPage(id: string) {
  <form id="add"><input id="name" required placeholder="域名" aria-label="域名"><input id="ip" required placeholder="内网 IP" aria-label="内网 IP"><button id="save" type="button">添加记录</button></form><small>修改同步到演示控制台的内网域名。</small>`,
         `el('save').onclick=()=>{if(!el('add').reportValidity())return;const domain=el('name').value,ip=el('ip').value;const row=document.createElement('section');row.textContent=domain+'　'+ip;el('hosts').append(row);change({domain,ip});el('add').reset()}`,
       )
+    case 'ssh-tunnel':
+      return wrap(
+        'SSH 内网穿透',
+        `<section>反向网关 · 仅出站 SSH<b>待连接（演示）</b></section>
+ <section>管理通道 · Unix Socket <small>零新增监听端口 · 支持 TOTP 2FA</small></section>
+ <section><span id="door">限时自动关门 · 2 小时</span><button id="go">模拟开启通道</button></section>`,
+        `el('go').onclick=()=>{change();const open=el('go').textContent.includes('开启');el('go').textContent=open?'关闭临时通道':'模拟开启通道';el('door').textContent=open?'临时通道已开启（演示）· 到期自动关闭':'限时自动关门 · 2 小时'}`,
+      )
     default:
       return genericPreview()
   }
