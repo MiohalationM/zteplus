@@ -492,47 +492,62 @@ func (m *Manager) dependedByLocked(runtimeID string) []string {
 }
 
 func (m *Manager) checkDependencyLocked(manifest rpkg.Manifest) (dep *managedPlugin, missing string) {
+	dep, depErr := m.checkDependencyErrLocked(manifest)
+	if depErr != nil {
+		return nil, depErr.Detail
+	}
+	return dep, ""
+}
+
+func (m *Manager) checkDependencyErrLocked(manifest rpkg.Manifest) (dep *managedPlugin, depErr *MissingDependencyError) {
 	req := manifest.RequiresPkg
 	if req == nil {
-		return nil, ""
+		return nil, nil
 	}
 	if m.builtinSatisfiesDepLocked(manifest.ID, req) {
-		return nil, ""
+		return nil, nil
 	}
-	miss := func(msg string) (*managedPlugin, string) {
+	miss := func(installedVer, msg string) (*managedPlugin, *MissingDependencyError) {
 		if req.Optional {
-			return nil, ""
+			return nil, nil
 		}
-		return nil, msg
+		return nil, &MissingDependencyError{
+			ID:               req.ID,
+			MinVersion:       req.MinVersion,
+			InstalledVersion: installedVer,
+			Repo:             req.Repo,
+			Detail:           msg,
+		}
 	}
 	cand := m.plugins[req.ID]
 	if cand == nil {
 		if req.MinVersion != "" {
-			return miss(fmt.Sprintf("%s (>= %s)", req.ID, req.MinVersion))
+			return miss("", fmt.Sprintf("%s (>= %s)", req.ID, req.MinVersion))
 		}
-		return miss(req.ID)
+		return miss("", req.ID)
 	}
+	candVer := cand.rec.Manifest.Version
 	if cand.rec.Manifest.Kind != rpkg.KindRuntime {
-		return miss(fmt.Sprintf("%s (非共享运行时)", req.ID))
+		return miss(candVer, fmt.Sprintf("%s (非共享运行时)", req.ID))
 	}
 	if req.MinVersion != "" {
-		if cmp, ok := rpkg.CompareSemver(cand.rec.Manifest.Version, req.MinVersion); ok {
+		if cmp, ok := rpkg.CompareSemver(candVer, req.MinVersion); ok {
 			if cmp < 0 {
-				return miss(fmt.Sprintf("%s (>= %s, 当前 %s)", req.ID, req.MinVersion, cand.rec.Manifest.Version))
+				return miss(candVer, fmt.Sprintf("%s (>= %s, 当前 %s)", req.ID, req.MinVersion, candVer))
 			}
-		} else if cand.rec.Manifest.Version != req.MinVersion {
-			return miss(fmt.Sprintf("%s (%s, 当前 %s)", req.ID, req.MinVersion, cand.rec.Manifest.Version))
+		} else if candVer != req.MinVersion {
+			return miss(candVer, fmt.Sprintf("%s (%s, 当前 %s)", req.ID, req.MinVersion, candVer))
 		}
 	}
 	if isUSBRecord(cand.rec) {
 		if _, _, _, ok := m.usbActiveForLocked(cand.rec); !ok {
-			return miss(fmt.Sprintf("%s (USB 存储未挂载)", req.ID))
+			return miss(candVer, fmt.Sprintf("%s (USB 存储未挂载)", req.ID))
 		}
 		if cand.usbQuarantined {
-			return miss(fmt.Sprintf("%s (USB 插件内容校验失败)", req.ID))
+			return miss(candVer, fmt.Sprintf("%s (USB 插件内容校验失败)", req.ID))
 		}
 	}
-	return cand, ""
+	return cand, nil
 }
 
 func (m *Manager) checkRuntimeDependentsForChangeLocked(id string, nextManifest rpkg.Manifest) error {
@@ -596,9 +611,9 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 	if m.builtinSatisfiesDepLocked(manifest.ID, manifest.RequiresPkg) {
 		return "", "", nil
 	}
-	dep, missing := m.checkDependencyLocked(manifest)
-	if missing != "" {
-		return "", "", fmt.Errorf("%w: %s", ErrDependencyMissing, missing)
+	dep, depErr := m.checkDependencyErrLocked(manifest)
+	if depErr != nil {
+		return "", "", depErr
 	}
 	if dep == nil {
 		return "", "", nil
@@ -608,7 +623,13 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 		if manifest.RequiresPkg.Optional {
 			return "", "", nil
 		}
-		return "", "", fmt.Errorf("%w: %s (USB 存储未挂载)", ErrDependencyMissing, dep.rec.ID)
+		return "", "", &MissingDependencyError{
+			ID:               dep.rec.ID,
+			MinVersion:       manifest.RequiresPkg.MinVersion,
+			InstalledVersion: dep.rec.Manifest.Version,
+			Repo:             manifest.RequiresPkg.Repo,
+			Detail:           fmt.Sprintf("%s (USB 存储未挂载)", dep.rec.ID),
+		}
 	}
 	if isUSBRecord(dep.rec) {
 		if m.isVolumeEjectingLocked(dep.rec.USBVolumeID) || m.isVolumeEjectedLocked(dep.rec.USBVolumeID) {

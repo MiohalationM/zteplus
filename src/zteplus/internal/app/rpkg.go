@@ -405,6 +405,18 @@ func (a *App) RPKGRollback(ctx context.Context, id string) (rpkghost.Item, error
 	return m.Rollback(ctx, id)
 }
 
+func (a *App) RPKGClearRollback(id string) (int64, rpkghost.Item, error) {
+	h := &a.pluginHost
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m := h.signed.Load()
+	if m == nil {
+		return 0, rpkghost.Item{}, rpkghost.ErrUnavailable
+	}
+	defer a.invalidateStorage()
+	return m.ClearRollback(id)
+}
+
 func (a *App) RPKGRemove(ctx context.Context, id string) error {
 	h := &a.pluginHost
 	h.mu.Lock()

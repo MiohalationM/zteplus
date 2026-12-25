@@ -201,6 +201,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/rpkg/{id}/icon", s.authRead(s.handleRPKGIconGet))
 	mux.HandleFunc("PUT /api/v1/rpkg/{id}/icon", s.authMutate(s.handleRPKGIconSet))
 	mux.HandleFunc("DELETE /api/v1/rpkg/{id}/icon", s.authMutate(s.handleRPKGIconDelete))
+	mux.HandleFunc("DELETE /api/v1/rpkg/{id}/rollback", s.authMutate(s.handleRPKGRollbackClear))
 	mux.HandleFunc("GET /api/v1/rpkg/{id}/logs", s.authRead(s.handleRPKGLogs))
 	mux.HandleFunc("POST /api/v1/rpkg/{id}/action/{action}", s.authMutate(s.handleRPKGRunCustomAction))
 	mux.HandleFunc("POST /api/v1/rpkg/{id}/{action}", s.authMutate(s.handleRPKGAction))

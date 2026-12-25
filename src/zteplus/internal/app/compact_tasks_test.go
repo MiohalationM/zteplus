@@ -96,7 +96,7 @@ func TestCompactReplayLegacyAndCandidate(t *testing.T) {
 				t.Fatalf("unexpected overload alert: %v", codes)
 			}
 			_, err := a.Feed(t.Context(), "adblock", server.FeedRequest{Action: "preview", Text: "ad.example.net\n"})
-			if (err != nil) != busy || busy && !strings.Contains(err.Error(), fmt.Sprintf("还差 %d B，需可用 40 MiB", compactHeavyMemoryFloor-avail)) {
+			if (err != nil) != busy || busy && !strings.Contains(err.Error(), fmt.Sprintf("还差 %s，需可用 40 MiB", formatShortageBytes(compactHeavyMemoryFloor-avail))) {
 				t.Fatalf("whole-table preview: %v", err)
 			}
 			a.runDNSAutoProbeCycle(t.Context())
@@ -333,5 +333,29 @@ func TestCompactDNSRechecksBeforeConfirmAndApply(t *testing.T) {
 				t.Fatalf("calls=%d, summary=%q, expected original upstreams", calls, st.LastAutoApplySummary)
 			}
 		})
+	}
+}
+
+func TestCompactShortageHumanReadableCopy(t *testing.T) {
+	const need = 96 << 20
+	free := uint64(need - 74551296)
+	res := taskResource{known: true, free: free, floor: need}
+	d := res.check("整机内存")
+	if d.state != "blocked" || d.missing != 74551296 || d.reason != "整机内存还差 71.1 MiB，需可用 96 MiB" {
+		t.Fatalf("unexpected shortage decision: %+v", d)
+	}
+	for _, tc := range []struct {
+		bytes uint64
+		want  string
+	}{
+		{74551296, "71.1 MiB"},
+		{1 << 20, "1.0 MiB"},
+		{2048, "2 KiB"},
+		{1024, "1 KiB"},
+		{512, "512 B"},
+	} {
+		if got := formatShortageBytes(tc.bytes); got != tc.want {
+			t.Fatalf("formatShortageBytes(%d) = %q, want %q", tc.bytes, got, tc.want)
+		}
 	}
 }

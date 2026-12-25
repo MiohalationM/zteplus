@@ -171,7 +171,8 @@ func TestRPKGInspectInstallLifecycleAndUI(t *testing.T) {
 		t.Fatalf("ui=%d %s", resp.StatusCode, rawUI)
 	}
 
-	for _, origin := range []string{"", "http://other.invalid", strings.Replace(ts.URL, "http:", "https:", 1), ts.URL} {
+	httpsURL := strings.Replace(ts.URL, "http:", "https:", 1)
+	for _, origin := range []string{"", "http://other.invalid", httpsURL, ts.URL} {
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/rpkg-ui/demo-app/", nil)
 		for _, ck := range c.jar {
 			req.AddCookie(ck)
@@ -184,7 +185,8 @@ func TestRPKGInspectInstallLifecycleAndUI(t *testing.T) {
 			t.Fatal(err)
 		}
 		res.Body.Close()
-		if (origin == ts.URL && res.StatusCode != 200) || (origin != ts.URL && res.StatusCode != 403) {
+		wantOK := origin == ts.URL || origin == httpsURL
+		if (wantOK && res.StatusCode != 200) || (!wantOK && res.StatusCode != 403) {
 			t.Fatalf("UI origin %q: %d", origin, res.StatusCode)
 		}
 	}
@@ -383,5 +385,193 @@ func TestRPKGInspectInstallLifecycleAndUI(t *testing.T) {
 	resp, _, _ = c.doRaw(http.MethodGet, "/api/v1/rpkg/inline-demo/icon", nil, false)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 after delete icon, got %d", resp.StatusCode)
+	}
+}
+
+func TestHandleRPKGUIOriginCheckBehindProxy(t *testing.T) {
+	be, err := devmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(be.Close)
+	hash, _ := auth.HashPassword("test-password-123")
+	_ = be.SetPasswordHash(hash)
+
+	host, err := rpkghost.New(rpkghost.Options{
+		Root:          filepath.Join(t.TempDir(), "rpkg"),
+		Runtime:       filepath.Join(t.TempDir(), "run"),
+		Floor:         1024,
+		Free:          func(string) (int64, error) { return 50 << 20, nil },
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host.StopAll(context.Background()) })
+
+	pkg, _ := buildDemoRPKG(t, false)
+	if _, err := host.Install(context.Background(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	router := &devmock.SignedRouter{Backend: be, Host: host}
+	srv := server.New(router, server.Config{SessionTTL: 0, DevMock: true})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	c := newClient(t, ts)
+	c.login()
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		origin     string
+		wantOrigin int // 403 means rejected by origin check; 0 means passed origin check
+	}{
+		{"https same host behind TLS proxy", http.MethodPost, "https://router.example.com", 0},
+		{"http same host", http.MethodPost, "http://router.example.com", 0},
+		{"https evil cross-origin", http.MethodPost, "https://evil.example", http.StatusForbidden},
+		{"empty origin on POST rejected", http.MethodPost, "", http.StatusForbidden},
+		{"empty origin on GET allowed", http.MethodGet, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, ts.URL+"/api/v1/rpkg-ui/demo-app/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "router.example.com"
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			for _, ck := range c.jar {
+				req.AddCookie(ck)
+			}
+			resp, err := c.hc.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if tc.wantOrigin == http.StatusForbidden {
+				if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "origin_invalid") {
+					t.Fatalf("expected 403 origin_invalid, got %d %s", resp.StatusCode, raw)
+				}
+			} else if resp.StatusCode == http.StatusForbidden && strings.Contains(string(raw), "origin_invalid") {
+				t.Fatalf("unexpected origin_invalid rejection: %d %s", resp.StatusCode, raw)
+			}
+		})
+	}
+}
+
+func TestRPKGClearRollbackAndRuntimeOutdatedAPI(t *testing.T) {
+	be, err := devmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(be.Close)
+	hash, _ := auth.HashPassword("test-password-123")
+	_ = be.SetPasswordHash(hash)
+
+	host, err := rpkghost.New(rpkghost.Options{
+		Root:          filepath.Join(t.TempDir(), "rpkg"),
+		Runtime:       filepath.Join(t.TempDir(), "run"),
+		Floor:         1024,
+		Free:          func(string) (int64, error) { return 50 << 20, nil },
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host.StopAll(context.Background()) })
+
+	router := &devmock.SignedRouter{Backend: be, Host: host}
+	srv := server.New(router, server.Config{SessionTTL: 0, DevMock: true})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	c := newClient(t, ts)
+	c.login()
+
+	packVer := func(id, kind, ver string, reqPkg *rpkg.PackageDependency) []byte {
+		src := t.TempDir()
+		m := rpkg.Manifest{
+			Format:      1,
+			ID:          id,
+			Name:        id,
+			Version:     ver,
+			Arch:        rpkg.ArchAny,
+			Kind:        kind,
+			Entry:       "bin/run.sh",
+			RequiresPkg: reqPkg,
+		}
+		mb, _ := json.Marshal(m)
+		_ = os.MkdirAll(filepath.Join(src, "bin"), 0o755)
+		_ = os.WriteFile(filepath.Join(src, "manifest.json"), mb, 0o644)
+		_ = os.WriteFile(filepath.Join(src, "bin", "run.sh"), []byte("#!/bin/sh\necho "+ver+"\n"), 0o755)
+		var buf bytes.Buffer
+		if _, err := rpkg.Pack(context.Background(), src, &buf, rpkg.PackOptions{Format: "tar.gz"}); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	// 1. DELETE /api/v1/rpkg/{id}/rollback lifecycle.
+	v1 := packVer("rb-api", rpkg.KindTask, "1.0.0", nil)
+	v2 := packVer("rb-api", rpkg.KindTask, "2.0.0", nil)
+	if _, err := host.Install(context.Background(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Install(context.Background(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	resp, data, _ := c.doRaw(http.MethodDelete, "/api/v1/rpkg/rb-api/rollback", nil, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE rollback=%d %s", resp.StatusCode, data)
+	}
+	var out struct {
+		OK         bool          `json:"ok"`
+		ID         string        `json:"id"`
+		FreedBytes int64         `json:"freed_bytes"`
+		Item       rpkghost.Item `json:"item"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil || !out.OK || out.ID != "rb-api" || out.FreedBytes <= 0 || out.Item.RollbackAvailable || out.Item.PrevBytes != 0 {
+		t.Fatalf("unexpected DELETE rollback response: %s (err=%v)", data, err)
+	}
+	// Second DELETE is idempotent with freed_bytes == 0.
+	resp, data, _ = c.doRaw(http.MethodDelete, "/api/v1/rpkg/rb-api/rollback", nil, true)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"freed_bytes":0`) {
+		t.Fatalf("second DELETE rollback=%d %s", resp.StatusCode, data)
+	}
+	// Missing plugin returns 404.
+	resp, _, _ = c.doRaw(http.MethodDelete, "/api/v1/rpkg/no-such-plugin/rollback", nil, true)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing DELETE rollback=%d want 404", resp.StatusCode)
+	}
+
+	// 2. Starting a plugin whose required runtime is outdated returns 409 runtime_outdated.
+	rt := packVer("zteplus-box", rpkg.KindRuntime, "1.0.0", nil)
+	dep := packVer("thin-api", rpkg.KindService, "1.0.0", &rpkg.PackageDependency{
+		ID:         "zteplus-box",
+		MinVersion: "2.0.0",
+		Repo:       "MiohalationM/zteplus-plugin-box",
+	})
+	if _, err := host.Install(context.Background(), bytes.NewReader(rt), int64(len(rt)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Install(context.Background(), bytes.NewReader(dep), int64(len(dep)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	resp, data, _ = c.doRaw(http.MethodPost, "/api/v1/rpkg/thin-api/start", nil, true)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 runtime_outdated on start, got %d %s", resp.StatusCode, data)
+	}
+	var errOut map[string]any
+	if err := json.Unmarshal(data, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if errOut["error"] != "runtime_outdated" || errOut["required_id"] != "zteplus-box" ||
+		errOut["required_min_version"] != "2.0.0" || errOut["installed_version"] != "1.0.0" ||
+		errOut["required_repo"] != "MiohalationM/zteplus-plugin-box" {
+		t.Fatalf("unexpected runtime_outdated JSON: %+v", errOut)
 	}
 }

@@ -223,6 +223,18 @@ func TestV11ScheduledTaskZeroResidentMemory(t *testing.T) {
 	if item.NextRunAt == "" {
 		t.Fatal("expected NextRunAt to be scheduled")
 	}
+	// Wait for the initial immediate run to finish before advancing to the next scheduled tick.
+	waitFirst := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitFirst) {
+		m.mu.Lock()
+		p := m.plugins["cron-ddns"]
+		idle := p != nil && p.proc == nil && p.startDone == nil
+		m.mu.Unlock()
+		if idle {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	// Advance 61s and call Tick -> should trigger second run.
 	advance(61 * time.Second)
 	m.Tick(context.Background())
@@ -709,4 +721,331 @@ with socketserver.TCPServer(("127.0.0.1", int(os.environ["RPKG_ADMIN_PORT"])), H
 	if !recovered {
 		t.Fatalf("expected healthcheck failure to transition hc-sick to backoff/failed, list=%+v", m.List().Items)
 	}
+}
+
+func TestV11XZRuntimePreflightNoDoubleCount(t *testing.T) {
+	if _, err := exec.LookPath("xz"); err != nil {
+		t.Skip("xz not available")
+	}
+	// Deterministic incompressible payload so bin/app.xz stays substantial (~64 KiB).
+	payload := make([]byte, 64*1024)
+	var x uint32 = 0x12345678
+	for i := range payload {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		payload[i] = byte(x)
+	}
+
+	rtPkg := packTestPlugin(t, rpkg.Manifest{
+		Format:    1,
+		ID:        "xz-rt-preflight",
+		Name:      "XZ Runtime",
+		Version:   "1.0.0",
+		Arch:      rpkg.ArchAny,
+		Kind:      rpkg.KindRuntime,
+		Entry:     "bin/app",
+		EntryMode: rpkg.EntryModeXZRuntime,
+	}, map[string]string{
+		"bin/app": string(payload),
+	}, true)
+
+	rep, err := rpkg.ExtractWithOptions(context.Background(), bytes.NewReader(rtPkg), int64(len(rtPkg)), "", nil, rpkg.ExtractOptions{
+		MaxPackage:     rpkg.MaxPackage,
+		MaxExpanded:    rpkg.MaxExpanded,
+		MaxFiles:       rpkg.DefaultMaxFiles,
+		AllocBlockSize: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peak := rep.EstimatedDiskBytes
+	if peak <= 0 {
+		peak = rep.ExpandedBytes
+	}
+	var xzSize int64
+	for _, f := range rep.Files {
+		if f.Path == "bin/app.xz" {
+			xzSize = f.Size
+		}
+	}
+	if xzSize == 0 || peak+xzSize <= peak {
+		t.Fatalf("expected non-zero .xz entry size: peak=%d xzSize=%d", peak, xzSize)
+	}
+
+	const floor = int64(2621440)
+	// Free sits above floor + 64KiB + peak, but strictly below floor + 64KiB + peak + xzSize.
+	tightFree := floor + 64*1024 + peak + xzSize/2
+	if tightFree-floor-64*1024 >= peak+xzSize {
+		t.Fatalf("test setup invalid: tightFree=%d peak=%d xzSize=%d", tightFree, peak, xzSize)
+	}
+	m, err := New(Options{
+		Root:          t.TempDir(),
+		Runtime:       t.TempDir(),
+		Floor:         floor,
+		Free:          func(string) (int64, error) { return tightFree, nil },
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	if _, err := m.Install(context.Background(), bytes.NewReader(rtPkg), int64(len(rtPkg)), nil, "", 0); err != nil {
+		t.Fatalf("xz_runtime package should install when budget>=peak (even <peak+xzSize): %v", err)
+	}
+
+	// Non-xz_runtime (extract mode) with .xz entry must still reserve peak + xzSize.
+	extPkg := packTestPlugin(t, rpkg.Manifest{
+		Format:    1,
+		ID:        "xz-extract-preflight",
+		Name:      "XZ Extract",
+		Version:   "1.0.0",
+		Arch:      rpkg.ArchAny,
+		Kind:      rpkg.KindRuntime,
+		Entry:     "bin/app",
+		EntryMode: rpkg.EntryModeExtract,
+	}, map[string]string{
+		"bin/app": string(payload),
+	}, true)
+	extRep, err := rpkg.ExtractWithOptions(context.Background(), bytes.NewReader(extPkg), int64(len(extPkg)), "", nil, rpkg.ExtractOptions{
+		MaxPackage:     rpkg.MaxPackage,
+		MaxExpanded:    rpkg.MaxExpanded,
+		MaxFiles:       rpkg.DefaultMaxFiles,
+		AllocBlockSize: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extPeak := extRep.EstimatedDiskBytes
+	var extXZSize int64
+	for _, f := range extRep.Files {
+		if f.Path == "bin/app.xz" {
+			extXZSize = f.Size
+		}
+	}
+	m2, err := New(Options{
+		Root:          t.TempDir(),
+		Runtime:       t.TempDir(),
+		Floor:         floor,
+		Free:          func(string) (int64, error) { return floor + 64*1024 + extPeak + extXZSize/2, nil },
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	if _, err := m2.Install(context.Background(), bytes.NewReader(extPkg), int64(len(extPkg)), nil, "", 0); !errors.Is(err, ErrSpace) {
+		t.Fatalf("extract-mode package with .xz should still reserve peak+xzSize, got %v", err)
+	}
+}
+
+func TestV11MissingDependencyErrorAndUpdateOrder(t *testing.T) {
+	m, err := New(Options{
+		Root:          t.TempDir(),
+		Runtime:       t.TempDir(),
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	depPkg := packTestPlugin(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "alpha-service",
+		Name:    "Alpha Service",
+		Version: "1.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindService,
+		Entry:   "bin/run.sh",
+		RequiresPkg: &rpkg.PackageDependency{
+			ID:         "zteplus-box",
+			MinVersion: "2.0.0",
+			Repo:       "MiohalationM/zteplus-plugin-box",
+		},
+	}, map[string]string{
+		"bin/run.sh": "#!/bin/sh\nsleep 1\n",
+	}, false)
+
+	// Missing runtime on CheckDeps install returns structured MissingDependencyError.
+	_, err = m.InstallWithOptions(context.Background(), bytes.NewReader(depPkg), int64(len(depPkg)), nil, "example/alpha", 1, InstallOptions{CheckDeps: true})
+	var depErr *MissingDependencyError
+	if !errors.Is(err, ErrDependencyMissing) || !errors.As(err, &depErr) {
+		t.Fatalf("expected MissingDependencyError wrapping ErrDependencyMissing, got %v", err)
+	}
+	if depErr.ID != "zteplus-box" || depErr.MinVersion != "2.0.0" || depErr.InstalledVersion != "" || depErr.Repo != "MiohalationM/zteplus-plugin-box" {
+		t.Fatalf("unexpected missing depErr: %+v", depErr)
+	}
+
+	// Install service without CheckDeps, then install outdated runtime 1.0.0.
+	if _, err := m.Install(context.Background(), bytes.NewReader(depPkg), int64(len(depPkg)), nil, "example/alpha", 1); err != nil {
+		t.Fatal(err)
+	}
+	oldRT := packTestPlugin(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "zteplus-box",
+		Name:    "ZTEPlus Box",
+		Version: "1.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindRuntime,
+		Entry:   "bin/box",
+	}, map[string]string{
+		"bin/box": "#!/bin/sh\necho ok\n",
+	}, false)
+	if _, err := m.Install(context.Background(), bytes.NewReader(oldRT), int64(len(oldRT)), nil, "MiohalationM/zteplus-plugin-box", 2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start fails with InstalledVersion populated.
+	depErr = nil
+	_, err = m.Start(context.Background(), "alpha-service")
+	if !errors.Is(err, ErrDependencyMissing) || !errors.As(err, &depErr) {
+		t.Fatalf("expected outdated MissingDependencyError on Start, got %v", err)
+	}
+	if depErr.ID != "zteplus-box" || depErr.MinVersion != "2.0.0" || depErr.InstalledVersion != "1.0.0" || depErr.Repo != "MiohalationM/zteplus-plugin-box" {
+		t.Fatalf("unexpected outdated depErr: %+v", depErr)
+	}
+
+	// UpdateTargets puts runtime first (zteplus-box before alpha-service).
+	targets := m.UpdateTargets()
+	if len(targets) != 2 || targets[0].ID != "zteplus-box" || !targets[0].IsRuntime || targets[1].ID != "alpha-service" || targets[1].IsRuntime {
+		t.Fatalf("UpdateTargets not runtime-first: %+v", targets)
+	}
+}
+
+func TestV11ClearRollbackInternalAndUSB(t *testing.T) {
+	t.Run("internal", func(t *testing.T) {
+		root := t.TempDir()
+		run := t.TempDir()
+		m, err := New(Options{
+			Root:          root,
+			Runtime:       run,
+			LANIP:         netip.MustParseAddr("127.0.0.1"),
+			DisableCgroup: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+
+		packVer := func(ver string) []byte {
+			return packTestPlugin(t, rpkg.Manifest{
+				Format:      1,
+				ID:          "rb-demo",
+				Name:        "RB Demo",
+				Version:     ver,
+				Arch:        rpkg.ArchAny,
+				Kind:        rpkg.KindTask,
+				Entry:       "bin/run.sh",
+				ConfigFiles: []rpkg.ConfigFile{{Name: "app.conf", Default: "v=" + ver + "\n"}},
+			}, map[string]string{
+				"bin/run.sh": "#!/bin/sh\necho " + ver + "\n",
+			}, false)
+		}
+
+		v1 := packVer("1.0.0")
+		v2 := packVer("2.0.0")
+		if _, err := m.Install(context.Background(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		item, err := m.Install(context.Background(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !item.RollbackAvailable || item.PreviousVersion != "1.0.0" || item.PrevBytes <= 0 {
+			t.Fatalf("expected rollback snapshot with PrevBytes>0: %+v", item)
+		}
+
+		freed, cleared, err := m.ClearRollback("rb-demo")
+		if err != nil {
+			t.Fatalf("ClearRollback: %v", err)
+		}
+		if freed != item.PrevBytes || freed <= 0 || cleared.RollbackAvailable || cleared.PreviousVersion != "" || cleared.PrevBytes != 0 {
+			t.Fatalf("unexpected ClearRollback result: freed=%d item=%+v", freed, cleared)
+		}
+		for _, p := range []string{m.prevPkgDir("rb-demo"), filepath.Join(m.pluginRoot("rb-demo"), "config.prev"), m.valuesPath("rb-demo") + ".prev"} {
+			if _, serr := os.Stat(p); !os.IsNotExist(serr) {
+				t.Fatalf("expected %s removed, err=%v", p, serr)
+			}
+		}
+
+		// Idempotent when called again.
+		freed2, _, err := m.ClearRollback("rb-demo")
+		if err != nil || freed2 != 0 {
+			t.Fatalf("second ClearRollback expected (0,nil), got (%d,%v)", freed2, err)
+		}
+		// Unknown plugin returns ErrNotFound.
+		if _, _, err := m.ClearRollback("does-not-exist"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+
+		// Cleared state persists across Manager reload.
+		m2, err := New(Options{Root: root, Runtime: run, LANIP: netip.MustParseAddr("127.0.0.1"), DisableCgroup: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m2.Close()
+		reloaded := m2.List().Items[0]
+		if reloaded.RollbackAvailable || reloaded.PreviousVersion != "" || reloaded.PrevBytes != 0 {
+			t.Fatalf("rollback metadata survived reload: %+v", reloaded)
+		}
+	})
+
+	t.Run("usb", func(t *testing.T) {
+		root := t.TempDir()
+		run := t.TempDir()
+		usbMount := t.TempDir()
+		const volID = "11112222333344445555666677778888"
+		writeTestVolumeMarker(t, usbMount, volID)
+		usb := &mockUSBState{mountPoint: usbMount, volumeID: volID, execCapable: true, freeBytes: 256 << 20}
+		m, err := New(Options{
+			Root:            root,
+			Runtime:         run,
+			LANIP:           netip.MustParseAddr("127.0.0.1"),
+			USBActiveVolume: usb.active,
+			USBFree:         usb.free,
+			DisableCgroup:   true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+
+		packVer := func(ver string) []byte {
+			return packTestPlugin(t, rpkg.Manifest{
+				Format:  1,
+				ID:      "usb-rb",
+				Name:    "USB RB",
+				Version: ver,
+				Arch:    rpkg.ArchAny,
+				Kind:    rpkg.KindTask,
+				Entry:   "bin/run.sh",
+			}, map[string]string{
+				"bin/run.sh": "#!/bin/sh\necho " + ver + "\n",
+			}, false)
+		}
+		v1 := packVer("1.0.0")
+		v2 := packVer("2.0.0")
+		if _, err := m.InstallWithOptions(context.Background(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+			t.Fatal(err)
+		}
+		item, err := m.InstallWithOptions(context.Background(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0, InstallOptions{Storage: StorageUSB})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !item.RollbackAvailable || item.PrevBytes <= 0 {
+			t.Fatalf("expected USB rollback snapshot with PrevBytes>0: %+v", item)
+		}
+		freed, cleared, err := m.ClearRollback("usb-rb")
+		if err != nil || freed != item.PrevBytes || freed <= 0 || cleared.RollbackAvailable || cleared.PrevBytes != 0 {
+			t.Fatalf("USB ClearRollback failed: freed=%d err=%v item=%+v", freed, err, cleared)
+		}
+		if _, serr := os.Stat(filepath.Join(usbMount, ".zteplus", "plugins", "usb-rb", "pkg.prev")); !os.IsNotExist(serr) {
+			t.Fatalf("expected USB pkg.prev removed, err=%v", serr)
+		}
+	})
 }

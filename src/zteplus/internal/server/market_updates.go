@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,6 +22,17 @@ type marketUpdater interface {
 	PluginAutoInstall(context.Context, rpkghost.UpdateTarget, int64, io.ReaderAt, int64) error
 }
 
+func sortUpdateTargets(targets []rpkghost.UpdateTarget) []rpkghost.UpdateTarget {
+	out := append([]rpkghost.UpdateTarget(nil), targets...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].IsRuntime != out[j].IsRuntime {
+			return out[i].IsRuntime
+		}
+		return false
+	})
+	return out
+}
+
 func (s *Server) checkUpdates(ctx context.Context) {
 	b, ok := s.be.(marketUpdater)
 	if !ok {
@@ -34,7 +46,7 @@ func (s *Server) checkUpdates(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		for _, t := range b.PluginUpdateTargets() {
+		for _, t := range sortUpdateTargets(b.PluginUpdateTargets()) {
 			if ctx.Err() != nil {
 				return
 			}

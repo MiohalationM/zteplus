@@ -1244,3 +1244,80 @@ func TestBackupRestoreHeadroomIncludesOldRecipes(t *testing.T) {
 		t.Fatalf("restore with sufficient peak headroom failed: %v", err)
 	}
 }
+
+func TestBackupPluginRecipesRuntimeFirstSorting(t *testing.T) {
+	ctx := t.Context()
+	src := newTestApp(t)
+	srcMgr := attachTestRPKGHost(t, src)
+
+	packSimple := func(id, kind string) []byte {
+		t.Helper()
+		dir := t.TempDir()
+		manifest := rpkg.Manifest{
+			Format:  1,
+			ID:      id,
+			Name:    id,
+			Version: "1.0.0",
+			Arch:    rpkg.ArchAny,
+			Kind:    kind,
+			Entry:   "bin/run.sh",
+		}
+		mb, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.MkdirAll(filepath.Join(dir, "bin"), 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), mb, 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "bin", "run.sh"), []byte("#!/bin/sh\n"), 0o755)
+		var buf bytes.Buffer
+		if _, err := rpkg.Pack(ctx, dir, &buf, rpkg.PackOptions{Format: "tar.gz"}); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	for _, p := range []struct{ id, kind string }{
+		{"alpha-service", rpkg.KindService},
+		{"zteplus-box", rpkg.KindRuntime},
+		{"beta-task", rpkg.KindTask},
+		{"aardvark-rt", rpkg.KindRuntime},
+	} {
+		raw := packSimple(p.id, p.kind)
+		if _, err := srcMgr.Install(ctx, bytes.NewReader(raw), int64(len(raw)), nil, "example/"+p.id, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	exported := src.capturePluginRecipes()
+	wantIDs := []string{"aardvark-rt", "zteplus-box", "alpha-service", "beta-task"}
+	if len(exported) != len(wantIDs) {
+		t.Fatalf("exported len=%d want %d: %+v", len(exported), len(wantIDs), exported)
+	}
+	for i, want := range wantIDs {
+		if exported[i].ID != want {
+			t.Fatalf("exported[%d]=%q want %q (all=%+v)", i, exported[i].ID, want, exported)
+		}
+	}
+
+	// Simulate loading a legacy v2.1.0 persisted file sorted alphabetically (alpha-service before zteplus-box).
+	dst := newTestApp(t)
+	legacyRaw, err := json.Marshal(persistedPluginRecipes{
+		RestoreID: dst.store.Get().RestoreID,
+		Recipes: []PluginRecipe{
+			{ID: "alpha-service", Name: "Alpha", Version: "1.0.0", Kind: rpkg.KindService},
+			{ID: "beta-task", Name: "Beta", Version: "1.0.0", Kind: rpkg.KindTask},
+			{ID: "zteplus-box", Name: "ZTEPlus Box", Version: "1.2.0", Kind: rpkg.KindRuntime},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst.pendingPluginRecipesPath(), legacyRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dst.loadPendingPluginRecipes("")
+	pending := dst.PendingPluginRecipes()
+	if len(pending) != 3 || pending[0].ID != "zteplus-box" || pending[1].ID != "alpha-service" || pending[2].ID != "beta-task" {
+		t.Fatalf("loaded legacy pending recipes not runtime-first: %+v", pending)
+	}
+}

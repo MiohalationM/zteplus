@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -90,28 +91,32 @@ type rawMarketRelease struct {
 }
 
 type marketRelease struct {
-	Tag                  string        `json:"tag_name"`
-	Name                 string        `json:"name,omitempty"`
-	PublishedAt          string        `json:"published_at,omitempty"`
-	HTMLURL              string        `json:"html_url,omitempty"`
-	Body                 string        `json:"body,omitempty"`
-	TotalDownloads       int           `json:"total_downloads"`
-	RepoTopics           []string      `json:"repo_topics,omitempty"`
-	RepoTopicsKnown      bool          `json:"repo_topics_known,omitempty"`
-	RepoStars            int           `json:"repo_stars,omitempty"`
-	RepoHTMLURL          string        `json:"repo_html_url,omitempty"`
-	RecommendedPackageID int64         `json:"recommended_package_id,omitempty"`
-	RecommendedReason    string        `json:"recommended_reason,omitempty"`
-	HostArch             string        `json:"host_arch,omitempty"`
-	PluginFreeBytes      int64         `json:"plugin_free_bytes,omitempty"`
-	PluginBudgetBytes    int64         `json:"plugin_budget_bytes,omitempty"`
-	USBBound             bool          `json:"usb_bound,omitempty"`
-	USBFreeBytes         int64         `json:"usb_free_bytes,omitempty"`
-	USBBudgetBytes       int64         `json:"usb_budget_bytes,omitempty"`
-	InstalledRuntimes    []string      `json:"installed_runtimes,omitempty"`
-	BuiltinApplets       []string      `json:"builtin_applets,omitempty"`
-	SharedRuntimeMatched bool          `json:"shared_runtime_matched"`
-	Assets               []marketAsset `json:"assets"`
+	Tag                      string            `json:"tag_name"`
+	Name                     string            `json:"name,omitempty"`
+	PublishedAt              string            `json:"published_at,omitempty"`
+	HTMLURL                  string            `json:"html_url,omitempty"`
+	Body                     string            `json:"body,omitempty"`
+	TotalDownloads           int               `json:"total_downloads"`
+	RepoTopics               []string          `json:"repo_topics,omitempty"`
+	RepoTopicsKnown          bool              `json:"repo_topics_known,omitempty"`
+	RepoStars                int               `json:"repo_stars,omitempty"`
+	RepoHTMLURL              string            `json:"repo_html_url,omitempty"`
+	RecommendedPackageID     int64             `json:"recommended_package_id,omitempty"`
+	RecommendedReason        string            `json:"recommended_reason,omitempty"`
+	HostArch                 string            `json:"host_arch,omitempty"`
+	PluginFreeBytes          int64             `json:"plugin_free_bytes,omitempty"`
+	PluginBudgetBytes        int64             `json:"plugin_budget_bytes,omitempty"`
+	USBBound                 bool              `json:"usb_bound,omitempty"`
+	USBFreeBytes             int64             `json:"usb_free_bytes,omitempty"`
+	USBBudgetBytes           int64             `json:"usb_budget_bytes,omitempty"`
+	InstalledRuntimes        []string          `json:"installed_runtimes,omitempty"`
+	InstalledRuntimeVersions map[string]string `json:"installed_runtime_versions,omitempty"`
+	BuiltinApplets           []string          `json:"builtin_applets,omitempty"`
+	SharedRuntimeMatched     bool              `json:"shared_runtime_matched"`
+	SharedRuntimeRepo        string            `json:"shared_runtime_repo,omitempty"`
+	SharedPackageID          int64             `json:"shared_package_id,omitempty"`
+	StandalonePackageID      int64             `json:"standalone_package_id,omitempty"`
+	Assets                   []marketAsset     `json:"assets"`
 }
 
 type marketHostInfo struct {
@@ -484,7 +489,7 @@ func selectMarketPackageWithTarget(assets []marketAsset, host marketHostInfo, fo
 
 	switch {
 	case pickedShared && hasSharedRuntime:
-		reason = "已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）"
+		reason = "已装官方公共组件，推荐轻量版（省闪存与内存）"
 	case pickedShared:
 		reason = "内置空间紧凑，推荐薄壳变体（需配合共享运行时如 zteplus-box 使用）"
 	case multiVariant && !pickedSlim && budget >= 0:
@@ -789,6 +794,9 @@ func cloneMarketRelease(in marketRelease) marketRelease {
 	}
 	if len(in.InstalledRuntimes) > 0 {
 		in.InstalledRuntimes = append([]string(nil), in.InstalledRuntimes...)
+	}
+	if len(in.InstalledRuntimeVersions) > 0 {
+		in.InstalledRuntimeVersions = maps.Clone(in.InstalledRuntimeVersions)
 	}
 	if len(in.BuiltinApplets) > 0 {
 		in.BuiltinApplets = append([]string(nil), in.BuiltinApplets...)
@@ -2908,6 +2916,9 @@ func (s *Server) handleMarket(w http.ResponseWriter, r *http.Request) {
 			p.Error = err.Error()
 		})
 		s.logMarketFailure(q, obs, err)
+		if writeMissingDependencyError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadGateway, "market_failed", err.Error())
 		return
 	}
@@ -3063,6 +3074,69 @@ func fetchMarketRelease(ctx context.Context, c *http.Client, repo string, obs *m
 	return release, nil
 }
 
+func pickVariantPackageID(assets []marketAsset, hostArch, want string) int64 {
+	var exactFit, anyFit, exactAll, anyAll []int
+	for i := range assets {
+		a := assets[i]
+		if !a.ArchMatch {
+			continue
+		}
+		switch want {
+		case "shared":
+			if a.Variant != "shared" {
+				continue
+			}
+		case "standalone":
+			if a.Variant == "shared" {
+				continue
+			}
+		}
+		aTag, _ := classifyMarketAsset(a.Name)
+		if aTag == hostArch {
+			exactAll = append(exactAll, i)
+			if a.FitsStorage {
+				exactFit = append(exactFit, i)
+			}
+		} else {
+			anyAll = append(anyAll, i)
+			if a.FitsStorage {
+				anyFit = append(anyFit, i)
+			}
+		}
+	}
+	if want == "standalone" {
+		for _, group := range [][]int{exactFit, anyFit} {
+			if len(group) == 0 {
+				continue
+			}
+			var fulls, slims []int
+			for _, idx := range group {
+				if assets[idx].Variant == "slim" {
+					slims = append(slims, idx)
+				} else {
+					fulls = append(fulls, idx)
+				}
+			}
+			if len(fulls) > 0 {
+				return assets[pickSmallestMarketAsset(assets, fulls)].ID
+			}
+			return assets[pickSmallestMarketAsset(assets, slims)].ID
+		}
+		for _, group := range [][]int{exactAll, anyAll} {
+			if len(group) > 0 {
+				return assets[pickSmallestMarketAsset(assets, group)].ID
+			}
+		}
+		return 0
+	}
+	for _, group := range [][]int{exactFit, anyFit, exactAll, anyAll} {
+		if len(group) > 0 {
+			return assets[pickSmallestMarketAsset(assets, group)].ID
+		}
+	}
+	return 0
+}
+
 func annotateMarketRelease(raw marketRelease, host marketHostInfo) marketRelease {
 	rel := cloneMarketRelease(raw)
 	if host.Arch == "" {
@@ -3095,8 +3169,10 @@ func annotateMarketRelease(raw marketRelease, host marketHostInfo) marketRelease
 		}
 		sort.Strings(ids)
 		rel.InstalledRuntimes = ids
+		rel.InstalledRuntimeVersions = maps.Clone(host.InstalledRuntimes)
 	} else {
 		rel.InstalledRuntimes = nil
+		rel.InstalledRuntimeVersions = nil
 	}
 	if len(host.BuiltinApplets) > 0 {
 		applets := append([]string(nil), host.BuiltinApplets...)
@@ -3104,6 +3180,13 @@ func annotateMarketRelease(raw marketRelease, host marketHostInfo) marketRelease
 		rel.BuiltinApplets = applets
 	} else {
 		rel.BuiltinApplets = nil
+	}
+	rel.SharedPackageID = pickVariantPackageID(rel.Assets, host.Arch, "shared")
+	rel.StandalonePackageID = pickVariantPackageID(rel.Assets, host.Arch, "standalone")
+	if rel.SharedPackageID > 0 && !strings.EqualFold(strings.TrimSpace(host.Repo), "MiohalationM/zteplus-plugin-box") {
+		rel.SharedRuntimeRepo = "MiohalationM/zteplus-plugin-box"
+	} else {
+		rel.SharedRuntimeRepo = ""
 	}
 	rel.SharedRuntimeMatched = hasMatchingSharedRuntime(host)
 	return rel

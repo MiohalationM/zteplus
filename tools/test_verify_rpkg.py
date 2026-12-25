@@ -249,7 +249,7 @@ class VerifyRpkgTests(unittest.TestCase):
             "schedule": "*/5 * * * *",
             "requires_pkg": {"id": "official-kit", "min_version": "1.0.0", "repo": "MiohalationM/zteplus-official-kit"},
             "requires": {"min_ram_mb": 256, "capabilities": ["usb"], "storage": "usb_preferred"},
-            "host_api": ["notify", "network:read", "summary:write"],
+            "host_api": ["notify", "network:read", "summary:write", "plugins:read"],
         }
         self.assertEqual(verifier.verify_package(_make_rpkg({
             "manifest.json": json.dumps(task_manifest).encode("utf-8"),

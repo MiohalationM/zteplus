@@ -769,7 +769,7 @@ func TestSelectMarketPackageSharedRuntime(t *testing.T) {
 	if ann[0].Variant != "full" || ann[1].Variant != "slim" || ann[2].Variant != "shared" || ann[3].ArchMatch {
 		t.Fatalf("unexpected variant annotations: %+v", ann)
 	}
-	if reason != "已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）" {
+	if reason != "已装官方公共组件，推荐轻量版（省闪存与内存）" {
 		t.Fatalf("unexpected shared runtime reason: %q", reason)
 	}
 
@@ -780,7 +780,7 @@ func TestSelectMarketPackageSharedRuntime(t *testing.T) {
 		PluginFloorBytes:  config.DefaultFlashFloorBytes,
 		InstalledRuntimes: map[string]string{"zteplus-box": "1.0.0"},
 	})
-	if rec.ID != 3 || amb || reason != "已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）" {
+	if rec.ID != 3 || amb || reason != "已装官方公共组件，推荐轻量版（省闪存与内存）" {
 		t.Fatalf("installed runtime host got rec=%+v amb=%v reason=%q", rec, amb, reason)
 	}
 
@@ -791,7 +791,7 @@ func TestSelectMarketPackageSharedRuntime(t *testing.T) {
 		PluginFloorBytes: config.DefaultFlashFloorBytes,
 		BuiltinApplets:   []string{"ddns"},
 	})
-	if rec.ID != 3 || amb || reason != "已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）" {
+	if rec.ID != 3 || amb || reason != "已装官方公共组件，推荐轻量版（省闪存与内存）" {
 		t.Fatalf("builtin applets host got rec=%+v amb=%v reason=%q", rec, amb, reason)
 	}
 
@@ -920,11 +920,61 @@ func TestMarketHostInfoPopulatesInstalledRuntimes(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &rel); err != nil {
 		t.Fatal(err)
 	}
-	if rel.RecommendedPackageID != 203 || rel.RecommendedReason != "已安装共享运行时，优先推荐薄壳变体（零重复闪存与内存）" {
+	if rel.RecommendedPackageID != 203 || rel.RecommendedReason != "已装官方公共组件，推荐轻量版（省闪存与内存）" {
 		t.Fatalf("unexpected shared recommendation: %+v", rel)
+	}
+	if rel.SharedPackageID != 203 || rel.StandalonePackageID != 201 || rel.SharedRuntimeRepo != "MiohalationM/zteplus-plugin-box" {
+		t.Fatalf("unexpected shared metadata: shared=%d standalone=%d repo=%q", rel.SharedPackageID, rel.StandalonePackageID, rel.SharedRuntimeRepo)
+	}
+	if rel.InstalledRuntimeVersions["zteplus-box"] != "1.2.0" || rel.InstalledRuntimeVersions["alpha-rt"] != "0.9.0" {
+		t.Fatalf("unexpected installed_runtime_versions: %+v", rel.InstalledRuntimeVersions)
 	}
 	if strings.Join(rel.InstalledRuntimes, ",") != "alpha-rt,zteplus-box" {
 		t.Fatalf("expected sorted installed_runtimes [alpha-rt zteplus-box], got %v", rel.InstalledRuntimes)
+	}
+}
+
+func TestMarketRuntimeOutdated409(t *testing.T) {
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 64 << 20, nil }
+
+	payload := bytes.Repeat([]byte("a"), 1024)
+	release := `{"tag_name":"v1","assets":[{"state":"uploaded","id":501,"name":"thin-arm64-shared.rpkg","size":1024}]}`
+	client := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		body := release
+		if req.URL.Path == "/repos/MiohalationM/zteplus-plugin-demo/releases/assets/501" {
+			body = string(payload)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+	})}
+	be := &marketInstallStubBackend{
+		marketGateStubBackend: &marketGateStubBackend{client: client},
+		onInstall: func(context.Context, io.ReaderAt, int64, string, int64) (rpkghost.Item, error) {
+			return rpkghost.Item{}, &rpkghost.MissingDependencyError{
+				ID:               "zteplus-box",
+				MinVersion:       "2.0.0",
+				InstalledVersion: "1.0.0",
+				Repo:             "MiohalationM/zteplus-plugin-box",
+			}
+		},
+	}
+	s := &Server{be: be}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"MiohalationM/zteplus-plugin-demo","package":501,"install":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.handleMarket(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 runtime_outdated from market install, got %d %s", w.Code, w.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["error"] != "runtime_outdated" || out["required_id"] != "zteplus-box" ||
+		out["required_min_version"] != "2.0.0" || out["installed_version"] != "1.0.0" ||
+		out["required_repo"] != "MiohalationM/zteplus-plugin-box" {
+		t.Fatalf("unexpected market runtime_outdated body: %+v", out)
 	}
 }
 

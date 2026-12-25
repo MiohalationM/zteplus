@@ -50,6 +50,7 @@ type hostBridgeConfig struct {
 	deliver         func(ctx context.Context, msg PluginNotifyMessage) error
 	devicesSnapshot func() any
 	networkSnapshot func() any
+	pluginsSnapshot func() any
 	onSummary       func(pluginID, token string, sum RuntimeSummary)
 	now             func() time.Time
 }
@@ -93,6 +94,7 @@ func newNotifyBridge(cfg hostBridgeConfig) (*notifyBridge, error) {
 	mux.HandleFunc("/notify", b.handleNotify)
 	mux.HandleFunc("/v1/devices", b.handleDevices)
 	mux.HandleFunc("/v1/network", b.handleNetwork)
+	mux.HandleFunc("/v1/plugins", b.handlePlugins)
 	mux.HandleFunc("/v1/events", b.handleEvents)
 	mux.HandleFunc("/v1/summary", b.handleSummary)
 	b.srv = &http.Server{
@@ -395,6 +397,19 @@ func (b *notifyBridge) handleNetwork(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeNotifyJSON(w, http.StatusOK, map[string]any{"ok": true, "network": netInfo})
+}
+
+func (b *notifyBridge) handlePlugins(w http.ResponseWriter, r *http.Request) {
+	if _, ok := b.requireScope(w, r, http.MethodGet, rpkg.ScopePluginsRead); !ok {
+		return
+	}
+	var plugins any = []HostPluginSummary{}
+	if b.cfg.pluginsSnapshot != nil {
+		if snap := b.cfg.pluginsSnapshot(); snap != nil {
+			plugins = snap
+		}
+	}
+	writeNotifyJSON(w, http.StatusOK, map[string]any{"ok": true, "plugins": plugins})
 }
 
 func (b *notifyBridge) handleSummary(w http.ResponseWriter, r *http.Request) {

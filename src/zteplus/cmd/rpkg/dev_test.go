@@ -677,3 +677,70 @@ func TestDevServerConcurrentReloadAndClose(t *testing.T) {
 		t.Fatalf("orphan plugin process still alive after Close (pid=%d)", finalProc.pid)
 	}
 }
+
+func TestDevHostAPIPluginsReadMock(t *testing.T) {
+	logs := newDevLogRing(4096)
+	apiNoScope, err := newDevHostAPI([]string{"notify"}, logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer apiNoScope.Close()
+
+	// Missing token -> 401.
+	resp, err := http.Get(apiNoScope.baseURL + "/v1/plugins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing token status=%d want 401", resp.StatusCode)
+	}
+
+	// Token lacking plugins:read -> 403.
+	req, _ := http.NewRequest(http.MethodGet, apiNoScope.baseURL+"/v1/plugins", nil)
+	req.Header.Set("Authorization", "Bearer "+apiNoScope.token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing scope status=%d want 403", resp.StatusCode)
+	}
+
+	// Token with plugins:read -> 200 with sanitized mock list.
+	api, err := newDevHostAPI([]string{"plugins:read"}, logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer api.Close()
+	req, _ = http.NewRequest(http.MethodGet, api.baseURL+"/v1/plugins", nil)
+	req.Header.Set("Authorization", "Bearer "+api.token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/plugins status=%d body=%s", resp.StatusCode, raw)
+	}
+	var out struct {
+		OK      bool             `json:"ok"`
+		Plugins []map[string]any `json:"plugins"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || !out.OK || len(out.Plugins) == 0 {
+		t.Fatalf("unexpected /v1/plugins response: %s (err=%v)", raw, err)
+	}
+	allowed := map[string]bool{
+		"id": true, "name": true, "kind": true, "running": true, "state": true,
+		"web_ui_path": true, "direct_ui_url": true, "active_admin_port": true, "lan_ports": true,
+	}
+	for _, p := range out.Plugins {
+		for k := range p {
+			if !allowed[k] {
+				t.Fatalf("mock /v1/plugins leaked disallowed field %q: %+v", k, p)
+			}
+		}
+	}
+}

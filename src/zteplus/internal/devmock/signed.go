@@ -70,6 +70,9 @@ func (b *SignedRouter) RPKGRestart(ctx context.Context, id string) (rpkghost.Ite
 func (b *SignedRouter) RPKGRollback(ctx context.Context, id string) (rpkghost.Item, error) {
 	return b.Host.Rollback(ctx, id)
 }
+func (b *SignedRouter) RPKGClearRollback(id string) (int64, rpkghost.Item, error) {
+	return b.Host.ClearRollback(id)
+}
 func (b *SignedRouter) RPKGRemove(ctx context.Context, id string) error {
 	err := b.Host.Remove(ctx, id)
 	if err == nil {

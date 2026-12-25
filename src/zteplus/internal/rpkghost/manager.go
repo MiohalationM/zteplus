@@ -143,6 +143,7 @@ type Manager struct {
 	activeCacheDigests map[string]int
 	snapshot           atomic.Pointer[model.PluginSummary]
 	adminHosts         atomic.Pointer[[]string]
+	hostPlugins        atomic.Pointer[[]HostPluginSummary]
 	notify             *notifyBridge
 }
 
@@ -194,7 +195,17 @@ func New(o Options) (*Manager, error) {
 			deliver:         o.Notify,
 			devicesSnapshot: o.DevicesSnapshot,
 			networkSnapshot: o.NetworkSnapshot,
-			now:             o.Now,
+			pluginsSnapshot: func() any {
+				if m.mu.TryLock() {
+					defer m.mu.Unlock()
+					return m.hostPluginsLocked()
+				}
+				if snap := m.hostPlugins.Load(); snap != nil {
+					return *snap
+				}
+				return []HostPluginSummary{}
+			},
+			now: o.Now,
 			onSummary: func(pluginID, token string, sum RuntimeSummary) {
 				m.mu.Lock()
 				if p := m.plugins[pluginID]; p != nil && (p.state == "running" || p.state == "starting") && p.proc != nil && p.proc.alive() && p.notifyToken != "" && p.notifyToken == token {
@@ -557,6 +568,72 @@ func (m *Manager) reclaimableBytesLocked(id string) int64 {
 	return util.DirSizeBytes(m.pkgDir(id)) + util.DirSizeBytes(m.prevPkgDir(id))
 }
 
+func (m *Manager) prevBytesLocked(rec *pluginRecord) int64 {
+	if rec == nil || m.o.Root == "" {
+		return 0
+	}
+	var total int64
+	internalRoot := m.pluginRoot(rec.ID)
+	if isUSBRecord(rec) {
+		if mnt, _, _, ok := m.usbActiveForLocked(rec); ok {
+			if metaRoot, pluginsRoot, pluginRoot, err := openUSBPluginRoot(mnt, rec.USBVolumeID, rec.ID, false); err == nil {
+				if pr, perr := openSubdirNoSymlink(pluginRoot, "pkg.prev", false); perr == nil {
+					total += dirSizeBytesInRoot(pr)
+					_ = pr.Close()
+				}
+				_ = pluginRoot.Close()
+				_ = pluginsRoot.Close()
+				_ = metaRoot.Close()
+			}
+		}
+	} else {
+		total += util.DirSizeBytes(m.prevPkgDir(rec.ID))
+	}
+	total += util.DirSizeBytes(filepath.Join(internalRoot, "config.prev"))
+	if info, err := os.Stat(filepath.Join(internalRoot, "values.json.prev")); err == nil && info.Mode().IsRegular() {
+		total += info.Size()
+	}
+	return total
+}
+
+func (m *Manager) hostPluginsLocked() []HostPluginSummary {
+	out := make([]HostPluginSummary, 0, len(m.order))
+	for _, id := range m.order {
+		p := m.plugins[id]
+		if p == nil {
+			continue
+		}
+		rec := p.rec
+		running := p.state == "running" && p.proc != nil && p.proc.alive()
+		if rec.Manifest.Kind == rpkg.KindPage && p.state == "running" {
+			running = true
+		}
+		var webUIPath, directURL string
+		if ui := rec.Manifest.WebUI; ui != nil {
+			webUIPath = "/api/v1/rpkg-ui/" + rec.ID + "/"
+			if ui.Port > 0 && m.o.LANIP.IsValid() && exposesLANPort(rec.Manifest.Network, ui.Port) {
+				directURL = fmt.Sprintf("http://%s:%d%s", m.o.LANIP.String(), ui.Port, ui.Path)
+			}
+		}
+		var lanPorts []string
+		if rec.Manifest.Network != nil && len(rec.Manifest.Network.LANPorts) > 0 {
+			lanPorts = slices.Clone(rec.Manifest.Network.LANPorts)
+		}
+		out = append(out, HostPluginSummary{
+			ID:              rec.ID,
+			Name:            rec.Manifest.Name,
+			Kind:            rec.Manifest.Kind,
+			Running:         running,
+			State:           p.state,
+			WebUIPath:       webUIPath,
+			DirectUIURL:     directURL,
+			ActiveAdminPort: p.ports.adminPort,
+			LANPorts:        lanPorts,
+		})
+	}
+	return out
+}
+
 func (m *Manager) load() error {
 	raw, err := os.ReadFile(m.registryPath())
 	if errors.Is(err, os.ErrNotExist) {
@@ -749,6 +826,8 @@ func (m *Manager) publishLocked() {
 	}
 	m.snapshot.Store(&sum)
 	m.adminHosts.Store(&hosts)
+	hp := m.hostPluginsLocked()
+	m.hostPlugins.Store(&hp)
 }
 
 // Summary returns a lock-free snapshot of plugin counts & resource caps.
@@ -1016,6 +1095,7 @@ func (m *Manager) itemLocked(p *managedPlugin) Item {
 		AutoUpdate:        rec.AutoUpdate,
 		UpdateStatus:      p.updateStatus,
 		DiskBytes:         m.reclaimableBytesLocked(rec.ID),
+		PrevBytes:         m.prevBytesLocked(rec),
 		RollbackAvailable: prevAvailable,
 		PreviousVersion:   rec.PreviousVersion,
 		InstalledAt:       rec.InstalledAt,
@@ -1122,8 +1202,8 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 		return Item{}, err
 	}
 	if opts.CheckDeps {
-		if _, missing := m.checkDependencyLocked(rep.Manifest); missing != "" {
-			return Item{}, fmt.Errorf("%w: %s", ErrDependencyMissing, missing)
+		if _, depErr := m.checkDependencyErrLocked(rep.Manifest); depErr != nil {
+			return Item{}, depErr
 		}
 	}
 	if existing != nil && existing.rec.Manifest.Kind == rpkg.KindRuntime {
@@ -1190,13 +1270,15 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 		}
 	}
 	var xzSize int64
-	for _, f := range rep.Files {
-		if f.Path == rep.Manifest.Entry {
-			xzSize = 0
-			break
-		}
-		if f.Path == rep.Manifest.Entry+".xz" {
-			xzSize = f.Size
+	if rep.Manifest.EntryMode != rpkg.EntryModeXZRuntime {
+		for _, f := range rep.Files {
+			if f.Path == rep.Manifest.Entry {
+				xzSize = 0
+				break
+			}
+			if f.Path == rep.Manifest.Entry+".xz" {
+				xzSize = f.Size
+			}
 		}
 	}
 	needed := peak + xzSize
@@ -3167,6 +3249,119 @@ func (m *Manager) Rollback(ctx context.Context, id string) (Item, error) {
 	return m.itemLocked(p), nil
 }
 
+// ClearRollback deletes a plugin's rollback snapshot (pkg.prev, config.prev,
+// values.json.prev) and clears its rollback metadata. It is idempotent when no
+// rollback snapshot exists.
+func (m *Manager) ClearRollback(id string) (freed int64, item Item, err error) {
+	if err := m.guardErr(); err != nil {
+		return 0, Item{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil {
+		return 0, Item{}, ErrNotFound
+	}
+	if p.startDone != nil || p.stopping || p.reloading {
+		return 0, Item{}, ErrBusy
+	}
+	rec := p.rec
+	hadMeta := rec.PreviousVersion != "" ||
+		rec.PreviousSHA != "" ||
+		rec.PrevEntrySHA256 != "" ||
+		rec.PrevManifest != nil ||
+		len(rec.PrevFileDigests) > 0 ||
+		rec.PrevSchema != nil ||
+		len(rec.PrevSecretKeys) > 0 ||
+		len(rec.PrevGeneratedConfigFiles) > 0 ||
+		rec.PreviousSource.SignatureStatus != "" ||
+		rec.PreviousSource.Publisher != "" ||
+		rec.PreviousSource.MarketRepo != "" ||
+		rec.PreviousSource.MarketAssetID != 0 ||
+		rec.PreviousSource.AutoUpdate ||
+		len(rec.PreviousSource.PublisherPubKey) > 0 ||
+		rec.PreviousSource.InlineScript
+
+	internalRoot := m.pluginRoot(id)
+	if isUSBRecord(rec) {
+		mnt, _, _, ok := m.usbActiveForLocked(rec)
+		if !ok {
+			if hadMeta {
+				return 0, Item{}, ErrUSBUnavailable
+			}
+		} else {
+			if m.isVolumeEjectingLocked(rec.USBVolumeID) {
+				return 0, Item{}, ErrBusy
+			}
+			metaRoot, pluginsRoot, pluginRoot, oerr := openUSBPluginRoot(mnt, rec.USBVolumeID, id, false)
+			if oerr != nil && !errors.Is(oerr, os.ErrNotExist) {
+				return 0, Item{}, oerr
+			}
+			if oerr == nil {
+				defer metaRoot.Close()
+				defer pluginsRoot.Close()
+				defer pluginRoot.Close()
+				if pr, perr := openSubdirNoSymlink(pluginRoot, "pkg.prev", false); perr == nil {
+					freed += dirSizeBytesInRoot(pr)
+					_ = pr.Close()
+				} else if !errors.Is(perr, os.ErrNotExist) {
+					return 0, Item{}, perr
+				}
+				if rerr := removeAllConfined(pluginRoot, "pkg.prev"); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					return 0, Item{}, rerr
+				}
+			}
+		}
+	} else {
+		prevPkg := m.prevPkgDir(id)
+		if _, serr := os.Lstat(prevPkg); serr == nil {
+			freed += util.DirSizeBytes(prevPkg)
+			if rerr := os.RemoveAll(prevPkg); rerr != nil {
+				return 0, Item{}, rerr
+			}
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			return 0, Item{}, serr
+		}
+	}
+	prevCfg := filepath.Join(internalRoot, "config.prev")
+	if _, serr := os.Lstat(prevCfg); serr == nil {
+		freed += util.DirSizeBytes(prevCfg)
+		if rerr := os.RemoveAll(prevCfg); rerr != nil {
+			return 0, Item{}, rerr
+		}
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return 0, Item{}, serr
+	}
+	prevVals := filepath.Join(internalRoot, "values.json.prev")
+	if info, serr := os.Lstat(prevVals); serr == nil {
+		if info.Mode().IsRegular() {
+			freed += info.Size()
+		}
+		if rerr := os.Remove(prevVals); rerr != nil {
+			return 0, Item{}, rerr
+		}
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return 0, Item{}, serr
+	}
+	if hadMeta || freed > 0 {
+		rec.PreviousVersion = ""
+		rec.PreviousSHA = ""
+		rec.PrevEntrySHA256 = ""
+		rec.PrevManifest = nil
+		rec.PrevFileDigests = nil
+		rec.PrevSchema = nil
+		rec.PrevSecretKeys = nil
+		rec.PrevGeneratedConfigFiles = nil
+		rec.PreviousSource = packageSource{}
+		p.etag = newNonce()
+		if err := m.saveLocked(); err != nil {
+			return freed, m.itemLocked(p), err
+		}
+		m.publishLocked()
+	}
+	return freed, m.itemLocked(p), nil
+}
+
 func (m *Manager) rollbackLocked(ctx context.Context, p *managedPlugin, clearAutostart bool) error {
 	id := p.rec.ID
 	var prevManifest rpkg.Manifest
@@ -3221,8 +3416,8 @@ func (m *Manager) rollbackLocked(ctx context.Context, p *managedPlugin, clearAut
 	if err := m.checkRequirementsLocked(prevManifest.Requires); err != nil {
 		return err
 	}
-	if _, missing := m.checkDependencyLocked(prevManifest); missing != "" {
-		return fmt.Errorf("%w: %s", ErrDependencyMissing, missing)
+	if _, depErr := m.checkDependencyErrLocked(prevManifest); depErr != nil {
+		return depErr
 	}
 	// M7: protect hard runtime dependents before stopping or rolling back.
 	if p.rec.Manifest.Kind == rpkg.KindRuntime {
@@ -4674,8 +4869,15 @@ func (m *Manager) UpdateTargets() []UpdateTarget {
 			DiskBytes:             m.reclaimableBytesLocked(id),
 			StorageLocation:       normalizeStorageLocation(p.rec.StorageLocation),
 			RequiresSharedRuntime: p.rec.Manifest.RequiresPkg != nil && !p.rec.Manifest.RequiresPkg.Optional,
+			IsRuntime:             p.rec.Manifest.Kind == rpkg.KindRuntime,
 		})
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsRuntime != out[j].IsRuntime {
+			return out[i].IsRuntime
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 

@@ -230,6 +230,7 @@ func newDevHostAPI(scopes []string, logs *devLogRing) (*devHostAPI, error) {
 	mux.HandleFunc("/notify", h.handleNotify)
 	mux.HandleFunc("/v1/devices", h.handleDevices)
 	mux.HandleFunc("/v1/network", h.handleNetwork)
+	mux.HandleFunc("/v1/plugins", h.handlePlugins)
 	mux.HandleFunc("/v1/events", h.handleEvents)
 	mux.HandleFunc("/v1/summary", h.handleSummary)
 	h.srv = &http.Server{
@@ -432,6 +433,33 @@ func (h *devHostAPI) handleNetwork(w http.ResponseWriter, r *http.Request) {
 			"usb_connected": 0,
 		},
 	})
+}
+
+func (h *devHostAPI) handlePlugins(w http.ResponseWriter, r *http.Request) {
+	if !h.requireScope(w, r, http.MethodGet, rpkg.ScopePluginsRead) {
+		return
+	}
+	plugins := []map[string]any{
+		{
+			"id":                "demo-service",
+			"name":              "Demo Service",
+			"kind":              rpkg.KindService,
+			"running":           true,
+			"state":             "running",
+			"web_ui_path":       "/api/v1/rpkg-ui/demo-service/",
+			"direct_ui_url":     "http://" + devMockLANIP + ":18080/",
+			"active_admin_port": 18080,
+			"lan_ports":         []string{"18080/tcp"},
+		},
+		{
+			"id":      "demo-task",
+			"name":    "Demo Task",
+			"kind":    rpkg.KindTask,
+			"running": false,
+			"state":   "stopped",
+		},
+	}
+	writeDevJSON(w, http.StatusOK, map[string]any{"ok": true, "plugins": plugins})
 }
 
 func (h *devHostAPI) handleSummary(w http.ResponseWriter, r *http.Request) {

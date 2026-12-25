@@ -34,6 +34,21 @@ type taskDecision struct {
 	missing       uint64
 }
 
+func formatShortageBytes(b uint64) string {
+	const (
+		kib = 1 << 10
+		mib = 1 << 20
+	)
+	switch {
+	case b >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(b)/mib)
+	case b >= kib:
+		return fmt.Sprintf("%.0f KiB", float64(b)/kib)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
 func (r taskResource) check(name string) taskDecision {
 	if r.unsupported {
 		return taskDecision{state: "blocked", reason: "缺少必要能力 · " + name}
@@ -48,7 +63,7 @@ func (r taskResource) check(name string) taskDecision {
 		if need%(1<<20) == 0 {
 			required = fmt.Sprintf("%d MiB", need>>20)
 		}
-		return taskDecision{state: "blocked", reason: fmt.Sprintf("%s还差 %d B，需可用 %s", name, gap, required), missing: gap}
+		return taskDecision{state: "blocked", reason: fmt.Sprintf("%s还差 %s，需可用 %s", name, formatShortageBytes(gap), required), missing: gap}
 	}
 	return taskDecision{state: "allowed"}
 }

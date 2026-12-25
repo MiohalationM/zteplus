@@ -711,3 +711,20 @@ func TestCheckReleaseUSBDoesNotCreditLiveSlotDiskBytes(t *testing.T) {
 		t.Fatalf("USB dual-slot update overestimated budget: got=%s picked=%d, want manual/0", got, stub.pickedID)
 	}
 }
+
+func TestSortUpdateTargetsRuntimeFirst(t *testing.T) {
+	in := []rpkghost.UpdateTarget{
+		{ID: "alpha-service", IsRuntime: false},
+		{ID: "zteplus-box", IsRuntime: true},
+		{ID: "beta-task", IsRuntime: false},
+		{ID: "extra-rt", IsRuntime: true},
+	}
+	got := sortUpdateTargets(in)
+	if len(got) != 4 || got[0].ID != "zteplus-box" || got[1].ID != "extra-rt" || got[2].ID != "alpha-service" || got[3].ID != "beta-task" {
+		t.Fatalf("sortUpdateTargets=%+v", got)
+	}
+	// Original slice must remain unchanged.
+	if in[0].ID != "alpha-service" {
+		t.Fatalf("sortUpdateTargets mutated input slice: %+v", in)
+	}
+}

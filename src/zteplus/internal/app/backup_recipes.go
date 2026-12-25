@@ -83,6 +83,17 @@ func cloneJSONValue(v any) any {
 	return out
 }
 
+func sortPluginRecipes(recipes []PluginRecipe) {
+	sort.Slice(recipes, func(i, j int) bool {
+		ri := recipes[i].Kind == rpkg.KindRuntime
+		rj := recipes[j].Kind == rpkg.KindRuntime
+		if ri != rj {
+			return ri
+		}
+		return recipes[i].ID < recipes[j].ID
+	})
+}
+
 func clonePluginRecipes(src []PluginRecipe) []PluginRecipe {
 	if len(src) == 0 {
 		return nil
@@ -101,6 +112,7 @@ func clonePluginRecipes(src []PluginRecipe) []PluginRecipe {
 		}
 		out[i] = r
 	}
+	sortPluginRecipes(out)
 	return out
 }
 
@@ -177,7 +189,7 @@ func (a *App) capturePluginRecipes() []PluginRecipe {
 	if len(recipes) == 0 {
 		return nil
 	}
-	sort.Slice(recipes, func(i, j int) bool { return recipes[i].ID < recipes[j].ID })
+	sortPluginRecipes(recipes)
 	return recipes
 }
 

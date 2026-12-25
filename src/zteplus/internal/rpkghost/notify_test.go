@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"zteplus/internal/rpkg"
 )
 
 func TestPluginNotifyBridgeEndToEndAndRevocation(t *testing.T) {
@@ -255,5 +257,199 @@ func TestReclaimStoppedRuntimeCacheSkipsRunningPlugins(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(runDir, "plug-orphan", "cache")); !os.IsNotExist(err) {
 		t.Fatalf("orphan plugin cache should be removed, err=%v", err)
+	}
+}
+
+func TestV12PluginsReadHostAPISanitizedAndNoDeadlock(t *testing.T) {
+	m, err := New(Options{
+		Root:             filepath.Join(t.TempDir(), "root"),
+		Runtime:          filepath.Join(t.TempDir(), "run"),
+		LANIP:            netip.MustParseAddr("192.168.5.1"),
+		EnableHostBridge: true,
+		DisableCgroup:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = m.StopAll(context.Background())
+		_ = m.Close()
+	})
+
+	// Service with secret config, web_ui, and lan_ports.
+	targetPkg := packTestPlugin(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "secret-svc",
+		Name:    "Secret Service",
+		Version: "1.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindService,
+		Entry:   "bin/run.sh",
+		WebUI:   &rpkg.WebUISpec{Port: 18081, Path: "/ui/"},
+		Network: &rpkg.NetworkSpec{LANPorts: []string{"18081/tcp"}},
+	}, map[string]string{
+		"bin/run.sh":     "#!/bin/sh\nwhile true; do sleep 1; done\n",
+		"ui-schema.json": `{"fields":[{"key":"api_key","label":"Key","type":"secret","secret":true}]}`,
+	}, false)
+	if _, err := m.Install(context.Background(), bytes.NewReader(targetPkg), int64(len(targetPkg)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Configure(context.Background(), "secret-svc", ConfigPatch{
+		Values: map[string]any{"api_key": "SUPER_SECRET_TOKEN_XYZ"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reader plugin WITH plugins:read scope captures RPKG_HOST_API and RPKG_NOTIFY_TOKEN.
+	readerPkg := packTestPlugin(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "nav-reader",
+		Name:    "Nav Reader",
+		Version: "1.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindService,
+		Entry:   "bin/run.sh",
+		HostAPI: []string{rpkg.ScopePluginsRead},
+	}, map[string]string{
+		"bin/run.sh": "#!/bin/sh\nprintf '%s\\n%s\\n' \"$RPKG_HOST_API\" \"$RPKG_NOTIFY_TOKEN\" > \"$RPKG_DATA_DIR/api.env\"\nwhile true; do sleep 1; done\n",
+	}, false)
+	// No-scope plugin lacks plugins:read (keep alive as a service so token stays active).
+	noScopePkg := packTestPlugin(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "no-scope",
+		Name:    "No Scope",
+		Version: "1.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindService,
+		Entry:   "bin/run.sh",
+		HostAPI: []string{rpkg.ScopeNotify},
+	}, map[string]string{
+		"bin/run.sh": "#!/bin/sh\nprintf '%s\\n%s\\n' \"$RPKG_HOST_API\" \"$RPKG_NOTIFY_TOKEN\" > \"$RPKG_DATA_DIR/api.env\"\nwhile true; do sleep 1; done\n",
+	}, false)
+	for _, raw := range [][]byte{readerPkg, noScopePkg} {
+		if _, err := m.Install(context.Background(), bytes.NewReader(raw), int64(len(raw)), nil, "", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.Start(context.Background(), "nav-reader"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(context.Background(), "no-scope"); err != nil {
+		t.Fatal(err)
+	}
+
+	readEnv := func(id string) (string, string) {
+		t.Helper()
+		p := filepath.Join(m.dataDir(id), "api.env")
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if b, err := os.ReadFile(p); err == nil {
+				lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+				if len(lines) == 2 {
+					return lines[0], lines[1]
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", p)
+		return "", ""
+	}
+	baseURL, readerTok := readEnv("nav-reader")
+	_, noScopeTok := readEnv("no-scope")
+
+	get := func(method, tok string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, baseURL+"/v1/plugins", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp, buf.Bytes()
+	}
+
+	// 1. Unauthorized / wrong method / missing scope.
+	if resp, _ := get(http.MethodGet, ""); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing token status=%d want 401", resp.StatusCode)
+	}
+	if resp, _ := get(http.MethodPost, readerTok); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST status=%d want 405", resp.StatusCode)
+	}
+	if resp, _ := get(http.MethodGet, noScopeTok); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing scope status=%d want 403", resp.StatusCode)
+	}
+
+	// 2. Authorized read while m.mu is HELD must not deadlock (uses atomic snapshot).
+	m.mu.Lock()
+	done := make(chan struct{})
+	var resp *http.Response
+	var body []byte
+	go func() {
+		defer close(done)
+		resp, body = get(http.MethodGet, readerTok)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		m.mu.Unlock()
+		t.Fatal("GET /v1/plugins deadlocked while Manager.mu was held")
+	}
+	m.mu.Unlock()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/plugins status=%d body=%s", resp.StatusCode, body)
+	}
+	if strings.Contains(string(body), "SUPER_SECRET_TOKEN_XYZ") || strings.Contains(string(body), "api_key") || strings.Contains(string(body), readerTok) {
+		t.Fatalf("GET /v1/plugins leaked sensitive data: %s", body)
+	}
+
+	// 3. Verify strictly sanitized fields on unlocked live read too.
+	resp, body = get(http.MethodGet, readerTok)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unlocked GET /v1/plugins status=%d body=%s", resp.StatusCode, body)
+	}
+	var out struct {
+		OK      bool             `json:"ok"`
+		Plugins []map[string]any `json:"plugins"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil || !out.OK || len(out.Plugins) != 3 {
+		t.Fatalf("unexpected /v1/plugins payload: %s (err=%v)", body, err)
+	}
+	allowed := map[string]bool{
+		"id": true, "name": true, "kind": true, "running": true, "state": true,
+		"web_ui_path": true, "direct_ui_url": true, "active_admin_port": true, "lan_ports": true,
+	}
+	foundSecretSvc := false
+	for _, p := range out.Plugins {
+		for k := range p {
+			if !allowed[k] {
+				t.Fatalf("GET /v1/plugins returned disallowed field %q: %+v", k, p)
+			}
+		}
+		if p["id"] == "secret-svc" {
+			foundSecretSvc = true
+			if p["web_ui_path"] != "/api/v1/rpkg-ui/secret-svc/" || p["direct_ui_url"] != "http://192.168.5.1:18081/ui/" {
+				t.Fatalf("unexpected secret-svc projection: %+v", p)
+			}
+		}
+	}
+	if !foundSecretSvc {
+		t.Fatalf("secret-svc missing from /v1/plugins: %+v", out.Plugins)
+	}
+
+	// 4. Stopping reader revokes its token immediately.
+	if _, err := m.Stop(context.Background(), "nav-reader", false); err != nil {
+		t.Fatal(err)
+	}
+	if resp, _ := get(http.MethodGet, readerTok); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("post-stop status=%d want 401", resp.StatusCode)
 	}
 }

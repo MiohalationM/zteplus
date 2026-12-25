@@ -6,7 +6,9 @@ package rpkghost
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"zteplus/internal/rpkg"
@@ -36,6 +38,51 @@ var (
 	ErrUSBRequired       = errors.New("该插件要求安装到外接 USB 扩展存储")
 	ErrUSBIntegrity      = errors.New("USB 插件内容校验失败，已隔离")
 )
+
+// MissingDependencyError wraps ErrDependencyMissing with structured metadata
+// so API handlers can offer one-click runtime install or upgrade flows.
+type MissingDependencyError struct {
+	ID               string
+	MinVersion       string
+	InstalledVersion string
+	Repo             string
+	Detail           string
+}
+
+func (e *MissingDependencyError) Error() string {
+	if e == nil {
+		return ErrDependencyMissing.Error()
+	}
+	detail := strings.TrimSpace(e.Detail)
+	if detail == "" {
+		detail = e.ID
+		switch {
+		case e.MinVersion != "" && e.InstalledVersion != "":
+			detail = fmt.Sprintf("%s (>= %s, 当前 %s)", e.ID, e.MinVersion, e.InstalledVersion)
+		case e.MinVersion != "":
+			detail = fmt.Sprintf("%s (>= %s)", e.ID, e.MinVersion)
+		}
+	}
+	return fmt.Sprintf("%s: %s", ErrDependencyMissing, detail)
+}
+
+func (e *MissingDependencyError) Unwrap() error {
+	return ErrDependencyMissing
+}
+
+// HostPluginSummary is the strictly sanitized read-only plugin descriptor
+// exposed by GET $RPKG_HOST_API/v1/plugins (scope plugins:read).
+type HostPluginSummary struct {
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Kind            string   `json:"kind"`
+	Running         bool     `json:"running"`
+	State           string   `json:"state"`
+	WebUIPath       string   `json:"web_ui_path,omitempty"`
+	DirectUIURL     string   `json:"direct_ui_url,omitempty"`
+	ActiveAdminPort int      `json:"active_admin_port,omitempty"`
+	LANPorts        []string `json:"lan_ports,omitempty"`
+}
 
 // InstallOptions configures optional placement settings for InstallWithOptions.
 type InstallOptions struct {
@@ -203,6 +250,7 @@ type Item struct {
 	AutoUpdate        bool              `json:"auto_update,omitempty"`
 	UpdateStatus      string            `json:"update_status,omitempty"`
 	DiskBytes         int64             `json:"disk_bytes,omitempty"`
+	PrevBytes         int64             `json:"prev_bytes,omitempty"`
 	RollbackAvailable bool              `json:"rollback_available"`
 	PreviousVersion   string            `json:"previous_version,omitempty"`
 	InstalledAt       string            `json:"installed_at,omitempty"`
@@ -282,6 +330,7 @@ type UpdateTarget struct {
 	DiskBytes             int64
 	StorageLocation       string
 	RequiresSharedRuntime bool
+	IsRuntime             bool
 }
 
 // EventTarget identifies a running plugin for automation summaries.

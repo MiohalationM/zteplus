@@ -55,6 +55,26 @@ type rpkgIconBackend interface {
 	RPKGClearIcon(string) (rpkghost.Item, error)
 }
 
+type rpkgClearRollbackBackend interface {
+	RPKGClearRollback(string) (int64, rpkghost.Item, error)
+}
+
+func writeMissingDependencyError(w http.ResponseWriter, err error) bool {
+	var depErr *rpkghost.MissingDependencyError
+	if !errors.As(err, &depErr) {
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"error":                "runtime_outdated",
+		"message":              depErr.Error(),
+		"required_id":          depErr.ID,
+		"required_min_version": depErr.MinVersion,
+		"installed_version":    depErr.InstalledVersion,
+		"required_repo":        depErr.Repo,
+	})
+	return true
+}
+
 func (s *Server) handleRPKGList(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if b, ok := s.be.(rpkgBackend); ok {
@@ -540,6 +560,9 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 		item, ierr = b.RPKGInstall(r.Context(), tmp, pkgSize, pubKey, "", 0)
 	}
 	if ierr != nil {
+		if writeMissingDependencyError(w, ierr) {
+			return
+		}
 		writeError(w, http.StatusConflict, "install_failed", ierr.Error())
 		return
 	}
@@ -676,6 +699,9 @@ func (s *Server) handleRPKGAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		if writeMissingDependencyError(w, err) {
+			return
+		}
 		writeError(w, http.StatusConflict, "action_failed", err.Error())
 		return
 	}
@@ -818,6 +844,32 @@ func (s *Server) handleRPKGIconDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, item)
 }
 
+func (s *Server) handleRPKGRollbackClear(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	b, ok := s.be.(rpkgClearRollbackBackend)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "插件宿主未就绪")
+		return
+	}
+	id := r.PathValue("id")
+	freed, item, err := b.RPKGClearRollback(id)
+	if err != nil {
+		switch {
+		case errors.Is(err, rpkghost.ErrNotFound):
+			writeError(w, http.StatusNotFound, "not_found", err.Error())
+		default:
+			writeError(w, http.StatusConflict, "rollback_clear_failed", err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"id":          id,
+		"freed_bytes": freed,
+		"item":        item,
+	})
+}
+
 func (s *Server) handleRPKGRunCustomAction(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	b, ok := s.be.(rpkgBackend)
@@ -827,6 +879,9 @@ func (s *Server) handleRPKGRunCustomAction(w http.ResponseWriter, r *http.Reques
 	}
 	res, err := b.RPKGRunAction(r.Context(), r.PathValue("id"), r.PathValue("action"))
 	if err != nil {
+		if writeMissingDependencyError(w, err) {
+			return
+		}
 		writeError(w, http.StatusConflict, "action_failed", err.Error())
 		return
 	}
@@ -836,11 +891,7 @@ func (s *Server) handleRPKGRunCustomAction(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleRPKGUI(w http.ResponseWriter, r *http.Request) {
 	origin := r.Header.Get("Origin")
 	write := r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS"
-	scheme := "http://"
-	if r.TLS != nil {
-		scheme = "https://"
-	}
-	if (write || origin != "") && !strings.EqualFold(origin, scheme+r.Host) {
+	if (write || origin != "") && !s.sameOrigin(origin, r.Host) {
 		writeError(w, http.StatusForbidden, "origin_invalid", "插件请求来源不匹配")
 		return
 	}
