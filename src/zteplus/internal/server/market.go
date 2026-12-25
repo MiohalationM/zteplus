@@ -491,7 +491,7 @@ func selectMarketPackageWithTarget(assets []marketAsset, host marketHostInfo, fo
 	case pickedShared && hasSharedRuntime:
 		reason = "已装官方公共组件，推荐轻量版（省闪存与内存）"
 	case pickedShared:
-		reason = "内置空间紧凑，推荐薄壳变体（需配合共享运行时如 zteplus-box 使用）"
+		reason = "内置空间紧凑，推荐轻量版（需配合官方公共组件使用）"
 	case multiVariant && !pickedSlim && budget >= 0:
 		reason = "本机空间充裕，已自动匹配完整版"
 	case pickedSlim && hasFullOrEmpty && budget >= 0:
@@ -3183,7 +3183,10 @@ func annotateMarketRelease(raw marketRelease, host marketHostInfo) marketRelease
 	}
 	rel.SharedPackageID = pickVariantPackageID(rel.Assets, host.Arch, "shared")
 	rel.StandalonePackageID = pickVariantPackageID(rel.Assets, host.Arch, "standalone")
-	if rel.SharedPackageID > 0 && !strings.EqualFold(strings.TrimSpace(host.Repo), "MiohalationM/zteplus-plugin-box") {
+	repoLower := strings.ToLower(strings.TrimSpace(host.Repo))
+	if rel.SharedPackageID > 0 &&
+		strings.HasPrefix(repoLower, "miohalationm/zteplus-plugin-") &&
+		repoLower != "miohalationm/zteplus-plugin-box" {
 		rel.SharedRuntimeRepo = "MiohalationM/zteplus-plugin-box"
 	} else {
 		rel.SharedRuntimeRepo = ""

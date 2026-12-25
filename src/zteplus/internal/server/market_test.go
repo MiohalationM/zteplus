@@ -838,7 +838,7 @@ func TestSelectMarketPackageSharedRuntime(t *testing.T) {
 	if rec.ID != 3 || amb || ann[0].FitsStorage || ann[1].FitsStorage || !ann[2].FitsStorage {
 		t.Fatalf("very tight flash got rec=%+v amb=%v ann=%+v", rec, amb, ann)
 	}
-	if reason != "内置空间紧凑，推荐薄壳变体（需配合共享运行时如 zteplus-box 使用）" {
+	if reason != "内置空间紧凑，推荐轻量版（需配合官方公共组件使用）" {
 		t.Fatalf("unexpected very tight flash reason: %q", reason)
 	}
 
@@ -923,14 +923,26 @@ func TestMarketHostInfoPopulatesInstalledRuntimes(t *testing.T) {
 	if rel.RecommendedPackageID != 203 || rel.RecommendedReason != "已装官方公共组件，推荐轻量版（省闪存与内存）" {
 		t.Fatalf("unexpected shared recommendation: %+v", rel)
 	}
-	if rel.SharedPackageID != 203 || rel.StandalonePackageID != 201 || rel.SharedRuntimeRepo != "MiohalationM/zteplus-plugin-box" {
-		t.Fatalf("unexpected shared metadata: shared=%d standalone=%d repo=%q", rel.SharedPackageID, rel.StandalonePackageID, rel.SharedRuntimeRepo)
+	if rel.SharedPackageID != 203 || rel.StandalonePackageID != 201 || rel.SharedRuntimeRepo != "" {
+		t.Fatalf("unexpected third-party shared metadata: shared=%d standalone=%d repo=%q", rel.SharedPackageID, rel.StandalonePackageID, rel.SharedRuntimeRepo)
 	}
 	if rel.InstalledRuntimeVersions["zteplus-box"] != "1.2.0" || rel.InstalledRuntimeVersions["alpha-rt"] != "0.9.0" {
 		t.Fatalf("unexpected installed_runtime_versions: %+v", rel.InstalledRuntimeVersions)
 	}
 	if strings.Join(rel.InstalledRuntimes, ",") != "alpha-rt,zteplus-box" {
 		t.Fatalf("expected sorted installed_runtimes [alpha-rt zteplus-box], got %v", rel.InstalledRuntimes)
+	}
+
+	// Official MiohalationM/zteplus-plugin-* repo gets default SharedRuntimeRepo; zteplus-plugin-box itself does not.
+	offHost := s.marketHostForRelease("MiohalationM/zteplus-plugin-ddns", be)
+	offRel := annotateMarketRelease(rel, offHost)
+	if offRel.SharedRuntimeRepo != "MiohalationM/zteplus-plugin-box" {
+		t.Fatalf("official plugin SharedRuntimeRepo = %q, want MiohalationM/zteplus-plugin-box", offRel.SharedRuntimeRepo)
+	}
+	boxHost := s.marketHostForRelease("MiohalationM/zteplus-plugin-box", be)
+	boxRel := annotateMarketRelease(rel, boxHost)
+	if boxRel.SharedRuntimeRepo != "" {
+		t.Fatalf("zteplus-plugin-box must not self-reference SharedRuntimeRepo, got %q", boxRel.SharedRuntimeRepo)
 	}
 }
 
