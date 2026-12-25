@@ -284,7 +284,8 @@ function steps() {
 }
 
 export function home() {
-  const verifiedCount = devices.filter((d) => d.verified).length
+  const panelCount = devices.filter((d) => d.tier !== 'Tier 1 工具箱').length
+  const toolOnlyCount = devices.length - panelCount
   return `<div class="hero-bg"><section class="wrap hero">
     <div class="hero-copy"><a class="release" href="/docs/versions/${latestRelease}/"><i></i>ZTEPlus ${latestRelease}<span></span>版本说明 ${icon('chevron-right')}</a>
       <h1>原厂固件，<br><em>无损增强。</em></h1>
@@ -312,7 +313,7 @@ export function home() {
       <div class="row"><h2>需要什么，就装什么</h2>${textLink('/plugins/', '探索插件生态')}</div>
       <p>插件安装、换图标、启停和卸载都无需重启，侧栏「远程访问」集中管理穿透与组网，装轻量版插件可一键顺带配好官方公共组件，空间不足还能原位清理旧备份。无需固件 SDK，支持 rpkg dev 免真机本地调试。</p>${pluginCards()}</div></section>
     <section class="wrap space"><div class="eyebrow">${icon('router')}支持机型</div>
-      <div class="row"><h2>已支持 ${devices.length} 款路由器（${verifiedCount} 款真机实测）</h2>${textLink('/devices/', '查询固件与硬件')}</div>
+      <div class="row"><h2>面板与 SSH 支持 ${panelCount} 款（另 ${toolOnlyCount} 款仅工具箱）</h2>${textLink('/devices/', '查询固件与硬件')}</div>
       <div class="model-list">${devices.map((d) => `<a href="${d.path}"><strong>${d.name}</strong><span>${d.code}</span><small>${d.statusLabel}</small>${icon('chevron-right')}</a>`).join('')}</div>
       ${benchmarkSection(true)}
     </section>
@@ -321,13 +322,14 @@ export function home() {
 }
 
 export function devicePage() {
-  const verifiedCount = devices.filter((d) => d.verified).length
+  const panelCount = devices.filter((d) => d.tier !== 'Tier 1 工具箱').length
+  const toolOnlyCount = devices.length - panelCount
   const tiers = ['全部', ...new Set(devices.map((d) => d.tier))]
   return `<div class="wrap subpage"><div class="intro"><div class="eyebrow">${icon('router')}硬件档案</div><h1>支持机型</h1>
   <p>在原厂管理页查看设备型号和固件版本，然后与下方的实测档案核对。</p></div>
   <div class="filter"><label>${icon('search')}<input type="search" placeholder="搜索机型或板号，如 BE5100、E3710P" aria-label="搜索机型或板号"></label>
     <div class="switcher" role="group" aria-label="支持档位">${tiers.map((t, i) => `<button aria-pressed="${!i}" data-tier="${i ? t : ''}">${t}</button>`).join('')}</div></div>
-  <div class="row results"><span role="status">共 ${devices.length} 款支持机型（${verifiedCount} 款真机实测）</span>${textLink('/docs/compatibility/', '完整兼容性矩阵')}</div>
+  <div class="row results"><span role="status">面板/SSH 支持 ${panelCount} 款，另有 ${toolOnlyCount} 款仅支持工具箱（无面板）</span>${textLink('/docs/compatibility/', '完整兼容性矩阵')}</div>
   <h2 class="sr-only">支持机型列表</h2>
   <div class="models">${devices
     .map(
