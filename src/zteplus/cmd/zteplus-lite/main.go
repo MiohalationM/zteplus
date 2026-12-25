@@ -170,6 +170,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "zteplus-lite: open log %s: %v\n", filepath.Join(runDir, "lite.log"), err)
 	}
 	defer closeLogger()
+	healStockDevAndLegacySSH(runDir)
+	recheckCtx, cancelRecheck := context.WithCancel(context.Background())
+	recheckDone := startDevHealRecheck(recheckCtx, runDir, devHealRecheckDelay)
+	defer func() {
+		cancelRecheck()
+		<-recheckDone
+	}()
 	online, maxProcs, unlocked := unlockAllCPUs()
 	if unlocked {
 		logMsg("cpu affinity unlocked (online=%d gomaxprocs=%d)", online, maxProcs)
