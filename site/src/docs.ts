@@ -65,7 +65,7 @@ const groups: DocGroup[] = [
       { file: 'docs/PLUGIN-BETA.md', title: '插件安装与救援', summary: '通过市场或本地包安装插件，含 USB 外置存储、配置配方恢复与一键救援' },
       { file: 'skills/zteplus-router/SKILL.md', title: 'AI 运维与 MCP 接入', summary: '3 步接入 AI 客户端，只读诊断与授权调优路由器' },
       { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '8 款 MIT 官方插件源码、官方公共组件与社区市场发布指南' },
-      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
+      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.3.1 / v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
     ],
   },
   {
@@ -112,6 +112,7 @@ const groups: DocGroup[] = [
       { file: 'docs/design/COMPANION-ARCHITECTURE.md', title: '工具箱架构', summary: '四端统一核心、冷备校验与离线恢复流程' },
       { file: 'web/README.md', title: 'Web 控制台', summary: 'Preact + Vite 离线构建与体积预算规范' },
       { file: 'tools/README.md', title: '离线核验与只读巡检', summary: '零 pip 依赖 Python 校验脚本与静态 Dropbear 构建' },
+      { file: 'docs/versions/v2.3.1.md', title: 'v2.3.1 发行说明', summary: '在线升级空间预检与醒目报错、远程访问加载过渡与资源缓存、侧边栏零闪烁、插件根证书注入与官方插件加速' },
       { file: 'docs/versions/v2.3.0.md', title: 'v2.3.0 发行说明', summary: '新增星云 MAX、AX3000 Pro+、AX3000T 与 AX1500 适配、双 WAN 实时流量、USB 配置同步、256M 过滤门槛优化与全栈稳定性修复' },
       { file: 'docs/versions/v2.2.0.md', title: 'v2.2.0 发行说明', summary: '侧栏远程访问入口、公共组件联动安装与原位空间清理、RPKG v1.2 plugins:read 与红灯/冷启动稳定性修复' },
       { file: 'docs/versions/v2.1.0.md', title: 'v2.1.0 发行说明', summary: 'RPKG v1.1 共享运行时与薄壳、USB 外置存储（Beta）、备份插件配方与多源镜像加速' },
