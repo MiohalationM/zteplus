@@ -145,7 +145,7 @@ func BackupStock(ctx context.Context, req Request, deps Deps, emit ProgressFunc)
 	var sshErr error
 	if sshReachable {
 		tr, sshErr = deps.openSSH(ctx, req)
-		if tr != nil {
+		if sshErr == nil && tr != nil {
 			defer func() { _ = tr.Close() }()
 		}
 	}

@@ -784,6 +784,9 @@ func (c *Client) DownloadBytes(ctx context.Context, remotePath string) ([]byte, 
 
 // Close tears the session down.
 func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {

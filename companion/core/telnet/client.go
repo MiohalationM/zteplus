@@ -439,6 +439,9 @@ func (c *Client) mkdirAll(ctx context.Context, dir string) error {
 
 // Close tears the session down.
 func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {

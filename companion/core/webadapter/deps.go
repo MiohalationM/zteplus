@@ -84,18 +84,26 @@ func DefaultDepsWithOptions(opts DepsOptions) workflow.Deps {
 			if cfg.PrivateKeyPath == "" {
 				cfg.PrivateKeyPath = DefaultKeyPath(r)
 			}
-			return sshclient.Dial(ctx, cfg)
+			cli, err := sshclient.Dial(ctx, cfg)
+			if err != nil {
+				return nil, err
+			}
+			return cli, nil
 		},
 		OpenTelnet: func(ctx context.Context, r workflow.Request) (workflow.Transport, error) {
 			if r.TelnetPassword == "" {
 				return nil, errors.New("no telnet password")
 			}
-			return telnet.Dial(ctx, telnet.Config{
+			cli, err := telnet.Dial(ctx, telnet.Config{
 				Host:         r.HostOrDefault(),
 				Password:     r.TelnetPassword,
 				DialTimeout:  3 * time.Second,
 				LoginTimeout: 10 * time.Second,
 			})
+			if err != nil {
+				return nil, err
+			}
+			return cli, nil
 		},
 		DownloadArtifact: DownloadHTTPSArtifact,
 		ProbeConsoleHTTP: ProbeConsoleHTTP,
