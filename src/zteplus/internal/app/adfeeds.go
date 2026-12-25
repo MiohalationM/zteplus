@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -532,7 +534,21 @@ func (a *App) fetchFeedWithTimeout(
 	}, consume)
 }
 
-func (a *App) downloadAdImportWithTimeout(ctx context.Context, raw string, limit int64, timeout time.Duration, _ *server.FeedStatus) (*dnsguard.Import, error) {
+func (a *App) adDownloadConcurrency() int {
+	if a.compactTier() {
+		return 1
+	}
+	return maxConcurrentAdDownloads
+}
+
+func (a *App) reclaimCompactMemory() {
+	if a.compactTier() {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
+}
+
+func (a *App) downloadAdImportOnce(ctx context.Context, raw string, limit int64, timeout time.Duration, _ *server.FeedStatus) (*dnsguard.Import, error) {
 	var rules *dnsguard.Import
 	var parseFailed bool
 	err := a.fetchFeedWithTimeout(ctx, raw, timeout, func(resp *http.Response) (bool, error) {
@@ -563,6 +579,27 @@ func (a *App) downloadAdImportWithTimeout(ctx context.Context, raw string, limit
 		return nil, err
 	}
 	return rules, nil
+}
+
+func (a *App) downloadAdImportWithTimeout(ctx context.Context, raw string, limit int64, timeout time.Duration, st *server.FeedStatus) (*dnsguard.Import, error) {
+	rules, err := a.downloadAdImportOnce(ctx, raw, limit, timeout, st)
+	if err == nil {
+		return rules, nil
+	}
+	var dlErr downloadError
+	if !errors.As(err, &dlErr) || errors.Is(err, errFeedTooLarge) || errors.Is(err, errFeedPolicy) || ctx.Err() != nil {
+		return nil, err
+	}
+	for _, fallback := range server.AdPresetFallbackURLs(raw) {
+		if ctx.Err() != nil {
+			break
+		}
+		fbRules, fbErr := a.downloadAdImportOnce(ctx, fallback, limit, timeout, st)
+		if fbErr == nil {
+			return fbRules, nil
+		}
+	}
+	return nil, err
 }
 
 type downloadError struct{ error }
@@ -922,7 +959,7 @@ func (a *App) refreshAllAdsLocked(ctx context.Context, kind string, f *feed) (se
 		}
 	}()
 
-	sem := make(chan struct{}, maxConcurrentAdDownloads)
+	sem := make(chan struct{}, a.adDownloadConcurrency())
 	var wg sync.WaitGroup
 	var completed atomic.Int32
 	for _, tgt := range targets {
@@ -978,6 +1015,7 @@ func (a *App) refreshAllAdsLocked(ctx context.Context, kind string, f *feed) (se
 				cand.runtimeFile = tmpPath
 				cand.Bytes = size
 				cand.File = tgt.origFile
+				a.reclaimCompactMemory()
 			} else if perr := packAdWithLimit(cand, a.adblockMaxRules()); perr != nil {
 				resMu.Lock()
 				slotErrs[tgt.slot] = fmt.Errorf("%s: %w", tgt.kind, perr)
@@ -1032,6 +1070,7 @@ func (a *App) refreshAllAdsLocked(ctx context.Context, kind string, f *feed) (se
 				a.adsMetaMu.Unlock()
 				a.activateAdsSet(rules, changed)
 				a.dns.ClearCache()
+				a.reclaimCompactMemory()
 			}
 		}
 	}
@@ -1062,8 +1101,12 @@ func (a *App) installAdBatchLocked(ctx context.Context, kind string, f *feed, pr
 			freeSlots = append(freeSlots, i)
 		}
 	}
+	type batchPreset struct {
+		id  string
+		req server.FeedRequest
+	}
 	seen := map[string]bool{}
-	var toInstall []server.FeedRequest
+	var toInstall []batchPreset
 	defaultHours := a.store.Get().Adblock.EffectiveRefreshHours()
 	for _, rawID := range presets {
 		id := strings.TrimSpace(rawID)
@@ -1079,7 +1122,7 @@ func (a *App) installAdBatchLocked(ctx context.Context, kind string, f *feed, pr
 			continue
 		}
 		pr.Hours = defaultHours
-		toInstall = append(toInstall, pr)
+		toInstall = append(toInstall, batchPreset{id: id, req: pr})
 	}
 	if len(toInstall) == 0 {
 		return a.feedStatusView(kind, f), nil
@@ -1089,7 +1132,11 @@ func (a *App) installAdBatchLocked(ctx context.Context, kind string, f *feed, pr
 	}
 
 	total := len(toInstall)
-	a.setAdProgress(fmt.Sprintf("正在并发下载规则 (0/%d)…", total))
+	progressVerb := "正在并发下载规则"
+	if a.compactTier() {
+		progressVerb = "正在逐个下载并压缩规则"
+	}
+	a.setAdProgress(fmt.Sprintf("%s (0/%d)…", progressVerb, total))
 	stageDir := a.adStageDir()
 	var resMu sync.Mutex
 	staged := make(map[int]*snapshot, total)
@@ -1101,7 +1148,7 @@ func (a *App) installAdBatchLocked(ctx context.Context, kind string, f *feed, pr
 	}()
 	batchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sem := make(chan struct{}, maxConcurrentAdDownloads)
+	sem := make(chan struct{}, a.adDownloadConcurrency())
 	var wg sync.WaitGroup
 	var firstErr error
 	var completed atomic.Int32
@@ -1113,11 +1160,11 @@ func (a *App) installAdBatchLocked(ctx context.Context, kind string, f *feed, pr
 		}
 		resMu.Unlock()
 	}
-	for idx, pr := range toInstall {
+	for idx, item := range toInstall {
 		slot := freeSlots[idx]
 		slotKind := server.AdKinds[slot]
 		wg.Add(1)
-		go func(slot int, slotKind string, pr server.FeedRequest) {
+		go func(slot int, slotKind string, item batchPreset) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -1128,9 +1175,10 @@ func (a *App) installAdBatchLocked(ctx context.Context, kind string, f *feed, pr
 			if batchCtx.Err() != nil {
 				return
 			}
-			cand, err := a.prepareFeed(batchCtx, slotKind, pr)
+			label := server.AdPresetName(item.id)
+			cand, err := a.prepareFeed(batchCtx, slotKind, item.req)
 			if err != nil {
-				recordErr(err)
+				recordErr(fmt.Errorf("%s: %w", label, err))
 				return
 			}
 			var tmpPath string
@@ -1139,13 +1187,14 @@ func (a *App) installAdBatchLocked(ctx context.Context, kind string, f *feed, pr
 				size, serr := a.stageAdSnapshot(cand, tmpPath)
 				if serr != nil {
 					_ = os.Remove(tmpPath)
-					recordErr(serr)
+					recordErr(fmt.Errorf("%s: %w", label, serr))
 					return
 				}
 				cand.runtimeFile = tmpPath
 				cand.Bytes = size
+				a.reclaimCompactMemory()
 			} else if perr := packAdWithLimit(cand, a.adblockMaxRules()); perr != nil {
-				recordErr(perr)
+				recordErr(fmt.Errorf("%s: %w", label, perr))
 				return
 			}
 			resMu.Lock()
@@ -1155,8 +1204,8 @@ func (a *App) installAdBatchLocked(ctx context.Context, kind string, f *feed, pr
 			staged[slot] = cand
 			resMu.Unlock()
 			done := int(completed.Add(1))
-			a.setAdProgress(fmt.Sprintf("正在并发下载规则 (%d/%d)…", done, total))
-		}(slot, slotKind, pr)
+			a.setAdProgress(fmt.Sprintf("%s (%d/%d)…", progressVerb, done, total))
+		}(slot, slotKind, item)
 	}
 	wg.Wait()
 	if firstErr != nil {

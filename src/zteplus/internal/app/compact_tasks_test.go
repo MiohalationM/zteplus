@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	replayMemory     = 67379 << 10 // ~65.8 MiB, typical BE3600 Pro MemAvailable
-	compactLowMemory = 36 << 20    // 36 MiB: above 32 MiB memory_low alert, below 40 MiB compactHeavyMemoryFloor
+	replayMemory     = 67379 << 10 // ~65.8 MiB, typical idle BE3600 Pro MemAvailable
+	compactBusyMem   = 23813120    // ~22.7 MiB, real household BE3600 Pro MemAvailable with plugins
+	compactLowMemory = 17 << 20    // 17 MiB: above 16 MiB compact memory_low alert, below 18 MiB compactHeavyMemoryFloor
 )
 
 type replayProc struct {
@@ -81,7 +82,7 @@ func replayApp(t *testing.T, tier hwprofile.Tier, now *time.Time, calls *atomic.
 }
 
 func TestCompactReplayLegacyAndCandidate(t *testing.T) {
-	for _, avail := range []uint64{32 << 20, compactLowMemory, (40 << 20) - 1024, 40 << 20, 61952 << 10, replayMemory, 74240 << 10, 96 << 20, 128 << 20} {
+	for _, avail := range []uint64{16 << 20, compactLowMemory, (18 << 20) - 1024, 18 << 20, compactBusyMem, 32 << 20, 40 << 20, 61952 << 10, replayMemory, 96 << 20, 128 << 20} {
 		t.Run(fmt.Sprint(avail), func(t *testing.T) {
 			now := clock.BuildEpoch().Add(48 * time.Hour)
 			var probes atomic.Int32
@@ -96,7 +97,7 @@ func TestCompactReplayLegacyAndCandidate(t *testing.T) {
 				t.Fatalf("unexpected overload alert: %v", codes)
 			}
 			_, err := a.Feed(t.Context(), "adblock", server.FeedRequest{Action: "preview", Text: "ad.example.net\n"})
-			if (err != nil) != busy || busy && !strings.Contains(err.Error(), fmt.Sprintf("还差 %s，需可用 40 MiB", formatShortageBytes(compactHeavyMemoryFloor-avail))) {
+			if (err != nil) != busy || busy && !strings.Contains(err.Error(), fmt.Sprintf("还差 %s，需可用 18 MiB", formatShortageBytes(compactHeavyMemoryFloor-avail))) {
 				t.Fatalf("whole-table preview: %v", err)
 			}
 			a.runDNSAutoProbeCycle(t.Context())
@@ -357,5 +358,133 @@ func TestCompactShortageHumanReadableCopy(t *testing.T) {
 		if got := formatShortageBytes(tc.bytes); got != tc.want {
 			t.Fatalf("formatShortageBytes(%d) = %q, want %q", tc.bytes, got, tc.want)
 		}
+	}
+}
+
+func TestCompactMemoryLowThresholdAndStandardIsolation(t *testing.T) {
+	now := clock.BuildEpoch().Add(48 * time.Hour)
+
+	compact := replayApp(t, hwprofile.TierCompact, &now, &atomic.Int32{})
+	replayWindow(compact, now, 15<<20)
+	compact.inspectHealth()
+	if _, codes := compact.health.snapshot(); !slices.Contains(codes, "memory_low") {
+		t.Fatalf("compact 15 MiB did not raise memory_low: %v", codes)
+	}
+	replayWindow(compact, now, compactBusyMem)
+	compact.inspectHealth()
+	if _, codes := compact.health.snapshot(); slices.Contains(codes, "memory_low") {
+		t.Fatalf("compact 22.7 MiB unexpectedly kept memory_low: %v", codes)
+	}
+
+	standard := replayApp(t, hwprofile.TierStandard, &now, &atomic.Int32{})
+	replayWindow(standard, now, 24<<20)
+	standard.inspectHealth()
+	if _, codes := standard.health.snapshot(); !slices.Contains(codes, "memory_low") {
+		t.Fatalf("standard 24 MiB should still raise 32 MiB memory_low: %v", codes)
+	}
+}
+
+func TestCompactAdBundlesSerialInstallAndPresetFallback(t *testing.T) {
+	now := clock.BuildEpoch().Add(48 * time.Hour)
+	a := replayApp(t, hwprofile.TierCompact, &now, &atomic.Int32{})
+	a.hwLimits = hwprofile.LimitsForTier(hwprofile.TierCompact)
+	replayWindow(a, now, compactBusyMem)
+	a.inspectHealth()
+
+	meta := a.AdFeedMeta()
+	var ids []string
+	var recommended []string
+	for _, b := range meta.Bundles {
+		ids = append(ids, b.ID)
+		if b.Recommended {
+			recommended = append(recommended, b.ID)
+		}
+		if b.RuleHint > a.adblockMaxRules() {
+			t.Fatalf("compact bundle %q exceeds maxRules (%d > %d)", b.ID, b.RuleHint, a.adblockMaxRules())
+		}
+	}
+	if !slices.Equal(ids, []string{"ultralight", "minimal", "balanced"}) {
+		t.Fatalf("compact bundle IDs = %v, want [ultralight minimal balanced]", ids)
+	}
+	if !slices.Equal(recommended, []string{"minimal"}) {
+		t.Fatalf("compact recommended bundles = %v, want [minimal]", recommended)
+	}
+
+	// Verify serial downloads (maxInFlight == 1) on TierCompact and automatic fallback on adguard_dns.
+	var inFlight, maxInFlight atomic.Int32
+	var seenURLs []string
+	var urlMu sync.Mutex
+	a.opts.UpdateHTTPClient.Transport = testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		urlMu.Lock()
+		seenURLs = append(seenURLs, r.URL.String())
+		urlMu.Unlock()
+		if strings.Contains(r.URL.Host, "cdn.jsdelivr.net") && strings.Contains(r.URL.Path, "AdguardSDNSFilter") {
+			return nil, fmt.Errorf("simulated cdn failure")
+		}
+		return &http.Response{
+			StatusCode: 200,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("||ads.example.net^\n")),
+		}, nil
+	})
+	st, err := a.Feed(t.Context(), "adblock", server.FeedRequest{
+		Action:  "install_batch",
+		Presets: []string{"awavenue", "adguard_dns"},
+	})
+	if err != nil {
+		t.Fatalf("compact install_batch with fallback failed: %v", err)
+	}
+	if !st.Online || st.Count == 0 {
+		t.Fatalf("unexpected feed status after batch install: %+v", st)
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("compact batch max in-flight downloads = %d, want 1", got)
+	}
+	var hitCDN, hitLegacy bool
+	for _, u := range seenURLs {
+		if strings.Contains(u, "cdn.jsdelivr.net/gh/AdguardTeam/AdguardSDNSFilter@gh-pages/Filters/filter.txt") {
+			hitCDN = true
+		}
+		if strings.Contains(u, "adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt") {
+			hitLegacy = true
+		}
+	}
+	if !hitCDN || !hitLegacy {
+		t.Fatalf("expected jsDelivr primary then github.io fallback for adguard_dns, got %v", seenURLs)
+	}
+	if server.AdPresetID("https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt") != "adguard_dns" {
+		t.Fatal("legacy adguardteam.github.io URL must still resolve to preset adguard_dns")
+	}
+	if fb := server.AdPresetFallbackURLs("https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt"); len(fb) == 0 || !strings.Contains(fb[0], "cdn.jsdelivr.net") {
+		t.Fatalf("legacy adguard_dns fallback = %v, want jsDelivr mirror first", fb)
+	}
+
+	// Verify install_batch error includes preset name for clear troubleshooting.
+	a2 := replayApp(t, hwprofile.TierStandard, &now, &atomic.Int32{})
+	a2.opts.UpdateHTTPClient.Transport = testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.String(), "AdguardSDNSFilter") || strings.Contains(r.URL.String(), "AdGuardSDNSFilter") {
+			return nil, fmt.Errorf("simulated network timeout")
+		}
+		return &http.Response{
+			StatusCode: 200,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("||ads.example.net^\n")),
+		}, nil
+	})
+	_, err = a2.Feed(t.Context(), "adblock", server.FeedRequest{
+		Action:  "install_batch",
+		Presets: []string{"awavenue", "adguard_dns"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "AdGuard DNS Filter") {
+		t.Fatalf("install_batch error = %v, want preset display name included", err)
 	}
 }

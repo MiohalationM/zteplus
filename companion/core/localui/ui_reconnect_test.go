@@ -151,6 +151,8 @@ vm.runInNewContext(
   const errMsg = "workflow: 自动固化 SSH 失败: telnet: write failed: write tcp 192.168.5.2:50308->192.168.5.1:23: write: software caused connection abort";
   const hint = env.connectionAbortHint(errMsg);
   assert.ok(hint.includes("VPN"), "expected VPN hint on Android, got: " + hint);
+  const sshTimeoutHint = env.connectionAbortHint("workflow: SSH 验证失败: sshclient: cannot connect to 192.168.5.1:22: dial tcp 192.168.5.1:22: i/o timeout");
+  assert.ok(sshTimeoutHint.includes("移动数据") && sshTimeoutHint.includes("迁移包"), "expected Android :22 timeout hint, got: " + sshTimeoutHint);
   env.showFailureStage("执行失败", errMsg, hint);
   assert.equal(node("stage-caption").hidden, false);
   assert.equal(node("stage-caption").className, "stage-banner error");

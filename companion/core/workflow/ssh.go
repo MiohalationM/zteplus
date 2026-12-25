@@ -583,12 +583,13 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 			}
 		}
 		if probeErr != nil || verify == nil {
+			diagSuffix := diagnoseSSHVerifyFailure(ctx, write, probeErr, emit)
 			// Roll back a pre-existing tree so a previously working rescue service
 			// cannot be left broken by our attempt.
 			if res.PreExistingDir {
 				_, _, _, _ = write.Run(ctx, "rm -rf "+SSH32Dir+" && mv /tmp/zteplus-ssh32.prev "+SSH32Dir)
 			}
-			return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v", ErrSSHNotVerified, probeErr)
+			return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v%s", ErrSSHNotVerified, probeErr, diagSuffix)
 		}
 	}
 	verifyToClose = verify
@@ -694,6 +695,75 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 
 // ErrSSHNotVerified is returned when the new key cannot log in.
 var ErrSSHNotVerified = errors.New("workflow: SSH 验证失败")
+
+// sshVerifyDiagCmd is a compact, read-only BusyBox-safe diagnostic one-liner
+// executed over the still-open bootstrap transport when post-start :22 login
+// verification fails. It distinguishes "Dropbear failed to start/listen" from
+// "Dropbear is listening on :22 but the client's SYN timed out (e.g. Android
+// 5G dual-channel / VPN / guest Wi-Fi)".
+const sshVerifyDiagCmd = `p=$(cat /var/run/dropbear.pid 2>/dev/null); d=no; [ -n "$p" ] && [ -d "/proc/$p" ] && d=yes; ` +
+	`l=$(netstat -ltn 2>/dev/null | awk '/:22[[:space:]]/{print $4}' | tr '\n' ','); ` +
+	`b=$(ifconfig br0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p; s/.*inet \([0-9.]*\).*/\1/p' | sed -n '1p'); ` +
+	`log=$(awk 'NF{a=b;b=c;c=$0}END{if(a)print a;if(b)print b;if(c)print c}' /var/log/ssh-boot.log 2>/dev/null | tr '\n' ';'); ` +
+	`echo "alive=$d pid=${p:-none} br0=${b:-?} listen=${l:-none} log=${log:-none}"`
+
+func sanitizeDiagSnippet(raw string, maxRunes int) string {
+	var b strings.Builder
+	prevSpace := false
+	for _, r := range strings.TrimSpace(raw) {
+		if r == '\r' || r == '\n' || r == '\t' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = r == ' '
+	}
+	s := strings.TrimSpace(b.String())
+	if maxRunes > 0 {
+		runes := []rune(s)
+		if len(runes) > maxRunes {
+			return string(runes[:maxRunes]) + "…"
+		}
+	}
+	return s
+}
+
+func diagnoseSSHVerifyFailure(ctx context.Context, write Transport, probeErr error, emit ProgressFunc) string {
+	if write == nil || ctx.Err() != nil {
+		return ""
+	}
+	diagCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	out, _, _, err := write.Run(diagCtx, sshVerifyDiagCmd)
+	if err != nil {
+		return ""
+	}
+	diag := sanitizeDiagSnippet(out, 240)
+	if !strings.Contains(diag, "alive=") {
+		return ""
+	}
+	listening22 := strings.Contains(diag, ":22") && !strings.Contains(diag, "listen=none")
+	isTimeout := probeErr != nil && strings.Contains(strings.ToLower(probeErr.Error()), "i/o timeout")
+	switch {
+	case listening22 && isTimeout:
+		Emit(emit, StepSSH, TotalSteps, "路由器端 :22 已监听，但本机连接超时",
+			diag+"；请关闭手机移动数据/5G 双网加速与 VPN、确认未连访客 Wi-Fi 后重试，或导出迁移包改用电脑端完成",
+			LevelWarn, 58)
+		return fmt.Sprintf("（路由器端 :22 已监听，疑似手机双网加速/VPN/访客 Wi-Fi 拦截了连接；%s）", diag)
+	case !listening22:
+		Emit(emit, StepSSH, TotalSteps, "路由器端 Dropbear 未监听 :22", diag, LevelWarn, 58)
+		return fmt.Sprintf("（路由器端 Dropbear 未监听 :22；%s）", diag)
+	default:
+		Emit(emit, StepSSH, TotalSteps, "SSH 验证失败诊断", diag, LevelWarn, 58)
+		return fmt.Sprintf("（路由器端状态：%s）", diag)
+	}
+}
 
 // openWriteTransport returns a working write transport, bootstrapping LAN
 // Telnet through the stock web path when neither Telnet nor SSH is available.

@@ -62,18 +62,19 @@ type FeedQuota struct {
 
 // AdPreset describes one curated adblock filter list source.
 type AdPreset struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name,omitempty"`
-	Description string   `json:"description,omitempty"`
-	URL         string   `json:"url"`
-	Hours       int      `json:"hours"` // 24 for backwards compatibility; global cadence governs scheduling
-	Recommended bool     `json:"recommended,omitempty"`
-	Homepage    string   `json:"homepage,omitempty"`
-	Category    string   `json:"category,omitempty"`     // "cn" | "global" | "privacy" | "device"
-	RuleHint    int      `json:"rule_hint,omitempty"`    // approximate normalized domain rules
-	SizeHintKB  int      `json:"size_hint_kb,omitempty"` // approximate compressed flash footprint in KiB
-	Tags        []string `json:"tags,omitempty"`
-	Warning     string   `json:"warning,omitempty"` // optional false-positive warning
+	ID           string   `json:"id"`
+	Name         string   `json:"name,omitempty"`
+	Description  string   `json:"description,omitempty"`
+	URL          string   `json:"url"`
+	FallbackURLs []string `json:"-"`
+	Hours        int      `json:"hours"` // 24 for backwards compatibility; global cadence governs scheduling
+	Recommended  bool     `json:"recommended,omitempty"`
+	Homepage     string   `json:"homepage,omitempty"`
+	Category     string   `json:"category,omitempty"`     // "cn" | "global" | "privacy" | "device"
+	RuleHint     int      `json:"rule_hint,omitempty"`    // approximate normalized domain rules
+	SizeHintKB   int      `json:"size_hint_kb,omitempty"` // approximate compressed flash footprint in KiB
+	Tags         []string `json:"tags,omitempty"`
+	Warning      string   `json:"warning,omitempty"` // optional false-positive warning
 }
 
 // AdBundle is a curated one-click multi-list starter pack installed atomically.
@@ -139,17 +140,18 @@ var adPresets = []AdPreset{
 		Tags:        []string{"国内+海外", "零误杀", "推荐"},
 	},
 	{
-		ID:          "adguard_dns",
-		Name:        "AdGuard DNS Filter",
-		Description: "AdGuard 官方综合 DNS 过滤规则（约 20.6 万条），兼顾全球网站与常见追踪器，实测零功能误杀。",
-		URL:         "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt",
-		Hours:       24,
-		Recommended: true,
-		Homepage:    "https://github.com/AdguardTeam/AdguardSDNSFilter",
-		Category:    "global",
-		RuleHint:    205600,
-		SizeHintKB:  1606,
-		Tags:        []string{"全球综合", "零误杀", "推荐"},
+		ID:           "adguard_dns",
+		Name:         "AdGuard DNS Filter",
+		Description:  "AdGuard 官方综合 DNS 过滤规则（约 20.6 万条），兼顾全球网站与常见追踪器，实测零功能误杀，默认走 jsDelivr 镜像加速。",
+		URL:          "https://cdn.jsdelivr.net/gh/AdguardTeam/AdguardSDNSFilter@gh-pages/Filters/filter.txt",
+		FallbackURLs: []string{"https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt"},
+		Hours:        24,
+		Recommended:  true,
+		Homepage:     "https://github.com/AdguardTeam/AdguardSDNSFilter",
+		Category:     "global",
+		RuleHint:     205600,
+		SizeHintKB:   1606,
+		Tags:         []string{"全球综合", "零误杀", "推荐"},
 	},
 	{
 		ID:          "oisd_small",
@@ -354,6 +356,15 @@ var adBundles = []AdBundle{
 	},
 }
 
+var compactUltralightBundle = AdBundle{
+	ID:          "ultralight",
+	Name:        "超轻零误杀",
+	Description: "仅启用秋风规则（约 1,000 条），内存占用极低且零误杀，适合 256M 内存已安装插件时优先启用。",
+	PresetIDs:   []string{"awavenue"},
+	RuleHint:    977,
+	Tags:        []string{"极省内存", "零误杀", "~7 KiB"},
+}
+
 // AdBundles returns a fresh copy of the built-in one-click preset bundles.
 func AdBundles() []AdBundle {
 	out := make([]AdBundle, len(adBundles))
@@ -365,10 +376,69 @@ func AdBundles() []AdBundle {
 	return out
 }
 
+// AdBundlesForBudget returns curated one-click starter bundles tailored to the
+// router's rule limit and memory tier. On 512M+ routers (non-compact with a
+// >=400k rule cap), it returns AdBundles() unchanged. On compact (256M) routers
+// it drops bundles exceeding maxRules, prepends the ultra-light single-list
+// starter, and promotes the lightweight "minimal" pack as recommended.
+func AdBundlesForBudget(maxRules int, compact bool) []AdBundle {
+	if !compact && (maxRules <= 0 || maxRules >= 400_000) {
+		return AdBundles()
+	}
+	out := make([]AdBundle, 0, len(adBundles)+1)
+	if compact && (maxRules <= 0 || compactUltralightBundle.RuleHint <= maxRules) {
+		u := compactUltralightBundle
+		u.PresetIDs = slices.Clone(u.PresetIDs)
+		u.Tags = slices.Clone(u.Tags)
+		out = append(out, u)
+	}
+	for _, b := range adBundles {
+		if maxRules > 0 && b.RuleHint > maxRules {
+			continue
+		}
+		cp := b
+		cp.PresetIDs = slices.Clone(b.PresetIDs)
+		cp.Tags = slices.Clone(b.Tags)
+		if compact {
+			switch cp.ID {
+			case "minimal":
+				cp.Recommended = true
+				cp.Tags = []string{"256M 推荐", "零误杀", "轻量 ~0.7 MiB"}
+			case "balanced":
+				cp.Recommended = false
+				cp.Tags = []string{"国内+海外", "零误杀", "需较多内存"}
+			}
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+// AdBundleByID resolves any built-in bundle ID, including compact-only bundles
+// such as "ultralight".
+func AdBundleByID(id string) (AdBundle, bool) {
+	if id == compactUltralightBundle.ID {
+		cp := compactUltralightBundle
+		cp.PresetIDs = slices.Clone(cp.PresetIDs)
+		cp.Tags = slices.Clone(cp.Tags)
+		return cp, true
+	}
+	for _, b := range adBundles {
+		if b.ID == id {
+			cp := b
+			cp.PresetIDs = slices.Clone(b.PresetIDs)
+			cp.Tags = slices.Clone(b.Tags)
+			return cp, true
+		}
+	}
+	return AdBundle{}, false
+}
+
 // AdPresets returns a fresh copy of the built-in adblock presets.
 func AdPresets() []AdPreset {
 	out := make([]AdPreset, len(adPresets))
 	for i, p := range adPresets {
+		p.FallbackURLs = slices.Clone(p.FallbackURLs)
 		p.Tags = slices.Clone(p.Tags)
 		out[i] = p
 	}
@@ -385,9 +455,40 @@ func AdPresetRequest(id string) (FeedRequest, bool) {
 	return FeedRequest{}, false
 }
 
-func AdPresetID(raw string) string {
+// AdPresetName returns the human-readable preset name for id, or id itself.
+func AdPresetName(id string) string {
+	for _, p := range adPresets {
+		if id == p.ID && p.Name != "" {
+			return p.Name
+		}
+	}
+	return id
+}
+
+// AdPresetFallbackURLs returns alternate official mirror URLs for a built-in
+// preset URL (supporting both primary->fallback and legacy->CDN fallback).
+func AdPresetFallbackURLs(raw string) []string {
 	for _, p := range adPresets {
 		if raw == p.URL {
+			return slices.Clone(p.FallbackURLs)
+		}
+		if slices.Contains(p.FallbackURLs, raw) {
+			out := make([]string, 0, len(p.FallbackURLs))
+			out = append(out, p.URL)
+			for _, u := range p.FallbackURLs {
+				if u != raw {
+					out = append(out, u)
+				}
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+func AdPresetID(raw string) string {
+	for _, p := range adPresets {
+		if raw == p.URL || slices.Contains(p.FallbackURLs, raw) {
 			return p.ID
 		}
 	}

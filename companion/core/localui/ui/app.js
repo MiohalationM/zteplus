@@ -306,6 +306,12 @@
 
   function connectionAbortHint(errMsg) {
     var s = String(errMsg || "");
+    if (/(:22\b.*i\/o timeout|i\/o timeout.*:22\b|路由器端 :22 已监听)/i.test(s)) {
+      if (isAndroidPlatform()) {
+        return "连接路由器 :22 超时：请先关闭手机移动数据（5G 双网加速/WLAN+）与 VPN、确认未连接访客 Wi-Fi 后重试；若仍超时可导出迁移包在电脑端一键完成。";
+      }
+      return "连接路由器 :22 超时：请先关闭 VPN、网络加速工具或本机防火墙对局域网 22 端口的拦截，确认未连接访客 Wi-Fi 后重试。";
+    }
     if (!/software caused connection abort|connection reset|broken pipe|unexpected eof|\beof\b/i.test(s)) {
       return "";
     }

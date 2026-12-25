@@ -1578,10 +1578,11 @@ func setupStaticARM64SSH(
 			}
 		}
 		if probeErr != nil || verify == nil {
+			diagSuffix := diagnoseSSHVerifyFailure(ctx, write, probeErr, emit)
 			if res.PreExistingDir {
 				_, _, _, _ = write.Run(ctx, "rm -rf "+SSH32Dir+" && mv "+QDUUSSHPrevDir+" "+SSH32Dir)
 			}
-			return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v", ErrSSHNotVerified, probeErr)
+			return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v%s", ErrSSHNotVerified, probeErr, diagSuffix)
 		}
 	}
 	verifyToClose = verify

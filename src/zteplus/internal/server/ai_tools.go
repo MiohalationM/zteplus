@@ -885,7 +885,11 @@ func (s *Server) registerReadTools(srv *mcp.Server) {
 			}
 			if args.IncludePresets {
 				out["presets"] = AdPresets()
-				out["bundles"] = AdBundles()
+				if len(meta.Bundles) > 0 {
+					out["bundles"] = meta.Bundles
+				} else {
+					out["bundles"] = AdBundles()
+				}
 			}
 			return mcp.JSONResult(out, fmt.Sprintf("enabled=%v slots=%d merged=%d", st.Enabled, len(slots), meta.MergedRules)), nil
 		},
@@ -1175,7 +1179,7 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 				"domain":        map[string]any{"type": "string"},
 				"domains":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"minutes":       map[string]any{"type": "integer", "minimum": 1, "maximum": 1440},
-				"bundle":        map[string]any{"type": "string", "enum": []string{"minimal", "balanced", "strong"}},
+				"bundle":        map[string]any{"type": "string", "enum": []string{"ultralight", "minimal", "balanced", "strong"}},
 				"auto_refresh":  map[string]any{"type": "boolean"},
 				"refresh_hours": map[string]any{"type": "integer", "minimum": 1, "maximum": 168},
 			},
@@ -1304,16 +1308,9 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 				return mcp.JSONResult(map[string]any{"whitelist": w, "blacklist": b, "adblock": s.be.Adblock()}, fmt.Sprintf("blacklist -%d", len(domains))), nil
 			case "apply_bundle":
 				bundleID := strings.TrimSpace(args.Bundle)
-				var chosen *AdBundle
-				for _, b := range AdBundles() {
-					if b.ID == bundleID {
-						cp := b
-						chosen = &cp
-						break
-					}
-				}
-				if chosen == nil {
-					return mcp.ErrorResult("unknown bundle; expected minimal, balanced, or strong"), nil
+				chosen, ok := AdBundleByID(bundleID)
+				if !ok {
+					return mcp.ErrorResult("unknown bundle; expected ultralight, minimal, balanced, or strong"), nil
 				}
 				fs, err := s.be.Feed(ctx, "adblock", FeedRequest{Action: "install_batch", Presets: chosen.PresetIDs})
 				if err != nil {

@@ -154,10 +154,12 @@ func (g *compactGate) release() {
 
 func (a *App) compactTier() bool { return a.hw.Tier == hwprofile.TierCompact }
 
-// Compact (256 MiB) routers like BE3600 Pro typically sit at 60–75 MiB
-// MemAvailable when idle (and ~45–55 MiB with a compact plugin), so they use
-// compactHeavyMemoryFloor (40 MiB, still above the 32 MiB low-memory floor)
-// instead of the 96 MiB floor calibrated for 512 MiB+ models.
+// Compact (256 MiB, ~201 MiB MemTotal) routers like BE3600 Pro sit around
+// 60–75 MiB MemAvailable when idle on the bench, but drop to ~20–25 MiB in
+// real household use with Wi-Fi 7 clients and plugins. Use
+// compactHeavyMemoryFloor (18 MiB, paired with compactMemoryLowFloor 16 MiB
+// and serial GC-reclaimed adblock staging) instead of the 96 MiB floor
+// calibrated for 512 MiB+ models.
 func (a *App) checkCompactHeavy() (time.Time, string) {
 	if !a.compactTier() {
 		return time.Time{}, ""

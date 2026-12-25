@@ -102,3 +102,49 @@ func TestSetupSSHReconnectsTelnetOnStartScriptAbort(t *testing.T) {
 		t.Fatalf("reconnect must not reboot router, WaitForReboot calls = %d", env.web.rebootWaited)
 	}
 }
+
+func TestDiagnoseSSHVerifyFailure(t *testing.T) {
+	if len(sshVerifyDiagCmd) >= 500 {
+		t.Fatalf("sshVerifyDiagCmd too long (%d bytes >= 500)", len(sshVerifyDiagCmd))
+	}
+	if sh, err := exec.LookPath("sh"); err == nil {
+		if out, err := exec.Command(sh, "-n", "-c", sshVerifyDiagCmd).CombinedOutput(); err != nil {
+			t.Fatalf("sh -n failed for sshVerifyDiagCmd: %v\n%s", err, out)
+		}
+	}
+
+	t.Run("listening_22_with_timeout_hints_mobile_network", func(t *testing.T) {
+		sh := newFakeShell()
+		sh.commands[sshVerifyDiagCmd] = fakeResult{
+			stdout: "alive=yes pid=900 br0=192.168.5.1 listen=192.168.5.1:22,127.0.0.1:22, log=dropbear: start requested on 192.168.5.1:22;\n",
+		}
+		var events []Event
+		got := diagnoseSSHVerifyFailure(context.Background(), sh, errors.New("sshclient: cannot connect to 192.168.5.1:22: dial tcp 192.168.5.1:22: i/o timeout"), func(ev Event) {
+			events = append(events, ev)
+		})
+		if !strings.Contains(got, "路由器端 :22 已监听") || !strings.Contains(got, "alive=yes") {
+			t.Fatalf("unexpected diag suffix: %q", got)
+		}
+		if len(events) != 1 || events[0].Title != "路由器端 :22 已监听，但本机连接超时" {
+			t.Fatalf("unexpected emitted events: %+v", events)
+		}
+	})
+
+	t.Run("not_listening_reports_dropbear_down", func(t *testing.T) {
+		sh := newFakeShell()
+		sh.commands[sshVerifyDiagCmd] = fakeResult{
+			stdout: "alive=no pid=none br0=192.168.5.1 listen=none log=dropbear: failed to bind;\n",
+		}
+		got := diagnoseSSHVerifyFailure(context.Background(), sh, errors.New("connection refused"), nil)
+		if !strings.Contains(got, "Dropbear 未监听 :22") || !strings.Contains(got, "failed to bind") {
+			t.Fatalf("unexpected diag suffix: %q", got)
+		}
+	})
+
+	t.Run("unrecognized_empty_output_returns_empty", func(t *testing.T) {
+		sh := newFakeShell()
+		if got := diagnoseSSHVerifyFailure(context.Background(), sh, errors.New("i/o timeout"), nil); got != "" {
+			t.Fatalf("expected empty suffix on unrecognized output, got %q", got)
+		}
+	})
+}

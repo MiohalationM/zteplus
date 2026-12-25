@@ -518,6 +518,9 @@ func (a *App) mergeAdsMulti(overrides map[int]*snapshot) (*dnsguard.Import, erro
 		capHint = prevData
 	} else if estBytes > 0 {
 		maxHint := min(max(int64(16<<20), a.adblockFlashBudget()*2), int64(32<<20))
+		if a.compactTier() {
+			maxHint = 4 << 20
+		}
 		capHint = int(min(estBytes*2, maxHint))
 	}
 
@@ -525,6 +528,7 @@ func (a *App) mergeAdsMulti(overrides map[int]*snapshot) (*dnsguard.Import, erro
 	if len(slots) == 0 {
 		return dnsguard.NewImportBuilder(maxRules).Build()
 	}
+	a.reclaimCompactMemory()
 
 	// Fast zero-intermediate-copy single-pass K-way merge when all enabled slots
 	// are pre-normalized gzip streams.
@@ -1292,6 +1296,7 @@ func (a *App) commitAd(i int, candidate *snapshot, save, undo bool) error {
 	a.ads = next
 	a.adsMetaMu.Unlock()
 	a.activateAds(rules, i)
+	a.reclaimCompactMemory()
 	return nil
 }
 
@@ -1483,6 +1488,7 @@ func (a *App) commitAdBatch(staged map[int]*snapshot) error {
 	a.adsMetaMu.Unlock()
 	a.activateAds(rules, -1)
 	a.dns.ClearCache()
+	a.reclaimCompactMemory()
 	return nil
 }
 
@@ -1540,6 +1546,6 @@ func (a *App) AdFeedMeta() server.AdFeedMeta {
 		PluginFloorBytes: cfg.Plugins.FlashFloorBytes,
 		Busy:             progress != "",
 		Progress:         progress,
-		Bundles:          server.AdBundles(),
+		Bundles:          server.AdBundlesForBudget(a.adblockMaxRules(), a.compactTier()),
 	}
 }

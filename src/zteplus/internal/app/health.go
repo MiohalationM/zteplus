@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -13,7 +14,9 @@ const (
 	healthWindow            = 15
 	busyCPU                 = 70
 	heavyMemoryFloor        = 96 << 20
-	compactHeavyMemoryFloor = 40 << 20
+	compactHeavyMemoryFloor = 18 << 20
+	memoryLowFloor          = 32 << 20
+	compactMemoryLowFloor   = 16 << 20
 )
 
 func (a *App) heavyMemoryFloor() uint64 {
@@ -21,6 +24,13 @@ func (a *App) heavyMemoryFloor() uint64 {
 		return compactHeavyMemoryFloor
 	}
 	return heavyMemoryFloor
+}
+
+func (a *App) memoryLowFloor() uint64 {
+	if a.compactTier() {
+		return compactMemoryLowFloor
+	}
+	return memoryLowFloor
 }
 
 type healthMonitor struct {
@@ -90,17 +100,18 @@ func (a *App) inspectHealth() {
 	window := a.Live(healthWindow)
 	if len(window) == healthWindow {
 		var cpu float64
+		lowFloor := a.memoryLowFloor()
 		low := true
 		for _, s := range window {
 			cpu += s.CPUPercent
-			low = low && s.MemAvailable > 0 && s.MemAvailable < 32<<20
+			low = low && s.MemAvailable > 0 && s.MemAvailable < lowFloor
 		}
 		available := window[len(window)-1].MemAvailable
 		a.health.mu.Lock()
 		a.health.overloaded = cpu > busyCPU*healthWindow || (available > 0 && available < a.heavyMemoryFloor())
 		a.health.mu.Unlock()
 		a.condition("cpu_high", "30 秒平均 CPU 占用超过 85%", cpu > 85*healthWindow)
-		a.condition("memory_low", "可用内存持续低于 32 MiB", low)
+		a.condition("memory_low", fmt.Sprintf("可用内存持续低于 %d MiB", lowFloor>>20), low)
 	}
 	if free, err := util.FreeSpace(c.Plugins.Dir); err == nil {
 		a.condition("plugin_low_space", "扩展存储区可用空间过低", free < c.Plugins.FlashFloorBytes)
