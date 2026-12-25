@@ -78,7 +78,7 @@ class AppletSpec:
     cmd_subdir: str
     tag: str
     pure_stdlib: bool
-    web_port: int
+    web_port: int  # 0 when web_ui uses a Unix socket (no TCP listener)
     status_path: str
 
 
@@ -90,6 +90,7 @@ OFFICIAL_APPLETS: tuple[AppletSpec, ...] = (
     AppletSpec("smart-qos", "smartqos", "zteplus-plugin-smart-qos", "smart-qos", "applet_smart_qos", True, 9120, "/api/state"),
     AppletSpec("tailscale-ui", "tailscaleui", "zteplus-plugin-tailscale", "tailscale-ui", "applet_tailscale_ui", True, 9116, "/api/status"),
     AppletSpec("wg-panel", "wgpanel", "zteplus-plugin-wireguard", "wg-panel", "applet_wg_panel", False, 9114, "/api/status"),
+    AppletSpec("ssh-tunnel", "sshtunnel", "zteplus-plugin-ssh-tunnel", "ssh-tunnel", "applet_ssh_tunnel", False, 0, "/api/health"),
 )
 
 APPLET_BY_NAME = {a.name: a for a in OFFICIAL_APPLETS}
@@ -330,6 +331,222 @@ def copy_applet_package(repo_dir: Path, spec: AppletSpec, dst_dir: Path) -> None
     rewrite_main_package(repo_dir / "cmd" / spec.cmd_subdir, dst_dir, spec.pkg)
 
 
+_GO_VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?$")
+_GO_SEMVER_RE = re.compile(
+    r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
+_NUMERIC_IDENT_RE = re.compile(r"0|[1-9]\d*")
+_UNSUPPORTED_GOMOD_DIRECTIVES = frozenset({"replace", "exclude", "retract", "godebug", "ignore", "tool"})
+
+
+def _go_version_key(version: str) -> tuple[int, int, int, int]:
+    m = _GO_VERSION_RE.fullmatch(version)
+    if not m:
+        raise ValueError(f"invalid Go version {version!r}")
+    has_patch = 1 if m.group(3) is not None else 0
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0), has_patch)
+
+
+def _parse_go_semver(version: str) -> tuple[int, int, int, tuple[str, ...], bool] | None:
+    m = _GO_SEMVER_RE.fullmatch(version)
+    if not m:
+        return None
+    build = m.group(5)
+    if build is not None and build != "incompatible":
+        return None
+    prerelease = tuple(m.group(4).split(".")) if m.group(4) else ()
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), prerelease, build == "incompatible")
+
+
+def _cmp_prerelease(a: tuple[str, ...], b: tuple[str, ...]) -> int:
+    if not a and not b:
+        return 0
+    if not a:
+        return 1
+    if not b:
+        return -1
+    for ia, ib in zip(a, b):
+        if ia == ib:
+            continue
+        na = bool(_NUMERIC_IDENT_RE.fullmatch(ia))
+        nb = bool(_NUMERIC_IDENT_RE.fullmatch(ib))
+        if na and nb:
+            return -1 if int(ia) < int(ib) else 1
+        if na != nb:
+            return -1 if na else 1
+        return -1 if ia < ib else 1
+    if len(a) == len(b):
+        return 0
+    return -1 if len(a) < len(b) else 1
+
+
+def _merge_require_entry(
+    target: dict[str, tuple[str, bool]],
+    mod_path: str,
+    version: str,
+    is_indirect: bool,
+) -> None:
+    prev = target.get(mod_path)
+    if prev is None:
+        target[mod_path] = (version, is_indirect)
+        return
+    prev_ver, prev_indirect = prev
+    merged_indirect = prev_indirect and is_indirect
+    if prev_ver == version:
+        target[mod_path] = (prev_ver, merged_indirect)
+        return
+    pa = _parse_go_semver(prev_ver)
+    pb = _parse_go_semver(version)
+    if pa is None or pb is None:
+        raise ValueError(f"cannot compare non-semver versions for {mod_path}: {prev_ver!r} vs {version!r}")
+    if pa[0] != pb[0] or pa[4] != pb[4]:
+        raise ValueError(f"incompatible version conflict for {mod_path}: {prev_ver} vs {version}")
+    core_a, core_b = pa[:3], pb[:3]
+    if core_a != core_b:
+        chosen = version if core_b > core_a else prev_ver
+    else:
+        # _cmp_prerelease(pa, pb) < 0 means prev_ver < version, so pick version.
+        cmp_pre = _cmp_prerelease(pa[3], pb[3])
+        chosen = version if cmp_pre < 0 else prev_ver
+    target[mod_path] = (chosen, merged_indirect)
+
+
+def _parse_go_mod(go_mod_path: Path) -> tuple[str | None, str | None, dict[str, tuple[str, bool]]]:
+    go_ver: str | None = None
+    toolchain: str | None = None
+    requires: dict[str, tuple[str, bool]] = {}
+    in_require_block = False
+
+    def add_req(spec_text: str, comment: str, line_no: int) -> None:
+        parts = spec_text.split()
+        if len(parts) != 2:
+            raise ValueError(f"unsupported require line in {go_mod_path}:{line_no}: {spec_text!r}")
+        is_indirect = bool(re.match(r"^indirect(?:\s|;|$)", comment.strip()))
+        _merge_require_entry(requires, parts[0], parts[1], is_indirect)
+
+    for line_no, raw_line in enumerate(go_mod_path.read_text(encoding="utf-8").splitlines(), start=1):
+        if "//" in raw_line:
+            code, comment = raw_line.split("//", 1)
+        else:
+            code, comment = raw_line, ""
+        code = code.strip()
+        if not code:
+            continue
+        if in_require_block:
+            if code == ")":
+                in_require_block = False
+                continue
+            add_req(code, comment, line_no)
+            continue
+        head = code.split(None, 1)[0]
+        if head in _UNSUPPORTED_GOMOD_DIRECTIVES:
+            raise ValueError(f"unsupported go.mod directive {head!r} in {go_mod_path}:{line_no}")
+        if head == "module":
+            continue
+        if head == "go":
+            parts = code.split()
+            if len(parts) != 2:
+                raise ValueError(f"invalid go directive in {go_mod_path}:{line_no}: {raw_line!r}")
+            _go_version_key(parts[1])
+            go_ver = parts[1]
+            continue
+        if head == "toolchain":
+            parts = code.split()
+            if len(parts) != 2 or not parts[1].startswith("go"):
+                raise ValueError(f"invalid toolchain directive in {go_mod_path}:{line_no}: {raw_line!r}")
+            _go_version_key(parts[1][2:])
+            toolchain = parts[1]
+            continue
+        if head == "require":
+            rest = code[len("require"):].strip()
+            if rest.startswith("("):
+                if rest.endswith(")"):
+                    inner = rest[1:-1].strip()
+                    if inner:
+                        add_req(inner, comment, line_no)
+                else:
+                    in_require_block = True
+                    inner = rest[1:].strip()
+                    if inner:
+                        add_req(inner, comment, line_no)
+            elif rest:
+                add_req(rest, comment, line_no)
+            else:
+                raise ValueError(f"invalid require directive in {go_mod_path}:{line_no}: {raw_line!r}")
+            continue
+        raise ValueError(f"unsupported go.mod line in {go_mod_path}:{line_no}: {raw_line!r}")
+
+    if in_require_block:
+        raise ValueError(f"unclosed require block in {go_mod_path}")
+    return go_ver, toolchain, requires
+
+
+def _merge_go_mods(repo_dirs: list[Path], module_name: str) -> str:
+    max_go: str | None = None
+    max_toolchain: str | None = None
+    requires: dict[str, tuple[str, bool]] = {}
+
+    for repo_dir in repo_dirs:
+        go_mod_path = repo_dir / "go.mod"
+        go_ver, toolchain, repo_reqs = _parse_go_mod(go_mod_path)
+        if go_ver is not None and (max_go is None or _go_version_key(go_ver) > _go_version_key(max_go)):
+            max_go = go_ver
+        if toolchain is not None and (
+            max_toolchain is None or _go_version_key(toolchain[2:]) > _go_version_key(max_toolchain[2:])
+        ):
+            max_toolchain = toolchain
+        for mod_path, (ver, is_indirect) in repo_reqs.items():
+            _merge_require_entry(requires, mod_path, ver, is_indirect)
+
+    lines = [f"module {module_name}", "", f"go {max_go or '1.24'}"]
+    if max_toolchain is not None:
+        lines.extend(["", f"toolchain {max_toolchain}"])
+
+    direct = sorted((mod, ver) for mod, (ver, ind) in requires.items() if not ind)
+    indirect = sorted((mod, ver) for mod, (ver, ind) in requires.items() if ind)
+
+    if direct:
+        lines.extend(["", "require ("])
+        for mod, ver in direct:
+            lines.append(f"\t{mod} {ver}")
+        lines.append(")")
+    if indirect:
+        lines.extend(["", "require ("])
+        for mod, ver in indirect:
+            lines.append(f"\t{mod} {ver} // indirect")
+        lines.append(")")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _merge_go_sums(repo_dirs: list[Path]) -> str | None:
+    entries: dict[tuple[str, str], str] = {}
+    for repo_dir in repo_dirs:
+        go_sum = repo_dir / "go.sum"
+        if not go_sum.is_file():
+            continue
+        for line_no, raw_line in enumerate(go_sum.read_text(encoding="utf-8").splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) != 3:
+                raise ValueError(f"invalid go.sum line in {go_sum}:{line_no}: {raw_line!r}")
+            key = (parts[0], parts[1])
+            digest = parts[2]
+            prev = entries.get(key)
+            if prev is not None and prev != digest:
+                raise ValueError(
+                    f"conflicting go.sum checksum for {key[0]} {key[1]}: {prev} vs {digest}"
+                )
+            entries[key] = digest
+    if not entries:
+        return None
+    return "\n".join(f"{mod} {ver} {digest}" for (mod, ver), digest in sorted(entries.items())) + "\n"
+
+
 def generate_box_module(
     mod_dir: Path,
     plugins_dir: Path,
@@ -340,15 +557,21 @@ def generate_box_module(
     (mod_dir / "cmd" / "zteplus-box").mkdir(parents=True)
     (mod_dir / "applets").mkdir(parents=True)
 
-    needs_wg = any(not s.pure_stdlib for s in specs)
-    if needs_wg:
-        wg_repo = resolve_repo_dir(plugins_dir, APPLET_BY_NAME["wg-panel"])
-        wg_mod = (wg_repo / "go.mod").read_text(encoding="utf-8")
-        wg_mod = re.sub(r"^module\s+\S+", f"module {module_name}", wg_mod, count=1, flags=re.M)
-        (mod_dir / "go.mod").write_text(wg_mod, encoding="utf-8")
-        go_sum = wg_repo / "go.sum"
+    non_stdlib = [s for s in specs if not s.pure_stdlib]
+    if len(non_stdlib) == 1:
+        repo_dir = resolve_repo_dir(plugins_dir, non_stdlib[0])
+        raw_mod = (repo_dir / "go.mod").read_text(encoding="utf-8")
+        rewritten_mod = re.sub(r"^module\s+\S+", f"module {module_name}", raw_mod, count=1, flags=re.M)
+        (mod_dir / "go.mod").write_text(rewritten_mod, encoding="utf-8")
+        go_sum = repo_dir / "go.sum"
         if go_sum.exists():
             shutil.copy2(go_sum, mod_dir / "go.sum")
+    elif len(non_stdlib) > 1:
+        repo_dirs = [resolve_repo_dir(plugins_dir, s) for s in non_stdlib]
+        (mod_dir / "go.mod").write_text(_merge_go_mods(repo_dirs, module_name), encoding="utf-8")
+        merged_sum = _merge_go_sums(repo_dirs)
+        if merged_sum is not None:
+            (mod_dir / "go.sum").write_text(merged_sum, encoding="utf-8")
     else:
         (mod_dir / "go.mod").write_text(f"module {module_name}\n\ngo 1.24\n", encoding="utf-8")
 
@@ -713,7 +936,7 @@ def run_benchmark(plugins_dir: Path, work_dir: Path) -> None:
         ("3-in-1 (net suite)", box_stdlib, parse_applets("lan-speed,net-capture,smart-qos")),
         ("5-in-1 (pure stdlib)", box_stdlib, parse_applets("stdlib-5")),
         ("6-in-1 (+tailscale-ui)", box_stdlib, parse_applets("stdlib-6")),
-        ("7-in-1 (all official)", box_all, parse_applets("all")),
+        ("8-in-1 (all official)", box_all, parse_applets("all")),
     ]
     for title, mod_dir, specs in combos:
         slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
@@ -826,7 +1049,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--emit-shims", type=Path, help="Optional directory to emit example thin-shim run.sh scripts.")
     ap.add_argument("--work-dir", type=Path, help="Keep generated Go module in this directory (default: temp dir).")
-    ap.add_argument("--online-go", action="store_true", help="Allow Go module downloads (needed if wg-panel deps are not cached).")
+    ap.add_argument(
+        "--online-go",
+        action="store_true",
+        help="Allow Go module downloads (needed if non-stdlib applet deps like wg-panel/ssh-tunnel are not cached).",
+    )
     ap.add_argument("--benchmark", action="store_true", help="Run full ARM64 size matrix + Linux 5-process PSS benchmark.")
     args = ap.parse_args(argv)
 

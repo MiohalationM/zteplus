@@ -53,7 +53,22 @@ func main() {{
         )
 
     def test_parse_applets_and_presets(self) -> None:
+        self.assertEqual(len(build_box.OFFICIAL_APPLETS), 8)
         self.assertEqual([a.name for a in build_box.parse_applets("stdlib-5")], build_box.PRESETS["stdlib-5"])
+        self.assertEqual([a.name for a in build_box.parse_applets("stdlib-6")], build_box.PRESETS["stdlib-6"])
+        self.assertIn("ssh-tunnel", build_box.PRESETS["all"])
+        self.assertEqual(len(build_box.PRESETS["all"]), 8)
+        for preset in ("stdlib-5", "stdlib-6"):
+            self.assertNotIn("ssh-tunnel", build_box.PRESETS[preset])
+            self.assertTrue(all(build_box.APPLET_BY_NAME[n].pure_stdlib for n in build_box.PRESETS[preset]))
+        ssh_spec = build_box.APPLET_BY_NAME["ssh-tunnel"]
+        self.assertEqual(ssh_spec.pkg, "sshtunnel")
+        self.assertEqual(ssh_spec.repo, "zteplus-plugin-ssh-tunnel")
+        self.assertEqual(ssh_spec.cmd_subdir, "ssh-tunnel")
+        self.assertEqual(ssh_spec.tag, "applet_ssh_tunnel")
+        self.assertFalse(ssh_spec.pure_stdlib)
+        self.assertEqual(ssh_spec.web_port, 0)
+        self.assertEqual(ssh_spec.status_path, "/api/health")
         self.assertEqual([a.name for a in build_box.parse_applets("ddns,home-dns,ddns")], ["ddns", "home-dns"])
         with self.assertRaises(ValueError):
             build_box.parse_applets("nonexistent-applet")
@@ -223,14 +238,15 @@ func main() {
         )
         host_snapshot_before = sorted(p.relative_to(host_src).as_posix() for p in host_src.rglob("*"))
 
-        # Non-pure-stdlib official applet (wg-panel) must be rejected.
-        with self.assertRaises(ValueError):
-            build_box.generate_compact_host_module(
-                self.tmp / "compact-reject-wg",
-                host_src,
-                self.plugins_dir,
-                build_box.parse_applets("wg-panel"),
-            )
+        # Non-pure-stdlib official applets (wg-panel, ssh-tunnel) must be rejected.
+        for non_stdlib_name in ("wg-panel", "ssh-tunnel"):
+            with self.subTest(applet=non_stdlib_name), self.assertRaises(ValueError):
+                build_box.generate_compact_host_module(
+                    self.tmp / f"compact-reject-{non_stdlib_name}",
+                    host_src,
+                    self.plugins_dir,
+                    build_box.parse_applets(non_stdlib_name),
+                )
 
         # Applet whose go.mod declares a require dependency must also be rejected.
         bad_repo = self.plugins_dir / "zteplus-plugin-ddns" / "go.mod"
@@ -462,6 +478,207 @@ func main() {
         ver_out = subprocess.check_output([str(out_bin), "--version"], text=True).strip()
         self.assertIn("2.1.0", ver_out)
         self.assertNotIn("2.0.0", ver_out)
+
+    def _write_non_stdlib_stub(
+        self,
+        repo: str,
+        cmd_sub: str,
+        banner: str,
+        go_mod: str,
+        go_sum: str | None = None,
+        root: Path | None = None,
+    ) -> Path:
+        base = root or self.plugins_dir
+        repo_dir = base / repo
+        d = repo_dir / "cmd" / cmd_sub
+        d.mkdir(parents=True, exist_ok=True)
+        (repo_dir / "go.mod").write_text(go_mod, encoding="utf-8")
+        if go_sum is not None:
+            (repo_dir / "go.sum").write_text(go_sum, encoding="utf-8")
+        (d / "main.go").write_text(
+            f'package main\n\nimport "fmt"\n\nfunc main() {{ fmt.Println("{banner}") }}\n',
+            encoding="utf-8",
+        )
+        return repo_dir
+
+    def test_generate_box_module_ssh_tunnel_without_wg_panel(self) -> None:
+        ssh_mod = (
+            "module zteplus-plugin-ssh-tunnel\n\n"
+            "go 1.26.0\n\n"
+            "require (\n"
+            "\tgolang.org/x/crypto v0.62.0\n"
+            "\trsc.io/qr v0.2.0\n"
+            ")\n\n"
+            "require golang.org/x/sys v0.51.0 // indirect\n"
+        )
+        ssh_sum = (
+            "golang.org/x/crypto v0.62.0 h1:aaa=\n"
+            "golang.org/x/crypto v0.62.0/go.mod h1:bbb=\n"
+            "golang.org/x/sys v0.51.0 h1:ccc=\n"
+            "golang.org/x/sys v0.51.0/go.mod h1:ddd=\n"
+            "rsc.io/qr v0.2.0 h1:eee=\n"
+            "rsc.io/qr v0.2.0/go.mod h1:fff=\n"
+        )
+        # Ensure zteplus-plugin-wireguard does NOT exist in self.plugins_dir.
+        self.assertFalse((self.plugins_dir / "zteplus-plugin-wireguard").exists())
+        self._write_non_stdlib_stub("zteplus-plugin-ssh-tunnel", "ssh-tunnel", "ssh-tunnel-stub", ssh_mod, ssh_sum)
+
+        specs = build_box.parse_applets("ddns,ssh-tunnel")
+        mod_dir = self.tmp / "ssh-only-box"
+        build_box.generate_box_module(mod_dir, self.plugins_dir, specs)
+
+        got_mod = (mod_dir / "go.mod").read_text(encoding="utf-8")
+        self.assertTrue(got_mod.startswith("module zteplus-box\n"))
+        self.assertIn("go 1.26.0", got_mod)
+        self.assertIn("golang.org/x/crypto v0.62.0", got_mod)
+        self.assertIn("rsc.io/qr v0.2.0", got_mod)
+        self.assertIn("golang.org/x/sys v0.51.0 // indirect", got_mod)
+        self.assertEqual((mod_dir / "go.sum").read_text(encoding="utf-8"), ssh_sum)
+
+        reg_text = (mod_dir / "cmd" / "zteplus-box" / "reg_sshtunnel.go").read_text(encoding="utf-8")
+        self.assertIn("//go:build applet_ssh_tunnel || all_applets", reg_text)
+        self.assertIn('register("ssh-tunnel", sshtunnel.Main)', reg_text)
+
+        # Thin shim for web_port=0 (Unix socket) plugin generates cleanly with no ":0" endpoint.
+        shims_dir = self.tmp / "ssh-shims"
+        build_box.emit_thin_shims(shims_dir, [build_box.APPLET_BY_NAME["ssh-tunnel"]])
+        shim_script = shims_dir / "ssh-tunnel" / "bin" / "run.sh"
+        subprocess.run(["sh", "-n", str(shim_script)], check=True)
+        shim_text = shim_script.read_text(encoding="utf-8")
+        self.assertIn("ssh-tunnel", shim_text)
+        self.assertNotIn(":0", shim_text)
+
+    def test_generate_box_module_merges_wg_and_ssh_tunnel(self) -> None:
+        wg_mod = (
+            "module zteplus-plugin-wireguard\n\n"
+            "go 1.24.2\n\n"
+            "require (\n"
+            "\tgolang.org/x/crypto v0.62.0\n"
+            "\tgolang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee\n"
+            "\trsc.io/qr v0.2.0\n"
+            ")\n\n"
+            "require (\n"
+            "\tgolang.org/x/net v0.65.0 // indirect\n"
+            "\tgolang.org/x/sys v0.51.0 // indirect\n"
+            "\tgolang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect\n"
+            ")\n"
+        )
+        wg_sum = (
+            "golang.org/x/crypto v0.62.0 h1:aaa=\n"
+            "golang.org/x/crypto v0.62.0/go.mod h1:bbb=\n"
+            "golang.org/x/net v0.65.0 h1:nnn=\n"
+            "golang.org/x/sys v0.51.0 h1:ccc=\n"
+            "golang.org/x/sys v0.51.0/go.mod h1:ddd=\n"
+            "golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee h1:www=\n"
+            "rsc.io/qr v0.2.0 h1:eee=\n"
+            "rsc.io/qr v0.2.0/go.mod h1:fff=\n"
+        )
+        ssh_mod = (
+            "module zteplus-plugin-ssh-tunnel\n\n"
+            "go 1.26.0\n\n"
+            "require (\n"
+            "\tgolang.org/x/crypto v0.62.0\n"
+            "\trsc.io/qr v0.2.0 // indirect\n"
+            ")\n\n"
+            "require golang.org/x/sys v0.50.0 // indirect\n"
+        )
+        ssh_sum = (
+            "rsc.io/qr v0.2.0 h1:eee=\n"
+            "golang.org/x/crypto v0.62.0 h1:aaa=\n"
+            "golang.org/x/sys v0.50.0 h1:old=\n"
+        )
+        self._write_non_stdlib_stub("zteplus-plugin-wireguard", "wg-panel", "wg-stub", wg_mod, wg_sum)
+        self._write_non_stdlib_stub("zteplus-plugin-ssh-tunnel", "ssh-tunnel", "ssh-stub", ssh_mod, ssh_sum)
+
+        specs = build_box.parse_applets("wg-panel,ssh-tunnel")
+        mod_dir = self.tmp / "merged-box"
+        build_box.generate_box_module(mod_dir, self.plugins_dir, specs)
+
+        merged_mod = (mod_dir / "go.mod").read_text(encoding="utf-8")
+        self.assertEqual(
+            merged_mod,
+            "module zteplus-box\n\n"
+            "go 1.26.0\n\n"
+            "require (\n"
+            "\tgolang.org/x/crypto v0.62.0\n"
+            "\tgolang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee\n"
+            "\trsc.io/qr v0.2.0\n"
+            ")\n\n"
+            "require (\n"
+            "\tgolang.org/x/net v0.65.0 // indirect\n"
+            "\tgolang.org/x/sys v0.51.0 // indirect\n"
+            "\tgolang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect\n"
+            ")\n",
+        )
+
+        merged_sum_lines = (mod_dir / "go.sum").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(merged_sum_lines), len(set(merged_sum_lines)))
+        self.assertEqual(len(merged_sum_lines), 9)
+        self.assertEqual(merged_sum_lines, sorted(merged_sum_lines))
+        self.assertLess(
+            merged_sum_lines.index("golang.org/x/crypto v0.62.0 h1:aaa="),
+            merged_sum_lines.index("golang.org/x/crypto v0.62.0/go.mod h1:bbb="),
+        )
+
+    def test_merge_gomod_and_gosum_edge_cases(self) -> None:
+        # Go version comparison handles patch numeric ordering (1.24.10 > 1.24.2).
+        r1 = self._write_non_stdlib_stub(
+            "repo-a", "a", "a",
+            "module a\n\ngo 1.24.2\n\nrequire example.com/pkg v1.0.0-alpha.2\n",
+            root=self.tmp / "edge-ok",
+        )
+        r2 = self._write_non_stdlib_stub(
+            "repo-b", "b", "b",
+            "module b\n\ngo 1.24.10\n\nrequire example.com/pkg v1.0.0-alpha.10 // indirect\n",
+            root=self.tmp / "edge-ok",
+        )
+        merged = build_box._merge_go_mods([r1, r2], "zteplus-box")
+        self.assertIn("go 1.24.10\n", merged)
+        self.assertIn("\texample.com/pkg v1.0.0-alpha.10\n", merged)
+        self.assertNotIn("// indirect", merged)
+
+        # Verify prerelease symmetry and release > prerelease in both input orders.
+        merged_rev = build_box._merge_go_mods([r2, r1], "zteplus-box")
+        self.assertIn("\texample.com/pkg v1.0.0-alpha.10\n", merged_rev)
+        self.assertNotIn("// indirect", merged_rev)
+
+        for label, req_a, req_b, want in (
+            ("pre-then-rel", "example.com/pkg v1.0.0-rc.1", "example.com/pkg v1.0.0", "example.com/pkg v1.0.0"),
+            ("rel-then-pre", "example.com/pkg v1.0.0", "example.com/pkg v1.0.0-rc.1", "example.com/pkg v1.0.0"),
+        ):
+            with self.subTest(case=label):
+                case_root = self.tmp / f"edge-{label}"
+                a = self._write_non_stdlib_stub("a", "a", "a", f"module a\n\ngo 1.24\n\nrequire {req_a}\n", root=case_root)
+                b = self._write_non_stdlib_stub("b", "b", "b", f"module b\n\ngo 1.24\n\nrequire {req_b}\n", root=case_root)
+                self.assertIn(f"\t{want}\n", build_box._merge_go_mods([a, b], "zteplus-box"))
+
+        # Incompatible major/mode/non-semver mismatches and unsupported directives must error.
+        bad_cases = [
+            ("major-mismatch", "example.com/pkg v0.1.0", "example.com/pkg v1.0.0"),
+            ("incompatible-flag", "example.com/pkg v2.0.0", "example.com/pkg v2.0.0+incompatible"),
+            ("cross-major-incompat", "example.com/pkg v1.0.0", "example.com/pkg v2.0.0+incompatible"),
+            ("non-semver", "example.com/pkg v1.0.0+build1", "example.com/pkg v1.0.0+build2"),
+        ]
+        for label, req_a, req_b in bad_cases:
+            with self.subTest(case=label):
+                case_root = self.tmp / f"edge-{label}"
+                a = self._write_non_stdlib_stub("a", "a", "a", f"module a\n\ngo 1.24\n\nrequire {req_a}\n", root=case_root)
+                b = self._write_non_stdlib_stub("b", "b", "b", f"module b\n\ngo 1.24\n\nrequire {req_b}\n", root=case_root)
+                with self.assertRaises(ValueError):
+                    build_box._merge_go_mods([a, b], "zteplus-box")
+
+        rep_root = self.tmp / "edge-replace"
+        ra = self._write_non_stdlib_stub("a", "a", "a", "module a\n\ngo 1.24\n\nreplace x => y v1.0.0\n", root=rep_root)
+        rb = self._write_non_stdlib_stub("b", "b", "b", "module b\n\ngo 1.24\n", root=rep_root)
+        with self.assertRaises(ValueError):
+            build_box._merge_go_mods([ra, rb], "zteplus-box")
+
+        # Conflicting go.sum checksum for identical (module, version) must error.
+        sum_root = self.tmp / "edge-gosum"
+        sa = self._write_non_stdlib_stub("a", "a", "a", "module a\n\ngo 1.24\n", "example.com/p v1.0.0 h1:aaa=\n", root=sum_root)
+        sb = self._write_non_stdlib_stub("b", "b", "b", "module b\n\ngo 1.24\n", "example.com/p v1.0.0 h1:bbb=\n", root=sum_root)
+        with self.assertRaises(ValueError):
+            build_box._merge_go_sums([sa, sb])
 
 
 if __name__ == "__main__":
