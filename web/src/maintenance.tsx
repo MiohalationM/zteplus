@@ -186,6 +186,41 @@ function ReleaseNotes({ notes }: { notes?: string }) {
   return <div class="update-notes">{children}</div>
 }
 
+export const UPDATE_AUTO_CHECK_COOLDOWN_MS = 60_000
+let lastAutoCheckAttemptAt = 0
+
+export function resetUpdateAutoCheckCooldownForTest() {
+  lastAutoCheckAttemptAt = 0
+}
+
+export function shouldAutoCheckUpdate(
+  data:
+    | Pick<
+        UpdateStatus,
+        'online_enabled' | 'auto_check' | 'pending' | 'state' | 'check_state' | 'last_check_error' | 'last_check'
+      >
+    | undefined,
+  statusPending: boolean,
+  nowMs: number,
+  lastAttemptAt = 0,
+): boolean {
+  if (!data) return false
+  if (data.online_enabled === false || data.auto_check === false) return false
+  if (data.pending || data.state?.pending || statusPending) return false
+  if (lastAttemptAt > 0 && nowMs >= lastAttemptAt && nowMs - lastAttemptAt < UPDATE_AUTO_CHECK_COOLDOWN_MS) {
+    return false
+  }
+  if (data.check_state === 'source_unreachable' || (data.last_check_error || '').trim() !== '') {
+    return true
+  }
+  const checkedAtRaw = data.last_check?.checked_at
+  if (!checkedAtRaw) return true
+  const checkedAtMs = Date.parse(checkedAtRaw)
+  if (!Number.isFinite(checkedAtMs)) return true
+  const age = nowMs - checkedAtMs
+  return age < 0 || age >= UPDATE_AUTO_CHECK_COOLDOWN_MS
+}
+
 export function UpdateCard() {
   const { status, notify, setUpdateRestarting } = useConsole()
   const remote = useRemote<UpdateStatus>('/system/update', 0)
@@ -199,6 +234,7 @@ export function UpdateCard() {
   const [cardDragging, setCardDragging] = useState(false)
   const cardDragDepth = useRef(0)
   const [bgChecking, setBgChecking] = useState(false)
+  const bgCheckAbortRef = useRef<AbortController | null>(null)
   const [fetchingUpdate, setFetchingUpdate] = useState(false)
   const [fetchCanceling, setFetchCanceling] = useState(false)
   const [fetchProgress, setFetchProgress] = useState<UpdateProgress>()
@@ -224,6 +260,8 @@ export function UpdateCard() {
     mounted.current = true
     return () => {
       mounted.current = false
+      bgCheckAbortRef.current?.abort()
+      bgCheckAbortRef.current = null
       fetchAbortRef.current?.abort()
     }
   }, [])
@@ -329,44 +367,66 @@ export function UpdateCard() {
   }
 
   useEffect(() => {
-    if (data?.last_check && !check) setCheck(data.last_check)
-    if (data && data.online_enabled === false && check) setCheck(undefined)
+    if (data?.last_check) setCheck(data.last_check)
+    else if (data && data.online_enabled === false && check) setCheck(undefined)
   }, [data?.last_check, data?.online_enabled])
 
   useEffect(() => {
-    if (!data || autoChecked.current) return
-    const isPending = !!data.pending || !!data.state?.pending || !!status.update_pending
-    const isOnline = data.online_enabled !== false
-    if (!isOnline || isPending || data.last_check) return
+    if (!data || autoChecked.current || action.busy || fetchingUpdate) return
+    const nowMs = Date.now()
+    if (!shouldAutoCheckUpdate(data, !!status.update_pending, nowMs, lastAutoCheckAttemptAt)) return
     autoChecked.current = true
+    lastAutoCheckAttemptAt = nowMs
+    const controller = new AbortController()
+    bgCheckAbortRef.current?.abort()
+    bgCheckAbortRef.current = controller
     setBgChecking(true)
     void api<UpdateCheck>(
       '/system/update/check',
       'POST',
       { manifest_url: (data.manifest_url || '').trim() },
-      { timeoutMs: 20000 },
+      { timeoutMs: 20000, signal: controller.signal },
     )
       .then((result) => {
-        if (!mounted.current) return
+        if (!mounted.current || bgCheckAbortRef.current !== controller) return
         setCheck(result)
         void remote.reload()
       })
-      .catch(() => {
-        if (mounted.current) {
-          setCheck(undefined)
-          void remote.reload()
-        }
+      .catch((err) => {
+        if (!mounted.current || bgCheckAbortRef.current !== controller || isRequestAborted(err)) return
+        void remote.reload()
       })
       .finally(() => {
-        if (mounted.current) setBgChecking(false)
+        if (bgCheckAbortRef.current === controller) {
+          bgCheckAbortRef.current = null
+          if (mounted.current) setBgChecking(false)
+        }
       })
-  }, [data?.online_enabled, data?.pending, data?.state?.pending, data?.last_check, data?.manifest_url, status.update_pending])
+  }, [
+    data?.online_enabled,
+    data?.auto_check,
+    data?.pending,
+    data?.state?.pending,
+    data?.check_state,
+    data?.last_check_error,
+    data?.last_check?.checked_at,
+    data?.manifest_url,
+    status.update_pending,
+  ])
 
   async function reloadAll() {
     await remote.reload()
   }
 
   async function saveUpdateSettings(patch: { online_enabled?: boolean; auto_check?: boolean; manifest_url?: string }) {
+    if (patch.online_enabled === false || patch.auto_check === false) {
+      bgCheckAbortRef.current?.abort()
+      bgCheckAbortRef.current = null
+      setBgChecking(false)
+    } else if (patch.online_enabled === true || patch.auto_check === true || patch.manifest_url !== undefined) {
+      lastAutoCheckAttemptAt = 0
+      autoChecked.current = false
+    }
     const next = await api<UpdateStatus>('/system/update', 'PATCH', patch)
     if (next.online_enabled === false) {
       setCheck(undefined)
@@ -376,6 +436,10 @@ export function UpdateCard() {
   }
 
   async function runCheck(overrideURL?: string) {
+    bgCheckAbortRef.current?.abort()
+    bgCheckAbortRef.current = null
+    setBgChecking(false)
+    lastAutoCheckAttemptAt = Date.now()
     const targetURL = overrideURL !== undefined ? overrideURL : (data?.manifest_url || '').trim()
     try {
       const result = await api<UpdateCheck>('/system/update/check', 'POST', { manifest_url: targetURL })
@@ -788,14 +852,14 @@ export function UpdateCard() {
                 }
               />
               <Toggle
-                label="每日定时检查新版本（仅提示，永不自动安装）"
+                label="自动检查新版本（仅提示，永不自动安装）"
                 checked={autoCheck}
                 disabled={controlsBusy || !onlineEnabled}
                 onChange={(e) =>
                   runOp(
                     'settings',
                     () => saveUpdateSettings({ auto_check: e.currentTarget.checked }),
-                    e.currentTarget.checked ? '已开启每日检查新版本' : '已关闭定时检查',
+                    e.currentTarget.checked ? '已开启自动检查新版本' : '已关闭自动检查',
                   )
                 }
               />
@@ -803,8 +867,8 @@ export function UpdateCard() {
                 {!onlineEnabled
                   ? '已彻底关闭联网检测与下载，仅保留「本地更新包」手动更新。'
                   : autoCheck
-                    ? '每天仅在内存中轻量检查一次并展示提示，下载与安装始终由你手动确认。'
-                    : '已关闭定时检查，仅在你点击「检查更新」时联网查询。'}
+                    ? '每天后台轻量检查一次，进入本页时也会自动检查最新状态；下载与安装始终由你手动确认。'
+                    : '已关闭自动检查，仅在你点击「检查更新」时联网查询。'}
               </small>
             </div>
             <div class="update-meta">

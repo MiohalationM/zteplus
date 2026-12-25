@@ -377,4 +377,105 @@ test('UpdateCard uses safe ReleaseNotes, progress polling/cancel, and uploadForm
   assert.equal(maintenanceSrc.includes('/system/update/progress'), true)
   assert.equal(maintenanceSrc.includes('/system/update/cancel'), true)
   assert.equal(maintenanceSrc.includes('uploadForm<UpdatePreview>'), true)
+  assert.equal(maintenanceSrc.includes('shouldAutoCheckUpdate('), true)
+})
+
+async function loadMaintenanceAutoCheck() {
+  const entry = fileURLToPath(new URL('../src/maintenance.tsx', import.meta.url))
+  const stubPlugin = {
+    name: 'stub-maintenance-deps',
+    setup(build) {
+      build.onResolve(
+        { filter: /^(preact\/hooks|preact\/jsx-runtime|lucide-preact|\.\/api|\.\/i18n|\.\/network-summary|\.\/model|\.\/rpkg|\.\/ui)$/ },
+        (args) => ({ path: args.path, namespace: 'stub' }),
+      )
+      build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+        contents: `
+          const noop = () => null
+          export const jsx = noop, jsxs = noop, Fragment = noop
+          export const useEffect = () => {}, useRef = (v) => ({ current: v }), useState = (v) => [v, () => {}]
+          export const CheckCircle2 = noop, Clock = noop, Download = noop, FileDown = noop, LoaderCircle = noop, RefreshCw = noop, Stethoscope = noop, Trash2 = noop, Upload = noop
+          export class ApiError extends Error {}
+          export const api = async () => ({}), isRequestAborted = () => false, uploadForm = async () => ({}), useRemote = () => ({}), waitAndReload = () => {}
+          export const t = {}
+          export const networkRows = () => []
+          export const describeSystemUpdateProgress = () => undefined, mergeUpdateProgress = (a) => a, parseReleaseNotesBlocks = () => [], resolveUpdateCheckState = () => ({ state: 'unchecked', label: '', tone: 'muted' })
+          export const describeUploadProgress = () => undefined, newMarketOpId = () => 'op'
+          export const Badge = noop, Button = noop, Card = noop, Confirm = noop, CopyButton = noop, Facts = noop, Failure = noop, Modal = noop, Toggle = noop, bytes = () => '', time = () => '', useAction = () => ({}), useConsole = () => ({ status: {} })
+        `,
+        loader: 'js',
+      }))
+    },
+  }
+  const built = await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    jsx: 'automatic',
+    jsxImportSource: 'preact',
+    plugins: [stubPlugin],
+  })
+  const code = built.outputFiles[0].text
+  return import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`)
+}
+
+test('shouldAutoCheckUpdate refreshes stale or unreachable checks on entering /system while respecting toggles and cooldown', async () => {
+  const { shouldAutoCheckUpdate, UPDATE_AUTO_CHECK_COOLDOWN_MS } = await loadMaintenanceAutoCheck()
+  const now = Date.parse('2026-12-26T05:10:00Z')
+  const staleAt = new Date(now - UPDATE_AUTO_CHECK_COOLDOWN_MS - 5_000).toISOString()
+  const freshAt = new Date(now - 15_000).toISOString()
+
+  // Stale cached check triggers automatic refresh on visit.
+  assert.equal(
+    shouldAutoCheckUpdate({ online_enabled: true, auto_check: true, pending: false, state: { pending: false }, last_check: { checked_at: staleAt } }, false, now, 0),
+    true,
+  )
+  // Unchecked state triggers automatic check.
+  assert.equal(
+    shouldAutoCheckUpdate({ online_enabled: true, auto_check: true, pending: false, state: { pending: false } }, false, now, 0),
+    true,
+  )
+  // Fresh router check within cooldown skips redundant fetch.
+  assert.equal(
+    shouldAutoCheckUpdate({ online_enabled: true, auto_check: true, pending: false, state: { pending: false }, last_check: { checked_at: freshAt } }, false, now, 0),
+    false,
+  )
+  // Rapid tab switch within client cooldown skips redundant fetch even if router clock is stale/skewed.
+  assert.equal(
+    shouldAutoCheckUpdate({ online_enabled: true, auto_check: true, pending: false, state: { pending: false }, last_check: { checked_at: staleAt } }, false, now, now - 10_000),
+    false,
+  )
+  // After client cooldown expires, re-entering /system checks again.
+  assert.equal(
+    shouldAutoCheckUpdate({ online_enabled: true, auto_check: true, pending: false, state: { pending: false }, last_check: { checked_at: staleAt } }, false, now, now - UPDATE_AUTO_CHECK_COOLDOWN_MS),
+    true,
+  )
+  // Previous failure retries once client cooldown allows.
+  assert.equal(
+    shouldAutoCheckUpdate(
+      { online_enabled: true, auto_check: true, pending: false, state: { pending: false }, check_state: 'source_unreachable', last_check_error: 'timeout', last_check: { checked_at: freshAt } },
+      false,
+      now,
+      0,
+    ),
+    true,
+  )
+  // Respects online_enabled=false, auto_check=false, and pending confirmation states.
+  assert.equal(
+    shouldAutoCheckUpdate({ online_enabled: false, auto_check: true, pending: false, state: { pending: false } }, false, now, 0),
+    false,
+  )
+  assert.equal(
+    shouldAutoCheckUpdate({ online_enabled: true, auto_check: false, pending: false, state: { pending: false } }, false, now, 0),
+    false,
+  )
+  assert.equal(
+    shouldAutoCheckUpdate({ online_enabled: true, auto_check: true, pending: true, state: { pending: false } }, false, now, 0),
+    false,
+  )
+  assert.equal(
+    shouldAutoCheckUpdate({ online_enabled: true, auto_check: true, pending: false, state: { pending: false } }, true, now, 0),
+    false,
+  )
 })
