@@ -2651,9 +2651,9 @@ func (a *App) PreviewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 		if err := a.validateRemoteURL(targetURL); err != nil {
 			return server.UpdatePreview{}, err
 		}
-		pkgEst := manifestSize
-		if pkgEst <= 0 {
-			pkgEst = maxSelfUpdatePackage
+		pkgEst := int64(maxSelfUpdatePackage)
+		if manifestSize > 0 {
+			pkgEst = manifestSize + estDecompressedUpdateBytes(manifestSize)
 		}
 		if err := a.checkUpdateTmpfsSpace(cfg.RuntimeDir, pkgEst); err != nil {
 			return server.UpdatePreview{}, err

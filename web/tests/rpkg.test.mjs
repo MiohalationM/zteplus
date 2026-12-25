@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import * as esbuild from 'esbuild'
 import {
@@ -3723,5 +3724,91 @@ test('USBStorageModal shows read-only Samba status & dynamic LAN share hint only
     globalThis.__pmHarness = origHarness
     if (origLocation === undefined) delete globalThis.location
     else globalThis.location = origLocation
+  }
+})
+
+test('v2.3.1 UX regressions: update failure near buttons, non-flickering sidebar placements, PluginFrame lifecycle', async () => {
+  const maintSrc = readFileSync(new URL('../src/maintenance.tsx', import.meta.url), 'utf8')
+  const failIdx = maintSrc.indexOf('<Failure error={action.error || fetchError} />')
+  const notesIdx = maintSrc.indexOf('<ReleaseNotes notes={check?.notes} />')
+  assert.ok(failIdx > 0 && notesIdx > 0 && failIdx < notesIdx, 'UpdateCard <Failure> must render above release notes/settings')
+  assert.ok(maintSrc.includes("notify(msg, 'warn')"), 'previewFetch errors must also surface a warning toast')
+  assert.ok(maintSrc.includes("fetchProgress?.phase === 'error'"), 'terminal error phase must lock cancel button')
+
+  const mainSrc = readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8')
+  assert.ok(!mainSrc.includes("'/rpkg/placements' : null, 15000, { clearOnRefresh: true }"), 'sidebar placements must not clear on refresh/focus')
+  assert.ok(mainSrc.includes("useRef<string | null>(null)"), 'initial status hydration must not trigger duplicate /rpkg/placements fetch')
+  assert.ok(mainSrc.includes("status === undefined || status.plugins?.installed"), 'placements fetch should run in parallel with initial /status')
+  assert.ok(!mainSrc.includes('projected.error ? []'), 'transient placements poll errors must keep last-known sidebar menu')
+
+  const remoteSrc = readFileSync(new URL('../src/remote.tsx', import.meta.url), 'utf8')
+  assert.ok(remoteSrc.includes("{ shareCache: true }"), 'RemoteAccessPage should reuse shared /rpkg inventory cache across tab switches')
+  assert.ok(remoteSrc.includes('<PluginFrame') && remoteSrc.includes('effectiveSelectedId'), 'RemoteAccessPage should use keyed PluginFrame and sync deep-link selection')
+
+  const pluginsSrc = readFileSync(new URL('../src/plugins.tsx', import.meta.url), 'utf8')
+  assert.ok(pluginsSrc.includes("{ shareCache: true }"), 'PluginsPage should reuse shared /rpkg inventory cache')
+  assert.ok(pluginsSrc.includes('<PluginFrame'), 'PluginsPage should use keyed PluginFrame')
+
+  // Behavioral test for PluginFrame: onLoad immediately clears loading overlay without race.
+  const built = await esbuild.build({
+    entryPoints: [fileURLToPath(new URL('../src/rpkg-frame.tsx', import.meta.url))],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    jsx: 'automatic',
+    jsxImportSource: 'preact',
+    plugins: [
+      {
+        name: 'stub-rpkg-frame-deps',
+        setup(build) {
+          build.onResolve({ filter: /^preact\/(hooks|jsx-runtime)$/ }, (args) => ({ path: args.path, namespace: 'stub' }))
+          build.onResolve({ filter: /^\.\/ui$/ }, () => ({ path: 'ui', namespace: 'stub' }))
+          build.onLoad({ filter: /^preact\/jsx-runtime$/, namespace: 'stub' }, () => ({
+            contents: `export const Fragment = Symbol('Fragment'); export function jsx(type, props) { return { type, props }; } export const jsxs = jsx;`,
+            loader: 'js',
+          }))
+          build.onLoad({ filter: /^preact\/hooks$/, namespace: 'stub' }, () => ({
+            contents: `
+              export function useState(init) { return globalThis.__pmHarness.useState(init); }
+              export function useRef(init) { return globalThis.__pmHarness.useRef(init); }
+              export function useEffect(fn, deps) { return globalThis.__pmHarness.useEffect(fn, deps); }
+            `,
+            loader: 'js',
+          }))
+          build.onLoad({ filter: /^ui$/, namespace: 'stub' }, () => ({
+            contents: `export function Loader() { return { type: 'Loader', props: {} }; }`,
+            loader: 'js',
+          }))
+        },
+      },
+    ],
+  })
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`)
+  const listeners = new Map()
+  const origWin = globalThis.window
+  const origHarness = globalThis.__pmHarness
+  globalThis.window = {
+    location: { origin: 'https://router.test' },
+    addEventListener(type, fn) { listeners.set(type, fn) },
+    removeEventListener(type) { listeners.delete(type) },
+  }
+  const runner = createHookRunner(mod.PluginFrame)
+  try {
+    runner.render({ src: '/api/v1/rpkg-ui/ssh-tunnel/', title: 'SSH', notify: () => {} })
+    const findNode = (node, pred) => collectNodes(node, pred)[0] ?? null
+    const loadingBefore = findNode(runner.getTree(), (n) => n.props?.class?.includes?.('rpkg-frame-loading'))
+    const iframeBefore = findNode(runner.getTree(), (n) => n.type === 'iframe')
+    assert.ok(loadingBefore, 'PluginFrame must show loading overlay before onLoad')
+    assert.ok(iframeBefore.props.class.includes('loading'), 'iframe starts in loading class')
+    // Simulate onLoad firing immediately (even before/without height postMessage): must stay ready!
+    iframeBefore.props.onLoad()
+    runner.render()
+    assert.equal(findNode(runner.getTree(), (n) => n.props?.class?.includes?.('rpkg-frame-loading')), null, 'loading overlay must disappear after onLoad')
+    assert.ok(findNode(runner.getTree(), (n) => n.type === 'iframe').props.class.includes('ready'), 'iframe must transition to ready')
+    runner.unmount()
+  } finally {
+    globalThis.__pmHarness = origHarness
+    if (origWin === undefined) delete globalThis.window
+    else globalThis.window = origWin
   }
 })

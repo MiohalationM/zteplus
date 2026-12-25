@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -905,6 +906,75 @@ func (s *Server) handleRPKGRunCustomAction(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, res)
 }
 
+func isCacheableRPKGUIAsset(method, rest string) bool {
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	clean := strings.TrimPrefix(path.Clean("/"+rest), "/")
+	if clean == "" || clean == "." || clean == "api" || strings.HasPrefix(clean, "api/") || strings.Contains(clean, "/api/") {
+		return false
+	}
+	switch strings.ToLower(path.Ext(clean)) {
+	case ".css", ".js", ".mjs", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".woff", ".woff2", ".ico":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCacheableRPKGUIMIME(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	if ct == "" {
+		return true
+	}
+	switch ct {
+	case "text/css", "text/javascript", "application/javascript", "application/x-javascript",
+		"image/svg+xml", "image/png", "image/jpeg", "image/webp", "image/x-icon", "image/vnd.microsoft.icon",
+		"font/woff", "font/woff2", "application/font-woff", "application/font-woff2":
+		return true
+	default:
+		return false
+	}
+}
+
+type rpkgUICacheWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *rpkgUICacheWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *rpkgUICacheWriter) WriteHeader(code int) {
+	if code >= 100 && code < 200 {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		h := w.Header()
+		upCC := strings.ToLower(h.Get("Cache-Control"))
+		strictUpstream := strings.Contains(upCC, "no-store") || strings.Contains(upCC, "no-cache")
+		hasCookie := len(h.Values("Set-Cookie")) > 0
+		if (code == http.StatusOK || code == http.StatusNotModified) && !strictUpstream && !hasCookie &&
+			(code == http.StatusNotModified || isCacheableRPKGUIMIME(h.Get("Content-Type"))) {
+			h.Set("Cache-Control", "private, max-age=300")
+		} else {
+			h.Set("Cache-Control", "no-store")
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *rpkgUICacheWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
 func (s *Server) handleRPKGUI(w http.ResponseWriter, r *http.Request) {
 	origin := r.Header.Get("Origin")
 	write := r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS"
@@ -917,5 +987,11 @@ func (s *Server) handleRPKGUI(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "插件宿主未就绪", http.StatusServiceUnavailable)
 		return
 	}
-	b.RPKGServeUI(w, r, r.PathValue("id"), r.PathValue("rest"))
+	rest := r.PathValue("rest")
+	target := w
+	if isCacheableRPKGUIAsset(r.Method, rest) {
+		w.Header().Del("Cache-Control")
+		target = &rpkgUICacheWriter{ResponseWriter: w}
+	}
+	b.RPKGServeUI(target, r, r.PathValue("id"), rest)
 }

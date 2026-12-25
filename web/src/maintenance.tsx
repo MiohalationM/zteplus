@@ -465,7 +465,9 @@ export function UpdateCard() {
         setFetchError('')
         notify('已取消下载')
       } else {
-        setFetchError(e instanceof Error ? e.message : String(e))
+        const msg = e instanceof Error ? e.message : String(e)
+        setFetchError(msg)
+        notify(msg, 'warn')
       }
     } finally {
       if (fetchAbortRef.current === controller) fetchAbortRef.current = null
@@ -528,7 +530,7 @@ export function UpdateCard() {
 
   const pending = !!data?.pending || !!data?.state?.pending
   const controlsBusy = action.busy || fetchingUpdate
-  const fetchCancelLocked = fetchProgress?.phase === 'verifying' || fetchProgress?.phase === 'done'
+  const fetchCancelLocked = fetchProgress?.phase === 'verifying' || fetchProgress?.phase === 'done' || fetchProgress?.phase === 'error'
   const effectiveFetchProgress = fetchCanceling && !fetchCancelLocked
     ? { ...(fetchProgress ?? { active: true, downloaded_bytes: 0, total_bytes: 0 }), phase: 'canceled' as const }
     : fetchProgress
@@ -738,6 +740,8 @@ export function UpdateCard() {
             </div>
           )}
 
+          <Failure error={action.error || fetchError} />
+
           {onlineEnabled && (checkView.state === 'source_unreachable' || checkView.state === 'unchecked' || check) && (
             <div class="stack tight inset" role="status">
               <div class="row wrap between">
@@ -833,8 +837,6 @@ export function UpdateCard() {
               </small>
             </div>
           </details>
-
-          <Failure error={action.error || fetchError} />
 
           {(dialog === 'offline' || dialog === 'confirm') && (
             <Modal

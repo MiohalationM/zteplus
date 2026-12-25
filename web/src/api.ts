@@ -3,7 +3,15 @@ import { t } from './i18n'
 import type { Rate, Sample, Status } from './model'
 
 let csrf = ''
+let sessionGen = 0
+const sharedRemoteCache = new Map<string, unknown>()
+const sharedRemoteSeq = new Map<string, number>()
 export function setSession(token = '') {
+  if (token !== csrf) {
+    sessionGen++
+    sharedRemoteCache.clear()
+    sharedRemoteSeq.clear()
+  }
   csrf = token
 }
 
@@ -207,11 +215,16 @@ export type Remote<T> = {
 // responses arrive out of order. A background poll keeps the last view on
 // disconnect. Views tied to an authorization can drop it on refresh and hide.
 export function useRemote<T>(
-  path: string | null, pollMs = 0, { reuseWithinPoll = false, clearOnRefresh = false } = {},
+  path: string | null, pollMs = 0, { reuseWithinPoll = false, clearOnRefresh = false, shareCache = false } = {},
 ): Remote<T> {
   const cache = useRef<Map<string, { data: T; expires: number }>>()
   const cached = path ? cache.current?.get(path) : undefined
-  const [state, setState] = useState<{ path: string | null; data?: T; error: string }>({ path, error: '' })
+  const sharedInitial = path && shareCache && sharedRemoteCache.has(path) ? (sharedRemoteCache.get(path) as T) : undefined
+  const [state, setState] = useState<{ path: string | null; data?: T; error: string }>({
+    path,
+    data: sharedInitial,
+    error: '',
+  })
   const revision = useRef(0)
   const loading = useRef(false)
   const lastFetched = useRef(0)
@@ -220,8 +233,12 @@ export function useRemote<T>(
   const read = useCallback(async (polling: boolean) => {
     if (!path) return
     const request = ++revision.current
+    const gen = sessionGen
+    const seq = shareCache ? (sharedRemoteSeq.get(path) ?? 0) + 1 : 0
+    if (shareCache) sharedRemoteSeq.set(path, seq)
     if (clearOnRefresh && !polling) {
       cache.current?.delete(path)
+      if (shareCache) sharedRemoteCache.delete(path)
       setState({ path, error: '' })
       if (document.hidden) {
         loading.current = false
@@ -232,6 +249,9 @@ export function useRemote<T>(
     lastFetched.current = Date.now()
     try {
       const data = await api<T>(path)
+      if (shareCache && gen === sessionGen && (sharedRemoteSeq.get(path) ?? 0) === seq && data != null) {
+        sharedRemoteCache.set(path, data)
+      }
       if (request !== revision.current) return
       if (data == null) throw new Error(t.invalid)
       if (reuseWithinPoll) {
@@ -250,7 +270,7 @@ export function useRemote<T>(
     } finally {
       if (request === revision.current) loading.current = false
     }
-  }, [path, reuseWithinPoll, clearOnRefresh])
+  }, [path, reuseWithinPoll, clearOnRefresh, shareCache])
   const reload = useCallback(() => read(false), [read])
   useEffect(() => {
     if (!path) return
@@ -259,13 +279,16 @@ export function useRemote<T>(
     if (entry && remaining > 0) {
       setState({ path, data: entry.data, error: '' })
     } else {
+      if (shareCache && sharedRemoteCache.has(path)) {
+        setState({ path, data: sharedRemoteCache.get(path) as T, error: '' })
+      }
       void reload()
     }
     return () => {
       revision.current++
       loading.current = false
     }
-  }, [path, reload, reuseWithinPoll])
+  }, [path, reload, reuseWithinPoll, shareCache])
   useEffect(() => {
     if (!path || !pollMs) return
     const entry = reuseWithinPoll ? cache.current?.get(path) : undefined
@@ -300,7 +323,9 @@ export function useRemote<T>(
   }, [path, pollMs, read, reload, reuseWithinPoll, clearOnRefresh])
   if (state.path === path) return { data: state.data, error: state.error, reload }
   // On a return visit, start the zoom in the click frame, before the polling effect runs.
-  const data = cached && cached.expires > Date.now() ? cached.data : undefined
+  const data = cached && cached.expires > Date.now()
+    ? cached.data
+    : (path && shareCache && sharedRemoteCache.has(path) ? (sharedRemoteCache.get(path) as T) : undefined)
   return { data, error: '', reload }
 }
 

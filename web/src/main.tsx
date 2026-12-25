@@ -811,17 +811,26 @@ function Console({ leave }: { leave: () => void }) {
   const safe = status?.safe_mode || status?.recovery.safe_mode
   const standalone = !safe && page === 'plugins' && new URLSearchParams(tab).get('view') === 'standalone'
   const updatePending = !!status?.update_pending
-  const projected = useRemote<Placement[]>(!safe && status?.plugins?.installed
-    ? '/rpkg/placements' : null, 15000, { clearOnRefresh: true })
+  const placementsPath = !safe && (status === undefined || status.plugins?.installed)
+    ? '/rpkg/placements' : null
+  const projected = useRemote<Placement[]>(placementsPath, 15000, { shareCache: true })
   projectedReloadRef.current = projected.reload
-  const pluginRunSync = `${status?.update_pending ? 1 : 0}:${status?.plugins?.running ?? 0}`
-  const prevPluginRunSync = useRef(pluginRunSync)
+  const pluginRunSync = status ? `${status.update_pending ? 1 : 0}:${status.plugins?.running ?? 0}` : null
+  const prevPluginRunSync = useRef<string | null>(null)
+  const prevPlacementsPath = useRef<string | null>(placementsPath)
   useEffect(() => {
+    const pathJustEnabled = prevPlacementsPath.current === null && placementsPath !== null
+    prevPlacementsPath.current = placementsPath
+    if (pluginRunSync === null) return
+    if (prevPluginRunSync.current === null) {
+      prevPluginRunSync.current = pluginRunSync
+      return
+    }
     if (prevPluginRunSync.current === pluginRunSync) return
     prevPluginRunSync.current = pluginRunSync
-    if (!safe && status?.plugins?.installed) void projected.reload()
-  }, [pluginRunSync, safe, status?.plugins?.installed, projected.reload])
-  const slots = safe || projected.error ? [] : projected.data ?? []
+    if (!pathJustEnabled && !safe && status?.plugins?.installed) void projected.reload()
+  }, [placementsPath, pluginRunSync, safe, status?.plugins?.installed, projected.reload])
+  const slots = safe || !status?.plugins?.installed ? [] : projected.data ?? []
   const menu = menuPlacements(slots)
   useEffect(() => {
     document.title = `${safe ? t.safe : t.pages[page]} · ZTEPlus`

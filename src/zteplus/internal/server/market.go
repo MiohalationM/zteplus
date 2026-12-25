@@ -531,6 +531,7 @@ var (
 	marketInstallTimeout      = 120 * time.Second
 	marketMaxResumeAttempts   = 3
 	marketRetryBackoff        = 1 * time.Second
+	marketOfficialCDNBase     = "https://dl.zteplus.org"
 	marketMirrorPrefixes      = []string{"https://edgeone.gh-proxy.org/", "https://gh-proxy.org/", "https://gh-proxy.com/"}
 	marketMirrorHeaderTimeout = 10 * time.Second
 	marketMirrorIdleTimeout   = 20 * time.Second
@@ -1839,6 +1840,37 @@ type marketDownloadCandidate struct {
 	idleTimeout   time.Duration
 }
 
+func officialMarketAssetCDN(downloadURL string) (cdnURL, cdnHost, label string, ok bool) {
+	base, host := normalizeMarketMirrorPrefix(marketOfficialCDNBase)
+	if base == "" || host == "" {
+		return "", "", "", false
+	}
+	u, err := url.Parse(strings.TrimSpace(downloadURL))
+	if err != nil || u.Opaque != "" || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", "", "", false
+	}
+	rawParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+	decParts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(rawParts) != 6 || len(decParts) != 6 {
+		return "", "", "", false
+	}
+	if !strings.EqualFold(decParts[0], "MiohalationM") || decParts[2] != "releases" || decParts[3] != "download" {
+		return "", "", "", false
+	}
+	repoName := decParts[1]
+	if !strings.HasPrefix(repoName, "zteplus-plugin-") || len(repoName) <= len("zteplus-plugin-") {
+		return "", "", "", false
+	}
+	for _, idx := range []int{1, 4, 5} {
+		if rawParts[idx] == "" || decParts[idx] == "" || decParts[idx] == "." || decParts[idx] == ".." ||
+			strings.ContainsAny(decParts[idx], `/\`) {
+			return "", "", "", false
+		}
+	}
+	return base + "plugins/" + rawParts[1] + "/" + rawParts[4] + "/" + rawParts[5], host, "官方加速 " + host, true
+}
+
 func downloadMarketAssetWithMirrors(ctx context.Context, c *http.Client, repo string, pkg marketAsset, tmp *os.File, strictContentLength bool, obs *marketObserver) (int64, error) {
 	var candidates []marketDownloadCandidate
 	// Public mirrors are only eligible when GitHub provided a native SHA-256
@@ -1846,6 +1878,15 @@ func downloadMarketAssetWithMirrors(ctx context.Context, c *http.Client, repo st
 	// fallback loop before exiting (never risking an unverified same-size mirror
 	// payload bypassing fallback to direct GitHub).
 	if pkg.downloadURL != "" && pkg.sha256Hex != "" {
+		if cdnURL, cdnHost, cdnLabel, ok := officialMarketAssetCDN(pkg.downloadURL); ok {
+			candidates = append(candidates, marketDownloadCandidate{
+				url:           cdnURL,
+				label:         cdnLabel,
+				mirrorHost:    cdnHost,
+				headerTimeout: marketMirrorHeaderTimeout,
+				idleTimeout:   marketMirrorIdleTimeout,
+			})
+		}
 		seen := make(map[string]bool, len(marketMirrorPrefixes))
 		for _, rawPrefix := range marketMirrorPrefixes {
 			prefix, host := normalizeMarketMirrorPrefix(rawPrefix)
@@ -1937,6 +1978,14 @@ func fetchMarketPubKey(ctx context.Context, c *http.Client, repo string, key mar
 	}
 	var candidates []marketDownloadCandidate
 	if key.sha256Hex != "" && key.downloadURL != "" {
+		if cdnURL, cdnHost, cdnLabel, ok := officialMarketAssetCDN(key.downloadURL); ok {
+			candidates = append(candidates, marketDownloadCandidate{
+				url:           cdnURL,
+				label:         cdnLabel,
+				mirrorHost:    cdnHost,
+				headerTimeout: marketMirrorHeaderTimeout,
+			})
+		}
 		seen := make(map[string]bool, len(marketMirrorPrefixes))
 		for _, rawPrefix := range marketMirrorPrefixes {
 			prefix, host := normalizeMarketMirrorPrefix(rawPrefix)

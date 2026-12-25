@@ -227,6 +227,7 @@ func (a *App) signedHostOptions() rpkghost.Options {
 		LANIP:               a.pluginIP,
 		LANBridge:           cfg.Dataplane.BrIface,
 		DNSPort:             cfg.DNS.EffectiveRealDNSPort(),
+		CAFile:              a.caFile(),
 		UpstreamDNS:         a.pluginUpstreamDNS,
 		EnableHostBridge:    true,
 		USBActiveVolume:     a.activeUSBVolume,

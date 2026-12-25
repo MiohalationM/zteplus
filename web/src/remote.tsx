@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useState } from 'preact/hooks'
 import { ArrowUpRight, Download, Globe, Network, Play, Plus, ShieldCheck } from 'lucide-preact'
 import { useRemote } from './api'
 import { ReleaseModal } from './plugin-market'
 import { OFFICIAL_RUNTIME_ID, type PluginInventory, type PluginItem } from './rpkg'
 import { pluginControl } from './rpkg-api'
+import { PluginFrame } from './rpkg-frame'
 import { Badge, Button, Card, Failure, Loader, Selection, useAction, useConsole } from './ui'
 
 type RemoteCatalogItem = {
@@ -46,12 +47,10 @@ function CatalogIcon({ id }: { id: string }) {
 
 export default function RemoteAccessPage() {
   const { tab, reload: reloadConsole, notify } = useConsole()
-  const source = useRemote<PluginInventory>('/rpkg', 10000)
+  const source = useRemote<PluginInventory>('/rpkg', 10000, { shareCache: true })
   const startAction = useAction()
   const [selectedId, setSelectedId] = useState('')
   const [installRepo, setInstallRepo] = useState<string>()
-  const [frameHeight, setFrameHeight] = useState<number | null>(null)
-  const iframeRef = useRef<HTMLIFrameElement>(null)
 
   const inv = source.data
   const allItems = inv?.items ?? []
@@ -80,35 +79,15 @@ export default function RemoteAccessPage() {
     }
   }, [queryUi, installedEntries.map((x) => `${x.item.id}:${x.item.running ? 1 : 0}`).join(',')])
 
-  const activeEntry = installedEntries.find((x) => x.item.id === selectedId) ?? installedEntries[0]
+  const effectiveSelectedId =
+    selectedId && installedEntries.some((x) => x.item.id === selectedId)
+      ? selectedId
+      : queryUi && installedEntries.some((x) => x.item.id === queryUi)
+        ? queryUi
+        : (installedEntries.find((x) => x.item.running && x.item.web_ui_path) ?? installedEntries[0])?.item.id ?? ''
+  const activeEntry = installedEntries.find((x) => x.item.id === effectiveSelectedId) ?? installedEntries[0]
   const activeItem = activeEntry?.item
   const activeReady = !!(inv?.available && activeItem && (activeItem.running || activeItem.manifest.kind === 'page') && activeItem.web_ui_path)
-
-  useEffect(() => {
-    setFrameHeight(null)
-  }, [activeItem?.id])
-
-  useEffect(() => {
-    if (!activeItem?.id) return
-    const onMessage = (e: MessageEvent) => {
-      if (e.origin !== window.location.origin) return
-      if (!iframeRef.current || e.source !== iframeRef.current.contentWindow) return
-      const data = e.data as { type?: unknown; height?: unknown; message?: unknown; tone?: unknown } | null
-      if (!data || typeof data !== 'object') return
-      if (data.type === 'zteplus-rpkg-toast' && typeof data.message === 'string') {
-        const msg = data.message.trim().slice(0, 160)
-        if (!msg) return
-        notify(msg, data.tone === 'warn' || data.tone === 'err' ? 'warn' : 'ok')
-        return
-      }
-      if (data.type !== 'zteplus-rpkg-height') return
-      if (typeof data.height !== 'number' || !Number.isFinite(data.height)) return
-      const next = Math.max(420, Math.min(8000, Math.ceil(data.height)))
-      setFrameHeight((prev) => (prev === next ? prev : next))
-    }
-    window.addEventListener('message', onMessage)
-    return () => window.removeEventListener('message', onMessage)
-  }, [activeItem?.id, notify])
 
   async function refreshAll() {
     await Promise.all([source.reload(), reloadConsole()])
@@ -191,12 +170,11 @@ export default function RemoteAccessPage() {
               <small class="muted">{inv?.reason || '插件宿主尚未就绪，请稍候自动刷新。'}</small>
             </Card>
           ) : activeReady && activeItem?.web_ui_path ? (
-            <iframe
-              ref={iframeRef}
-              class="rpkg-frame rpkg-frame-seamless"
+            <PluginFrame
+              key={`${activeItem.id}:${activeItem.web_ui_path}`}
               src={activeItem.web_ui_path}
               title={activeItem.manifest.name}
-              style={frameHeight ? { height: `${frameHeight}px` } : undefined}
+              notify={notify}
             />
           ) : activeItem ? (
             <Card title={activeEntry?.cat.name}>

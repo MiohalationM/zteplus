@@ -133,6 +133,7 @@ type Options struct {
 	LANIP               netip.Addr
 	LANBridge           string
 	DNSPort             int
+	CAFile              string
 	UpstreamDNS         func() string
 	DevicesSnapshot     func() any
 	NetworkSnapshot     func() any

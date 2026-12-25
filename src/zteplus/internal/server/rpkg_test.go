@@ -895,3 +895,110 @@ func TestRPKGInstallAndActionSurviveClientDisconnect(t *testing.T) {
 		t.Fatalf("action ctx was canceled on client disconnect: %v", actErr)
 	}
 }
+
+type stubRPKGUIBackend struct {
+	*devmock.SignedRouter
+	serve func(w http.ResponseWriter, r *http.Request, id, rest string)
+}
+
+func (s *stubRPKGUIBackend) RPKGServeUI(w http.ResponseWriter, r *http.Request, id, rest string) {
+	s.serve(w, r, id, rest)
+}
+
+func TestRPKGUIStaticAssetCacheControl(t *testing.T) {
+	be, err := devmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(be.Close)
+	hash, _ := auth.HashPassword("test-password-123")
+	_ = be.SetPasswordHash(hash)
+	stub := &stubRPKGUIBackend{
+		SignedRouter: &devmock.SignedRouter{Backend: be},
+		serve: func(w http.ResponseWriter, r *http.Request, id, rest string) {
+			switch rest {
+			case "missing.js":
+				http.Error(w, "not found", http.StatusNotFound)
+			case "secret.js":
+				w.Header().Set("Content-Type", "application/javascript")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("// dynamic"))
+			case "revalidate.js":
+				w.Header().Set("Content-Type", "application/javascript")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("// revalidate"))
+			case "public.js":
+				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+				w.Header().Set("Cache-Control", "public, max-age=86400")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("// clamped"))
+			case "html-as.js":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<html>error</html>"))
+			case "cookie.js":
+				w.Header().Set("Content-Type", "application/javascript")
+				w.Header().Set("Set-Cookie", "a=1")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("// cookie"))
+			case "notmod.css":
+				w.WriteHeader(http.StatusNotModified)
+			case "style.css":
+				w.Header().Set("Content-Type", "text/css; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("body{}"))
+			case "app.js":
+				w.Header().Set("Content-Type", "application/javascript")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("console.log(1)"))
+			case "assets/icon.svg":
+				w.Header().Set("Content-Type", "image/svg+xml")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<svg/>"))
+			default:
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("ok"))
+			}
+		},
+	}
+	srv := server.New(stub, server.Config{SessionTTL: 0, DevMock: true})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	c := newClient(t, ts)
+	c.login()
+
+	for _, tc := range []struct {
+		path     string
+		wantCode int
+		wantCC   string
+	}{
+		{"/api/v1/rpkg-ui/ssh-tunnel/style.css", http.StatusOK, "private, max-age=300"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/app.js", http.StatusOK, "private, max-age=300"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/assets/icon.svg", http.StatusOK, "private, max-age=300"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/public.js", http.StatusOK, "private, max-age=300"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/notmod.css", http.StatusNotModified, "private, max-age=300"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/", http.StatusOK, "no-store"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/index.html", http.StatusOK, "no-store"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/api/status", http.StatusOK, "no-store"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/api/app.js", http.StatusOK, "no-store"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/missing.js", http.StatusNotFound, "no-store"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/secret.js", http.StatusOK, "no-store"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/revalidate.js", http.StatusOK, "no-store"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/html-as.js", http.StatusOK, "no-store"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/cookie.js", http.StatusOK, "no-store"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			resp, _, _ := c.doRaw(http.MethodGet, tc.path, nil, false)
+			if resp.StatusCode != tc.wantCode {
+				t.Fatalf("GET %s status = %d, want %d", tc.path, resp.StatusCode, tc.wantCode)
+			}
+			if got := resp.Header.Get("Cache-Control"); got != tc.wantCC {
+				t.Fatalf("GET %s Cache-Control = %q, want %q", tc.path, got, tc.wantCC)
+			}
+		})
+	}
+}

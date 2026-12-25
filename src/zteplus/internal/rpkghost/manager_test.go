@@ -2372,3 +2372,64 @@ func TestPluginPackageAndCustomIconLifecycle(t *testing.T) {
 		t.Fatalf("reverted Icon() = (%q, %q, %v)", raw, mime, err)
 	}
 }
+
+func TestPluginEnvInjectsValidCAFileOnly(t *testing.T) {
+	manifest := rpkg.Manifest{ID: "ddns-ca", Version: "1.0.0", Kind: "service"}
+	hasSSL := func(env []string) (string, bool) {
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "SSL_CERT_FILE=") {
+				return strings.TrimPrefix(kv, "SSL_CERT_FILE="), true
+			}
+		}
+		return "", false
+	}
+
+	// 1. Existing non-empty regular file injects SSL_CERT_FILE into plugin env.
+	caPath := filepath.Join(t.TempDir(), "ca-certificates.crt")
+	if err := os.WriteFile(caPath, []byte("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mValid, err := New(Options{
+		Root:          filepath.Join(t.TempDir(), "rpkg"),
+		Runtime:       filepath.Join(t.TempDir(), "run"),
+		CAFile:        caPath,
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars := mValid.pluginVars(manifest)
+	if vars["SSL_CERT_FILE"] != caPath {
+		t.Fatalf("pluginVars SSL_CERT_FILE = %q, want %q", vars["SSL_CERT_FILE"], caPath)
+	}
+	if got, ok := hasSSL(buildPluginEnv(manifest, vars)); !ok || got != caPath {
+		t.Fatalf("buildPluginEnv SSL_CERT_FILE = (%q, %v), want (%q, true)", got, ok, caPath)
+	}
+
+	// 2. Unset, missing, zero-byte, and directory CAFile paths must NOT inject SSL_CERT_FILE.
+	emptyFile := filepath.Join(t.TempDir(), "empty.crt")
+	if err := os.WriteFile(emptyFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, badPath := range map[string]string{
+		"empty":   "",
+		"missing": filepath.Join(t.TempDir(), "missing.crt"),
+		"zero":    emptyFile,
+		"dir":     t.TempDir(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, err := New(Options{
+				Root:          filepath.Join(t.TempDir(), "rpkg"),
+				Runtime:       filepath.Join(t.TempDir(), "run"),
+				CAFile:        badPath,
+				DisableCgroup: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := hasSSL(buildPluginEnv(manifest, m.pluginVars(manifest))); ok {
+				t.Fatalf("unexpected SSL_CERT_FILE=%q for %s CAFile", got, name)
+			}
+		})
+	}
+}

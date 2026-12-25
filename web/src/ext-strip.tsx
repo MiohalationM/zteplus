@@ -29,7 +29,7 @@ export function ExtensionStrip({
   items: OfficialExtension[]
 }) {
   const { status, reload: reloadConsole, notify } = useConsole()
-  const inv = useRemote<PluginInventory>((status.plugins?.installed ?? 0) > 0 ? '/rpkg' : null, 0)
+  const inv = useRemote<PluginInventory>((status.plugins?.installed ?? 0) > 0 ? '/rpkg' : null, 0, { shareCache: true })
   const [installRepo, setInstallRepo] = useState<string>()
   const [startingId, setStartingId] = useState('')
   const installed = inv.data?.items ?? []

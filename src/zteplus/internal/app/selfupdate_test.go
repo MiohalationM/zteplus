@@ -3930,4 +3930,56 @@ func TestSelfUpdateOfficialCDNPreferredFirst(t *testing.T) {
 			t.Fatalf("order=%v want %v", order, want)
 		}
 	})
+
+	// 4. Online fetch must fail fast BEFORE downloading package when tmpfs fits the
+	// compressed package but lacks headroom for package + decompressed ELF peak.
+	t.Run("preflight_rejects_low_tmpfs_before_downloading_package", func(t *testing.T) {
+		pkgDownloads := 0
+		bigMan := makeSignedTestManifest(priv, "9.14.0", officialPkgURL, bytes.Repeat([]byte("A"), 3<<20))
+
+		a := newApp(t, func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case cdnManifestURL, officialManifestURL:
+				raw := mustJSONBytes(t, bigMan)
+				return &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: int64(len(raw)), Body: io.NopCloser(bytes.NewReader(raw)), Request: req}, nil
+			default:
+				pkgDownloads++
+				return &http.Response{StatusCode: 500, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("should not download")), Request: req}, nil
+			}
+		})
+		// 14 MiB free is enough for 3+4=7 MiB compressed pkg, but NOT 3+12+4=19 MiB peak.
+		a.opts.RuntimeFreeSpace = func(string) (int64, error) { return 14 << 20, nil }
+		_, err = a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{Action: "fetch", ManifestURL: officialManifestURL})
+		if err == nil || !strings.Contains(err.Error(), "tmpfs") {
+			t.Fatalf("expected tmpfs space error before download, got: %v", err)
+		}
+		if pkgDownloads != 0 {
+			t.Fatalf("downloaded package %d times despite insufficient tmpfs peak space", pkgDownloads)
+		}
+	})
+
+	// 5. Direct-URL / unknown-size fetch keeps compressed-size preflight so a small
+	// package is not falsely rejected with a 29 MiB worst-case peak check.
+	t.Run("unknown_size_direct_fetch_not_over_rejected_by_max_peak", func(t *testing.T) {
+		a := newApp(t, func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case cdnPkgURL, officialPkgURL:
+				return &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: int64(len(pkg)), Body: io.NopCloser(bytes.NewReader(pkg)), Request: req}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})
+		// 14 MiB free is < 29 MiB (5 + 20 + 4), but >= 9 MiB (5 + 4) and easily fits small pkg + ELF + 4 MiB.
+		a.opts.RuntimeFreeSpace = func(string) (int64, error) { return 14 << 20, nil }
+		prev, err := a.PreviewUpdate(t.Context(), server.UpdatePreviewRequest{
+			Action:  "fetch",
+			URL:     officialPkgURL,
+			SHA256:  pkgSUM,
+			Version: "9.14.0",
+		})
+		if err != nil || prev.PackageSHA256 != pkgSUM {
+			t.Fatalf("direct unknown-size fetch failed with 14 MiB free: prev=%+v err=%v", prev, err)
+		}
+	})
 }

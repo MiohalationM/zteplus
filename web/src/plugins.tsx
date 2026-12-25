@@ -19,6 +19,7 @@ import {
   ejectUSBVolume, fetchPluginConfig, fetchPluginLogs, inspectPackage, installPackage,
   pluginControl, runCustomAction, unbindUSBVolume, uploadPluginIcon, type UploadProgress,
 } from './rpkg-api'
+import { PluginFrame } from './rpkg-frame'
 import { SpaceCleanupPanel } from './space-cleanup'
 import { Badge, Button, bytes, Card, Confirm, CopyButton, Failure, Loader, Modal, Password, Select, Selection, Toggle, useAction, useConsole, useModalClose, type Close } from './ui'
 
@@ -1692,7 +1693,7 @@ export function USBStorageModal({
 
 export default function PluginsPage() {
   const { status, tab, reload: reloadConsole, notify } = useConsole()
-  const source = useRemote<PluginInventory>('/rpkg', 10000)
+  const source = useRemote<PluginInventory>('/rpkg', 10000, { shareCache: true })
   const usbSource = useRemote<USBStorageStatus>('/rpkg/usb', 15000)
   const recipesSource = useRemote<{ recipes: BackupPluginRecipe[] }>('/system/backup/plugin-recipes', 0)
   const sysInfo = useRemote<{ hardware?: HardwareProfile }>('/system/info', 0)
@@ -1794,37 +1795,11 @@ export default function PluginsPage() {
   )
   const recipes = recipesSource.data?.recipes ?? []
 
-  const iframeRef = useRef<HTMLIFrameElement>(null)
-  const [frameHeight, setFrameHeight] = useState<number | null>(null)
   const params = new URLSearchParams(tab ?? '')
   const uiId = params.get('ui')
   const standalone = params.get('view') === 'standalone'
   const uiTarget = uiId ? items.find((i) => i.id === uiId) : undefined
   const uiReady = !!(inv?.available && uiTarget && (uiTarget.running || uiTarget.manifest.kind === 'page') && uiTarget.web_ui_path)
-
-  useEffect(() => {
-    setFrameHeight(null)
-    if (!uiId) return
-    const onMessage = (e: MessageEvent) => {
-      if (e.origin !== window.location.origin) return
-      if (!iframeRef.current || e.source !== iframeRef.current.contentWindow) return
-      const data = e.data as { type?: unknown; height?: unknown; message?: unknown; tone?: unknown } | null
-      if (!data || typeof data !== 'object') return
-      if (data.type === 'zteplus-rpkg-toast' && typeof data.message === 'string') {
-        const msg = data.message.trim().slice(0, 160)
-        if (!msg) return
-        const tone = data.tone === 'warn' || data.tone === 'err' ? 'warn' : 'ok'
-        notify(msg, tone)
-        return
-      }
-      if (data.type !== 'zteplus-rpkg-height') return
-      if (typeof data.height !== 'number' || !Number.isFinite(data.height)) return
-      const next = Math.max(420, Math.min(8000, Math.ceil(data.height)))
-      setFrameHeight((prev) => (prev === next ? prev : next))
-    }
-    window.addEventListener('message', onMessage)
-    return () => window.removeEventListener('message', onMessage)
-  }, [uiId, notify])
 
   if (uiId) {
     return (
@@ -1860,12 +1835,12 @@ export default function PluginsPage() {
             <small class="muted">{inv?.reason || '插件宿主尚未就绪，请稍候自动刷新。'}</small>
           </Card>
         ) : uiReady && uiTarget?.web_ui_path ? (
-          <iframe
-            ref={iframeRef}
-            class="rpkg-frame rpkg-frame-seamless"
+          <PluginFrame
+            key={`${uiTarget.id}:${uiTarget.web_ui_path}:${standalone ? '1' : '0'}`}
             src={uiTarget.web_ui_path}
             title={uiTarget.manifest.name}
-            style={frameHeight && !standalone ? { height: `${frameHeight}px` } : undefined}
+            standalone={standalone}
+            notify={notify}
           />
         ) : uiTarget && !uiTarget.running && uiTarget.manifest.kind !== 'page' ? (
           <Card title={uiTarget.manifest.web_ui?.title || uiTarget.manifest.name}>

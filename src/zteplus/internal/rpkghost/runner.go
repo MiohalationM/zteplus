@@ -229,6 +229,11 @@ func (host *Manager) pluginVarsWithDirs(m rpkg.Manifest, notifyToken string, ap 
 	if box := strings.TrimSpace(host.o.BuiltinBoxPath); box != "" {
 		vars["RPKG_BUILTIN_BOX"] = box
 	}
+	if caFile := strings.TrimSpace(host.o.CAFile); caFile != "" {
+		if st, err := os.Stat(caFile); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+			vars["SSL_CERT_FILE"] = caFile
+		}
+	}
 	if host.notify != nil && notifyToken != "" {
 		vars["RPKG_NOTIFY_URL"] = host.notify.URL()
 		vars["RPKG_NOTIFY_TOKEN"] = notifyToken

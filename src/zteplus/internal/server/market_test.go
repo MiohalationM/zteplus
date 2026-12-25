@@ -1291,6 +1291,7 @@ func saveMarketKnobs(t *testing.T) {
 	origInstall := marketInstallTimeout
 	origRetries := marketMaxResumeAttempts
 	origBackoff := marketRetryBackoff
+	origOfficialCDN := marketOfficialCDNBase
 	origMirrors := marketMirrorPrefixes
 	origMirrorHdr := marketMirrorHeaderTimeout
 	origMirrorIdle := marketMirrorIdleTimeout
@@ -1304,6 +1305,7 @@ func saveMarketKnobs(t *testing.T) {
 		marketInstallTimeout = origInstall
 		marketMaxResumeAttempts = origRetries
 		marketRetryBackoff = origBackoff
+		marketOfficialCDNBase = origOfficialCDN
 		marketMirrorPrefixes = origMirrors
 		marketMirrorHeaderTimeout = origMirrorHdr
 		marketMirrorIdleTimeout = origMirrorIdle
@@ -4486,4 +4488,149 @@ func TestHasMatchingSharedRuntimeBuiltinAliases(t *testing.T) {
 			t.Errorf("unexpected match for %s", alias)
 		}
 	}
+}
+
+func TestMarketOfficialPluginCDNFirstAndFallback(t *testing.T) {
+	saveMarketKnobs(t)
+
+	const (
+		cdnBase      = "https://dl.zteplus.org"
+		mirror1      = "https://m1.example.test/"
+		officialRepo = "MiohalationM/zteplus-plugin-ddns"
+		officialPkg  = "https://github.com/MiohalationM/zteplus-plugin-ddns/releases/download/v1.2.0/ddns.rpkg"
+		officialKey  = "https://github.com/MiohalationM/zteplus-plugin-ddns/releases/download/v1.2.0/publisher.pub"
+		cdnPkg       = "https://dl.zteplus.org/plugins/zteplus-plugin-ddns/v1.2.0/ddns.rpkg"
+		cdnKey       = "https://dl.zteplus.org/plugins/zteplus-plugin-ddns/v1.2.0/publisher.pub"
+		commRepo     = "someone/zteplus-plugin-demo"
+		commPkg      = "https://github.com/someone/zteplus-plugin-demo/releases/download/v1.0.0/demo.rpkg"
+	)
+	marketOfficialCDNBase = cdnBase
+	marketMirrorPrefixes = []string{mirror1}
+
+	pkgBytes, keyText := makeMarketDemoRPKG(t)
+	pkgSHA := sha256HexBytes(pkgBytes)
+	keyBytes := []byte(keyText)
+	keySHA := sha256HexBytes(keyBytes)
+	badPkg := append([]byte(nil), pkgBytes...)
+	badPkg[0] ^= 0xff
+
+	newTmp := func(t *testing.T) *os.File {
+		t.Helper()
+		f, err := os.CreateTemp(t.TempDir(), "official-cdn-*.rpkg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		return f
+	}
+
+	// 1. Official plugin asset + pubkey hit dl.zteplus.org first with label "官方加速 dl.zteplus.org".
+	t.Run("official_plugin_hits_cdn_first", func(t *testing.T) {
+		var urls, labels []string
+		c := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+			urls = append(urls, req.URL.String())
+			switch req.URL.String() {
+			case cdnPkg:
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkgBytes)), ContentLength: int64(len(pkgBytes)), Request: req}, nil
+			case cdnKey:
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(keyBytes)), ContentLength: int64(len(keyBytes)), Request: req}, nil
+			default:
+				t.Fatalf("expected only official CDN hits, got %s", req.URL.String())
+				return nil, nil
+			}
+		})}
+		obs := &marketObserver{onUpdate: func(fn func(*marketProgress)) {
+			var p marketProgress
+			fn(&p)
+			if p.Source != "" {
+				labels = append(labels, p.Source)
+			}
+		}}
+		tmp := newTmp(t)
+		n, err := downloadMarketAssetWithMirrors(t.Context(), c, officialRepo, marketAsset{
+			ID: 11, Name: "ddns.rpkg", Size: int64(len(pkgBytes)), sha256Hex: pkgSHA, downloadURL: officialPkg,
+		}, tmp, true, obs)
+		if err != nil || n != int64(len(pkgBytes)) {
+			t.Fatalf("download failed: n=%d err=%v", n, err)
+		}
+		var cache marketCache
+		if _, err := fetchMarketPubKey(t.Context(), c, officialRepo, marketAsset{
+			ID: 12, Name: "publisher.pub", Size: int64(len(keyBytes)), sha256Hex: keySHA, downloadURL: officialKey,
+		}, &cache, nil); err != nil {
+			t.Fatalf("fetchMarketPubKey failed: %v", err)
+		}
+		if strings.Join(urls, ",") != cdnPkg+","+cdnKey {
+			t.Fatalf("urls=%v want [%s %s]", urls, cdnPkg, cdnKey)
+		}
+		if len(labels) != 1 || labels[0] != "官方加速 dl.zteplus.org" {
+			t.Fatalf("labels=%v want [官方加速 dl.zteplus.org]", labels)
+		}
+	})
+
+	// 2. Tampered/HTTP-502 official CDN falls back cleanly to third-party mirror then direct.
+	t.Run("official_cdn_failure_and_mismatch_fall_back", func(t *testing.T) {
+		var order []string
+		c := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case cdnPkg:
+				order = append(order, "cdn-bad")
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(badPkg)), ContentLength: int64(len(badPkg)), Request: req}, nil
+			case mirror1 + officialPkg:
+				order = append(order, "mirror")
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkgBytes)), ContentLength: int64(len(pkgBytes)), Request: req}, nil
+			case cdnKey:
+				order = append(order, "cdn-key-502")
+				return &http.Response{StatusCode: 502, Body: io.NopCloser(strings.NewReader("bad gateway")), Request: req}, nil
+			case mirror1 + officialKey:
+				order = append(order, "mirror-key")
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(keyBytes)), ContentLength: int64(len(keyBytes)), Request: req}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})}
+		tmp := newTmp(t)
+		if _, err := downloadMarketAssetWithMirrors(t.Context(), c, officialRepo, marketAsset{
+			ID: 11, Name: "ddns.rpkg", Size: int64(len(pkgBytes)), sha256Hex: pkgSHA, downloadURL: officialPkg,
+		}, tmp, true, nil); err != nil {
+			t.Fatalf("fallback download failed: %v", err)
+		}
+		var cache marketCache
+		if _, err := fetchMarketPubKey(t.Context(), c, officialRepo, marketAsset{
+			ID: 12, Name: "publisher.pub", Size: int64(len(keyBytes)), sha256Hex: keySHA, downloadURL: officialKey,
+		}, &cache, nil); err != nil {
+			t.Fatalf("fallback pubkey failed: %v", err)
+		}
+		if strings.Join(order, ",") != "cdn-bad,mirror,cdn-key-502,mirror-key" {
+			t.Fatalf("order=%v", order)
+		}
+	})
+
+	// 3. Community repo and non-plugin MiohalationM repos never map to official CDN.
+	t.Run("non_official_repos_do_not_map", func(t *testing.T) {
+		for _, bad := range []string{
+			commPkg,
+			"https://github.com/MiohalationM/zteplus/releases/download/v2.3.0/zteplus.xz",
+			"https://github.com/MiohalationM/zteplus-plugin-/releases/download/v1.0.0/a.rpkg",
+			"https://github.com/MiohalationM/zteplus-plugin-ddns/releases/download/v1.0.0/../a.rpkg",
+		} {
+			if got, _, _, ok := officialMarketAssetCDN(bad); ok {
+				t.Fatalf("officialMarketAssetCDN(%q) unexpectedly mapped to %q", bad, got)
+			}
+		}
+		var gotURL string
+		c := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+			gotURL = req.URL.String()
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(pkgBytes)), ContentLength: int64(len(pkgBytes)), Request: req}, nil
+		})}
+		tmp := newTmp(t)
+		if _, err := downloadMarketAssetWithMirrors(t.Context(), c, commRepo, marketAsset{
+			ID: 21, Name: "demo.rpkg", Size: int64(len(pkgBytes)), sha256Hex: pkgSHA, downloadURL: commPkg,
+		}, tmp, true, nil); err != nil {
+			t.Fatalf("community download failed: %v", err)
+		}
+		if gotURL != mirror1+commPkg {
+			t.Fatalf("community repo hit %q, want %q", gotURL, mirror1+commPkg)
+		}
+	})
 }

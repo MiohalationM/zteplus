@@ -2229,7 +2229,22 @@ dd { text-align: right; min-width: 0; }
 .rpkg-back, .rpkg-embed-btn { min-height: 32px; padding: 0 10px; font-size: 13px; }
 .rpkg-embed-sep { color: var(--muted); opacity: .5; }
 .rpkg-embed-title { font-size: 15px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rpkg-frame-seamless { display: block; width: 100%; min-height: calc(100dvh - 148px); height: calc(100dvh - 148px); border: 0; border-radius: 14px; background: transparent; }
+.rpkg-frame-wrap { position: relative; width: 100%; }
+.rpkg-frame-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  min-height: 240px;
+  max-height: 360px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+.rpkg-frame-seamless { display: block; width: 100%; min-height: calc(100dvh - 148px); height: calc(100dvh - 148px); border: 0; border-radius: 14px; background: transparent; transition: opacity .18s ease; }
+.rpkg-frame-seamless.loading { opacity: 0; pointer-events: none; }
+.rpkg-frame-seamless.ready { opacity: 1; }
 .rpkg-standalone .rpkg-frame-seamless { height: calc(100dvh - 110px); min-height: 460px; }
 .rpkg-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 44px 20px; text-align: center; color: var(--muted); }
 .rpkg-empty b { font-size: 15.5px; color: var(--text); }
