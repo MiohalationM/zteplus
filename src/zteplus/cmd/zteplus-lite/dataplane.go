@@ -15,6 +15,7 @@ const (
 	chainDNSRedir  = "ZTEPLUS_DNS_REDIR"
 	chainDNS6Guard = "ZTEPLUS_DNS6_GUARD"
 	chainLiteGuard = "ZTEPLUS_LITE_GUARD"
+	chainPaused    = "ZTEPLUS_PAUSED"
 )
 
 type CmdRunner interface {
@@ -132,6 +133,9 @@ type DataplaneStatus struct {
 	IPv6Error        string `json:"ipv6_error,omitempty"`
 	LiteGuardActive  bool   `json:"lite_guard_active"`
 	LiteGuardError   string `json:"lite_guard_error,omitempty"`
+	PausedActive     bool   `json:"paused_active"`
+	PausedCount      int    `json:"paused_count"`
+	PausedError      string `json:"paused_error,omitempty"`
 	LastReconcile    string `json:"last_reconcile,omitempty"`
 }
 
@@ -176,6 +180,7 @@ func (d *Dataplane) Reconcile(ctx context.Context, cfg Config) DataplaneStatus {
 		lan = "br0"
 	}
 	bypassMACs := cleanBypassMACs(cfg.BypassMACs)
+	pausedMACs := cleanBypassMACs(cfg.PausedMACs)
 	httpPort := extractPort(cfg.ListenHTTP, DefaultHTTPPort)
 	dnsPort := extractPort(cfg.ListenDNS, DefaultDNSPort)
 	st := DataplaneStatus{
@@ -188,6 +193,19 @@ func (d *Dataplane) Reconcile(ctx context.Context, cfg Config) DataplaneStatus {
 		// Fail-closed: never tear down an existing ZTEPLUS_LITE_GUARD on error.
 	} else {
 		st.LiteGuardActive = true
+	}
+
+	if len(pausedMACs) > 0 {
+		if err := d.applyPausedLocked(ctx, lan, pausedMACs); err != nil {
+			st.PausedError = err.Error()
+		} else {
+			st.PausedActive = true
+			st.PausedCount = len(pausedMACs)
+		}
+	} else if d.status.PausedActive {
+		d.removePausedLocked(ctx)
+	} else {
+		d.removePausedIfPresentLocked(ctx)
 	}
 
 	if !cfg.DNSHijack {
@@ -204,7 +222,7 @@ func (d *Dataplane) Reconcile(ctx context.Context, cfg Config) DataplaneStatus {
 		}
 
 		if cfg.IPv6DNSGuard {
-			if err := d.applyIPv6Locked(ctx, lan, bypassMACs); err != nil {
+			if err := d.applyIPv6Locked(ctx, lan, bypassMACs, len(pausedMACs) > 0); err != nil {
 				st.IPv6GuardStatus = "unavailable"
 				st.IPv6Error = err.Error()
 				if !isLockError("ip6tables", err) {
@@ -226,16 +244,18 @@ func (d *Dataplane) Reconcile(ctx context.Context, cfg Config) DataplaneStatus {
 
 func (d *Dataplane) recordStatusLocked(st DataplaneStatus) {
 	d.status = st
-	sig := fmt.Sprintf("g=%v:%s|v4=%v:%s|v6=%s:%s",
+	sig := fmt.Sprintf("g=%v:%s|v4=%v:%s|v6=%s:%s|p=%v:%d:%s",
 		st.LiteGuardActive, st.LiteGuardError,
 		st.IPv4HijackActive, st.IPv4Error,
-		st.IPv6GuardStatus, st.IPv6Error)
-	hasErr := st.LiteGuardError != "" || st.IPv4Error != "" || st.IPv6Error != ""
+		st.IPv6GuardStatus, st.IPv6Error,
+		st.PausedActive, st.PausedCount, st.PausedError)
+	hasErr := st.LiteGuardError != "" || st.IPv4Error != "" || st.IPv6Error != "" || st.PausedError != ""
 	if sig != d.lastLogSig && (hasErr || d.lastHadErr) {
-		logMsg("dataplane state change: guard=%v(%s) ipv4=%v(%s) ipv6=%s(%s)",
+		logMsg("dataplane state change: guard=%v(%s) ipv4=%v(%s) ipv6=%s(%s) paused=%v/%d(%s)",
 			st.LiteGuardActive, st.LiteGuardError,
 			st.IPv4HijackActive, st.IPv4Error,
-			st.IPv6GuardStatus, st.IPv6Error)
+			st.IPv6GuardStatus, st.IPv6Error,
+			st.PausedActive, st.PausedCount, st.PausedError)
 	}
 	d.lastLogSig = sig
 	d.lastHadErr = hasErr
@@ -247,6 +267,7 @@ func (d *Dataplane) Remove(ctx context.Context) {
 	defer d.mu.Unlock()
 	d.closed = true
 	d.removeGuardLocked(ctx)
+	d.removePausedLocked(ctx)
 	d.removeIPv4Locked(ctx)
 	d.removeIPv6Locked(ctx)
 	d.status = DataplaneStatus{
@@ -318,7 +339,42 @@ func (d *Dataplane) removeIPv4Locked(ctx context.Context) {
 	d.removeChainLocked(ctx, "iptables", "nat", chainDNSRedir, "PREROUTING")
 }
 
-func (d *Dataplane) applyIPv6Locked(ctx context.Context, lan string, bypassMACs []string) error {
+func (d *Dataplane) applyPausedLocked(ctx context.Context, lan string, pausedMACs []string) error {
+	rules := make([][]string, 0, len(pausedMACs))
+	for _, mac := range pausedMACs {
+		rules = append(rules, []string{"-i", lan, "-m", "mac", "--mac-source", mac, "-j", "DROP"})
+	}
+	if err := d.ensureChainLocked(ctx, "iptables", "filter", chainPaused, rules, "FORWARD"); err != nil {
+		return err
+	}
+	// Best-effort IPv6 pause enforcement; IPv6 unavailability must not break IPv4 pause.
+	_ = d.ensureChainLocked(ctx, "ip6tables", "filter", chainPaused, rules, "FORWARD")
+	return nil
+}
+
+func (d *Dataplane) removePausedLocked(ctx context.Context) {
+	d.removeChainLocked(ctx, "iptables", "filter", chainPaused, "FORWARD")
+	d.removeChainLocked(ctx, "ip6tables", "filter", chainPaused, "FORWARD")
+}
+
+func (d *Dataplane) removePausedIfPresentLocked(ctx context.Context) {
+	for _, bin := range [...]string{"iptables", "ip6tables"} {
+		out, err := d.runner.Run(ctx, bin, "-t", "filter", "-S", chainPaused)
+		if err == nil && strings.Contains(out, chainPaused) {
+			d.removeChainLocked(ctx, bin, "filter", chainPaused, "FORWARD")
+			continue
+		}
+		if isLockError(bin, err) {
+			continue
+		}
+		fout, ferr := d.runner.Run(ctx, bin, "-t", "filter", "-S", "FORWARD")
+		if ferr == nil && strings.Contains(fout, "-j "+chainPaused) {
+			d.removeChainLocked(ctx, bin, "filter", chainPaused, "FORWARD")
+		}
+	}
+}
+
+func (d *Dataplane) applyIPv6Locked(ctx context.Context, lan string, bypassMACs []string, hasPaused bool) error {
 	rules := make([][]string, 0, 5+len(bypassMACs))
 	rules = append(rules, markReturnRule)
 	for _, mac := range bypassMACs {
@@ -330,7 +386,14 @@ func (d *Dataplane) applyIPv6Locked(ctx context.Context, lan string, bypassMACs 
 		[]string{"-i", lan, "-p", "tcp", "--dport", "53", "-j", "REJECT", "--reject-with", "icmp6-port-unreachable"},
 		[]string{"-i", lan, "-p", "tcp", "--dport", "853", "-j", "REJECT", "--reject-with", "icmp6-port-unreachable"},
 	)
-	return d.ensureChainLocked(ctx, "ip6tables", "filter", chainDNS6Guard, rules, "INPUT", "FORWARD")
+	if err := d.ensureChainTopLocked(ctx, "ip6tables", "filter", chainDNS6Guard, rules, 1, "INPUT"); err != nil {
+		return err
+	}
+	fwdMaxPos := 1
+	if hasPaused {
+		fwdMaxPos = 2
+	}
+	return d.ensureJumpAtTop(ctx, "ip6tables", "filter", "FORWARD", chainDNS6Guard, fwdMaxPos)
 }
 
 func (d *Dataplane) removeIPv6Locked(ctx context.Context) {

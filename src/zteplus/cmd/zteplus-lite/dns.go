@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -10,6 +12,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,10 +43,15 @@ const (
 	dotBackoffDur      = 30 * time.Second
 	maxDNSPacketLen    = 4096
 	maxCacheEntryBytes = 4096
-	maxCacheBytes      = 1_500_000 // 1.5 MiB
 	cacheEvictSample   = 32
 	maxIdleDoTPerHost  = 3
+
+	upstreamProtoUDP uint8 = iota
+	upstreamProtoDoT
+	upstreamProtoDoH
 )
+
+var maxCacheBytes = maxCacheBytesFor(runtime.GOARCH)
 
 var bootTime = time.Now()
 
@@ -51,9 +60,12 @@ func monoNowNano() int64 {
 }
 
 type UpstreamTarget struct {
-	Addr string // host:port
-	TLS  bool
-	SNI  string
+	Addr    string // host:port
+	TLS     bool
+	SNI     string
+	DoH     bool
+	DoHHost string
+	DoHPath string
 }
 
 type UpstreamPresetInfo struct {
@@ -65,8 +77,10 @@ type UpstreamPresetInfo struct {
 var BuiltinUpstreamPresets = []UpstreamPresetInfo{
 	{ID: "alidns-dot", Label: "AliDNS DoT (223.5.5.5:853 · 推荐)", Primary: "223.5.5.5:853#dns.alidns.com"},
 	{ID: "dnspod-dot", Label: "DNSPod DoT (1.12.12.12:853)", Primary: "1.12.12.12:853#dot.pub"},
+	{ID: "alidns-doh", Label: "AliDNS DoH (223.5.5.5:443 · HTTPS)", Primary: "https://223.5.5.5/dns-query#dns.alidns.com"},
+	{ID: "dnspod-doh", Label: "DNSPod DoH (1.12.12.12:443 · HTTPS)", Primary: "https://1.12.12.12/dns-query#doh.pub"},
 	{ID: "alidns-udp", Label: "AliDNS UDP (223.5.5.5:53 · 明文)", Primary: "223.5.5.5:53"},
-	{ID: "custom", Label: "自定义上游 (ip:853#sni 或 ip:53)", Primary: ""},
+	{ID: "custom", Label: "自定义上游 (DoT/DoH/UDP)", Primary: ""},
 }
 
 func resolveUpstreams(cfg Config) (primary []UpstreamTarget, udpFallback []UpstreamTarget) {
@@ -75,6 +89,28 @@ func resolveUpstreams(cfg Config) (primary []UpstreamTarget, udpFallback []Upstr
 		primary = []UpstreamTarget{
 			{Addr: "1.12.12.12:853", TLS: true, SNI: "dot.pub"},
 			{Addr: "120.53.53.53:853", TLS: true, SNI: "dot.pub"},
+		}
+		if cfg.AllowUDPFallbk {
+			udpFallback = []UpstreamTarget{
+				{Addr: "1.12.12.12:53"},
+				{Addr: "120.53.53.53:53"},
+			}
+		}
+	case "alidns-doh":
+		primary = []UpstreamTarget{
+			{Addr: "223.5.5.5:443", TLS: true, SNI: "dns.alidns.com", DoH: true, DoHHost: "dns.alidns.com", DoHPath: "/dns-query"},
+			{Addr: "223.6.6.6:443", TLS: true, SNI: "dns.alidns.com", DoH: true, DoHHost: "dns.alidns.com", DoHPath: "/dns-query"},
+		}
+		if cfg.AllowUDPFallbk {
+			udpFallback = []UpstreamTarget{
+				{Addr: "223.5.5.5:53"},
+				{Addr: "223.6.6.6:53"},
+			}
+		}
+	case "dnspod-doh":
+		primary = []UpstreamTarget{
+			{Addr: "1.12.12.12:443", TLS: true, SNI: "doh.pub", DoH: true, DoHHost: "doh.pub", DoHPath: "/dns-query"},
+			{Addr: "120.53.53.53:443", TLS: true, SNI: "doh.pub", DoH: true, DoHHost: "doh.pub", DoHPath: "/dns-query"},
 		}
 		if cfg.AllowUDPFallbk {
 			udpFallback = []UpstreamTarget{
@@ -119,12 +155,85 @@ func resolveUpstreams(cfg Config) (primary []UpstreamTarget, udpFallback []Upstr
 	return
 }
 
+func validateUpstreamHost(host string) error {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		ip := addr.Unmap()
+		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() ||
+			ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
+			return errors.New("disallowed upstream IP")
+		}
+		return nil
+	}
+	norm, ok := normalizeDomain(host)
+	if !ok {
+		return errors.New("invalid upstream host")
+	}
+	if norm == "localhost" || strings.HasSuffix(norm, ".localhost") {
+		return errors.New("disallowed upstream host")
+	}
+	return nil
+}
+
+func parseDoHUpstream(raw string) (UpstreamTarget, error) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "https://") {
+		return UpstreamTarget{}, errors.New("DoH upstream must use https://")
+	}
+	var sni string
+	if hash := strings.IndexByte(s, '#'); hash >= 0 {
+		sni = strings.TrimSpace(s[hash+1:])
+		s = strings.TrimSpace(s[:hash])
+		if sni == "" {
+			return UpstreamTarget{}, errors.New("empty SNI in DoH upstream")
+		}
+		if _, ok := normalizeDomain(sni); !ok {
+			return UpstreamTarget{}, errors.New("invalid DoH SNI")
+		}
+	}
+	u, err := parseHTTPURL(s)
+	if err != nil || u.scheme != "https" {
+		return UpstreamTarget{}, errors.New("invalid DoH URL (expected https://host[:port]/path[#sni])")
+	}
+	if err := validateUpstreamHost(u.host); err != nil {
+		return UpstreamTarget{}, err
+	}
+	if sni == "" {
+		sni = u.host
+	}
+	dohHost := sni
+	if strings.ContainsRune(dohHost, ':') {
+		dohHost = "[" + dohHost + "]"
+	}
+	if u.port != "443" {
+		dohHost += ":" + u.port
+	}
+	return UpstreamTarget{
+		Addr:    net.JoinHostPort(u.host, u.port),
+		TLS:     true,
+		SNI:     sni,
+		DoH:     true,
+		DoHHost: dohHost,
+		DoHPath: u.target,
+	}, nil
+}
+
 func parseCustomUpstreams(raw string) ([]UpstreamTarget, error) {
 	parts := strings.Split(raw, ",")
 	out := make([]UpstreamTarget, 0, len(parts))
 	for _, p := range parts {
 		s := strings.TrimSpace(p)
 		if s == "" {
+			continue
+		}
+		if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") {
+			target, err := parseDoHUpstream(s)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, target)
+			if len(out) >= 4 {
+				break
+			}
 			continue
 		}
 		var target UpstreamTarget
@@ -135,22 +244,10 @@ func parseCustomUpstreams(raw string) ([]UpstreamTarget, error) {
 		}
 		host, portStr, err := net.SplitHostPort(s)
 		if err != nil {
-			return nil, errors.New("expected host:port[#sni]")
+			return nil, errors.New("expected host:port[#sni] or https://host[:port]/path[#sni]")
 		}
-		if addr, err := netip.ParseAddr(host); err == nil {
-			ip := addr.Unmap()
-			if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() ||
-				ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
-				return nil, errors.New("disallowed upstream IP")
-			}
-		} else {
-			norm, ok := normalizeDomain(host)
-			if !ok {
-				return nil, errors.New("invalid upstream host")
-			}
-			if norm == "localhost" || strings.HasSuffix(norm, ".localhost") {
-				return nil, errors.New("disallowed upstream host")
-			}
+		if err := validateUpstreamHost(host); err != nil {
+			return nil, err
 		}
 		port := extractPort(":"+portStr, 0)
 		if port < 1 || port > 65535 {
@@ -178,6 +275,25 @@ func parseSplitDNSUpstream(raw string) (UpstreamTarget, string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || strings.ContainsRune(s, ',') {
 		return UpstreamTarget{}, "", errors.New("invalid split_dns upstream")
+	}
+	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") {
+		u, err := parseDoHUpstream(s)
+		if err != nil {
+			return UpstreamTarget{}, "", err
+		}
+		host, port, _ := net.SplitHostPort(u.Addr)
+		auth := host
+		if strings.ContainsRune(auth, ':') {
+			auth = "[" + auth + "]"
+		}
+		if port != "443" {
+			auth += ":" + port
+		}
+		canon := "https://" + auth + u.DoHPath
+		if u.SNI != "" && u.SNI != host {
+			canon += "#" + u.SNI
+		}
+		return u, canon, nil
 	}
 	hostPart, sni, hasHash := strings.Cut(s, "#")
 	hostPart = strings.TrimSpace(hostPart)
@@ -496,6 +612,81 @@ func (p *dotPool) closeAll() {
 	}
 }
 
+type dohConn struct {
+	conn *tls.Conn
+	br   *bufio.Reader
+}
+
+type dohPool struct {
+	mu    sync.Mutex
+	conns map[string][]*dohConn
+}
+
+func newDohPool() *dohPool {
+	return &dohPool{
+		conns: make(map[string][]*dohConn),
+	}
+}
+
+func (p *dohPool) take(key string) *dohConn {
+	p.mu.Lock()
+	list := p.conns[key]
+	if len(list) == 0 {
+		p.mu.Unlock()
+		return nil
+	}
+	last := len(list) - 1
+	c := list[last]
+	list[last] = nil
+	if last == 0 {
+		delete(p.conns, key)
+	} else {
+		p.conns[key] = list[:last]
+	}
+	p.mu.Unlock()
+	return c
+}
+
+func (p *dohPool) put(key string, c *dohConn) {
+	if c == nil || c.conn == nil {
+		return
+	}
+	var evicted *dohConn
+	p.mu.Lock()
+	list := p.conns[key]
+	for _, existing := range list {
+		if existing == c {
+			p.mu.Unlock()
+			return
+		}
+	}
+	if len(list) >= maxIdleDoTPerHost {
+		evicted = list[0]
+		copy(list, list[1:])
+		list[len(list)-1] = c
+		p.conns[key] = list
+	} else {
+		p.conns[key] = append(list, c)
+	}
+	p.mu.Unlock()
+	if evicted != nil {
+		_ = evicted.conn.Close()
+	}
+}
+
+func (p *dohPool) closeAll() {
+	p.mu.Lock()
+	var toClose []*dohConn
+	for k, list := range p.conns {
+		toClose = append(toClose, list...)
+		delete(p.conns, k)
+	}
+	p.mu.Unlock()
+	for _, c := range toClose {
+		_ = c.conn.Close()
+	}
+}
+
 type DNSStats struct {
 	Queries        uint64 `json:"queries"`
 	Blocked        uint64 `json:"blocked"`
@@ -503,6 +694,7 @@ type DNSStats struct {
 	HostsHits      uint64 `json:"hosts_hits"`
 	SplitDNSHits   uint64 `json:"split_dns_hits"`
 	DoTQueries     uint64 `json:"dot_queries"`
+	DoHQueries     uint64 `json:"doh_queries"`
 	UDPQueries     uint64 `json:"udp_queries"`
 	UDPFallbacks   uint64 `json:"udp_fallbacks"`
 	UpstreamErrors uint64 `json:"upstream_errors"`
@@ -516,6 +708,7 @@ type DNSServer struct {
 	adblock *Adblock
 	cache   *dnsCache
 	dotPool *dotPool
+	dohPool *dohPool
 
 	cfgMu       sync.RWMutex
 	cfg         Config
@@ -538,6 +731,7 @@ type DNSServer struct {
 	hostsHits      atomic.Uint64
 	splitDNSHits   atomic.Uint64
 	dotQueries     atomic.Uint64
+	dohQueries     atomic.Uint64
 	udpQueries     atomic.Uint64
 	udpFallbacks   atomic.Uint64
 	upstreamErrors atomic.Uint64
@@ -553,6 +747,7 @@ func NewDNSServer(cfg Config, adblock *Adblock, caPool *x509.CertPool, caLoaded 
 		adblock:  adblock,
 		cache:    newDNSCache(cfg.CacheSize),
 		dotPool:  newDotPool(),
+		dohPool:  newDohPool(),
 		caPool:   caPool,
 		caLoaded: caLoaded,
 	}
@@ -593,6 +788,7 @@ func (s *DNSServer) ApplyConfig(cfg Config) {
 	s.cache.setMax(cfg.CacheSize)
 	if prevPreset != cfg.UpstreamPreset || prevCustom != cfg.CustomUpstream || prevAllowUDP != cfg.AllowUDPFallbk || splitChanged {
 		s.dotPool.closeAll()
+		s.dohPool.closeAll()
 		s.dotBackoffUntil.Store(0)
 		s.cache.clear()
 	}
@@ -673,8 +869,10 @@ func (s *DNSServer) Close() {
 		_ = s.tcpLn.Close()
 	}
 	s.dotPool.closeAll()
+	s.dohPool.closeAll()
 	waitWithTimeout(&s.wg, 5*time.Second)
 	s.dotPool.closeAll()
+	s.dohPool.closeAll()
 }
 
 func (s *DNSServer) CAPool() *x509.CertPool {
@@ -697,6 +895,7 @@ func (s *DNSServer) Stats() DNSStats {
 		HostsHits:      s.hostsHits.Load(),
 		SplitDNSHits:   s.splitDNSHits.Load(),
 		DoTQueries:     s.dotQueries.Load(),
+		DoHQueries:     s.dohQueries.Load(),
 		UDPQueries:     s.udpQueries.Load(),
 		UDPFallbacks:   s.udpFallbacks.Load(),
 		UpstreamErrors: s.upstreamErrors.Load(),
@@ -864,7 +1063,9 @@ func (s *DNSServer) HandlePacket(req []byte, clientIP string) []byte {
 	if hasSplit {
 		s.splitDNSHits.Add(1)
 		cacheKey += "|s=" + splitTarget.Addr
-		if splitTarget.TLS {
+		if splitTarget.DoH {
+			cacheKey += "|h=" + splitTarget.DoHHost + splitTarget.DoHPath
+		} else if splitTarget.TLS {
 			cacheKey += "#" + splitTarget.SNI
 		}
 		now := time.Now()
@@ -876,7 +1077,12 @@ func (s *DNSServer) HandlePacket(req []byte, clientIP string) []byte {
 			resp []byte
 			err  error
 		)
-		if splitTarget.TLS {
+		if splitTarget.DoH {
+			resp, err = s.queryDoH(splitTarget, caPool, req)
+			if err == nil {
+				s.dohQueries.Add(1)
+			}
+		} else if splitTarget.TLS {
 			resp, err = s.queryDoT(splitTarget, caPool, req)
 			if err == nil {
 				s.dotQueries.Add(1)
@@ -902,15 +1108,18 @@ func (s *DNSServer) HandlePacket(req []byte, clientIP string) []byte {
 		return cached
 	}
 
-	// 5. Default upstream resolution (DoT with short backoff + automatic UDP fallback).
-	resp, usedDoT, usedFallback, err := s.forwardUpstream(req)
+	// 5. Default upstream resolution (DoT/DoH with short backoff + automatic UDP fallback).
+	resp, proto, usedFallback, err := s.forwardUpstream(req)
 	if err != nil {
 		s.upstreamErrors.Add(1)
 		return buildErrorResponse(req, dnsRcodeServFail)
 	}
-	if usedDoT {
+	switch proto {
+	case upstreamProtoDoH:
+		s.dohQueries.Add(1)
+	case upstreamProtoDoT:
 		s.dotQueries.Add(1)
-	} else {
+	default:
 		s.udpQueries.Add(1)
 		if usedFallback {
 			s.udpFallbacks.Add(1)
@@ -1029,11 +1238,11 @@ func parseFirstIPv4Answer(pkt []byte) (netip.Addr, error) {
 	return netip.Addr{}, errors.New("no IPv4 A record in response")
 }
 
-func (s *DNSServer) forwardUpstream(req []byte) (resp []byte, usedDoT, usedFallback bool, err error) {
+func (s *DNSServer) forwardUpstream(req []byte) (resp []byte, proto uint8, usedFallback bool, err error) {
 	return s.forwardUpstreamCtx(context.Background(), req)
 }
 
-func (s *DNSServer) forwardUpstreamCtx(ctx context.Context, req []byte) (resp []byte, usedDoT, usedFallback bool, err error) {
+func (s *DNSServer) forwardUpstreamCtx(ctx context.Context, req []byte) (resp []byte, proto uint8, usedFallback bool, err error) {
 	var prim, fb []UpstreamTarget
 	if s.overrideUpstreams != nil {
 		prim, fb = s.overrideUpstreams()
@@ -1063,21 +1272,30 @@ func (s *DNSServer) forwardUpstreamCtx(ctx context.Context, req []byte) (resp []
 		tlsTotal := 0
 		for _, u := range prim {
 			if err := ctx.Err(); err != nil {
-				return nil, false, false, err
+				return nil, upstreamProtoUDP, false, err
 			}
-			if u.TLS {
+			if u.DoH {
+				tlsTotal++
+				r, e := s.queryDoHCtx(ctx, u, caPool, req)
+				if e == nil {
+					s.dotBackoffUntil.Store(0)
+					return r, upstreamProtoDoH, false, nil
+				}
+				tlsFailed++
+				lastErr = e
+			} else if u.TLS {
 				tlsTotal++
 				r, e := s.queryDoTCtx(ctx, u, caPool, req)
 				if e == nil {
 					s.dotBackoffUntil.Store(0)
-					return r, true, false, nil
+					return r, upstreamProtoDoT, false, nil
 				}
 				tlsFailed++
 				lastErr = e
 			} else {
 				r, e := queryUDPCtx(ctx, u.Addr, req)
 				if e == nil {
-					return r, false, false, nil
+					return r, upstreamProtoUDP, false, nil
 				}
 				lastErr = e
 			}
@@ -1088,18 +1306,18 @@ func (s *DNSServer) forwardUpstreamCtx(ctx context.Context, req []byte) (resp []
 	}
 	for _, u := range fb {
 		if err := ctx.Err(); err != nil {
-			return nil, false, false, err
+			return nil, upstreamProtoUDP, false, err
 		}
 		r, e := queryUDPCtx(ctx, u.Addr, req)
 		if e == nil {
-			return r, false, true, nil
+			return r, upstreamProtoUDP, true, nil
 		}
 		lastErr = e
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no upstream configured")
 	}
-	return nil, false, false, lastErr
+	return nil, upstreamProtoUDP, false, lastErr
 }
 
 func effectiveDeadline(ctx context.Context, dur time.Duration) time.Time {
@@ -1190,6 +1408,133 @@ func (s *DNSServer) queryDoTCtx(ctx context.Context, u UpstreamTarget, caPool *x
 		return resp, nil
 	}
 	return nil, errors.New("DoT retry exhausted")
+}
+
+func (s *DNSServer) queryDoH(u UpstreamTarget, caPool *x509.CertPool, req []byte) ([]byte, error) {
+	return s.queryDoHCtx(context.Background(), u, caPool, req)
+}
+
+func (s *DNSServer) queryDoHCtx(ctx context.Context, u UpstreamTarget, caPool *x509.CertPool, req []byte) ([]byte, error) {
+	if len(req) < dnsHeaderLen || len(req) > maxDNSPacketLen {
+		return nil, errors.New("dns query size out of range")
+	}
+	path := u.DoHPath
+	if path == "" {
+		path = "/dns-query"
+	}
+	hostHdr := u.DoHHost
+	if hostHdr == "" {
+		hostHdr = u.SNI
+	}
+	if hostHdr == "" {
+		hostHdr = u.Addr
+	}
+	hdr := "POST " + path + " HTTP/1.1\r\n" +
+		"Host: " + hostHdr + "\r\n" +
+		"Content-Type: application/dns-message\r\n" +
+		"Accept: application/dns-message\r\n" +
+		"Content-Length: " + strconv.Itoa(len(req)) + "\r\n" +
+		"Connection: keep-alive\r\n\r\n"
+	payload := make([]byte, len(hdr)+len(req))
+	copy(payload, hdr)
+	copy(payload[len(hdr):], req)
+
+	poolKey := u.Addr + "|" + u.SNI
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		dc := s.dohPool.take(poolKey)
+		reused := dc != nil
+		if dc == nil {
+			dialer := &net.Dialer{Timeout: dnsDialTimeout}
+			rawConn, err := dialer.DialContext(ctx, "tcp", u.Addr)
+			if err != nil {
+				return nil, err
+			}
+			tlsCfg := &tls.Config{
+				ServerName:         u.SNI,
+				MinVersion:         tls.VersionTLS12,
+				RootCAs:            caPool,
+				ClientSessionCache: s.dotPool.sessionCache,
+				NextProtos:         []string{"http/1.1"},
+				Time:               clampedNow,
+			}
+			tconn := tls.Client(rawConn, tlsCfg)
+			_ = tconn.SetDeadline(effectiveDeadline(ctx, dnsQueryTimeout))
+			if err := tconn.HandshakeContext(ctx); err != nil {
+				_ = rawConn.Close()
+				return nil, err
+			}
+			dc = &dohConn{
+				conn: tconn,
+				br:   bufio.NewReaderSize(tconn, 4096),
+			}
+		}
+		stopWatch := closeOnCancel(ctx, dc.conn)
+		_ = dc.conn.SetDeadline(effectiveDeadline(ctx, dnsQueryTimeout))
+		if _, err := dc.conn.Write(payload); err != nil {
+			stopWatch()
+			_ = dc.conn.Close()
+			if reused && ctx.Err() == nil {
+				continue
+			}
+			return nil, err
+		}
+		status, headers, err := readHTTPHeaders(dc.br)
+		if err != nil {
+			stopWatch()
+			_ = dc.conn.Close()
+			if reused && ctx.Err() == nil {
+				continue
+			}
+			return nil, err
+		}
+		if status != 200 {
+			stopWatch()
+			_ = dc.conn.Close()
+			return nil, fmt.Errorf("DoH HTTP %d", status)
+		}
+		if ct := strings.ToLower(headers["content-type"]); ct != "" && !strings.HasPrefix(ct, "application/dns-message") {
+			stopWatch()
+			_ = dc.conn.Close()
+			return nil, errors.New("unexpected DoH content-type")
+		}
+		isChunked := strings.Contains(strings.ToLower(headers["transfer-encoding"]), "chunked")
+		hasCL := headers["content-length"] != ""
+		var bodyBuf bytes.Buffer
+		if _, err := copyHTTPBodyToWriter(dc.br, headers, &bodyBuf, maxDNSPacketLen); err != nil {
+			stopWatch()
+			_ = dc.conn.Close()
+			return nil, err
+		}
+		stopWatch()
+		resp := bodyBuf.Bytes()
+		if strings.EqualFold(headers["content-encoding"], "gzip") {
+			dec, gerr := gunzipBytes(resp, maxDNSPacketLen)
+			if gerr != nil {
+				_ = dc.conn.Close()
+				return nil, errors.New("DoH gzip decode failed")
+			}
+			resp = dec
+		}
+		if len(resp) < dnsHeaderLen || len(resp) > maxDNSPacketLen {
+			_ = dc.conn.Close()
+			return nil, errors.New("invalid DoH DNS response size")
+		}
+		if resp[0] != req[0] || resp[1] != req[1] {
+			_ = dc.conn.Close()
+			return nil, errors.New("DoH transaction ID mismatch")
+		}
+		wantClose := strings.Contains(strings.ToLower(headers["connection"]), "close")
+		if !wantClose && (hasCL || isChunked) && dc.br.Buffered() == 0 {
+			s.dohPool.put(poolKey, dc)
+		} else {
+			_ = dc.conn.Close()
+		}
+		return resp, nil
+	}
+	return nil, errors.New("DoH retry exhausted")
 }
 
 func queryUDP(addr string, req []byte) ([]byte, error) {

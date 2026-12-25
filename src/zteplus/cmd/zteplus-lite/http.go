@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,7 @@ type App struct {
 	dns        *DNSServer
 	dataplane  *Dataplane
 	sys        *SysInspector
+	traffic    *TrafficMonitor
 
 	httpLn net.Listener
 	wg     sync.WaitGroup
@@ -709,7 +711,11 @@ func (a *App) handleStatus(w io.Writer) {
 	uu := a.sys.UUStatus(ctx)
 	dp := a.dataplane.Status()
 	blocked := a.adblock.RecentBlocked()
-	clients := a.sys.ListClients(cfg.LANInterface, cfg.BypassMACs)
+	clients := a.sys.ListClients(cfg.LANInterface, cfg.BypassMACs, cfg.PausedMACs)
+	var traffic TrafficSnapshot
+	if a.traffic != nil {
+		traffic = a.traffic.Snapshot()
+	}
 
 	var j jsonW
 	j.o()
@@ -734,7 +740,12 @@ func (a *App) handleStatus(w io.Writer) {
 	j.fv2("flash_total_mib", sys.FlashTotalX100)
 	j.iv("temp_c", int64(sys.TempC))
 	j.bv("temp_valid", sys.TempValid)
+	j.iv("max_rules_cap", int64(HardMaxRulesCap))
+	j.iv("cache_size_cap", int64(HardCacheSizeCap))
 	j.e()
+
+	j.k("traffic")
+	j.writeTraffic(traffic)
 
 	j.k("dns")
 	j.o()
@@ -744,6 +755,7 @@ func (a *App) handleStatus(w io.Writer) {
 	j.uv("hosts_hits", dnsStats.HostsHits)
 	j.uv("split_dns_hits", dnsStats.SplitDNSHits)
 	j.uv("dot_queries", dnsStats.DoTQueries)
+	j.uv("doh_queries", dnsStats.DoHQueries)
 	j.uv("udp_queries", dnsStats.UDPQueries)
 	j.uv("udp_fallbacks", dnsStats.UDPFallbacks)
 	j.uv("upstream_errors", dnsStats.UpstreamErrors)
@@ -769,6 +781,7 @@ func (a *App) handleStatus(w io.Writer) {
 		j.sv("mac", cl.MAC)
 		j.sv("hostname", cl.Hostname)
 		j.bv("bypassed", cl.Bypassed)
+		j.bv("paused", cl.Paused)
 		j.e()
 	}
 	j.z()
@@ -825,6 +838,15 @@ func (a *App) handleSaveConfig(w io.Writer, req httpReq) {
 		badReq(w, err.Error())
 		return
 	}
+	if _, touchedPaused := obj["paused_macs"]; touchedPaused && len(cfg.PausedMACs) > 0 && req.remoteHost != "" && a.sys != nil {
+		if callerMAC := a.sys.LookupMACByIP(cfg.LANInterface, req.remoteHost); callerMAC != "" {
+			if slices.Contains(cfg.PausedMACs, callerMAC) {
+				a.cfgWriteMu.Unlock()
+				badReq(w, "cannot pause your own device")
+				return
+			}
+		}
+	}
 	if err := writeConfigAtomic(a.configPath, cfg); err != nil {
 		a.cfgWriteMu.Unlock()
 		writeErrJSON(w, 500, "Internal Server Error", err.Error())
@@ -851,6 +873,13 @@ func (a *App) handleSaveConfig(w io.Writer, req httpReq) {
 		rcancel()
 		if dp.LiteGuardError != "" {
 			applyErrs = append(applyErrs, "lite guard failed: "+dp.LiteGuardError)
+		}
+		if len(cfg.PausedMACs) > 0 && (!dp.PausedActive || dp.PausedError != "") {
+			msg := dp.PausedError
+			if msg == "" {
+				msg = "paused chain inactive"
+			}
+			applyErrs = append(applyErrs, "device pause apply failed: "+msg)
 		}
 		if cfg.DNSHijack && (!dp.IPv4HijackActive || dp.IPv4Error != "") {
 			msg := dp.IPv4Error

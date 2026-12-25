@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,7 +25,7 @@ import (
 )
 
 // Version is stamped at release build time via -ldflags="-X main.Version=...".
-var Version = "0.1.2-beta"
+var Version = "0.2.0-beta"
 
 // BuildEpochUnix can be stamped at release build time via -ldflags="-X main.BuildEpochUnix=...".
 var BuildEpochUnix = "1767225600"
@@ -58,10 +59,6 @@ const (
 	DefaultDNSAddr    = "0.0.0.0:1055"
 	DefaultDNSPort    = 1055
 	DefaultHTTPPort   = 9099
-	DefaultMaxRules   = 35000
-	DefaultCacheSize  = 2048
-	HardMaxRulesCap   = 35000
-	HardCacheSizeCap  = 2048
 	DefaultAdblockURL = ""
 
 	// FlashFloorBytes enforces the hard /status free-space floor (2.50 MiB).
@@ -82,11 +79,44 @@ const (
 )
 
 var (
+	DefaultMaxRules  = maxRulesCapFor(runtime.GOARCH)
+	DefaultCacheSize = cacheSizeCapFor(runtime.GOARCH)
+	HardMaxRulesCap  = maxRulesCapFor(runtime.GOARCH)
+	HardCacheSizeCap = cacheSizeCapFor(runtime.GOARCH)
+
 	// ErrInsufficientFlash is returned when a persistent write would leave less
 	// than FlashFloorBytes free on flash storage.
 	ErrInsufficientFlash = errors.New("insufficient flash space: must keep at least 2.50 MiB free")
 	statFreeBytesFn      = dirFreeBytes
 )
+
+func maxRulesCapFor(goarch string) int {
+	if goarch == "arm64" {
+		return 100000
+	}
+	return 35000
+}
+
+func cacheSizeCapFor(goarch string) int {
+	if goarch == "arm64" {
+		return 4096
+	}
+	return 2048
+}
+
+func maxCacheBytesFor(goarch string) int {
+	if goarch == "arm64" {
+		return 2_000_000
+	}
+	return 1_500_000
+}
+
+func maxFeedBytesFor(goarch string) int {
+	if goarch == "arm64" {
+		return 8 << 20
+	}
+	return 4 << 20
+}
 
 type SplitDNSRule struct {
 	Domain   string `json:"domain"`
@@ -117,6 +147,7 @@ type Config struct {
 	Hosts               map[string]string `json:"hosts"`
 	SplitDNS            []SplitDNSRule    `json:"split_dns"`
 	BypassMACs          []string          `json:"bypass_macs"`
+	PausedMACs          []string          `json:"paused_macs"`
 	WOLPresets          []WOLPreset       `json:"wol_presets"`
 	LANInterface        string            `json:"lan_interface"`
 	PasswordSalt        string            `json:"password_salt,omitempty"`
@@ -141,6 +172,7 @@ func DefaultConfig() Config {
 		Hosts:          map[string]string{},
 		SplitDNS:       []SplitDNSRule{},
 		BypassMACs:     []string{},
+		PausedMACs:     []string{},
 		WOLPresets:     []WOLPreset{},
 		LANInterface:   "br0",
 	}
@@ -152,6 +184,7 @@ func (c Config) Clone() Config {
 	out.Blacklist = append([]string{}, c.Blacklist...)
 	out.SplitDNS = append([]SplitDNSRule{}, c.SplitDNS...)
 	out.BypassMACs = append([]string{}, c.BypassMACs...)
+	out.PausedMACs = append([]string{}, c.PausedMACs...)
 	out.WOLPresets = append([]WOLPreset{}, c.WOLPresets...)
 	out.Hosts = make(map[string]string, len(c.Hosts))
 	for k, v := range c.Hosts {
@@ -177,7 +210,7 @@ func (c *Config) Normalize() error {
 		c.UpstreamPreset = "alidns-dot"
 	}
 	switch c.UpstreamPreset {
-	case "alidns-dot", "dnspod-dot", "alidns-udp", "custom":
+	case "alidns-dot", "dnspod-dot", "alidns-doh", "dnspod-doh", "alidns-udp", "custom":
 	default:
 		return errors.New("unknown upstream_preset")
 	}
@@ -263,27 +296,17 @@ func (c *Config) Normalize() error {
 	}
 	c.SplitDNS = cleanSplit
 
-	if len(c.BypassMACs) > maxBypassMACs {
-		return errors.New("too many bypass_macs (max 64)")
+	cleanBypass, err := normalizeMACList(c.BypassMACs, "bypass_macs")
+	if err != nil {
+		return err
 	}
-	seenMAC := make(map[string]struct{}, len(c.BypassMACs))
-	cleanBypass := make([]string, 0, len(c.BypassMACs))
-	for _, raw := range c.BypassMACs {
-		mac, err := normalizeMAC(raw)
-		if err != nil {
-			return err
-		}
-		if mac == "00:00:00:00:00:00" || mac == "FF:FF:FF:FF:FF:FF" {
-			return errors.New("disallowed bypass MAC")
-		}
-		if _, dup := seenMAC[mac]; dup {
-			continue
-		}
-		seenMAC[mac] = struct{}{}
-		cleanBypass = append(cleanBypass, mac)
-	}
-	sortStrings(cleanBypass)
 	c.BypassMACs = cleanBypass
+
+	cleanPaused, err := normalizeMACList(c.PausedMACs, "paused_macs")
+	if err != nil {
+		return err
+	}
+	c.PausedMACs = cleanPaused
 
 	if len(c.WOLPresets) > maxWOLPresets {
 		return errors.New("too many wol_presets (max 32)")
@@ -313,6 +336,30 @@ func (c *Config) Normalize() error {
 		}
 	}
 	return nil
+}
+
+func normalizeMACList(in []string, field string) ([]string, error) {
+	if len(in) > maxBypassMACs {
+		return nil, errors.New("too many " + field + " (max 64)")
+	}
+	seenMAC := make(map[string]struct{}, len(in))
+	clean := make([]string, 0, len(in))
+	for _, raw := range in {
+		mac, err := normalizeMAC(raw)
+		if err != nil {
+			return nil, err
+		}
+		if mac == "00:00:00:00:00:00" || mac == "FF:FF:FF:FF:FF:FF" {
+			return nil, errors.New("disallowed MAC in " + field)
+		}
+		if _, dup := seenMAC[mac]; dup {
+			continue
+		}
+		seenMAC[mac] = struct{}{}
+		clean = append(clean, mac)
+	}
+	sortStrings(clean)
+	return clean, nil
 }
 
 func truncateRunes(s string, maxRunes int) string {

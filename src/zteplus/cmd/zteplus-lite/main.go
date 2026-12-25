@@ -218,6 +218,14 @@ func main() {
 	}
 	adblock.SetLocalDNSAddr(cfg.ListenDNS)
 
+	traffic := NewTrafficMonitor("/proc")
+	trafficCtx, cancelTraffic := context.WithCancel(context.Background())
+	trafficDone := traffic.Start(trafficCtx, trafficSampleInterval)
+	defer func() {
+		cancelTraffic()
+		<-trafficDone
+	}()
+
 	app := &App{
 		configPath:    configPath,
 		dataDir:       dataDir,
@@ -228,6 +236,7 @@ func main() {
 		dns:           dnsSrv,
 		dataplane:     dp,
 		sys:           NewSysInspector(OSRunner{}, dataDir),
+		traffic:       traffic,
 		stopCh:        make(chan struct{}),
 		refreshWakeCh: make(chan struct{}, 1),
 	}

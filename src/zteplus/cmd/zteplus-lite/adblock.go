@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,10 +20,11 @@ import (
 )
 
 const (
-	maxFeedBytes      = 4 << 20 // 4 MiB hard cap (raw and decompressed)
 	feedTimeout       = 15 * time.Second
 	maxBlockedLogSize = 50
 )
+
+var maxFeedBytes = maxFeedBytesFor(runtime.GOARCH)
 
 type BlockedEntry struct {
 	Domain string `json:"domain"`
@@ -791,7 +793,7 @@ func fetchFeedURLToFile(
 	if err != nil {
 		return false, 0, err
 	}
-	isGZ, n, err := fetchURLToWriter(ctx, rawURL, "ZTEPlus-Lite/"+Version, maxFeedBytes, caPool, redirectsLeft, outFile, resolveFn, dialFn)
+	isGZ, n, err := fetchURLToWriter(ctx, rawURL, "ZTEPlus-Lite/"+Version, int64(maxFeedBytes), caPool, redirectsLeft, outFile, resolveFn, dialFn)
 	closeErr := outFile.Close()
 	if err != nil {
 		return false, 0, err
@@ -1055,7 +1057,19 @@ func readChunkedToWriter(br *bufio.Reader, dst io.Writer, maxBytes int64) (int64
 			return written, errors.New("invalid chunk size")
 		}
 		if n == 0 {
-			return written, nil
+			for i := 0; i < 32; i++ {
+				tr, terr := readLimitedLine(br, 1024)
+				if terr != nil {
+					if terr == io.EOF {
+						return written, nil
+					}
+					return written, terr
+				}
+				if tr == "" {
+					return written, nil
+				}
+			}
+			return written, errors.New("too many chunk trailers")
 		}
 		if written+n > maxBytes {
 			return written, errors.New("chunked response exceeds size limit")

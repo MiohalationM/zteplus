@@ -472,6 +472,7 @@ func (w *jsonW) writeCfg(c Config, includeSecrets bool) {
 	w.sm("hosts", c.Hosts)
 	w.splitDNS("split_dns", c.SplitDNS)
 	w.sl("bypass_macs", c.BypassMACs)
+	w.sl("paused_macs", c.PausedMACs)
 	w.wol("wol_presets", c.WOLPresets)
 	w.sv("lan_interface", c.LANInterface)
 	if includeSecrets {
@@ -501,9 +502,26 @@ func (w *jsonW) writeDP(dp DataplaneStatus) {
 	if dp.LiteGuardError != "" {
 		w.sv("lite_guard_error", dp.LiteGuardError)
 	}
+	w.bv("paused_active", dp.PausedActive)
+	w.iv("paused_count", int64(dp.PausedCount))
+	if dp.PausedError != "" {
+		w.sv("paused_error", dp.PausedError)
+	}
 	if dp.LastReconcile != "" {
 		w.sv("last_reconcile", dp.LastReconcile)
 	}
+	w.e()
+}
+func (w *jsonW) writeTraffic(t TrafficSnapshot) {
+	w.o()
+	w.sv("iface", t.Iface)
+	w.uv("rx_bps", t.RxBps)
+	w.uv("tx_bps", t.TxBps)
+	w.uv("daily_rx_bytes", t.DailyRxBytes)
+	w.uv("daily_tx_bytes", t.DailyTxBytes)
+	w.iv("conntrack", int64(t.Conntrack))
+	w.iv("ffe_flows", int64(t.FFEFlows))
+	w.iv("ffe_max", int64(t.FFEMax))
 	w.e()
 }
 func (w *jsonW) writeUU(u UUPluginStatus) {
@@ -598,9 +616,9 @@ func applyConfigObj(cfg *Config, o map[string]jVal, sec bool) error {
 					cfg.PasswordHash = v.s
 				}
 			}
-		case "whitelist", "blacklist", "bypass_macs":
+		case "whitelist", "blacklist", "bypass_macs", "paused_macs":
 			limit := maxListEntries
-			if k == "bypass_macs" {
+			if k == "bypass_macs" || k == "paused_macs" {
 				limit = maxBypassMACs
 			}
 			if v.t != 'a' || len(v.a) > limit {
@@ -618,8 +636,10 @@ func applyConfigObj(cfg *Config, o map[string]jVal, sec bool) error {
 				cfg.Whitelist = l
 			case "blacklist":
 				cfg.Blacklist = l
-			default:
+			case "bypass_macs":
 				cfg.BypassMACs = l
+			default:
+				cfg.PausedMACs = l
 			}
 		case "split_dns":
 			if v.t != 'a' || len(v.a) > maxSplitDNSEntries {

@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2697,11 +2698,19 @@ func TestStatusEndpointIncludesNewFields(t *testing.T) {
 	for _, want := range []string{
 		`"cpus_allowed":"0-1"`,
 		`"cpu_online":2`,
+		`"max_rules_cap":`,
+		`"cache_size_cap":`,
+		`"traffic":{"iface":"",`,
 		`"split_dns_hits":0`,
+		`"doh_queries":0`,
+		`"paused_active":false,"paused_count":0`,
 		`"adblock_refresh_hours":12`,
 		`"split_dns":[{"domain":"lan.home","upstream":"192.168.6.2:53"}]`,
 		`"bypass_macs":["AA:BB:CC:DD:EE:11"]`,
-		`"clients":[{"ip":"192.168.5.9","mac":"AA:BB:CC:DD:EE:11","hostname":"","bypassed":true}]`,
+		`"paused_macs":[]`,
+		`"id":"alidns-doh"`,
+		`"id":"dnspod-doh"`,
+		`"clients":[{"ip":"192.168.5.9","mac":"AA:BB:CC:DD:EE:11","hostname":"","bypassed":true,"paused":false}]`,
 	} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("/api/status missing %s\nfull=%s", want, raw)
@@ -3601,6 +3610,644 @@ func TestSR6110IdentityTempMemUUAndUI(t *testing.T) {
 	}
 	if strings.Contains(string(appJS), "可上传 armv5 / any") {
 		t.Fatal("app.js still hardcodes armv5 in empty slot prompt")
+	}
+}
+
+func TestArchAwareHeadroomCapsAndVersion(t *testing.T) {
+	rawVer, err := os.ReadFile("VERSION")
+	if err != nil {
+		t.Fatalf("read VERSION: %v", err)
+	}
+	if strings.TrimSpace(string(rawVer)) != "0.2.0-beta" || Version != "0.2.0-beta" {
+		t.Fatalf("version mismatch: file=%q var=%q", strings.TrimSpace(string(rawVer)), Version)
+	}
+	if maxRulesCapFor("arm64") != 100000 || cacheSizeCapFor("arm64") != 4096 ||
+		maxCacheBytesFor("arm64") != 2_000_000 || maxFeedBytesFor("arm64") != 8<<20 {
+		t.Fatalf("unexpected arm64 caps: rules=%d cache=%d cacheBytes=%d feed=%d",
+			maxRulesCapFor("arm64"), cacheSizeCapFor("arm64"), maxCacheBytesFor("arm64"), maxFeedBytesFor("arm64"))
+	}
+	for _, arch := range []string{"arm", "386", "mips", "mipsle"} {
+		if maxRulesCapFor(arch) != 35000 || cacheSizeCapFor(arch) != 2048 ||
+			maxCacheBytesFor(arch) != 1_500_000 || maxFeedBytesFor(arch) != 4<<20 {
+			t.Fatalf("unexpected %s caps: rules=%d cache=%d cacheBytes=%d feed=%d",
+				arch, maxRulesCapFor(arch), cacheSizeCapFor(arch), maxCacheBytesFor(arch), maxFeedBytesFor(arch))
+		}
+	}
+	if DefaultMaxRules != maxRulesCapFor(runtime.GOARCH) || HardMaxRulesCap != maxRulesCapFor(runtime.GOARCH) ||
+		DefaultCacheSize != cacheSizeCapFor(runtime.GOARCH) || HardCacheSizeCap != cacheSizeCapFor(runtime.GOARCH) ||
+		maxCacheBytes != maxCacheBytesFor(runtime.GOARCH) || maxFeedBytes != maxFeedBytesFor(runtime.GOARCH) {
+		t.Fatalf("runtime.GOARCH=%s globals out of sync with arch helpers", runtime.GOARCH)
+	}
+	if strings.Contains(string(uiHTML), "上限 35,000 条") || !strings.Contains(string(uiHTML), `id="mrp"`) {
+		t.Fatal("ui.html must render max_rules_cap dynamically via #mrp")
+	}
+}
+
+func TestDoHPresetsValidationAndMockServer(t *testing.T) {
+	// 1. Built-in DoH presets normalize and resolve primary + optional UDP fallback.
+	for _, tc := range []struct {
+		preset   string
+		wantAddr string
+		wantSNI  string
+		wantFB   string
+	}{
+		{"alidns-doh", "223.5.5.5:443", "dns.alidns.com", "223.5.5.5:53"},
+		{"dnspod-doh", "1.12.12.12:443", "doh.pub", "1.12.12.12:53"},
+	} {
+		cfg := DefaultConfig()
+		cfg.UpstreamPreset = tc.preset
+		cfg.AllowUDPFallbk = true
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("Normalize(%s): %v", tc.preset, err)
+		}
+		prim, fb := resolveUpstreams(cfg)
+		if len(prim) != 2 || !prim[0].DoH || !prim[0].TLS || prim[0].Addr != tc.wantAddr ||
+			prim[0].SNI != tc.wantSNI || prim[0].DoHHost != tc.wantSNI || prim[0].DoHPath != "/dns-query" {
+			t.Fatalf("preset %s primary mismatch: %+v", tc.preset, prim)
+		}
+		if len(fb) != 2 || fb[0].Addr != tc.wantFB || fb[0].TLS || fb[0].DoH {
+			t.Fatalf("preset %s fallback mismatch: %+v", tc.preset, fb)
+		}
+		cfg.AllowUDPFallbk = false
+		_, fbOff := resolveUpstreams(cfg)
+		if len(fbOff) != 0 {
+			t.Fatalf("preset %s should have no UDP fallback when disabled: %+v", tc.preset, fbOff)
+		}
+	}
+
+	// 2. Custom & Split-DNS DoH parsing, canonicalization, and SSRF/self-loop rejection.
+	parsed, err := parseCustomUpstreams("https://223.5.5.5/dns-query#dns.alidns.com, https://1.1.1.1:8443/dns-query#cloudflare-dns.com, https://[2400:3200::1]/dns-query")
+	if err != nil || len(parsed) != 3 {
+		t.Fatalf("parseCustomUpstreams valid DoH failed: len=%d err=%v", len(parsed), err)
+	}
+	if !parsed[0].DoH || parsed[0].Addr != "223.5.5.5:443" || parsed[0].SNI != "dns.alidns.com" || parsed[0].DoHHost != "dns.alidns.com" || parsed[0].DoHPath != "/dns-query" {
+		t.Fatalf("parsed[0] = %+v", parsed[0])
+	}
+	if !parsed[1].DoH || parsed[1].Addr != "1.1.1.1:8443" || parsed[1].DoHHost != "cloudflare-dns.com:8443" {
+		t.Fatalf("parsed[1] = %+v", parsed[1])
+	}
+	if !parsed[2].DoH || parsed[2].Addr != "[2400:3200::1]:443" || parsed[2].DoHHost != "[2400:3200::1]" {
+		t.Fatalf("parsed[2] = %+v", parsed[2])
+	}
+	uSplit, canon, err := parseSplitDNSUpstream("https://192.168.6.2:8443/dns-query#dns.lan")
+	if err != nil || !uSplit.DoH || canon != "https://192.168.6.2:8443/dns-query#dns.lan" {
+		t.Fatalf("parseSplitDNSUpstream DoH = (%+v, %q, %v)", uSplit, canon, err)
+	}
+	for _, bad := range []string{
+		"http://223.5.5.5/dns-query",
+		"https://127.0.0.1/dns-query",
+		"https://[::1]/dns-query",
+		"https://0.0.0.0/dns-query",
+		"https://224.0.0.1/dns-query",
+		"https://localhost/dns-query",
+		"https://foo.localhost/dns-query",
+		"https://223.5.5.5/dns-query#",
+		"https://223.5.5.5/dns-query#bad host",
+	} {
+		if _, err := parseCustomUpstreams(bad); err == nil {
+			t.Errorf("parseCustomUpstreams should reject %q", bad)
+		}
+		if _, _, err := parseSplitDNSUpstream(bad); err == nil {
+			t.Errorf("parseSplitDNSUpstream should reject %q", bad)
+		}
+	}
+	if err := rejectSelfUpstreams([]UpstreamTarget{{Addr: "192.0.2.1:1055", TLS: true, DoH: true}}, "192.0.2.1:1055"); err == nil {
+		t.Fatal("rejectSelfUpstreams should reject self DoH listen_dns port")
+	}
+
+	// 3. Offline mock TLS DoH server (Content-Length + Chunked + Keep-Alive + Stale Retry + Split-DNS + UDP Fallback).
+	_, caPool, srvCert := makeSelfSignedCAAndServer(t)
+
+	startMockDoH := func(chunked bool, closeAfterFirst bool, statusCode int, answerIP netip.Addr) (net.Listener, *atomic.Int32, *atomic.Int32, *atomic.Value) {
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+			Certificates: []tls.Certificate{srvCert},
+			MinVersion:   tls.VersionTLS12,
+			NextProtos:   []string{"http/1.1"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepts := &atomic.Int32{}
+		reqs := &atomic.Int32{}
+		lastMeta := &atomic.Value{}
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				accepts.Add(1)
+				go func(conn net.Conn) {
+					defer conn.Close()
+					br := bufio.NewReaderSize(conn, 4096)
+					for {
+						reqLine, err := readLimitedLine(br, 2048)
+						if err != nil {
+							return
+						}
+						hdrs := make(map[string]string)
+						for {
+							l, err := readLimitedLine(br, 2048)
+							if err != nil {
+								return
+							}
+							if l == "" {
+								break
+							}
+							if k, v, ok := strings.Cut(l, ":"); ok {
+								hdrs[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+							}
+						}
+						cl, _ := strconv.Atoi(hdrs["content-length"])
+						body := make([]byte, cl)
+						if _, err := io.ReadFull(br, body); err != nil {
+							return
+						}
+						n := reqs.Add(1)
+						lastMeta.Store(reqLine + "|" + hdrs["host"] + "|" + hdrs["content-type"] + "|" + hdrs["accept"])
+						if statusCode != 200 {
+							_, _ = io.WriteString(conn, fmt.Sprintf("HTTP/1.1 %d Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", statusCode))
+							return
+						}
+						q, err := parseDNSQuery(body)
+						if err != nil {
+							return
+						}
+						resp := buildIPResponse(body, q, answerIP, 120)
+						if chunked {
+							mid := len(resp) / 2
+							wire := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n%x\r\n%s\r\n%x\r\n%s\r\n0\r\nX-Trailer: ok\r\n\r\n",
+								mid, resp[:mid], len(resp)-mid, resp[mid:])
+							_, _ = io.WriteString(conn, wire)
+						} else {
+							hdr := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n", len(resp))
+							_, _ = io.WriteString(conn, hdr)
+							_, _ = conn.Write(resp)
+						}
+						if closeAfterFirst && n == 1 {
+							return
+						}
+					}
+				}(c)
+			}
+		}()
+		return ln, accepts, reqs, lastMeta
+	}
+
+	// 3a. Content-Length + Keep-Alive connection reuse across 2 queries.
+	lnCL, accCL, reqCL, metaCL := startMockDoH(false, false, 200, netip.MustParseAddr("93.184.216.34"))
+	defer lnCL.Close()
+	cfg := DefaultConfig()
+	cfg.AllowUDPFallbk = false
+	srv := NewDNSServer(cfg, NewAdblock(), caPool, true)
+	defer srv.Close()
+	srv.overrideUpstreams = func() ([]UpstreamTarget, []UpstreamTarget) {
+		return []UpstreamTarget{{
+			Addr:    lnCL.Addr().String(),
+			TLS:     true,
+			SNI:     "dot.test",
+			DoH:     true,
+			DoHHost: "dot.test",
+			DoHPath: "/dns-query",
+		}}, nil
+	}
+	for i, dom := range []string{"a.example.com", "b.example.com"} {
+		pkt, err := buildDNSQueryPacket(uint16(100+i), dom, dnsTypeA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := srv.HandlePacket(pkt, "192.168.5.10")
+		ip, err := parseFirstIPv4Answer(resp)
+		if err != nil || ip != netip.MustParseAddr("93.184.216.34") {
+			t.Fatalf("DoH CL query %s failed: ip=%v err=%v", dom, ip, err)
+		}
+	}
+	if accCL.Load() != 1 || reqCL.Load() != 2 {
+		t.Fatalf("expected DoH keep-alive reuse (accepts=1 reqs=2), got accepts=%d reqs=%d", accCL.Load(), reqCL.Load())
+	}
+	if got, _ := metaCL.Load().(string); got != "POST /dns-query HTTP/1.1|dot.test|application/dns-message|application/dns-message" {
+		t.Fatalf("unexpected DoH request headers: %q", got)
+	}
+	if st := srv.Stats(); st.DoHQueries != 2 || st.DoTQueries != 0 || st.UDPQueries != 0 {
+		t.Fatalf("unexpected DoH stats: %+v", st)
+	}
+
+	// 3b. Transfer-Encoding: chunked + trailer + Keep-Alive reuse across 2 queries.
+	lnCh, accCh, reqCh, _ := startMockDoH(true, false, 200, netip.MustParseAddr("93.184.216.35"))
+	defer lnCh.Close()
+	srvCh := NewDNSServer(cfg, NewAdblock(), caPool, true)
+	defer srvCh.Close()
+	srvCh.overrideUpstreams = func() ([]UpstreamTarget, []UpstreamTarget) {
+		return []UpstreamTarget{{
+			Addr:    lnCh.Addr().String(),
+			TLS:     true,
+			SNI:     "dot.test",
+			DoH:     true,
+			DoHHost: "dot.test",
+			DoHPath: "/dns-query",
+		}}, nil
+	}
+	for i, dom := range []string{"c1.example.com", "c2.example.com"} {
+		pkt, _ := buildDNSQueryPacket(uint16(200+i), dom, dnsTypeA)
+		resp := srvCh.HandlePacket(pkt, "192.168.5.10")
+		ip, err := parseFirstIPv4Answer(resp)
+		if err != nil || ip != netip.MustParseAddr("93.184.216.35") {
+			t.Fatalf("DoH chunked query %s failed: ip=%v err=%v", dom, ip, err)
+		}
+	}
+	if accCh.Load() != 1 || reqCh.Load() != 2 {
+		t.Fatalf("expected DoH chunked keep-alive reuse (accepts=1 reqs=2), got accepts=%d reqs=%d", accCh.Load(), reqCh.Load())
+	}
+
+	// 3c. Stale keep-alive retry when server closes socket after first response.
+	lnStale, accStale, reqStale, _ := startMockDoH(false, true, 200, netip.MustParseAddr("93.184.216.36"))
+	defer lnStale.Close()
+	srvStale := NewDNSServer(cfg, NewAdblock(), caPool, true)
+	defer srvStale.Close()
+	srvStale.overrideUpstreams = func() ([]UpstreamTarget, []UpstreamTarget) {
+		return []UpstreamTarget{{
+			Addr:    lnStale.Addr().String(),
+			TLS:     true,
+			SNI:     "dot.test",
+			DoH:     true,
+			DoHHost: "dot.test",
+			DoHPath: "/dns-query",
+		}}, nil
+	}
+	for i, dom := range []string{"s1.example.com", "s2.example.com"} {
+		pkt, _ := buildDNSQueryPacket(uint16(300+i), dom, dnsTypeA)
+		resp := srvStale.HandlePacket(pkt, "192.168.5.10")
+		ip, err := parseFirstIPv4Answer(resp)
+		if err != nil || ip != netip.MustParseAddr("93.184.216.36") {
+			t.Fatalf("DoH stale retry query %s failed: ip=%v err=%v", dom, ip, err)
+		}
+	}
+	if accStale.Load() != 2 || reqStale.Load() != 2 {
+		t.Fatalf("expected 2 connections on stale close retry, got accepts=%d reqs=%d", accStale.Load(), reqStale.Load())
+	}
+
+	// 3d. Split-DNS over DoH + DoH failure fallback to UDP.
+	lnFail, _, _, _ := startMockDoH(false, false, 502, netip.Addr{})
+	defer lnFail.Close()
+	udpPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpPC.Close()
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, addr, err := udpPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			q, err := parseDNSQuery(buf[:n])
+			if err != nil {
+				continue
+			}
+			_, _ = udpPC.WriteTo(buildIPResponse(buf[:n], q, netip.MustParseAddr("198.51.100.77"), 60), addr)
+		}
+	}()
+	srvFB := NewDNSServer(DefaultConfig(), NewAdblock(), caPool, true)
+	defer srvFB.Close()
+	srvFB.cfgMu.Lock()
+	srvFB.splitDNS["split.test"] = UpstreamTarget{
+		Addr: lnCL.Addr().String(), TLS: true, SNI: "dot.test", DoH: true, DoHHost: "dot.test", DoHPath: "/dns-query",
+	}
+	srvFB.cfgMu.Unlock()
+	srvFB.overrideUpstreams = func() ([]UpstreamTarget, []UpstreamTarget) {
+		return []UpstreamTarget{{
+				Addr: lnFail.Addr().String(), TLS: true, SNI: "dot.test", DoH: true, DoHHost: "dot.test", DoHPath: "/dns-query",
+			}},
+			[]UpstreamTarget{{Addr: udpPC.LocalAddr().String()}}
+	}
+	pktSplit, _ := buildDNSQueryPacket(401, "app.split.test", dnsTypeA)
+	ipSplit, err := parseFirstIPv4Answer(srvFB.HandlePacket(pktSplit, "192.168.5.10"))
+	if err != nil || ipSplit != netip.MustParseAddr("93.184.216.34") {
+		t.Fatalf("split-DNS DoH failed: ip=%v err=%v", ipSplit, err)
+	}
+	pktFB, _ := buildDNSQueryPacket(402, "fallback.example.com", dnsTypeA)
+	ipFB, err := parseFirstIPv4Answer(srvFB.HandlePacket(pktFB, "192.168.5.10"))
+	if err != nil || ipFB != netip.MustParseAddr("198.51.100.77") {
+		t.Fatalf("DoH->UDP fallback failed: ip=%v err=%v", ipFB, err)
+	}
+	if st := srvFB.Stats(); st.SplitDNSHits != 1 || st.DoHQueries != 1 || st.UDPFallbacks != 1 || !st.DoTBackoff {
+		t.Fatalf("unexpected fallback/split stats: %+v", st)
+	}
+}
+
+func TestTrafficMonitorProcRouteWrapAndRollover(t *testing.T) {
+	procDir := t.TempDir()
+	for _, sub := range []string{"net", filepath.Join("sys", "net", "netfilter"), filepath.Join("zte", "sys", "ffe")} {
+		if err := os.MkdirAll(filepath.Join(procDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeProc := func(rel, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(procDir, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	netDev := func(lines ...string) string {
+		return "Inter-|   Receive |  Transmit\n" +
+			" face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n" +
+			strings.Join(lines, "\n") + "\n"
+	}
+	devRow := func(iface string, rx, tx uint64) string {
+		return fmt.Sprintf("  %s: %d 10 0 0 0 0 0 0 %d 10 0 0 0 0 0 0", iface, rx, tx)
+	}
+
+	writeProc("net/route", "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\nppp0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\n")
+	writeProc("net/dev", netDev(devRow("lo", 999, 999), devRow("ppp0", 10000, 5000), devRow("eth0", 20000, 10000)))
+	writeProc("sys/net/netfilter/nf_conntrack_count", "428\n")
+	writeProc("zte/sys/ffe/ffeinfo", "version:3.6.6\nenable:1\nmax flow:40000\ncurr:18\nnpuinfo:\ncurr:999\n")
+
+	loc := time.FixedZone("CST", 8*3600)
+	curTime := time.Date(2026, 12, 25, 23, 59, 55, 0, loc)
+	mon := NewTrafficMonitor(procDir)
+	mon.nowFn = func() time.Time { return curTime }
+
+	// Tick 1: baseline -> 0 bps, conntrack & FFE populated.
+	s1 := mon.Sample()
+	if s1.Iface != "ppp0" || s1.RxBps != 0 || s1.TxBps != 0 || s1.DailyRxBytes != 0 || s1.DailyTxBytes != 0 ||
+		s1.Conntrack != 428 || s1.FFEFlows != 18 || s1.FFEMax != 40000 {
+		t.Fatalf("tick1 mismatch: %+v", s1)
+	}
+
+	// Tick 2 (+2s -> 23:59:57): +10000 rx, +5000 tx -> 40000 bps rx, 20000 bps tx.
+	curTime = curTime.Add(2 * time.Second)
+	writeProc("net/dev", netDev(devRow("ppp0", 20000, 10000), devRow("eth0", 20000, 10000)))
+	s2 := mon.Sample()
+	if s2.RxBps != 40000 || s2.TxBps != 20000 || s2.DailyRxBytes != 10000 || s2.DailyTxBytes != 5000 {
+		t.Fatalf("tick2 mismatch: %+v", s2)
+	}
+
+	// Tick 3 (+2s -> 23:59:59, counter wrap/reset: 20000 -> 500): no underflow, 0 bps, daily preserved.
+	curTime = curTime.Add(2 * time.Second)
+	writeProc("net/dev", netDev(devRow("ppp0", 500, 100)))
+	s3 := mon.Sample()
+	if s3.RxBps != 0 || s3.TxBps != 0 || s3.DailyRxBytes != 10000 || s3.DailyTxBytes != 5000 {
+		t.Fatalf("tick3 counter-wrap mismatch: %+v", s3)
+	}
+
+	// Tick 4 (+2s -> crosses local midnight to 2026-12-26 00:00:01): daily resets and accumulates new delta only.
+	curTime = curTime.Add(2 * time.Second)
+	writeProc("net/dev", netDev(devRow("ppp0", 2500, 600)))
+	s4 := mon.Sample()
+	if s4.RxBps != 8000 || s4.TxBps != 2000 || s4.DailyRxBytes != 2000 || s4.DailyTxBytes != 500 {
+		t.Fatalf("tick4 day-rollover mismatch: %+v", s4)
+	}
+
+	// Fallback order when /proc/net/route has no default route: ppp0 -> nbif0 -> eth0 -> br0.
+	writeProc("net/route", "Iface\tDestination\tGateway\tFlags\n")
+	writeProc("net/dev", netDev(devRow("nbif0", 1000, 1000), devRow("eth0", 2000, 2000), devRow("br0", 3000, 3000)))
+	curTime = curTime.Add(2 * time.Second)
+	if s := mon.Sample(); s.Iface != "nbif0" || s.RxBps != 0 {
+		t.Fatalf("expected nbif0 fallback with 0 bps on iface switch, got %+v", s)
+	}
+	writeProc("net/dev", netDev(devRow("eth0", 2000, 2000), devRow("br0", 3000, 3000)))
+	curTime = curTime.Add(2 * time.Second)
+	if s := mon.Sample(); s.Iface != "eth0" {
+		t.Fatalf("expected eth0 fallback, got %+v", s)
+	}
+	writeProc("net/dev", netDev(devRow("br0", 3000, 3000)))
+	curTime = curTime.Add(2 * time.Second)
+	if s := mon.Sample(); s.Iface != "br0" {
+		t.Fatalf("expected br0 fallback, got %+v", s)
+	}
+
+	// Background goroutine starts and shuts down cleanly on context cancel.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := mon.Start(ctx, 10*time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("TrafficMonitor.Start did not exit after cancel")
+	}
+}
+
+func TestPerDevicePauseDataplaneAndSelfLockout(t *testing.T) {
+	// 1. Config normalization & backward compatibility (old config without paused_macs).
+	cfg := DefaultConfig()
+	cfg.PausedMACs = []string{"bb-cc-dd-ee-ff-02", "aa:bb:cc:dd:ee:01", "AA:BB:CC:DD:EE:01"}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("Normalize paused_macs: %v", err)
+	}
+	if len(cfg.PausedMACs) != 2 || cfg.PausedMACs[0] != "AA:BB:CC:DD:EE:01" || cfg.PausedMACs[1] != "BB:CC:DD:EE:FF:02" {
+		t.Fatalf("paused_macs not normalized/sorted/deduped: %v", cfg.PausedMACs)
+	}
+	tooMany := make([]string, maxBypassMACs+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("02:00:00:00:01:%02X", i+1)
+	}
+	for name, macs := range map[string][]string{
+		"invalid":   {"bad-mac"},
+		"zero":      {"00:00:00:00:00:00"},
+		"broadcast": {"ff:ff:ff:ff:ff:ff"},
+		"too many":  tooMany,
+	} {
+		bad := DefaultConfig()
+		bad.PausedMACs = macs
+		if err := bad.Normalize(); err == nil {
+			t.Errorf("expected error for paused_macs case %q", name)
+		}
+	}
+	oldPath := filepath.Join(t.TempDir(), "config.json")
+	oldJSON := `{"listen_http":"0.0.0.0:9099","listen_dns":"0.0.0.0:1055","dns_hijack":true,"ipv6_dns_guard":true,"upstream_preset":"alidns-dot"}`
+	if err := os.WriteFile(oldPath, []byte(oldJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := LoadConfig(oldPath); err != nil || len(loaded.PausedMACs) != 0 {
+		t.Fatalf("legacy config without paused_macs failed: err=%v paused=%v", err, loaded.PausedMACs)
+	}
+
+	// 2. Dataplane ZTEPLUS_PAUSED creation, canonical order, zero-flush reconcile with IPv6 DNS6_GUARD, unpause, and Remove.
+	mr := &mockRunner{prerout: "-P PREROUTING ACCEPT\n", input: "-P INPUT ACCEPT\n"}
+	dp := NewDataplane(mr)
+	st := dp.Reconcile(context.Background(), cfg)
+	if !st.PausedActive || st.PausedCount != 2 || st.PausedError != "" {
+		t.Fatalf("expected PausedActive=true count=2, got %+v", st)
+	}
+	joined := strings.Join(mr.cmds, "\n")
+	for _, want := range []string{
+		"iptables -t filter -A ZTEPLUS_PAUSED -i br0 -m mac --mac-source AA:BB:CC:DD:EE:01 -j DROP",
+		"iptables -t filter -A ZTEPLUS_PAUSED -i br0 -m mac --mac-source BB:CC:DD:EE:FF:02 -j DROP",
+		"iptables -t filter -I FORWARD 1 -j ZTEPLUS_PAUSED",
+		"ip6tables -t filter -A ZTEPLUS_PAUSED -i br0 -m mac --mac-source AA:BB:CC:DD:EE:01 -j DROP",
+		"ip6tables -t filter -I FORWARD 1 -j ZTEPLUS_PAUSED",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected pause cmd %q in:\n%s", want, joined)
+		}
+	}
+
+	// Zero-flush healthy reconcile with lowercase iptables v1.4.13 output AND coexisting ip6tables FORWARD jumps.
+	rm := &richMockRunner{
+		outputs: map[string]string{
+			"iptables -t filter -S ZTEPLUS_LITE_GUARD": strings.Join([]string{
+				"-N ZTEPLUS_LITE_GUARD",
+				"-A ZTEPLUS_LITE_GUARD -i lo -j RETURN",
+				"-A ZTEPLUS_LITE_GUARD -i br0 -j RETURN",
+				"-A ZTEPLUS_LITE_GUARD -p tcp -m tcp --dport 9099 -j DROP",
+				"-A ZTEPLUS_LITE_GUARD -p udp -m udp --dport 1055 -j DROP",
+				"-A ZTEPLUS_LITE_GUARD -p tcp -m tcp --dport 1055 -j DROP",
+			}, "\n"),
+			"iptables -t filter -S INPUT": "-P INPUT ACCEPT\n-A INPUT -j ZTEPLUS_LITE_GUARD\n",
+			"iptables -t filter -S ZTEPLUS_PAUSED": strings.Join([]string{
+				"-N ZTEPLUS_PAUSED",
+				"-A ZTEPLUS_PAUSED -i br0 -m mac --mac-source aa:bb:cc:dd:ee:01 -j DROP",
+				"-A ZTEPLUS_PAUSED -i br0 -m mac --mac-source bb:cc:dd:ee:ff:02 -j DROP",
+			}, "\n"),
+			"iptables -t filter -S FORWARD": "-P FORWARD ACCEPT\n-A FORWARD -j ZTEPLUS_PAUSED\n",
+			"iptables -t nat -S ZTEPLUS_DNS_REDIR": strings.Join([]string{
+				"-N ZTEPLUS_DNS_REDIR",
+				"-A ZTEPLUS_DNS_REDIR -m mark ! --mark 0x0/0xffffffff -j RETURN",
+				"-A ZTEPLUS_DNS_REDIR -i br0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 1055",
+				"-A ZTEPLUS_DNS_REDIR -i br0 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 1055",
+			}, "\n"),
+			"iptables -t nat -S PREROUTING": "-P PREROUTING ACCEPT\n-A PREROUTING -j ZTEPLUS_DNS_REDIR\n",
+			"ip6tables -t filter -S ZTEPLUS_PAUSED": strings.Join([]string{
+				"-N ZTEPLUS_PAUSED",
+				"-A ZTEPLUS_PAUSED -i br0 -m mac --mac-source aa:bb:cc:dd:ee:01 -j DROP",
+				"-A ZTEPLUS_PAUSED -i br0 -m mac --mac-source bb:cc:dd:ee:ff:02 -j DROP",
+			}, "\n"),
+			"ip6tables -t filter -S ZTEPLUS_DNS6_GUARD": strings.Join([]string{
+				"-N ZTEPLUS_DNS6_GUARD",
+				"-A ZTEPLUS_DNS6_GUARD -m mark ! --mark 0x0 -j RETURN",
+				"-A ZTEPLUS_DNS6_GUARD -i br0 -p udp -m udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable",
+				"-A ZTEPLUS_DNS6_GUARD -i br0 -p udp -m udp --dport 853 -j REJECT --reject-with icmp6-port-unreachable",
+				"-A ZTEPLUS_DNS6_GUARD -i br0 -p tcp -m tcp --dport 53 -j REJECT --reject-with icmp6-port-unreachable",
+				"-A ZTEPLUS_DNS6_GUARD -i br0 -p tcp -m tcp --dport 853 -j REJECT --reject-with icmp6-port-unreachable",
+			}, "\n"),
+			"ip6tables -t filter -S INPUT":   "-P INPUT ACCEPT\n-A INPUT -j ZTEPLUS_DNS6_GUARD\n",
+			"ip6tables -t filter -S FORWARD": "-P FORWARD ACCEPT\n-A FORWARD -j ZTEPLUS_PAUSED\n-A FORWARD -j ZTEPLUS_DNS6_GUARD\n",
+		},
+	}
+	dpHealthy := NewDataplane(rm)
+	stH := dpHealthy.Reconcile(context.Background(), cfg)
+	if !stH.PausedActive || stH.PausedCount != 2 || !stH.IPv6GuardActive {
+		t.Fatalf("expected healthy pause + v6 guard, got %+v", stH)
+	}
+	for _, cmd := range rm.cmds {
+		if !strings.Contains(cmd, " -S ") {
+			t.Fatalf("healthy paused reconcile issued write cmd %q (all=%v)", cmd, rm.cmds)
+		}
+	}
+
+	// Clearing paused_macs removes both IPv4 & IPv6 ZTEPLUS_PAUSED chains.
+	mr.cmds = nil
+	cfgClear := cfg.Clone()
+	cfgClear.PausedMACs = nil
+	stClear := dp.Reconcile(context.Background(), cfgClear)
+	if stClear.PausedActive || stClear.PausedCount != 0 {
+		t.Fatalf("expected pause cleared, got %+v", stClear)
+	}
+	clearCmds := strings.Join(mr.cmds, "\n")
+	for _, want := range []string{
+		"iptables -t filter -D FORWARD -j ZTEPLUS_PAUSED",
+		"iptables -t filter -F ZTEPLUS_PAUSED",
+		"iptables -t filter -X ZTEPLUS_PAUSED",
+		"ip6tables -t filter -D FORWARD -j ZTEPLUS_PAUSED",
+		"ip6tables -t filter -F ZTEPLUS_PAUSED",
+		"ip6tables -t filter -X ZTEPLUS_PAUSED",
+	} {
+		if !strings.Contains(clearCmds, want) {
+			t.Fatalf("missing unpause cleanup cmd %q in:\n%s", want, clearCmds)
+		}
+	}
+
+	// Pause still works when DNSHijack is false and when ip6tables fails.
+	mr.cmds = nil
+	mr.failV6 = true
+	cfgNoHijack := cfg.Clone()
+	cfgNoHijack.DNSHijack = false
+	stNH := dp.Reconcile(context.Background(), cfgNoHijack)
+	if !stNH.PausedActive || stNH.PausedCount != 2 || stNH.IPv4HijackActive {
+		t.Fatalf("pause should remain active without DNS hijack or ip6tables: %+v", stNH)
+	}
+
+	// Remove unconditionally cleans both IPv4 and IPv6 ZTEPLUS_PAUSED.
+	mr.cmds = nil
+	mr.failV6 = false
+	dp.Remove(context.Background())
+	remCmds := strings.Join(mr.cmds, "\n")
+	for _, want := range []string{
+		"iptables -t filter -D FORWARD -j ZTEPLUS_PAUSED",
+		"iptables -t filter -X ZTEPLUS_PAUSED",
+		"ip6tables -t filter -D FORWARD -j ZTEPLUS_PAUSED",
+		"ip6tables -t filter -X ZTEPLUS_PAUSED",
+	} {
+		if !strings.Contains(remCmds, want) {
+			t.Fatalf("Remove missing %q in:\n%s", want, remCmds)
+		}
+	}
+
+	// 3. Self-lockout guard in handleSaveConfig + ListClients paused flag.
+	procDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(procDir, "net"), 0o755)
+	arp := strings.Join([]string{
+		"IP address HW type Flags HW address Mask Device",
+		"192.168.5.10 0x1 0x2 aa:bb:cc:dd:ee:01 * br0",
+		"192.168.5.20 0x1 0x2 bb:cc:dd:ee:ff:02 * br0",
+	}, "\n") + "\n"
+	_ = os.WriteFile(filepath.Join(procDir, "net", "arp"), []byte(arp), 0o644)
+
+	dir := t.TempDir()
+	mrHTTP := &mockRunner{prerout: "-P PREROUTING ACCEPT\n", input: "-P INPUT ACCEPT\n"}
+	insp := NewSysInspector(mrHTTP, dir)
+	insp.procRoot = procDir
+	insp.leasePaths = nil
+	if got := insp.LookupMACByIP("br0", "192.168.5.10"); got != "AA:BB:CC:DD:EE:01" {
+		t.Fatalf("LookupMACByIP = %q, want AA:BB:CC:DD:EE:01", got)
+	}
+	cls := insp.ListClients("br0", nil, []string{"bb:cc:dd:ee:ff:02"})
+	if len(cls) != 2 || cls[0].Paused || !cls[1].Paused {
+		t.Fatalf("ListClients paused flag mismatch: %+v", cls)
+	}
+	mrHTTP.cmds = nil
+
+	app := &App{
+		configPath: filepath.Join(dir, "config.json"),
+		dataDir:    dir,
+		runDir:     dir,
+		cfg:        DefaultConfig(),
+		auth:       NewAuthManager(),
+		adblock:    NewAdblock(),
+		dns:        NewDNSServer(DefaultConfig(), NewAdblock(), nil, false),
+		dataplane:  NewDataplane(mrHTTP),
+		sys:        insp,
+		stopCh:     make(chan struct{}),
+	}
+	var wSelf bytes.Buffer
+	app.handleSaveConfig(&wSelf, httpReq{
+		method:     "POST",
+		path:       "/api/config",
+		remoteHost: "192.168.5.10",
+		body:       []byte(`{"paused_macs":["aa:bb:cc:dd:ee:01"]}`),
+	})
+	if !strings.Contains(wSelf.String(), "HTTP/1.1 400 Bad Request") || !strings.Contains(wSelf.String(), "cannot pause your own device") {
+		t.Fatalf("self-lockout guard did not reject caller MAC: %s", wSelf.String())
+	}
+	if len(app.getConfig().PausedMACs) != 0 || len(mrHTTP.cmds) != 0 {
+		t.Fatalf("self-lockout should not mutate config or run dataplane: paused=%v cmds=%d", app.getConfig().PausedMACs, len(mrHTTP.cmds))
+	}
+
+	// Pausing a DIFFERENT device succeeds.
+	var wOther bytes.Buffer
+	app.handleSaveConfig(&wOther, httpReq{
+		method:     "POST",
+		path:       "/api/config",
+		remoteHost: "192.168.5.10",
+		body:       []byte(`{"paused_macs":["bb:cc:dd:ee:ff:02"]}`),
+	})
+	if !strings.Contains(wOther.String(), "HTTP/1.1 200 OK") || !strings.Contains(wOther.String(), `"paused_active":true`) {
+		t.Fatalf("pausing other device failed: %s", wOther.String())
+	}
+	if got := app.getConfig().PausedMACs; len(got) != 1 || got[0] != "BB:CC:DD:EE:FF:02" {
+		t.Fatalf("unexpected paused_macs after save: %v", got)
 	}
 }
 

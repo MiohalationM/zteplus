@@ -29,6 +29,7 @@ type ClientEntry struct {
 	MAC      string `json:"mac"`
 	Hostname string `json:"hostname"`
 	Bypassed bool   `json:"bypassed"`
+	Paused   bool   `json:"paused"`
 }
 
 type SystemStatus struct {
@@ -480,7 +481,7 @@ func applyGOMAXPROCS(online int) int {
 }
 
 // ListClients reads online LAN clients from /proc/net/arp and best-effort DHCP lease files (zero fork, 15s cache).
-func (s *SysInspector) ListClients(lanIface string, bypassMACs []string) []ClientEntry {
+func (s *SysInspector) ListClients(lanIface string, bypassMACs []string, pausedMACs ...[]string) []ClientEntry {
 	if lanIface == "" {
 		lanIface = "br0"
 	}
@@ -536,12 +537,57 @@ func (s *SysInspector) ListClients(lanIface string, bypassMACs []string) []Clien
 			bypass[m] = struct{}{}
 		}
 	}
+	var paused map[string]struct{}
+	if len(pausedMACs) > 0 && len(pausedMACs[0]) > 0 {
+		paused = make(map[string]struct{}, len(pausedMACs[0]))
+		for _, raw := range pausedMACs[0] {
+			if m, err := normalizeMAC(raw); err == nil {
+				paused[m] = struct{}{}
+			}
+		}
+	}
 	out := make([]ClientEntry, len(base))
 	for i, c := range base {
 		_, c.Bypassed = bypass[c.MAC]
+		if paused != nil {
+			_, c.Paused = paused[c.MAC]
+		}
 		out[i] = c
 	}
 	return out
+}
+
+// LookupMACByIP resolves an IPv4 LAN address to its normalized uppercase MAC via /proc/net/arp.
+func (s *SysInspector) LookupMACByIP(lanIface, ipStr string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil {
+		return ""
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsUnspecified() {
+		return ""
+	}
+	wantIP := addr.String()
+	if lanIface == "" {
+		lanIface = "br0"
+	}
+	if arpRaw, err := os.ReadFile(filepath.Join(s.procRoot, "net", "arp")); err == nil {
+		for _, c := range parseProcARP(string(arpRaw), lanIface, nil, nil) {
+			if c.IP == wantIP {
+				return c.MAC
+			}
+		}
+		return ""
+	}
+	s.clientsMu.Lock()
+	cached := s.clientsCached
+	s.clientsMu.Unlock()
+	for _, c := range cached {
+		if c.IP == wantIP {
+			return c.MAC
+		}
+	}
+	return ""
 }
 
 func parseProcARP(raw, lanIface string, hostByMAC, hostByIP map[string]string) []ClientEntry {
