@@ -261,7 +261,7 @@ const pluginDevPillars: [string, string, string][] = [
   [
     'box',
     '官方公共组件与轻量版更省空间',
-    '一次装好约 2.84 MiB 的 zteplus-box 官方公共组件，其余官方纯 Go 插件轻量版仅 9–30 KiB（闪存省约 82%、并发内存 PSS 降约 60%），支持缺组件一键顺带配好、原位清理旧备份与 USB 外置存储（Beta）。',
+    '一次装好约 2.89 MiB 的 zteplus-box 官方公共组件，其余官方纯 Go 插件轻量版仅 9–30 KiB（闪存省约 82%、并发内存 PSS 降约 60%），支持缺组件一键顺带配好、原位清理旧备份、双 WAN 流量与 USB 外置存储（Beta）。',
   ],
   [
     'sparkles',
