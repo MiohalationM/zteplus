@@ -3478,6 +3478,132 @@ func TestCleanStartupAndShutdown(t *testing.T) {
 	}
 }
 
+func TestSR6110IdentityTempMemUUAndUI(t *testing.T) {
+	const sr6110TempSensor = "power:on\n" +
+		"voltage:879 (mV)\n" +
+		"svt:483\n" +
+		"hvt:327\n" +
+		"lvt:629\n" +
+		"temper value: 46\n" +
+		"temper dout: 401 (0x191)\n" +
+		"efuse T sensor trim: 8 (0x8)\n"
+	const sr6110BoardType = "type: SR6110\n" +
+		"vid: 9\n" +
+		"cpuname: ZX279133\n" +
+		"cpuprocess: 2\n" +
+		"totalram: 256M\n" +
+		"flashsize: 128M\n"
+
+	if temp, ok := parseTempSensor(sr6110TempSensor); !ok || temp != 46 {
+		t.Fatalf("parseTempSensor(SR6110) = (%d, %v), want (46, true)", temp, ok)
+	}
+	if bt := parseBoardType(sr6110BoardType); bt != "SR6110" {
+		t.Fatalf("parseBoardType(SR6110) = %q, want SR6110", bt)
+	}
+
+	procDir := t.TempDir()
+	sysDir := t.TempDir()
+	for _, sub := range []string{"device-tree", "capability", "self", "4321"} {
+		if err := os.MkdirAll(filepath.Join(procDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(sysDir, "devices", "system", "cpu"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(procDir, "device-tree", "model"), []byte("ZTE 133\x00"), 0o644)
+	_ = os.WriteFile(filepath.Join(procDir, "capability", "boardtype"), []byte(sr6110BoardType), 0o644)
+	_ = os.WriteFile(filepath.Join(procDir, "tempsensor"), []byte(sr6110TempSensor), 0o644)
+	_ = os.WriteFile(filepath.Join(procDir, "meminfo"), []byte("MemTotal:       195572 kB\nMemFree:         22100 kB\nMemAvailable:    55412 kB\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(procDir, "uptime"), []byte("9876.54 1234.56\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(procDir, "self", "status"), []byte("VmRSS:\t3072 kB\nVmSize:\t14336 kB\nCpus_allowed_list:\t0-1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(procDir, "4321", "comm"), []byte("uuplugin\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(procDir, "4321", "status"), []byte("Name:\tuuplugin\nVmRSS:\t  5120 kB\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(sysDir, "devices", "system", "cpu", "online"), []byte("0-1\n"), 0o644)
+
+	// 1. Full SR6110 probe: DevInfo + boardtype + tempsensor + meminfo + UUStatus.
+	rm := &richMockRunner{
+		outputs: map[string]string{
+			"sendcmd 1 DB p DevInfo": `<Tbl name="DevInfo"><Row No="0"><DM name="ModelName" val="ZXSLC SR6110"/><DM name="SoftwareVer" val="V1.0.0.5B7.8000"/></Row></Tbl>`,
+			"sendcmd 1 DB p QDCfg":   `<Tbl name="QDCfg"><Row No="0"><DM name="OwdptsplugindEnable" val="1"/><DM name="QdUUplugindEnable" val="1"/></Row></Tbl>`,
+		},
+	}
+	sys := NewSysInspector(rm, t.TempDir())
+	sys.procRoot = procDir
+	sys.sysRoot = sysDir
+
+	st := sys.Collect(context.Background())
+	if st.Model != "AX3000 Pro+ / ZXSLC SR6110" {
+		t.Fatalf("SR6110 Model = %q, want %q", st.Model, "AX3000 Pro+ / ZXSLC SR6110")
+	}
+	if st.Firmware != "V1.0.0.5B7.8000" {
+		t.Fatalf("SR6110 Firmware = %q, want V1.0.0.5B7.8000", st.Firmware)
+	}
+	if !st.TempValid || st.TempC != 46 {
+		t.Fatalf("SR6110 Temp = (%d, %v), want (46, true)", st.TempC, st.TempValid)
+	}
+	if st.MemTotalKB != 195572 || st.MemAvailKB != 55412 || st.MemUsedKB != 140160 {
+		t.Fatalf("SR6110 Mem = (total=%d avail=%d used=%d), want (195572, 55412, 140160)", st.MemTotalKB, st.MemAvailKB, st.MemUsedKB)
+	}
+	if st.CPUOnline != 2 || st.CPUsAllowed != "0-1" {
+		t.Fatalf("SR6110 CPU = (online=%d allowed=%q), want (2, 0-1)", st.CPUOnline, st.CPUsAllowed)
+	}
+
+	uu := sys.UUStatus(context.Background())
+	if !uu.Supported || !uu.Enabled || !uu.Running || uu.PID != 4321 || uu.RSSKB != 5120 {
+		t.Fatalf("SR6110 UUStatus = %+v, want supported+enabled+running PID=4321 RSS=5120", uu)
+	}
+	rm.outputs["sendcmd 1 DB p QDCfg"] = `<Tbl name="QDCfg"><Row No="0"><DM name="QdUUplugindEnable" val="0"/></Row></Tbl>`
+	uuOff, err := sys.SetUUEnabled(context.Background(), false)
+	if err != nil || !uuOff.Supported || uuOff.Enabled {
+		t.Fatalf("SR6110 SetUUEnabled(false) = (%+v, %v)", uuOff, err)
+	}
+
+	// 2. Fallback when sendcmd DevInfo fails: boardtype SR6110 overrides generic DT "ZTE 133".
+	failDev := &richMockRunner{
+		errs: map[string]error{"sendcmd 1 DB p DevInfo": errors.New("db busy")},
+	}
+	sysFallback := NewSysInspector(failDev, t.TempDir())
+	sysFallback.procRoot = procDir
+	sysFallback.sysRoot = sysDir
+	if got := sysFallback.Collect(context.Background()).Model; got != "AX3000 Pro+ / ZXSLC SR6110" {
+		t.Fatalf("SR6110 boardtype fallback Model = %q, want AX3000 Pro+ / ZXSLC SR6110", got)
+	}
+
+	// 3. E2631 display consistency (via DevInfo or boardtype E1630).
+	for _, tc := range []struct {
+		name      string
+		devModel  string
+		dtModel   string
+		boardType string
+		want      string
+	}{
+		{"sr6110_devinfo_only", "ZXSLC SR6110", "", "", "AX3000 Pro+ / ZXSLC SR6110"},
+		{"sr6110_boardtype_only", "", "ZTE 133", "SR6110", "AX3000 Pro+ / ZXSLC SR6110"},
+		{"e2631_devinfo_and_board", "ZXHN E2631", "ZTE ZX279128S", "E1630", "AX3000 / ZXHN E2631"},
+		{"e2631_boardtype_only", "", "ZTE ZX279128S", "E1630", "AX3000 / ZXHN E2631"},
+		{"unknown_devinfo", "ZXHN-TEST", "", "", "ZXHN-TEST"},
+		{"unknown_board_overrides_dt", "", "ZTE 133", "SR9999", "SR9999"},
+		{"empty_fallback", "", "", "", "ZTE Router"},
+	} {
+		if got := formatLiteModel(tc.devModel, tc.dtModel, tc.boardType); got != tc.want {
+			t.Errorf("formatLiteModel(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// 4. UI copy covers both E2631 and SR6110 without 32-bit-only or hardcoded armv5 wording.
+	htmlStr := string(uiHTML)
+	if strings.Contains(htmlStr, "32 位 ARM") {
+		t.Fatal("ui.html still contains 32-bit-only wording")
+	}
+	if !strings.Contains(htmlStr, "ZXHN E2631") || !strings.Contains(htmlStr, "ZXSLC SR6110") {
+		t.Fatalf("ui.html subtitle should cover both ZXHN E2631 and ZXSLC SR6110")
+	}
+	if strings.Contains(string(appJS), "可上传 armv5 / any") {
+		t.Fatal("app.js still hardcodes armv5 in empty slot prompt")
+	}
+}
+
 // Test-only wrappers moved out of production files to keep the ARMv5 binary minimal.
 func LoadConfig(path string) (Config, error)      { return readConfig(path, false) }
 func parseAdblockLine(line string) (string, bool) { return parseDomainLine(line, "") }

@@ -66,7 +66,7 @@ async function refreshSlot(){
   const d=await slotAPI();if(rev!=L.rev)return;
   info.textContent="";$("simp").hidden=$("sscr").hidden=!d.available;
   if(!d.available)info.append(E("div",d.reason||"单槽暂不可用","nt"));
-  if(!d.item){if(d.available)info.append(E("div","当前为空槽，可上传 armv5 / any 格式的 .rpkg 插件","mt"));return}
+  if(!d.item){if(d.available)info.append(E("div","当前为空槽，可上传 "+(d.arch||"当前架构")+" / any 格式的 .rpkg 插件","mt"));return}
   renderSlot(d.item,d.available)
  }catch(e){if(rev==L.rev){err.textContent="未刷新："+e.message;L.timer=setTimeout(refreshSlot,5000)}}
 }

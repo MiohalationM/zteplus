@@ -147,16 +147,17 @@ func (s *SysInspector) Collect(ctx context.Context) SystemStatus {
 
 func (s *SysInspector) probeIdentityOnce(ctx context.Context) (string, string) {
 	s.identityOnce.Do(func() {
-		model := "ZTE Router"
+		var dtModel, boardType, devModel string
 		firmware := "unknown"
 		if b, err := os.ReadFile(filepath.Join(s.procRoot, "device-tree", "model")); err == nil {
-			if m := strings.TrimSpace(strings.TrimRight(string(b), "\x00")); m != "" {
-				model = m
-			}
+			dtModel = strings.TrimSpace(strings.TrimRight(string(b), "\x00"))
+		}
+		if b, err := os.ReadFile(filepath.Join(s.procRoot, "capability", "boardtype")); err == nil {
+			boardType = parseBoardType(string(b))
 		}
 		if out, err := s.runner.Run(ctx, "sendcmd", "1", "DB", "p", "DevInfo"); err == nil {
 			if m := parseSendcmdField(out, "ModelName"); m != "" {
-				model = m
+				devModel = m
 			}
 			if fw := parseSendcmdField(out, "SoftwareVer"); fw != "" {
 				firmware = fw
@@ -171,10 +172,44 @@ func (s *SysInspector) probeIdentityOnce(ctx context.Context) (string, string) {
 				}
 			}
 		}
-		s.model = model
+		s.model = formatLiteModel(devModel, dtModel, boardType)
 		s.firmware = firmware
 	})
 	return s.model, s.firmware
+}
+
+func parseBoardType(raw string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "type") {
+			return strings.TrimSpace(strings.TrimRight(v, "\x00"))
+		}
+	}
+	return ""
+}
+
+func formatLiteModel(devModel, dtModel, boardType string) string {
+	upDev := strings.ToUpper(strings.TrimSpace(devModel))
+	upBoard := strings.ToUpper(strings.TrimSpace(boardType))
+	switch {
+	case upBoard == "SR6110" || strings.Contains(upDev, "SR6110"):
+		return "AX3000 Pro+ / ZXSLC SR6110"
+	case upBoard == "E1630" || strings.Contains(upDev, "E2631"):
+		return "AX3000 / ZXHN E2631"
+	}
+	if m := strings.TrimSpace(devModel); m != "" {
+		return m
+	}
+	if m := strings.TrimSpace(boardType); m != "" {
+		return m
+	}
+	if m := strings.TrimSpace(dtModel); m != "" {
+		return m
+	}
+	return "ZTE Router"
 }
 
 func parseUptime(raw string) uint64 {

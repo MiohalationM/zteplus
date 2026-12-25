@@ -41,10 +41,11 @@ func buildLiteTestRPKG(t *testing.T, id, version, script string, signed bool, fo
 func TestLiteSlotInstallLifecycleRollbackAndRescue(t *testing.T) {
 	dir := t.TempDir()
 	h := &slotHost{
-		root:  filepath.Join(dir, "rpkg-v1"),
-		tmp:   filepath.Join(dir, "tmp"),
-		etag:  slotNonce(),
-		state: "stopped",
+		root:     filepath.Join(dir, "rpkg-v1"),
+		tmp:      filepath.Join(dir, "tmp"),
+		etag:     slotNonce(),
+		state:    "stopped",
+		hostArch: "arm",
 	}
 
 	// 1. Install unsigned tar.gz directly.
@@ -514,5 +515,102 @@ func TestLiteSlotRejectsUnsupportedV11Features(t *testing.T) {
 	})
 	if err := h.installLocked(optPkg, ""); err != nil {
 		t.Fatalf("expected optional requires_pkg to be accepted on Lite, got %v", err)
+	}
+}
+
+func TestLiteSlotArchValidation(t *testing.T) {
+	if got := slotNativeArchFor("arm64"); got != "arm64" {
+		t.Fatalf("slotNativeArchFor(arm64) = %q, want arm64", got)
+	}
+	if got := slotNativeArchFor("arm"); got != "armv5" {
+		t.Fatalf("slotNativeArchFor(arm) = %q, want armv5", got)
+	}
+
+	// Unit matrix for normalizeSlotArch across both arm64 (SR6110) and arm (E2631).
+	for _, tc := range []struct {
+		hostArch string
+		rawArch  string
+		want     string
+		wantErr  string
+	}{
+		{"arm64", "arm64", "arm64", ""},
+		{"arm64", "aarch64", "arm64", ""},
+		{"arm64", "linux-arm64", "arm64", ""},
+		{"arm64", "ARM64", "arm64", ""},
+		{"arm64", "any", "any", ""},
+		{"arm64", "all", "any", ""},
+		{"arm64", "noarch", "any", ""},
+		{"arm64", "armv5", "", "arm64"},
+		{"arm64", "arm5", "", "arm64"},
+		{"arm64", "arm", "", "arm64"},
+		{"arm64", "linux-armv5-soft", "", "arm64"},
+		{"arm64", "amd64", "", "arm64"},
+		{"arm64", "", "", "arm64"},
+		{"arm", "armv5", "armv5", ""},
+		{"arm", "arm5", "armv5", ""},
+		{"arm", "arm", "armv5", ""},
+		{"arm", "linux-armv5-soft", "armv5", ""},
+		{"arm", "any", "any", ""},
+		{"arm", "all", "any", ""},
+		{"arm", "noarch", "any", ""},
+		{"arm", "arm64", "", "armv5"},
+		{"arm", "aarch64", "", "armv5"},
+		{"arm", "linux-arm64", "", "armv5"},
+		{"arm", "amd64", "", "armv5"},
+	} {
+		got, err := normalizeSlotArch(tc.rawArch, tc.hostArch)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("normalizeSlotArch(%q, %q) = (%q, %v), want error containing %q", tc.rawArch, tc.hostArch, got, err, tc.wantErr)
+			}
+		} else if err != nil || got != tc.want {
+			t.Errorf("normalizeSlotArch(%q, %q) = (%q, %v), want (%q, nil)", tc.rawArch, tc.hostArch, got, err, tc.want)
+		}
+	}
+
+	// End-to-end arm64 host (SR6110): rejects armv5, accepts aarch64/arm64 and any.
+	h64 := &slotHost{root: t.TempDir(), tmp: t.TempDir(), etag: slotNonce(), state: "stopped", hostArch: "arm64"}
+	if status := string(h64.statusJSONLocked()); !strings.Contains(status, `"arch":"arm64"`) {
+		t.Fatalf("arm64 slot status missing arch: %s", status)
+	}
+	pkgArm5 := buildLiteManifestRPKG(t, `{"format":1,"id":"p-arm5","name":"ARM5","version":"1.0.0","arch":"armv5","kind":"service","entry":"bin/run.sh"}`, map[string]string{
+		"bin/run.sh": "#!/bin/sh\necho arm5\n",
+	})
+	if err := h64.installLocked(pkgArm5, ""); err == nil || !strings.Contains(err.Error(), "arm64") {
+		t.Fatalf("arm64 host accepted armv5 pkg or wrong err: %v", err)
+	}
+	if h64.meta != nil {
+		t.Fatalf("rejected armv5 pkg populated arm64 slot meta: %+v", h64.meta)
+	}
+	if _, err := os.Stat(filepath.Join(h64.root, ".stage")); !os.IsNotExist(err) {
+		t.Fatalf("rejected armv5 pkg left .stage dir: %v", err)
+	}
+
+	pkgArm64 := buildLiteManifestRPKG(t, `{"format":1,"id":"p-arm64","name":"ARM64","version":"1.0.0","arch":"aarch64","kind":"service","entry":"bin/run.sh"}`, map[string]string{
+		"bin/run.sh": "#!/bin/sh\necho arm64\n",
+	})
+	if err := h64.installLocked(pkgArm64, ""); err != nil {
+		t.Fatalf("arm64 host rejected aarch64 pkg: %v", err)
+	}
+	if h64.meta == nil || h64.meta.arch != "arm64" {
+		t.Fatalf("expected normalized arch=arm64, got %+v", h64.meta)
+	}
+
+	// End-to-end arm host (E2631): rejects arm64, accepts armv5.
+	h32 := &slotHost{root: t.TempDir(), tmp: t.TempDir(), etag: slotNonce(), state: "stopped", hostArch: "arm"}
+	if status := string(h32.statusJSONLocked()); !strings.Contains(status, `"arch":"armv5"`) {
+		t.Fatalf("arm slot status missing arch: %s", status)
+	}
+	if err := h32.installLocked(pkgArm64, ""); err == nil || !strings.Contains(err.Error(), "armv5") {
+		t.Fatalf("arm host accepted arm64 pkg or wrong err: %v", err)
+	}
+	if h32.meta != nil {
+		t.Fatalf("rejected arm64 pkg populated arm slot meta: %+v", h32.meta)
+	}
+	if err := h32.installLocked(pkgArm5, ""); err != nil {
+		t.Fatalf("arm host rejected armv5 pkg: %v", err)
+	}
+	if h32.meta == nil || h32.meta.arch != "armv5" {
+		t.Fatalf("expected normalized arch=armv5, got %+v", h32.meta)
 	}
 }

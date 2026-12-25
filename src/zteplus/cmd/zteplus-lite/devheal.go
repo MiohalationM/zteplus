@@ -390,5 +390,11 @@ func patchLegacyLiteSSHContent(raw string) (string, bool) {
 	out = append(out, lines[:matchStart]...)
 	out = append(out, replacement...)
 	out = append(out, lines[matchStart+5:]...)
+	for i := 0; i+1 < len(out); i++ {
+		if out[i] == "md5_of() {" && out[i+1] == `    line=$(md5sum "$1" 2>/dev/null) || return 1` {
+			out[i+1] = `    line=$(md5sum "$1" 2>/dev/null) || { [ -x /lxc/lxclower/bin/busybox ] && line=$(/lxc/lxclower/bin/busybox md5sum "$1" 2>/dev/null); } || return 1`
+			break
+		}
+	}
 	return strings.Join(out, "\n"), true
 }

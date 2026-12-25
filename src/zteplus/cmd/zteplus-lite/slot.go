@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -135,8 +136,36 @@ type slotHost struct {
 	crashes  []time.Time
 	retryAt  time.Time
 	etag     string
+	hostArch string // test override; empty defaults to runtime.GOARCH
 	broken   bool
 	disabled bool
+}
+
+func slotNativeArchFor(goarch string) string {
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+	if goarch == "arm64" {
+		return "arm64"
+	}
+	return "armv5"
+}
+
+func normalizeSlotArch(raw, goarch string) (string, error) {
+	want := slotNativeArchFor(goarch)
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "any", "all", "noarch":
+		return "any", nil
+	case "arm64", "aarch64", "linux-arm64":
+		if want == "arm64" {
+			return "arm64", nil
+		}
+	case "armv5", "arm5", "arm", "linux-armv5-soft":
+		if want == "armv5" {
+			return "armv5", nil
+		}
+	}
+	return "", errors.New("Lite 单槽仅支持 " + want + " 或 any 插件包")
 }
 
 func slotNonce() string {
@@ -742,14 +771,9 @@ func (h *slotHost) installLocked(pkgBytes []byte, pubHeader string) error {
 	if !slotValidID(id) || strings.TrimSpace(name) == "" || strings.TrimSpace(ver) == "" {
 		return errSlotFormat
 	}
-	archLow := strings.ToLower(strings.TrimSpace(arch))
-	switch archLow {
-	case "armv5", "arm5", "arm", "linux-armv5-soft":
-		archLow = "armv5"
-	case "any", "all":
-		archLow = "any"
-	default:
-		return errors.New("Lite 单槽仅支持 armv5 或 any 插件包")
+	archLow, err := normalizeSlotArch(arch, h.hostArch)
+	if err != nil {
+		return err
 	}
 	cleanEntry, ok := slotSafePath(entry)
 	if !ok {
@@ -1316,6 +1340,7 @@ func (h *slotHost) statusJSONLocked() []byte {
 	var j jsonW
 	j.o()
 	j.bv("available", h.ready())
+	j.sv("arch", slotNativeArchFor(h.hostArch))
 	if !h.ready() {
 		reason := h.lastErr
 		if reason == "" {

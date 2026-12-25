@@ -24,7 +24,7 @@ import (
 )
 
 // Version is stamped at release build time via -ldflags="-X main.Version=...".
-var Version = "0.1.1-beta"
+var Version = "0.1.2-beta"
 
 // BuildEpochUnix can be stamped at release build time via -ldflags="-X main.BuildEpochUnix=...".
 var BuildEpochUnix = "1767225600"

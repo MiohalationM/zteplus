@@ -322,6 +322,9 @@ func TestPatchLegacyLiteSSHScript(t *testing.T) {
 		if !strings.Contains(got, "/dev/boardcfg") || !strings.Contains(got, "/dev/switch_dev") {
 			t.Fatalf("patched script missing sentinel checks:\n%s", got)
 		}
+		if !strings.Contains(got, `/lxc/lxclower/bin/busybox md5sum`) {
+			t.Fatalf("patched script missing /lxc/lxclower/bin/busybox md5sum fallback:\n%s", got)
+		}
 
 		// Verify full POSIX shell syntax.
 		cmd := exec.Command("/bin/sh", "-n")
@@ -468,4 +471,102 @@ func TestPatchLegacyLiteSSHScript(t *testing.T) {
 			t.Fatalf("oversized script should be untouched: patched=%v err=%v", patched, err)
 		}
 	})
+
+	t.Run("sr6110_arm64_md5_fallback_and_modern_script_noop", func(t *testing.T) {
+		dir := t.TempDir()
+
+		// Legacy script that already carries /lxc/lxclower/bin/busybox md5sum fallback
+		// still gets devtmpfs patched while preserving its md5_of helper cleanly.
+		withFallback := strings.Replace(
+			legacyLiteSSHStartFixture,
+			`    line=$(md5sum "$1" 2>/dev/null) || return 1`,
+			`    line=$(md5sum "$1" 2>/dev/null) || { [ -x /lxc/lxclower/bin/busybox ] && line=$(/lxc/lxclower/bin/busybox md5sum "$1" 2>/dev/null); } || return 1`,
+			1,
+		)
+		p := filepath.Join(dir, "start.sh")
+		if err := os.WriteFile(p, []byte(withFallback), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		patched, err := patchLegacyLiteSSHScript(p, FlashFloorBytes, alwaysEnough)
+		if err != nil || !patched {
+			t.Fatalf("legacy script with md5 fallback patch = (%v, %v), want (true, nil)", patched, err)
+		}
+		gotBytes, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(gotBytes)
+		if count := strings.Count(got, "/lxc/lxclower/bin/busybox md5sum"); count != 1 {
+			t.Fatalf("expected single busybox md5sum fallback, got %d:\n%s", count, got)
+		}
+		cmd := exec.Command("/bin/sh", "-n")
+		cmd.Stdin = strings.NewReader(got)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("patched SR6110 script failed /bin/sh -n: %v\n%s", err, string(out))
+		}
+
+		// Execute the upgraded md5_of helper with empty PATH to verify clean failure exit 1.
+		runMD5 := exec.Command("/bin/sh", "-c",
+			`PATH=; md5_of() { line=$(md5sum "$1" 2>/dev/null) || { [ -x /lxc/lxclower/bin/busybox ] && line=$(/lxc/lxclower/bin/busybox md5sum "$1" 2>/dev/null); } || return 1; set -- $line; [ -n "$1" ] && printf '%s' "$1"; }; md5_of /dev/null`)
+		if err := runMD5.Run(); err == nil {
+			t.Fatal("expected md5_of with empty PATH and missing busybox to return non-zero")
+		}
+
+		// Already-modern script (containing sync_dev_nodes) must be a zero-write no-op.
+		patched2, err := patchLegacyLiteSSHScript(p, FlashFloorBytes, alwaysEnough)
+		if err != nil || patched2 {
+			t.Fatalf("modern SR6110 script should be untouched: patched=%v err=%v", patched2, err)
+		}
+	})
+}
+
+func TestDevHealSR6110Linux54MountsAndSentinels(t *testing.T) {
+	mounts := strings.Join([]string{
+		"/dev/root / squashfs ro,relatime 0 0",
+		"devtmpfs /dev devtmpfs rw,relatime,size=97784k,nr_inodes=24446,mode=755 0 0",
+		"proc /proc proc rw,relatime 0 0",
+		"sysfs /sys sysfs rw,relatime 0 0",
+		"devpts /dev/pts devpts rw,relatime,mode=600,ptmxmode=000 0 0",
+		"/dev/mtdblock12 /status jffs2 rw,relatime 0 0",
+	}, "\n") + "\n"
+	if !procMountsHasDevtmpfs(mounts, "/dev") {
+		t.Fatal("expected SR6110 Linux 5.4 /proc/mounts to detect devtmpfs on /dev")
+	}
+
+	root := t.TempDir()
+	origDev := filepath.Join(root, "orig-dev")
+	liveDev := filepath.Join(root, "live-dev")
+	if err := os.MkdirAll(origDev, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(liveDev, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []string{"boardcfg", "switch_dev", "console"} {
+		if err := os.WriteFile(filepath.Join(origDev, node), []byte("chr:"+node), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(liveDev, "console"), []byte("devtmpfs:console"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeCreate := func(srcPath, dstPath string, _ os.FileInfo) error {
+		b, err := os.ReadFile(srcPath)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(dstPath, b, 0o644)
+	}
+	res := syncMissingDevNodes(origDev, liveDev, maxDevSyncDepth, maxDevSyncEntries, fakeCreate)
+	if res.Errors != 0 || res.RestoredNodes != 2 {
+		t.Fatalf("SR6110 syncMissingDevNodes = %+v, want RestoredNodes=2 Errors=0", res)
+	}
+	for _, node := range []string{"boardcfg", "switch_dev"} {
+		if got, err := os.ReadFile(filepath.Join(liveDev, node)); err != nil || string(got) != "chr:"+node {
+			t.Fatalf("expected restored /dev/%s, got %q err=%v", node, string(got), err)
+		}
+	}
+	if got, _ := os.ReadFile(filepath.Join(liveDev, "console")); string(got) != "devtmpfs:console" {
+		t.Fatalf("existing devtmpfs /dev/console overwritten: %q", string(got))
+	}
 }
