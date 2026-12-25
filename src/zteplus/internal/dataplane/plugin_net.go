@@ -162,6 +162,9 @@ func (m *Manager) AttachPluginRedirect(ctx context.Context, spec PluginRedirectS
 	if err := m.installRedirectLocked(ctx, st); err != nil {
 		return PluginRedirectStatus{}, errors.Join(err, m.detachRedirectLocked(ctx, spec.PluginID))
 	}
+	if err := m.syncFwdGuardLocked(ctx); err != nil {
+		return PluginRedirectStatus{}, errors.Join(err, m.detachRedirectLocked(ctx, spec.PluginID))
+	}
 	return PluginRedirectStatus{Active: true, Chain: st.chain, IPv6NAT: st.ipv6NAT}, nil
 }
 
@@ -233,10 +236,10 @@ func (m *Manager) detachRedirectLocked(ctx context.Context, id string) error {
 		if st := m.pluginRedirects[id]; st != nil {
 			st.removing = true
 		}
-		return err
+		return errors.Join(err, m.syncFwdGuardLocked(ctx))
 	}
 	delete(m.pluginRedirects, id)
-	return nil
+	return m.syncFwdGuardLocked(ctx)
 }
 
 // DetachAllPluginRedirects removes host redirects and orphan chains in both NAT tables.
@@ -246,7 +249,8 @@ func (m *Manager) DetachAllPluginRedirects(ctx context.Context) error {
 	for _, st := range m.pluginRedirects {
 		st.removing = true
 	}
-	return m.detachAllPluginRedirectsLocked(ctx)
+	err := m.detachAllPluginRedirectsLocked(ctx)
+	return errors.Join(err, m.syncFwdGuardLocked(ctx))
 }
 
 // PluginRedirectState reports whether a plugin currently has an active redirect chain.
@@ -503,6 +507,11 @@ func (m *Manager) refreshRedirectsLocked(ctx context.Context, clean bool) error 
 				m.o.PluginRedirectFailed(id)
 			}
 			result = errors.Join(result, fmt.Errorf("plugin %s: %w", id, err))
+		}
+	}
+	if len(ids) > 0 {
+		if err := m.syncFwdGuardLocked(ctx); err != nil {
+			result = errors.Join(result, fmt.Errorf("%s: %w", ChainFwdGuard, err))
 		}
 	}
 	return result

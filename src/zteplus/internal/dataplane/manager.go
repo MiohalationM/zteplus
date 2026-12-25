@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -418,19 +420,10 @@ func (m *Manager) applyStandaloneDNSLocked(ctx context.Context, policy Policy) e
 		}
 	}
 
-	// --- filter: AntiDOT guard ONLY when AntiDOT is enabled ---
-	if m.o.AntiDOT {
-		if err := m.ensureChainLocked(ctx, "filter", ChainFwdGuard); err != nil {
+	// --- filter: AntiDOT and/or plugin-scoped QUIC guard ---
+	if m.o.AntiDOT || len(pluginQuicRejectRules(m.o, policy, m.pluginRedirects)) > 0 {
+		if err := m.syncFwdGuardForLocked(ctx, policy, true); err != nil {
 			return err
-		}
-		if err := m.ensureHeadJumpLocked(ctx, "filter", "FORWARD", ChainFwdGuard,
-			[]string{"-i", m.o.BrIface}); err != nil {
-			return err
-		}
-		for _, spec := range buildStandaloneFwdGuardRules(m.o, policy) {
-			if err := m.addLocked(ctx, "filter", ChainFwdGuard, spec); err != nil {
-				return err
-			}
 		}
 	}
 	m.applyDNS6GuardLocked(ctx, policy, true)
@@ -453,7 +446,9 @@ func buildStandaloneDNSRules(o Options, p Policy) [][]string {
 			rules = append(rules, macReturn(d.MAC))
 			continue
 		}
-		rules = append(rules, macRedirect(d.MAC, o.DNSRealPort)...)
+		if p.DefaultRole == model.RoleDirectClean {
+			rules = append(rules, macRedirect(d.MAC, o.DNSRealPort)...)
+		}
 	}
 	if p.DefaultRole != model.RoleDirectClean {
 		rules = append(rules, redirectSpecs(nil, o.DNSRealPort)...)
@@ -461,7 +456,80 @@ func buildStandaloneDNSRules(o Options, p Policy) [][]string {
 	return rules
 }
 
-func buildStandaloneFwdGuardRules(o Options, p Policy) [][]string {
+// pluginQuicRejectRules returns deterministic IPv4 filter rules rejecting UDP/443
+// only for active TCP-only plugin redirects (RedirectTCPPort > 0 && RedirectUDPPort == 0)
+// when QuicReject is enabled. It skips IPv6-only plugins and honors direct_clean
+// exemptions matching installPluginChainLocked.
+func pluginQuicRejectRules(o Options, p Policy, plugins map[string]*pluginRedirectState) [][]string {
+	if !o.QuicReject || len(plugins) == 0 {
+		return nil
+	}
+	directClean := make(map[string]bool)
+	for _, d := range p.Devices {
+		if d.Role == model.RoleDirectClean {
+			if norm, err := util.NormalizeMAC(d.MAC); err == nil {
+				directClean[norm] = true
+			}
+		}
+	}
+	ids := slices.Sorted(maps.Keys(plugins))
+	var rejectRules [][]string
+	hasLanRule := false
+	for _, id := range ids {
+		st := plugins[id]
+		if st == nil || st.failed || st.removing || st.spec.RedirectTCPPort <= 0 || st.spec.RedirectUDPPort != 0 {
+			continue
+		}
+		v4CIDRs := redirectCIDRsForFamily(st.spec.RedirectCIDRs, false)
+		if len(st.spec.RedirectCIDRs) > 0 && len(v4CIDRs) == 0 {
+			continue
+		}
+		emitForBase := func(base []string) {
+			if len(v4CIDRs) == 0 {
+				spec := make([]string, 0, len(base)+6)
+				spec = append(spec, base...)
+				spec = append(spec, "-p", "udp", "--dport", "443", "-j", "REJECT")
+				rejectRules = append(rejectRules, spec)
+				return
+			}
+			for _, cidr := range v4CIDRs {
+				spec := make([]string, 0, len(base)+8)
+				spec = append(spec, base...)
+				spec = append(spec, "-d", cidr, "-p", "udp", "--dport", "443", "-j", "REJECT")
+				rejectRules = append(rejectRules, spec)
+			}
+		}
+		switch st.spec.Scope {
+		case "devices":
+			macs := slices.Clone(st.spec.MACs)
+			slices.Sort(macs)
+			seen := make(map[string]bool, len(macs))
+			for _, rawMAC := range macs {
+				mac, err := util.NormalizeMAC(rawMAC)
+				if err != nil || seen[mac] || directClean[mac] {
+					continue
+				}
+				seen[mac] = true
+				emitForBase([]string{"-m", "mac", "--mac-source", mac})
+			}
+		case "lan":
+			hasLanRule = true
+			emitForBase(nil)
+		}
+	}
+	if len(rejectRules) == 0 {
+		return nil
+	}
+	var out [][]string
+	if hasLanRule && len(directClean) > 0 {
+		for _, mac := range slices.Sorted(maps.Keys(directClean)) {
+			out = append(out, []string{"-m", "mac", "--mac-source", mac, "-p", "udp", "--dport", "443", "-j", "RETURN"})
+		}
+	}
+	return append(out, rejectRules...)
+}
+
+func buildStandaloneFwdGuardRules(o Options, p Policy, plugins map[string]*pluginRedirectState) [][]string {
 	rules := [][]string{
 		{"-m", "mark", "!", "--mark", "0/0xffffffff", "-j", "RETURN"},
 	}
@@ -482,7 +550,132 @@ func buildStandaloneFwdGuardRules(o Options, p Policy) [][]string {
 			rules = append(rules, []string{"-p", "tcp", "--dport", "853", "-j", "REJECT"})
 		}
 	}
+	rules = append(rules, pluginQuicRejectRules(o, p, plugins)...)
 	return rules
+}
+
+func (m *Manager) hasActiveTCPOnlyQuicGuardLocked() bool {
+	return len(pluginQuicRejectRules(m.o, m.policy, m.pluginRedirects)) > 0
+}
+
+func (m *Manager) needFwdGuardLocked() bool {
+	return (m.isStandaloneDNSLocked() && m.o.AntiDOT) || m.hasActiveTCPOnlyQuicGuardLocked()
+}
+
+func (m *Manager) desiredFwdGuardRulesForLocked(p Policy, standaloneDNS bool) [][]string {
+	o := m.o
+	if !standaloneDNS {
+		o.AntiDOT = false
+	}
+	quicRules := pluginQuicRejectRules(o, p, m.pluginRedirects)
+	if !o.AntiDOT && len(quicRules) == 0 {
+		return nil
+	}
+	return buildStandaloneFwdGuardRules(o, p, m.pluginRedirects)
+}
+
+func (m *Manager) desiredFwdGuardRulesLocked() [][]string {
+	return m.desiredFwdGuardRulesForLocked(m.policy, m.isStandaloneDNSLocked())
+}
+
+func (m *Manager) fwdGuardBodyHealthyLocked(ctx context.Context, want [][]string) bool {
+	out, err := m.iptCtx(ctx, "filter", "-S", ChainFwdGuard)
+	if err != nil {
+		return false
+	}
+	var have []string
+	for _, line := range splitRules(out) {
+		toks := strings.Fields(line)
+		if len(toks) >= 3 && toks[0] == "-A" && toks[1] == ChainFwdGuard {
+			have = append(have, canonicalFwdGuardRule(toks[2:]))
+		}
+	}
+	if len(have) != len(want) {
+		return false
+	}
+	for i := range want {
+		if have[i] != canonicalFwdGuardRule(want[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) fwdGuardJumpHealthyLocked(fwdOut string) bool {
+	want := strings.Join([]string{"-i", m.o.BrIface, "-j", ChainFwdGuard}, " ")
+	barrier := firstFilterBarrierIndex(fwdOut, "FORWARD")
+	count := 0
+	ruleIdx := 0
+	for _, line := range splitRules(fwdOut) {
+		toks := strings.Fields(line)
+		if len(toks) < 3 || toks[0] != "-A" || toks[1] != "FORWARD" {
+			continue
+		}
+		idx := ruleIdx
+		ruleIdx++
+		if jumpTarget(toks) != ChainFwdGuard {
+			continue
+		}
+		if (barrier != -1 && idx >= barrier) || strings.Join(toks[2:], " ") != want {
+			return false
+		}
+		count++
+	}
+	return count == 1
+}
+
+func (m *Manager) fwdGuardHealthyLocked(ctx context.Context) bool {
+	want := m.desiredFwdGuardRulesLocked()
+	fwdOut, err := m.iptCtx(ctx, "filter", "-S", "FORWARD")
+	if err != nil {
+		return false
+	}
+	if len(want) == 0 {
+		for _, line := range splitRules(fwdOut) {
+			toks := strings.Fields(line)
+			if len(toks) >= 4 && toks[0] == "-A" && toks[1] == "FORWARD" && jumpTarget(toks) == ChainFwdGuard {
+				return false
+			}
+		}
+		_, chainErr := m.iptCtx(ctx, "filter", "-S", ChainFwdGuard)
+		return chainErr != nil
+	}
+	if !m.fwdGuardBodyHealthyLocked(ctx, want) {
+		return false
+	}
+	return m.fwdGuardJumpHealthyLocked(fwdOut)
+}
+
+func (m *Manager) syncFwdGuardLocked(ctx context.Context) error {
+	return m.syncFwdGuardForLocked(ctx, m.policy, m.isStandaloneDNSLocked())
+}
+
+func (m *Manager) syncFwdGuardForLocked(ctx context.Context, p Policy, standaloneDNS bool) error {
+	if m.engineFailed {
+		return nil
+	}
+	want := m.desiredFwdGuardRulesForLocked(p, standaloneDNS)
+	if len(want) == 0 {
+		if err := m.deleteJumpRulesLocked(ctx, "filter", "FORWARD", ChainFwdGuard); err != nil {
+			return err
+		}
+		return m.flushAndDeleteChainLocked(ctx, "filter", ChainFwdGuard)
+	}
+	if !m.fwdGuardBodyHealthyLocked(ctx, want) {
+		if err := m.ensureChainLocked(ctx, "filter", ChainFwdGuard); err != nil {
+			return err
+		}
+		if err := m.flushChainLocked(ctx, "filter", ChainFwdGuard); err != nil {
+			return err
+		}
+		for _, spec := range want {
+			if err := m.addLocked(ctx, "filter", ChainFwdGuard, spec); err != nil {
+				return err
+			}
+		}
+	}
+	return m.ensureHeadJumpLocked(ctx, "filter", "FORWARD", ChainFwdGuard,
+		[]string{"-i", m.o.BrIface})
 }
 
 func macReturn(mac string) []string {
@@ -546,10 +739,10 @@ func dns6GuardJumps(o Options) []dns6Jump {
 	return jumps
 }
 
-// canonicalDNS6Rule normalizes harmless formatting differences introduced by
-// ip6tables v1.4.13 -S (implicit -m udp/tcp, default --reject-with, 0x0 mark,
-// MAC casing) so health checks do not trigger spurious 30 s rebuilds.
-func canonicalDNS6Rule(toks []string) string {
+// canonicalFilterRule normalizes harmless formatting differences introduced by
+// iptables/ip6tables v1.4.13 -S (implicit -m udp/tcp, default --reject-with,
+// 0x0 mark, MAC casing) so health checks do not trigger spurious 30 s rebuilds.
+func canonicalFilterRule(toks []string, defaultReject string) string {
 	out := make([]string, 0, len(toks))
 	for i := 0; i < len(toks); i++ {
 		tok := toks[i]
@@ -557,7 +750,7 @@ func canonicalDNS6Rule(toks []string) string {
 			i++
 			continue
 		}
-		if tok == "--reject-with" && i+1 < len(toks) && toks[i+1] == "icmp6-port-unreachable" {
+		if tok == "--reject-with" && i+1 < len(toks) && toks[i+1] == defaultReject {
 			i++
 			continue
 		}
@@ -574,6 +767,14 @@ func canonicalDNS6Rule(toks []string) string {
 		out = append(out, tok)
 	}
 	return strings.Join(out, " ")
+}
+
+func canonicalDNS6Rule(toks []string) string {
+	return canonicalFilterRule(toks, "icmp6-port-unreachable")
+}
+
+func canonicalFwdGuardRule(toks []string) string {
+	return canonicalFilterRule(toks, "icmp-port-unreachable")
 }
 
 // applyDNS6GuardLocked installs or updates ZTEPLUS_DNS6_GUARD in ip6tables
@@ -839,14 +1040,22 @@ func (m *Manager) SetBypassGuards(ctx context.Context, antiDOT, quicReject bool)
 	}
 	prevAntiDOT, prevQuicReject := m.o.AntiDOT, m.o.QuicReject
 	m.o.AntiDOT, m.o.QuicReject = antiDOT, quicReject
-	if !m.applied || m.aborted {
+	if m.engineFailed || m.aborted {
 		return nil
 	}
-	needApply := m.isStandaloneDNSLocked() && prevAntiDOT != antiDOT
-	if !needApply {
+	needApply := m.applied && m.isStandaloneDNSLocked() && prevAntiDOT != antiDOT
+	needFwdSync := !needApply && prevQuicReject != quicReject &&
+		len(pluginQuicRejectRules(Options{QuicReject: true}, m.policy, m.pluginRedirects)) > 0
+	if !needApply && !needFwdSync {
 		return nil
 	}
-	if err := m.applyLocked(ctx, m.mode, m.policy); err != nil {
+	var err error
+	if needApply {
+		err = m.applyLocked(ctx, m.mode, m.policy)
+	} else {
+		err = m.syncFwdGuardLocked(ctx)
+	}
+	if err != nil {
 		m.o.AntiDOT, m.o.QuicReject = prevAntiDOT, prevQuicReject
 		baseCtx := ctx
 		if baseCtx == nil {
@@ -854,7 +1063,13 @@ func (m *Manager) SetBypassGuards(ctx context.Context, antiDOT, quicReject bool)
 		}
 		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 10*time.Second)
 		defer cancel()
-		if rbErr := m.applyLocked(rbCtx, m.mode, m.policy); rbErr != nil {
+		var rbErr error
+		if needApply {
+			rbErr = m.applyLocked(rbCtx, m.mode, m.policy)
+		} else {
+			rbErr = m.syncFwdGuardLocked(rbCtx)
+		}
+		if rbErr != nil {
 			return errors.Join(err, rbErr)
 		}
 		return err
@@ -1631,8 +1846,9 @@ func (m *Manager) Check(ctx context.Context) CheckResult {
 	}
 	switch {
 	case m.isStandaloneDNSLocked():
+		needFwd := m.needFwdGuardLocked()
 		wantedSet := map[string]bool{ChainDNSRedir: true}
-		if m.o.AntiDOT {
+		if needFwd {
 			wantedSet[ChainFwdGuard] = true
 		}
 		for _, j := range captureJumps {
@@ -1676,16 +1892,22 @@ func (m *Manager) Check(ctx context.Context) CheckResult {
 		if out, err := m.iptCtx(ctx, "nat", "-S", ChainDNSRedir); err != nil || !hasChainRules(out, ChainDNSRedir) {
 			res.Issues = append(res.Issues, "empty or missing "+ChainDNSRedir)
 		}
-		if m.o.AntiDOT {
-			if out, err := m.iptCtx(ctx, "filter", "-S", ChainFwdGuard); err != nil || !hasChainRules(out, ChainFwdGuard) {
-				res.Issues = append(res.Issues, "empty or missing "+ChainFwdGuard)
+		if !m.fwdGuardHealthyLocked(ctx) {
+			if needFwd {
+				res.Issues = append(res.Issues, "missing or drifted "+ChainFwdGuard)
+			} else {
+				res.Issues = append(res.Issues, "stale "+ChainFwdGuard)
 			}
 		}
 	default:
+		needFwd := m.needFwdGuardLocked()
 		if m.teardownPending {
 			res.Issues = append(res.Issues, "pending capture teardown")
 		}
 		for _, j := range captureJumps {
+			if j.Chain == ChainFwdGuard && needFwd {
+				continue
+			}
 			out, err := m.iptCtx(ctx, j.Table, "-S", j.Parent)
 			if err != nil {
 				continue
@@ -1695,6 +1917,9 @@ func (m *Manager) Check(ctx context.Context) CheckResult {
 					res.Issues = append(res.Issues, fmt.Sprintf("stale %s jump in %s/%s", j.Chain, j.Table, j.Parent))
 				}
 			}
+		}
+		if needFwd && !m.fwdGuardHealthyLocked(ctx) {
+			res.Issues = append(res.Issues, "missing or drifted "+ChainFwdGuard)
 		}
 	}
 	res.OK = res.SecGuard && len(res.Issues) == 0
@@ -1757,15 +1982,26 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			retErr = err
 		}
 	}
+	fwdSynced := false
 	switch {
 	case m.isStandaloneDNSLocked():
 		if retErr == nil && !m.aborted {
 			if !m.standaloneDNSPresentLocked(ctx) {
 				if err := m.applyLocked(ctx, m.mode, m.policy); err != nil {
 					retErr = err
+				} else {
+					fwdSynced = true
 				}
-			} else if !m.dns6GuardHealthyLocked(ctx, true) {
-				m.applyDNS6GuardLocked(ctx, m.policy, true)
+			} else {
+				if !m.fwdGuardHealthyLocked(ctx) {
+					if err := m.syncFwdGuardLocked(ctx); err != nil {
+						retErr = err
+					}
+				}
+				fwdSynced = true
+				if !m.dns6GuardHealthyLocked(ctx, true) {
+					m.applyDNS6GuardLocked(ctx, m.policy, true)
+				}
 			}
 		}
 	case !m.aborted:
@@ -1774,7 +2010,11 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		// bypass or interrupted switch.  Remove only our own objects.
 		needTeardown := m.teardownPending
 		if !needTeardown {
+			needFwd := m.needFwdGuardLocked()
 			for _, j := range captureJumps {
+				if j.Chain == ChainFwdGuard && needFwd {
+					continue
+				}
 				out, err := m.iptCtx(ctx, j.Table, "-S", j.Parent)
 				if err != nil {
 					continue
@@ -1794,6 +2034,8 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			if err := m.applyLocked(ctx, model.ModeBypass, m.policy); err != nil {
 				m.lastErr = err.Error()
 				retErr = err
+			} else {
+				fwdSynced = true
 			}
 		} else if m.hasStaleDNS6GuardLocked(ctx) {
 			m.teardownDNS6GuardLocked(ctx)
@@ -1801,6 +2043,9 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	}
 	if retErr == nil && !m.aborted {
 		retErr = m.checkRedirectsLocked(ctx)
+	}
+	if retErr == nil && !m.aborted && !fwdSynced && !m.fwdGuardHealthyLocked(ctx) {
+		retErr = m.syncFwdGuardLocked(ctx)
 	}
 	alert := m.alert
 	m.mu.Unlock()
@@ -1817,16 +2062,13 @@ func (m *Manager) standaloneDNSPresentLocked(ctx context.Context) bool {
 	if out, err := m.iptCtx(ctx, "nat", "-S", ChainDNSRedir); err != nil || !hasChainRules(out, ChainDNSRedir) {
 		return false
 	}
-	if m.o.AntiDOT {
-		if out, err := m.iptCtx(ctx, "filter", "-S", ChainFwdGuard); err != nil || !hasChainRules(out, ChainFwdGuard) {
-			return false
-		}
-	}
 	wantedSet := map[string]bool{ChainDNSRedir: true}
-	if m.o.AntiDOT {
-		wantedSet[ChainFwdGuard] = true
-	}
 	for _, j := range captureJumps {
+		if j.Chain == ChainFwdGuard {
+			// ZTEPLUS_FWD_GUARD is synced in place by Reconcile so drift does
+			// not tear down healthy DNS capture.
+			continue
+		}
 		out, err := m.iptCtx(ctx, j.Table, "-S", j.Parent)
 		if err != nil {
 			if wantedSet[j.Chain] {

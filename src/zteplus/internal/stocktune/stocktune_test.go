@@ -1791,10 +1791,26 @@ func TestSystemPrefsSyncsLedTimerCfgAndRollsBack(t *testing.T) {
 	defer eng.Close()
 
 	ledOff := false
+	dryRes, err := eng.SystemPrefs(context.Background(), SystemPrefsRequest{DryRun: true, LEDEnabled: &ledOff})
+	if err != nil || !dryRes.DryRun {
+		t.Fatalf("SystemPrefs dry-run failed: err=%v res=%+v", err, dryRes)
+	}
+	assertCSPReloadWarning := func(label string, warnings []string) {
+		t.Helper()
+		joined := strings.Join(warnings, "\n")
+		for _, want := range []string{"LEDCfg", "LedTimerCfg", "dynQoS", "cspd", "重启", "Web"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("%s missing CSP reload warning token %q in %v", label, want, warnings)
+			}
+		}
+	}
+	assertCSPReloadWarning("dry-run", dryRes.Warnings)
+
 	res, err := eng.SystemPrefs(context.Background(), SystemPrefsRequest{LEDEnabled: &ledOff})
 	if err != nil || !res.Applied {
 		t.Fatalf("SystemPrefs LED off failed: err=%v res=%+v", err, res)
 	}
+	assertCSPReloadWarning("applied", res.Warnings)
 	csp.mu.Lock()
 	gotLED := csp.tables["LEDCfg"][0]["EnableLEDCfg"]
 	gotSched := csp.tables["LedTimerCfg"][0]["LedSchedule"]

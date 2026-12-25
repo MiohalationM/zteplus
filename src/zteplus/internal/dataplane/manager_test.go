@@ -180,6 +180,9 @@ func TestStandaloneDNSHonorsBypassAndDirectClean(t *testing.T) {
 	if !ruleHas(dns, "-p", "tcp", "-j", "REDIRECT", "--to-ports", "1055") {
 		t.Fatalf("default TCP redirect to 1055 missing; got %v", dns)
 	}
+	if ruleHas(dns, "-m", "mac", "--mac-source", "02:00:00:00:00:01", "-j", "REDIRECT") {
+		t.Fatalf("non-exempt device must not emit redundant per-MAC REDIRECT in default mode; got %v", dns)
+	}
 	if res := m.Check(ctx); !res.OK || !res.SecGuard {
 		t.Fatalf("Check failed on healthy standalone DNS: %+v", res)
 	}
@@ -572,5 +575,98 @@ func TestEnsureSecGuardPropagatesInputListError(t *testing.T) {
 	}
 	if err := m.EnsureSecGuard(ctx); !errors.Is(err, wantErr) {
 		t.Fatalf("EnsureSecGuard err = %v, want %v", err, wantErr)
+	}
+}
+
+func TestBuildStandaloneDNSRulesNoRedundantPerDeviceRedirect(t *testing.T) {
+	o := DefaultOptions()
+	o.DNSRealPort = 1054
+
+	t.Run("default_mode_omits_per_mac_redirect", func(t *testing.T) {
+		p := Policy{
+			DefaultRole:      model.RoleAdblockOnly,
+			StandaloneDNS:    true,
+			AdblockFiltering: true,
+			Devices: []DeviceRule{
+				{MAC: "02:00:00:00:00:01", Role: model.RoleAdblockOnly},
+				{MAC: "02:00:00:00:00:02", Role: model.RoleAdblockOnly, AdblockBypass: true},
+				{MAC: "02:00:00:00:00:03", Role: model.RoleDirectClean},
+				{MAC: "02:00:00:00:00:04", Role: model.RoleSmart},
+			},
+		}
+		got := buildStandaloneDNSRules(o, p)
+		want := [][]string{
+			{"-m", "mark", "!", "--mark", "0/0xffffffff", "-j", "RETURN"},
+			{"-m", "mac", "--mac-source", "02:00:00:00:00:02", "-j", "RETURN"},
+			{"-m", "mac", "--mac-source", "02:00:00:00:00:03", "-j", "RETURN"},
+			{"-p", "tcp", "-j", "REDIRECT", "--to-ports", "1054"},
+			{"-p", "udp", "-j", "REDIRECT", "--to-ports", "1054"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("rules mismatch:\n got: %v\nwant: %v", got, want)
+		}
+	})
+
+	t.Run("direct_clean_default_emits_per_mac_redirect_only", func(t *testing.T) {
+		p := Policy{
+			DefaultRole:      model.RoleDirectClean,
+			StandaloneDNS:    true,
+			AdblockFiltering: true,
+			Devices: []DeviceRule{
+				{MAC: "02:00:00:00:00:01", Role: model.RoleAdblockOnly},
+				{MAC: "02:00:00:00:00:02", Role: model.RoleAdblockOnly, AdblockBypass: true},
+				{MAC: "02:00:00:00:00:03", Role: model.RoleDirectClean},
+			},
+		}
+		got := buildStandaloneDNSRules(o, p)
+		want := [][]string{
+			{"-m", "mark", "!", "--mark", "0/0xffffffff", "-j", "RETURN"},
+			{"-p", "tcp", "-m", "mac", "--mac-source", "02:00:00:00:00:01", "-j", "REDIRECT", "--to-ports", "1054"},
+			{"-p", "udp", "-m", "mac", "--mac-source", "02:00:00:00:00:01", "-j", "REDIRECT", "--to-ports", "1054"},
+			{"-m", "mac", "--mac-source", "02:00:00:00:00:02", "-j", "RETURN"},
+			{"-m", "mac", "--mac-source", "02:00:00:00:00:03", "-j", "RETURN"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("rules mismatch:\n got: %v\nwant: %v", got, want)
+		}
+	})
+
+	t.Run("adblock_filtering_off_uses_catch_all_without_bypass_return_or_mac_redirect", func(t *testing.T) {
+		p := Policy{
+			DefaultRole:      model.RoleAdblockOnly,
+			StandaloneDNS:    true,
+			AdblockFiltering: false,
+			Devices: []DeviceRule{
+				{MAC: "02:00:00:00:00:02", Role: model.RoleAdblockOnly, AdblockBypass: true},
+				{MAC: "02:00:00:00:00:03", Role: model.RoleDirectClean},
+			},
+		}
+		got := buildStandaloneDNSRules(o, p)
+		want := [][]string{
+			{"-m", "mark", "!", "--mark", "0/0xffffffff", "-j", "RETURN"},
+			{"-m", "mac", "--mac-source", "02:00:00:00:00:03", "-j", "RETURN"},
+			{"-p", "tcp", "-j", "REDIRECT", "--to-ports", "1054"},
+			{"-p", "udp", "-j", "REDIRECT", "--to-ports", "1054"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("rules mismatch:\n got: %v\nwant: %v", got, want)
+		}
+	})
+}
+
+func TestCanonicalFwdGuardRuleAndPrivateCIDRs(t *testing.T) {
+	for _, cidr := range PrivateCIDRs {
+		if cidr == "198.18.0.0/15" || cidr == "198.18.0.0/16" {
+			t.Fatalf("Fake-IP CIDR %s must not be listed in PrivateCIDRs", cidr)
+		}
+	}
+	in := []string{"-m", "mark", "!", "--mark", "0x0", "-j", "RETURN"}
+	if got := canonicalFwdGuardRule(in); got != "-m mark ! --mark 0/0xffffffff -j RETURN" {
+		t.Fatalf("mark canon = %q", got)
+	}
+	rej := []string{"-m", "mac", "--mac-source", "AA:BB:CC:DD:EE:01", "-d", "198.18.0.0/15", "-p", "udp", "-m", "udp", "--dport", "443", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"}
+	want := "-m mac --mac-source aa:bb:cc:dd:ee:01 -d 198.18.0.0/15 -p udp --dport 443 -j REJECT"
+	if got := canonicalFwdGuardRule(rej); got != want {
+		t.Fatalf("reject canon = %q, want %q", got, want)
 	}
 }

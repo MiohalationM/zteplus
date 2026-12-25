@@ -2301,10 +2301,16 @@ func (e *Engine) SystemPrefs(ctx context.Context, req SystemPrefsRequest) (Actio
 	}
 
 	summary := fmt.Sprintf("调整 %d 项原厂系统偏好（LED / QoS）", len(changes))
+	cspReloadNote := "该改动通过原厂 CSP 数据库（LEDCfg / LedTimerCfg / dynQoS）下发，确认保留后会落盘保存；如原厂守护进程（cspd）未即时热重载，重启路由器或在原厂 Web 界面切换保存一次即可立即生效"
 	if req.DryRun {
-		return ActionResult{OK: true, DryRun: true, Summary: "预览：" + summary, Changes: changes}, nil
+		return ActionResult{OK: true, DryRun: true, Summary: "预览：" + summary, Changes: changes, Warnings: []string{cspReloadNote}}, nil
 	}
-	return e.startTransaction(ctx, "stock_system_prefs", "system_prefs", summary, changes, true, -1, "")
+	res, err := e.startTransaction(ctx, "stock_system_prefs", "system_prefs", summary, changes, true, -1, "")
+	if err != nil {
+		return ActionResult{}, err
+	}
+	res.Warnings = append(res.Warnings, cspReloadNote)
+	return res, nil
 }
 
 func (e *Engine) validateLANClientIP(raw string) (string, error) {
