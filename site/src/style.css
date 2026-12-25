@@ -1012,6 +1012,12 @@ footer {
   gap: 4px;
   white-space: nowrap;
 }
+.plugin-footnote {
+  margin: 14px 4px 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
 .complete h3 {
   font-size: 20px;
 }

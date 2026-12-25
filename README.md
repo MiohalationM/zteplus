@@ -49,7 +49,7 @@
 - **🧰 独立全平台工具箱**：完全脱离面板，不装控制台也能单独拿去冷备配置、开关 Telnet、固化永久 SSH 和关闭静默升级。
 - **🤖 原生接入 AI（MCP）**：用 AI 直接查路由状态、排障、调原厂无线与硬件加速，装上的第三方插件也能自动接入；仓库还配了 AI 指南，写新插件和适配新机型也能让 AI 帮着干。
 - **⚡ 零刷机，释放多核且保留硬件加速**：不动原厂系统分区，原厂 Wi-Fi 7、硬件转发与官方后台原样保留；自动解除原厂启动器遗留的 CPU0 单核限制，让控制台、加密 DNS 与插件充分利用多核（避开与 CPU0 网卡中断争抢），缓存日志全走内存，异常自动恢复直连。
-- **🧩 热加载插件、共享运行时 & USB 扩展**：安装、配置、换图标、启停和卸载全都免重启；支持官方 8 合 1 共享运行时 `zteplus-box` 与 `9–30 KiB` 薄壳包（多装纯 Go 插件闪存可省 ~82%、内存降 ~60%）及外接 USB 扩展存储（Beta）；市场支持 7 大固定分类与近期热度排序、直接粘贴任意 GitHub 仓库链接，全部公开社区仓库均走多源国内镜像加速与 SHA-256 验签，按架构、共享运行时与剩余空间自动匹配版本，并支持弱网自动断点续传与一键取消。
+- **🧩 热加载插件、官方公共组件 & USB 扩展**：安装、配置、换图标、启停和卸载全都免重启；一次装好官方公共组件 `zteplus-box`，其余官方插件轻量版仅约 **`9–30 KiB`**（省 ~82% 闪存、内存降 ~60%），支持外接 USB 扩展存储（Beta）；侧栏新增「远程访问」集中管理穿透与组网，装插件缺公共组件时可一键顺带配好，空间不足还能原位清理旧备份。
 - **🛡️ 开箱即用的家庭网络工具**：内置加密 DNS、域名过滤、按设备限速、游戏主机直连、远程唤醒与 IPv6 放行等常用功能。
 
 ---
@@ -67,24 +67,26 @@
 
 ## 官方插件生态
 
-8 款官方插件与 8 合 1 共享运行时均独立开源维护（统一 **MIT 协议**，方便直接参考与二开），打开面板 **「插件 → 探索市场」** 即可一键验签安装，也支持本地拖入 `.rpkg` 与自定义插件图标：
+8 款官方插件与官方公共组件均独立开源维护（统一 **MIT 协议**，方便直接参考与二开），打开面板 **「插件 → 探索市场」** 或侧栏 **「远程访问」** 即可一键验签安装，也支持本地拖入 `.rpkg` 与自定义插件图标：
 
-| 插件 | 简介 | 独立 / 薄壳体积 | 真机验证 |
+| 插件 | 简介 | 轻量版体积 | 真机验证 |
 | :--- | :--- | :---: | :--- |
-| [**共享运行时 `zteplus-box`**](https://github.com/MiohalationM/zteplus-plugin-box) | 官方 8 合 1 Multi-call 共享 Go 运行时，配合下方薄壳插件共享代码页，节省约 82% 闪存与 60% 物理内存 | `2.84 MiB`<br /><sub>（共享基座 · v2.2.0）</sub> | ✅ 离线 & 双端验签 |
-| [**内网测速 `lan-speed`**](https://github.com/MiohalationM/zteplus-plugin-lan-speed) | 浏览器一键测内网 Wi-Fi 上下行速率、延迟抖动与点位对比 | `2.1 MiB` / **`15 KiB`** | ✅ BE5100 |
-| [**动态域名 `ddns`**](https://github.com/MiohalationM/zteplus-plugin-ddns) | 多平台动态域名同步，原生支持 IPv6 动态前缀拼接 | `2.1 MiB` / **`15 KiB`** | ✅ BE5100 |
-| [**回家组网 `wireguard`**](https://github.com/MiohalationM/zteplus-plugin-wireguard) | 内置用户态 WireGuard 服务端，手机扫码连回家，保留硬件加速 | `2.3 MiB` / **`30 KiB`** | ✅ BE5100 |
-| [**异地组网 `tailscale`**](https://github.com/MiohalationM/zteplus-plugin-tailscale) | 免公网 IP 扫码绑定与子网路由，按闪存与运行时自动分发精简 / 完整 / 精简薄壳版 | `4.3` / `18.5 MiB`<br />薄壳 **`3.65 MiB`** | ✅ 精简版 BE5100<br />🧪 完整版待验 |
-| [**内网域名 `home-dns`**](https://github.com/MiohalationM/zteplus-plugin-home-dns) | 给 NAS / 设备配好记的内网域名、通配符分流与家庭守护 | `2.0 MiB` / **`15 KiB`** | ✅ BE5100 |
-| [**全屋抓包 `net-capture`**](https://github.com/MiohalationM/zteplus-plugin-net-capture) | 纯 Go `AF_PACKET` + BPF 全屋按设备抓包、域名透视与 Wireshark PCAP 导出 | `2.0 MiB` / **`9 KiB`** | ✅ BE5100 市场直装运行 |
-| [**智能流控 `smart-qos`**](https://github.com/MiohalationM/zteplus-plugin-smart-qos) | HTB + 内核 `fq_codel` 上行防卡顿、游戏/交互优先与单设备限速，保留 FFE 加速 | `2.1 MiB` / **`12 KiB`** | 🧪 离线全绿待真机 |
-| [**SSH 内网穿透 `ssh-tunnel`**](https://github.com/MiohalationM/zteplus-plugin-ssh-tunnel) | 免服务端安装的通用 SSH 反向穿透网关（配合 VPS / Cloudflare Tunnel / Caddy / Nginx / 1Panel 或本地跳板），远程访问面板、原厂后台、SSH、NAS 与 HA，支持 TOTP 2FA、限时关门、Unix Socket 零端口与 `wan_changed` 秒连 | `2.39 MiB` / **`19.5 KiB`** | 🧪 `rpkg dev` / CI 验签 |
+| [**官方公共组件 `zteplus-box`**](https://github.com/MiohalationM/zteplus-plugin-box) | 8 合 1 官方公共组件，一次安装供全部 8 款官方插件共用，省约 82% 闪存与 60% 物理内存 | `~2.84 MiB`<br /><sub>一次安装 · 全员共用</sub> | ✅ 离线 & 双端验签 |
+| [**内网测速 `lan-speed`**](https://github.com/MiohalationM/zteplus-plugin-lan-speed) | 浏览器一键测内网 Wi-Fi 上下行速率、延迟抖动与点位对比 | **`~15 KiB`** | ✅ BE5100 |
+| [**动态域名 `ddns`**](https://github.com/MiohalationM/zteplus-plugin-ddns) | 多平台动态域名同步，支持 IPv6 动态前缀拼接与断线重连即刻更新 | **`~15 KiB`** | ✅ BE5100 |
+| [**回家组网 `wireguard`**](https://github.com/MiohalationM/zteplus-plugin-wireguard) | 内置用户态 WireGuard 服务端，手机扫码连回家，保留硬件加速 | **`~30 KiB`** | ✅ BE5100 |
+| [**异地组网 `tailscale`**](https://github.com/MiohalationM/zteplus-plugin-tailscale) | 免公网 IP 扫码绑定与子网路由，自动匹配精简核心并支持内网穿透联动 | **`~3.65 MiB`**<br /><sub>含精简核心</sub> | ✅ 精简版 BE5100<br />🧪 完整版待验 |
+| [**内网域名 `home-dns`**](https://github.com/MiohalationM/zteplus-plugin-home-dns) | 给 NAS / 设备配好记的内网域名、通配符分流与家庭守护 | **`~15 KiB`** | ✅ BE5100 |
+| [**全屋抓包 `net-capture`**](https://github.com/MiohalationM/zteplus-plugin-net-capture) | 纯 Go `AF_PACKET` + BPF 全屋按设备抓包、域名透视与 Wireshark PCAP 导出 | **`~9 KiB`** | ✅ BE5100 市场直装运行 |
+| [**智能流控 `smart-qos`**](https://github.com/MiohalationM/zteplus-plugin-smart-qos) | HTB + 内核 `fq_codel` 上行防卡顿、游戏/交互优先与单设备限速，保留 FFE 加速 | **`~12 KiB`** | 🧪 离线全绿待真机 |
+| [**SSH 内网穿透 `ssh-tunnel`**](https://github.com/MiohalationM/zteplus-plugin-ssh-tunnel) | 免服务端安装 SSH 反向穿透网关，三步引导向导连接 VPS 或 Cloudflare，支持单端口泛域名入口、TOTP 2FA 与限时关门 | **`~19.5 KiB`** | 🧪 `rpkg dev` / CI 验签 |
+
+> <sub>说明：以上为搭配官方公共组件后的轻量版增量体积（`tailscale` 含精简核心）；不装公共组件时的独立版安装包仍可在各插件 GitHub Releases 中作为可选备用。</sub>
 
 **自己做插件很简单（非常欢迎用 AI 辅助开发）：**
 
 - **无固件 SDK 门槛，免真机本地联调**：只需 `manifest.json` + 静态程序（甚至纯 HTML / Shell 脚本），鉴权、Web 反代、主题同步、网络接入与 AI MCP 均由宿主自动托管；支持 `rpkg init` 一键脚手架与 `rpkg dev` 本地模拟宿主，不连路由器也能完成界面与宿主能力桥调试。
-- **共享运行时 & USB 扩展（`v2.1+`）**：支持 `-shared.rpkg` 薄壳（`9–30 KiB`）配合官方 [`zteplus-box`](https://github.com/MiohalationM/zteplus-plugin-box) 8 合 1 共享运行时 `v2.2.0`（`2.84 MiB`，较 `v2.1.0` 仅 `+0.30 MiB`，闪存节省 ~82%、5 进程并发内存 `PSS` `-60.5%`）、小闪存 `zteplus-compact`（5 插件净增 `+213.5 KiB`）以及只读发现、零干扰原厂共享的 USB 外置存储插件托管（Beta，单包最高 `128 MiB`；详见 [`RPKG-V1.md`](docs/design/RPKG-V1.md) 与 [`MULTICALL-PLUGIN-BOX-POC.md`](docs/design/MULTICALL-PLUGIN-BOX-POC.md)）。
+- **官方公共组件 & USB 扩展（`v2.1+`）**：搭配官方 [`zteplus-box`](https://github.com/MiohalationM/zteplus-plugin-box)（`~2.84 MiB`，一次安装全员共用），8 款官方插件轻量版仅占 `9–30 KiB`（`tailscale` 含精简核心 `~3.65 MiB`，总闪存省约 82%、物理内存降 ~60%）；同时支持小闪存 `zteplus-compact` 与只读发现的 USB 外置存储托管（Beta，单包最高 `128 MiB`；详见 [`RPKG-V1.md`](docs/design/RPKG-V1.md) 与 [`MULTICALL-PLUGIN-BOX-POC.md`](docs/design/MULTICALL-PLUGIN-BOX-POC.md)）。
 - **AI 开箱即用**：把 [`插件适配 Skill`](skills/zteplus-plugin-adapt/SKILL.md)、起步模板（[`ui-starter`](plugins/ui-starter/README.md) / [`home-note`](plugins/home-note/README.md)）和上面任意一款 MIT 官方插件喂给 AI 编程助手，即可快速封装现有开源工具并通过离线校验。
 - **独立发布分享**：在自己的 GitHub 仓库发布 Release，就能直接贴进面板插件市场安装更新，无需向主仓提审；也欢迎来 [Discussions](https://github.com/MiohalationM/zteplus/discussions) 分享作品。
 
@@ -265,7 +267,7 @@ REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -v
 | :--- | :--- |
 | **使用与工具箱** | [`文档总索引`](docs/README.md) · [`安装与恢复`](docs/INSTALL-AND-RESTORE.md) · [`工具箱说明`](companion/README.md) · [`Python 离线脚本`](tools/README.md) |
 | **机型与适配** | [`兼容性矩阵`](docs/COMPATIBILITY.md) · [`硬件档案`](docs/devices/README.md) · [`适配规范`](docs/DEVICE-ADAPTATION.md) · [`AI 适配 Skill`](skills/zteplus-device-adapt/SKILL.md) · [`AGENTS.md`](AGENTS.md) |
-| **架构与插件** | [`总体架构`](docs/design/ARCHITECTURE-DESIGN.md) · [`API 与 MCP 契约`](docs/design/API-CONTRACT.md) · [`插件契约 RPKG v1 / v1.1`](docs/design/RPKG-V1.md) · [`AI 插件 Skill`](skills/zteplus-plugin-adapt/SKILL.md) |
+| **架构与插件** | [`总体架构`](docs/design/ARCHITECTURE-DESIGN.md) · [`API 与 MCP 契约`](docs/design/API-CONTRACT.md) · [`插件契约 RPKG v1 / v1.1 / v1.2`](docs/design/RPKG-V1.md) · [`AI 插件 Skill`](skills/zteplus-plugin-adapt/SKILL.md) |
 | **版本与协议** | [`发行说明与更新日志`](docs/versions/README.md) · [`路线图`](docs/ROADMAP.md) · [`可复现构建`](SOURCE-OFFER.md) · [`第三方声明`](THIRD_PARTY_NOTICES.md) · [`贡献指南`](CONTRIBUTING.md) |
 
 </details>
@@ -274,7 +276,7 @@ REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -v
 
 ## 致谢与声明
 
-- **开源协议**：主仓库以 **GNU GPL v3.0**（[`LICENSE`](LICENSE)）开源；8 款官方独立插件与共享运行时（`zteplus-plugin-box`）仓库均以 **MIT License** 开源。
+- **开源协议**：主仓库以 **GNU GPL v3.0**（[`LICENSE`](LICENSE)）开源；8 款官方独立插件与官方公共组件 `zteplus-plugin-box` 仓库均以 **MIT License** 开源。
 - **社区交流**：欢迎在 [`GitHub Discussions`](https://github.com/MiohalationM/zteplus/discussions) 与 [`LINUX DO`](https://linux.do) 社区交流反馈与分享新机型适配。
 - **致谢**：感谢 [`Dropbear`](https://github.com/mkj/dropbear)、[`musl libc`](https://musl.libc.org/)、[`Preact`](https://github.com/preactjs/preact)、[`Vite`](https://github.com/vitejs/vite)、[`mkst/zte-config-utility`](https://github.com/mkst/zte-config-utility) 及中兴路由器开源社区（完整清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
 - **声明**：非中兴通讯（ZTE）官方项目，与中兴通讯无关联或背书。仅面向用户合法拥有的自有零售设备，全部操作均在局域网本机凭原厂管理员密码完成，不含任何免密未授权漏洞，不分发原厂固件或闭源转发核心。请在遵守当地法律法规的前提下使用，操作前务必先完成原厂 `config.bin` 冷备，使用风险自担。

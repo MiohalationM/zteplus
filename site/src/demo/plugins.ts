@@ -234,12 +234,18 @@ export async function plugins({ path, method, body }: RequestData) {
     const installedRuntimes = items()
       .filter((it) => it.manifest.kind === 'runtime')
       .map((it) => it.id)
+    const runtimeVersions = Object.fromEntries(
+      items()
+        .filter((it) => it.manifest.kind === 'runtime')
+        .map((it) => [it.id, it.manifest.version]),
+    )
     const rel = await release(
       body.repo,
       s.plugin_free_bytes,
       s.plugin_installable_bytes + (getPlugin(id)?.bytes || 0),
       Boolean(body.include_repo),
       installedRuntimes,
+      runtimeVersions,
     )
     if (!body.install) return rel
     const pkg = rel.assets.find(
@@ -280,6 +286,9 @@ export async function plugins({ path, method, body }: RequestData) {
     case 'remove':
       installed.delete(i.id)
       return { ok: true }
+    case 'rollback':
+      i.rollback_available = false
+      return { ok: true, id: i.id, freed_bytes: 0, item: i }
     case 'config':
       if (method === 'GET') return { config_files: i.config_files, ...p.script }
       return configure(p, body)

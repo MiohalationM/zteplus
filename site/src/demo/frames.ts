@@ -89,11 +89,14 @@ function pluginPage(id: string) {
       )
     case 'ssh-tunnel':
       return wrap(
-        'SSH 内网穿透',
-        `<section>反向网关 · 仅出站 SSH<b>待连接（演示）</b></section>
- <section>管理通道 · Unix Socket <small>零新增监听端口 · 支持 TOTP 2FA</small></section>
- <section><span id="door">限时自动关门 · 2 小时</span><button id="go">模拟开启通道</button></section>`,
-        `el('go').onclick=()=>{change();const open=el('go').textContent.includes('开启');el('go').textContent=open?'关闭临时通道':'模拟开启通道';el('door').textContent=open?'临时通道已开启（演示）· 到期自动关闭':'限时自动关门 · 2 小时'}`,
+        'SSH 内网穿透 · v1.1.0',
+        `<section><strong>第 1 步 · 连接 VPS</strong><span id="fp">ED25519 优先 · 待探测</span><button id="probe" type="button">探测并锁定指纹</button></section>
+ <section><strong>第 2 步 · 写入 VPS 授权</strong><small>含单端口泛域名监听与受限 authorized_keys</small></section>
+ <section><strong>第 3 步 · 保存并一键连通</strong><span id="door">未连接（演示）</span><button id="go" type="button">保存并连接</button></section>
+ <section><strong>全屋插件泛域名入口</strong><small>*.home.example · 仅放行已勾选服务</small></section>
+ <section><label><input type="checkbox" id="p-dns" checked> 内网域名 home-dns.home.example</label><label><input type="checkbox" id="p-speed"> 内网测速 lan-speed.home.example</label></section>`,
+        `el('probe').onclick=()=>{change();el('fp').textContent='SHA256:DEMO…ED25519（已锁定）'}
+ el('go').onclick=()=>{change();const open=el('go').textContent==='保存并连接';el('go').textContent=open?'断开连接':'保存并连接';el('door').textContent=open?'已连接（模拟 RTT 28 ms）· 泛域名就绪':'未连接（演示）'}`,
       )
     default:
       return genericPreview()

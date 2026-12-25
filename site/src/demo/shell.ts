@@ -40,12 +40,11 @@ export async function buildDemo() {
       (source('src/zteplus/internal/server/ai.go').match(/\{Name: "[^"]+", Category:/g) || []).length
   )
     throw Error('Check the MCP tool catalog format')
-  const catalog = plugins.map(([glyph, name, id, description, size]) => ({
+  const catalog = plugins.map(([glyph, name, id, description]) => ({
     id,
     name,
     description,
     svg: icon(glyph),
-    sizes: size.split('/').map((s) => parseFloat(s)),
   }))
   await build({
     entryPoints: ['src/demo/demo-runtime.ts', 'src/demo/toolbar.ts', 'src/demo/demo.css'],

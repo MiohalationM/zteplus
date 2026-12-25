@@ -1,6 +1,6 @@
-# RPKG v1 / v1.1 包格式与宿主契约
+# RPKG v1 / v1.1 / v1.2 包格式与宿主契约
 
-RPKG v1（`.rpkg`，Router Package，向后兼容 v1.1 扩展字段）是 ZTEPlus 2.0 / 2.1 的统一扩展包格式，面向**零刷机路由器上的真实原生服务与工具**设计。核心原则是：**宿主提供通用能力与运维安全底线，开发者决定功能实现，机主自主选择信任与安装。**
+RPKG v1（`.rpkg`，Router Package，向后兼容 v1.1 与 v1.2 扩展字段）是 ZTEPlus 2.0 / 2.1 / 2.2 的统一扩展包格式，面向**零刷机路由器上的真实原生服务与工具**设计。核心原则是：**宿主提供通用能力与运维安全底线，开发者决定功能实现，机主自主选择信任与安装。**
 
 ---
 
@@ -70,11 +70,11 @@ RPKG v1（`.rpkg`，Router Package，向后兼容 v1.1 扩展字段）是 ZTEPlu
 - `requires_pkg`（`v2.1+` 可选）：声明单个共享运行时依赖（`{ "id", "min_version", "repo", "optional" }`），严格限制为 **1 层扁平依赖**（`runtime` 包不可再声明 `requires_pkg`，无传递依赖与环路）；启动时宿主自动注入 `RPKG_DEP_DIR` 与 `RPKG_DEP_BIN`，强依赖（`optional: false`）在仍有依赖插件安装时禁止卸载该运行时；独立完整包可设 `optional: true` 实现“未装运行时照常独立跑、已装运行时自动共享代码页”。
 - `requires`（`v2.1+` 可选）：声明硬件与存储门禁（`{ "min_ram_mb", "capabilities": ["usb", ...], "storage": "any" | "usb_preferred" | "usb_required" }`）。
 - `entry`：静态 ELF 二进制（支持 `<entry>.xz` 自动解压）或 `#!/bin/sh` 脚本（`kind: "runtime"` 时可选）；`args` 支持 `${RPKG_*}` 环境变量展开。
-- `entry_mode`（`v2.1+` 可选）：默认 `"extract"`（安装时解压 `<entry>.xz`）；设为 `"xz_runtime"` 时在闪存中保留压缩后的 `<entry>.xz` 节省 35%–45% 空间，启动时由宿主按 SHA-256 原子解压至 `tmpfs` 内容寻址缓存（跨同源薄壳共享、零重复解压、零 BusyBox 校验命令依赖）。
+- `entry_mode`（`v2.1+` 可选）：默认 `"extract"`（安装时解压 `<entry>.xz`）；设为 `"xz_runtime"` 时在闪存中保留压缩后的 `<entry>.xz` 节省 35%–45% 空间，启动时由宿主按 SHA-256 原子解压至 `tmpfs` 内容寻址缓存（跨同源薄壳共享、零重复解压、零 BusyBox 校验命令依赖）。**预检规则（`v2.2+`）**：`xz_runtime` 包的 `.xz` 在闪存上保持压缩态，安装空间预检仅计算一次压缩后占用（`needed := peak`），不再重复叠加 `xzSize`。
 - `schedule`（`v2.1+` 可选，仅限 `kind: "task"`）：声明定时调度规则（支持 `@every 30s`–`168h` 或标准 5 字段 cron 如 `*/5 * * * *`）；启用后由宿主按周期拉起并退出，平时保持 **0 常驻进程与 0 常驻内存**。
 - `reload`（`v2.1+` 可选）：配置保存后的零中断热重载方式，支持 `"sighup"` 或包内相对脚本路径（如 `"scripts/reload.sh"`）；热重载失败时自动回退标准重启。
 - `healthcheck`（`v2.1+` 可选，仅限 `kind: "service"`）：运行期探活配置（`{ "http_path", "interval_s", "timeout_s", "retries" }`），连续探测失败达阈值自动触发自愈重启并计入熔断保护。
-- `host_api`（`v2.1+` 可选）：声明需要访问的宿主回环能力桥最小权限集合，可选 `"notify"`（默认向后兼容）、`"devices:read"`、`"network:read"`、`"events:sub"`、`"summary:write"`，安装预览醒目展示并在服务端按令牌逐接口强校验。
+- `host_api`（`v2.1+` / `v2.2+` 可选）：声明需要访问的宿主回环能力桥最小权限集合，可选 `"notify"`（默认向后兼容）、`"devices:read"`、`"network:read"`、`"events:sub"`、`"summary:write"`，以及 **`v2.2 / RPKG v1.2` 新增 `"plugins:read"`**（只读插件拓扑枚举），安装预览醒目展示并在服务端按令牌逐接口强校验。
 - `memory_mb`：服务插件内存限额（`0–512`，默认 ARM64 32 MiB / ARMv5 16 MiB）。完整版核心进程采用 Go 运行时软限（`GOMEMLIMIT`，未指定时按硬件档位设置）。宿主尝试为每个服务插件单独创建 `cgroup v1` memory 组并加入进程。以 `cgroup_active` 确认硬限是否生效，未生效时 RSS 仅用于观测。Lite 的软看门狗见第 6 节。
 - `cpu_affinity`：可选 CPU 亲和性调度提示（`auto` 默认全核、`non_cpu0` 在多核机型通过原子 `StartPinned` 绑定至 CPU1 以避开 CPU0 软中断核，或指定核编号 `0–15`），面板卡片会在非默认时显示当前绑定策略。
 - `stop`：可选停止清理钩子脚本路径（如 `scripts/down.sh` 或在线脚本插件的 `bin/stop.sh`）；在**手动停止**与**进程崩溃清理（`Tick` 回收）**两种路径下均会以 5 秒超时执行，输出写入插件内存日志环。
@@ -161,13 +161,14 @@ ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/relea
   2. `config_files`：声明式原始配置文件编辑器，适合直接编辑复杂 `YAML`/`JSON`/`TOML` 配置；首次安装支持通过字段 `default` 或包内 `defaults/<name>` 播种初始内容；
   3. **在线脚本编辑器（完整版）**：通过 `POST /api/v1/rpkg/script` 在面板直接创建或更新 `run.sh` / 可选 `stop.sh` / 原始配置文件、`memory_mb`、`cpu_affinity` 与开机自启（`GET /api/v1/rpkg/{id}/config` 同步返回 `config_files`、`run_script` 与 `stop_script`）。
 
-- **宿主能力桥（`v2.1+`，兼容 `v2.0.2+` 通知桥）**：
+- **宿主能力桥（`v2.1+` / `v2.2+`，兼容 `v2.0.2+` 通知桥）**：
   - 所有请求均需携带 `Authorization: Bearer $RPKG_HOST_TOKEN`（或 `X-RPKG-Notify-Token`），未在 `manifest.host_api` 声明的权限一律返回 `HTTP 403`：
     - `POST $RPKG_NOTIFY_URL`（等价 `$RPKG_HOST_API/notify`，`notify` 默认开放）：向已配置通知渠道投递 JSON `{"title","message","level","key"}`（正文 `≤ 4 KiB`）。
     - `GET $RPKG_HOST_API/v1/devices`（需 `devices:read`）：读取宿主跨品牌归一化的在线设备表（脱敏不含凭据）。
     - `GET $RPKG_HOST_API/v1/network`（需 `network:read`）：读取 `lan_ip`、`lan_bridge`、`wan_iface`、`hw_tier`、`vendor` 等只读网络快照。
-    - `GET $RPKG_HOST_API/v1/events`（需 `events:sub`）：订阅宿主实时 SSE 事件流（设备上下线、WAN 变动、USB 挂载/弹出等）。
+    - `GET $RPKG_HOST_API/v1/events`（需 `events:sub`）：订阅宿主实时 SSE 事件流（设备上下线、WAN 变动如 `wan_changed`、USB 挂载/弹出等）。其中 `wan_changed` 标准信封为 `{"type":"wan_changed","time":"...","payload":{"iface":"ppp0","up":true}}`（消费端建议同时兼容扁平字段与 `payload` 嵌套结构）。
     - `POST $RPKG_HOST_API/v1/summary`（需 `summary:write`）：上报最多 256 字符的结构化业务摘要与最多 6 项短指标（仅驻留内存，实时展示于插件卡片与只读 MCP `plugin_status_<id>`）。
+    - `GET $RPKG_HOST_API/v1/plugins`（`v2.2 / RPKG v1.2` 新增，需 `plugins:read`）：返回 `{"plugins": [...]}`，仅包含严格脱敏的只读拓扑字段：`id`、`name`、`kind`、`running`、`state`、`web_ui_path`、`direct_ui_url`、`active_admin_port`、`lan_ports`；**绝不返回**插件配置、表单值、密钥、令牌或公网 IP（`rpkg dev` 同步提供 Mock 实现；面向 `2.1.x` 宿主的插件遇到 `403`/`404` 应优雅降级）。
 
 ---
 
@@ -267,3 +268,50 @@ python3 -I tools/verify_rpkg.py --in /tmp/ddns-go-v2.rpkg --pub /tmp/dev.pub --c
 - **并发物理内存共享（Linux `smaps_rollup`）**：5 个并发服务进程总 `PSS` 从 `34.90 MiB` 降至 **`13.80 MiB`（`-60.5%`）**，其中可执行代码页 `Pss_File` 从 `29.10 MiB` 降至 **`6.81 MiB`（`-76.6%`）**。
 - **`-shared.rpkg` 极薄插件壳**：仅携带 `manifest.json`、`bin/run.sh`、脚本与静态界面资产（极简薄壳约 `2 KiB`，含界面与图标典型约 `~6 KiB`），按 `RPKG_DEP_BIN` → `RPKG_SHARED_BOX` → `RPKG_BUILTIN_BOX --applet` 顺序解析共享可执行文件，未命中时清晰提示或回退独立版。
 - **`zteplus-compact` 小闪存单文件宿主**：通过 [`tools/multicall_box/build_box.py`](../../tools/multicall_box/build_box.py) `--compact-host-src` 在临时目录内将纯标准库 applet 编入主程序（5 个插件净增量仅 **`+213.5 KiB` `xz`**），宿主通过 `RPKG_BUILTIN_BOX` 注入自身路径并响应 `--applet [--list | --has <name> | <name> [args...]]`。
+
+---
+
+## 9. RPKG v1.2 扩展（`v2.2.0`：回滚清理、依赖链与单端口泛域名入口）
+
+### 9.1 `plugins:read` 与单端口泛域名入口（Wildcard Ingress）
+
+- 网关型插件（如 [`zteplus-plugin-ssh-tunnel`](https://github.com/MiohalationM/zteplus-plugin-ssh-tunnel) `v1.1.0`）声明 `host_api: ["plugins:read"]`，通过 `GET $RPKG_HOST_API/v1/plugins` 读取已安装插件的脱敏只读拓扑（`id`、`name`、`kind`、`running`、`state`、`web_ui_path`、`direct_ui_url`、`active_admin_port`、`lan_ports`），绝不触碰配置、密钥或令牌。
+- 机主显式勾选允许暴露的服务后，插件仅开启 **1 个** SSH 反向监听端口接收 `*.<base_domain>` 流量，并按严格 `Host` 规则分流：
+  - 精确匹配已启用的 `<subdomain>.<base_domain>`，未知子域名一律返回 `404 Not Found`（绝不自动暴露未勾选插件）；
+  - 校验并拦截 `/api/v1/mcp`、`/api/v1/ha`（含 `..` 路径穿越）及可选内置 TOTP 2FA 门禁，透传 HTTP / WebSocket / SSE。
+
+### 9.2 回滚备份清理与 `Item.prev_bytes`
+
+- `rpkghost.Item` 新增 `prev_bytes`（`int64`，`omitempty`），统计 `pkg.prev`、`config.prev` 与 `values.json.prev` 的可回收字节数（USB 卷通过 `os.Root` 严格限制在隔离目录内）。
+- 新增 `DELETE /api/v1/rpkg/{id}/rollback`（需写鉴权）：
+  - 安全移除回滚备份文件并清空回滚元数据后持久化注册表；
+  - 幂等设计（无回滚包时返回 `freed_bytes: 0`，插件不存在返回 `404`）；
+  - 响应体：`{"ok": true, "id": "<id>", "freed_bytes": <int64>, "item": { ... }}`。
+- 控制台在安装空间不足时直接于报错下方展示原位清理面板，联动主程序旧版备份清理（`DELETE /api/v1/system/update/backup`）与插件回滚备份清理，完成后支持立即重试安装。
+
+### 9.3 结构化 `runtime_outdated` 409 与链式安装/升级
+
+- 当 `requires_pkg` 缺失或已安装版本低于 `min_version` 时，`POST /api/v1/rpkg/install` 与 `POST /api/v1/rpkg/market`（`action: "install"`）返回 HTTP `409 Conflict` JSON：
+
+```json
+{
+  "error": "runtime_outdated",
+  "message": "需要官方公共组件 zteplus-box >= 2.3.0",
+  "required_id": "zteplus-box",
+  "required_min_version": "2.3.0",
+  "installed_version": "2.2.0",
+  "required_repo": "MiohalationM/zteplus-plugin-box"
+}
+```
+
+- 市场 Release 响应（`POST /api/v1/rpkg/market`，`action: "release"`）增量补充可选字段：`shared_runtime_repo`、`shared_package_id`、`standalone_package_id`、`installed_runtime_versions`（完全向后兼容 `recommended_package_id`）。控制台据此提供两步链式安装/升级（「先装/升官方公共组件 → 再装轻量版插件」），并在无依赖残留时提示可选清理孤立公共组件。
+
+### 9.4 备份配方与自动更新的公共组件优先排序
+
+- **便携备份配方（`PluginRecipe`）**：导出以及读取持久化待恢复配方（含 `v2.1.0` 生成的旧备份）时，均按 `kind == "runtime"` 优先、同级按 `id` 字典序排列，确保先恢复官方公共组件再恢复依赖插件。
+- **自动更新检查**：市场更新目标（`UpdateTarget.IsRuntime`）同样将公共组件排在首位，先升级基座运行时再更新轻量版插件，避免依赖版本错配。
+
+### 9.5 HTTPS 反代同源校验与冷启动回环 DNS 回退
+
+- `/api/v1/rpkg-ui/<id>/` 写请求继续强制要求非空 `Origin`，但通过 `sameOrigin(origin, r.Host)` 同时接受匹配 `r.Host` 的 `http://` 与 `https://` 请求，兼容 Cloudflare / Nginx TLS 反向代理部署，并继续拒绝空 `Origin` 与跨源写请求。
+- 插件出站解析域名时，在冷启动 `/etc/resolv.conf` 仍指向 `[::1]:53`（`connection refused`）的情况下，建议回退至 `127.0.0.1:$RPKG_DNS_PORT`（默认 `1054`）执行限时查询，详见 [`skills/zteplus-plugin-adapt/SKILL.md`](../../skills/zteplus-plugin-adapt/SKILL.md)。

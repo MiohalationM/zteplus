@@ -1,9 +1,9 @@
 ---
 name: zteplus-plugin-adapt
-description: 将已有静态二进制或自定义常驻服务、页面、共享运行时封装为 ZTEPlus RPKG v1/v1.1 (.rpkg) 插件，配置表单/模板、动态监听、Multi-call 复用、Web 会话持久化、USB 扩展存储（Beta）、原生 DNS/REDIRECT 与离线 dev 调试验证。适用于插件开发者与社区移植。
+description: 将已有静态二进制或自定义常驻服务、页面、官方公共组件封装为 ZTEPlus RPKG v1/v1.1/v1.2 (.rpkg) 插件，配置表单/模板、动态监听、Multi-call 复用、plugins:read 泛域名发现、冷启动 DNS 回退与 wan_changed 事件、Web 会话持久化、USB 扩展存储（Beta）、原生 DNS/REDIRECT 与离线 dev 调试验证。适用于插件开发者与社区移植。
 ---
 
-# ZTEPlus `.rpkg` 插件适配指南（v2.1 / RPKG v1.1）
+# ZTEPlus `.rpkg` 插件适配指南（v2.2 / RPKG v1.2）
 
 在 ZTEPlus 仓库根目录工作，遵守 [AGENTS.md](../../AGENTS.md)。公开仓库、示例与测试只放通用合规代码与合成数据，绝不提交真实凭据、私有配置或第三方闭源二进制。
 
@@ -26,19 +26,20 @@ description: 将已有静态二进制或自定义常驻服务、页面、共享�
 | 原生风格无框架界面模板 | [ui-starter](../../plugins/ui-starter/README.md) | `/api/v1/rpkg-sdk/theme.css` + `bridge.js`（亮暗主题同步、无缝画布、自动高度、`context()` / `toast()`） |
 | 现成静态二进制 + 原生配置文件 | [ddns-go](../../plugins/ddns-go/README.md) | `entry`, `ui-schema.json` + `templates/` 或 `config_files`, `web_ui.port`/`auto_port` |
 | 按需局域网诊断服务 | [iperf3](../../plugins/iperf3/README.md) | `restart: "never"`, `network.lan_ports` |
+| 网关穿透与单端口泛域名入口 | [zteplus-plugin-ssh-tunnel](https://github.com/MiohalationM/zteplus-plugin-ssh-tunnel) | `host_api: ["plugins:read", "events:sub"]`、`web_ui.unix_socket: true`、三步引导向导 + 单端口泛域名反代（`*.<base_domain>`，严格 `Host` 匹配 + 拦截 `/api/v1/mcp` 与 `/api/v1/ha`）、ED25519 优先主机密钥协商 |
 | 原生 DNS 接管插件（`dns_port` / `auto_dns_port`） | [zteplus-plugin-home-dns](https://github.com/MiohalationM/zteplus-plugin-home-dns) | `network.dns_port` 或 `auto_dns_port`（UDP+TCP）、优先复用宿主 `RPKG_UPSTREAM_DNS`（`v2.0.1+`）防环路、分设备/全屋作用域与异常毫秒回落 |
 
 ---
 
-## 2. RPKG v1.1 清单与运行时能力
+## 2. RPKG v1.1 / v1.2 清单与运行时能力
 
 1. **版本门禁与共享运行时**：
    - `min_host_version`：可选 `X.Y.Z`（如 `"2.1.0"`）；宿主版本低于要求时拒绝安装（`ErrIncompatibleHost`）。
-   - `kind: "runtime"`：共享二进制运行时包（如 `zteplus-box`），仅支持 1 级扁平依赖（禁止嵌套 `requires_pkg`，亦禁止 `privileged`、`network`、`web_ui`）。
-   - `requires_pkg`：`{ "id": "zteplus-box", "min_version": "2.1.0", "repo": "owner/repo", "optional": false }`。
-     - `optional: false`（默认）：严格薄壳依赖；运行时缺失、版本不满足、所在 USB 卷未挂载或被隔离时拒绝启动并报告 `missing_dependency`，且运行期间阻止卸载被引用的运行时（`depended_by` / `ErrDependencyInUse`）。
+   - `kind: "runtime"`：官方公共组件 / 共享二进制运行时包（如 `zteplus-box`），仅支持 1 级扁平依赖（禁止嵌套 `requires_pkg`，亦禁止 `privileged`、`network`、`web_ui`）。
+   - `requires_pkg`：`{ "id": "zteplus-box", "min_version": "2.3.0", "repo": "MiohalationM/zteplus-plugin-box", "optional": false }`。
+     - `optional: false`（默认）：严格轻量版依赖；运行时缺失、版本不满足、所在 USB 卷未挂载或被隔离时拒绝启动并报告 `missing_dependency`，安装/市场接口返回结构化 **`409 Conflict` JSON**（`error: "runtime_outdated"`，附 `required_id`、`required_min_version`、`installed_version`、`required_repo` 供控制台链式升级），且运行期间阻止卸载被引用的运行时（`depended_by` / `ErrDependencyInUse`）。
      - `optional: true`：软复用；运行时存在且兼容时自动注入 `RPKG_DEP_DIR` / `RPKG_DEP_BIN`，缺失时无报错回退插件自身逻辑。
-   - `entry_mode: "xz_runtime"`：将 `<entry>.xz` 压缩包留在闪存，由宿主按 SHA-256 一次性解压到 `tmpfs` `${RPKG_RUNTIME_DIR}` 上级的 `.exec-cache/<sha256>/` 目录实现零拷贝复用（默认预算 `48 MiB`，保留 `8 MiB` 内存余量；需要求 `entry` 非空）。
+   - `entry_mode: "xz_runtime"`：将 `<entry>.xz` 压缩包留在闪存，由宿主按 SHA-256 一次性解压到 `tmpfs` `${RPKG_RUNTIME_DIR}` 上级的 `.exec-cache/<sha256>/` 目录实现零拷贝复用（默认预算 `48 MiB`，保留 `8 MiB` 内存余量；需要求 `entry` 非空；`v2.2+` 空间预检不再重复叠加 `xzSize`）。
 2. **硬件、能力与存储门禁（`requires`）**：
    - `requires.min_ram_mb`（`0..4096`）：低于宿主机内存时拒绝安装。
    - `requires.capabilities`（最多 16 项，小写 `a-z0-9_`）：声明硬件/系统能力要求，宿主开启能力检查时自动拦截不兼容机型。
@@ -53,8 +54,10 @@ description: 将已有静态二进制或自定义常驻服务、页面、共享�
      - `notify`：`POST $RPKG_HOST_API/notify`（默认签发；`{"title","message","level":"info|warn|error","key"}`），复用宿主 Bark/Telegram/PushPlus/Server酱/Webhook 渠道；**仅在真实状态跃迁时发送**，发请求前先释放锁、设 `5–8s` 超时并禁用代理（`Transport: &http.Transport{Proxy: nil}`）。
      - `devices:read`：`GET $RPKG_HOST_API/v1/devices` 获取局域网设备快照。
      - `network:read`：`GET $RPKG_HOST_API/v1/network` 获取网络状态快照。
-     - `events:sub`：`GET $RPKG_HOST_API/v1/events` 订阅宿主 SSE 事件（30s 心跳，含如 `wan_ip_changed`、`usb_mounted` 等事件）。
+     - `events:sub`：`GET $RPKG_HOST_API/v1/events` 订阅宿主 SSE 事件（30s 心跳）。**`wan_changed` 标准信封**为 `{"type":"wan_changed","time":"...","payload":{"iface":"ppp0","up":true}}`（消费端应同时兼容 `payload` 嵌套与扁平字段，收到 `up != false` 时触发防抖后的立即重连/同步，而非傻等轮询周期）。
      - `summary:write`：`POST $RPKG_HOST_API/v1/summary` 上报纯内存短状态文本（≤ `256` 字符）与最多 `6` 个键值对指标（供面板卡片与 MCP 展示；MCP 读取时强制经过 `rpkghost.SanitizeMCPSummary` 脱敏并屏蔽敏感键）。
+     - `plugins:read`（`v2.2 / RPKG v1.2` 新增）：`GET $RPKG_HOST_API/v1/plugins` 返回 `{"plugins": [...]}`，仅包含严格脱敏的只读拓扑字段（`id`、`name`、`kind`、`running`、`state`、`web_ui_path`、`direct_ui_url`、`active_admin_port`、`lan_ports`），**绝不含**配置、密钥、令牌或公网 IP；适合 `ssh-tunnel v1.1.0` 等网关插件按机主勾选提供单端口泛域名入口。在 `2.1.x` 旧宿主上遇到 `403`/`404` 应优雅降级为不支持自动发现而不报错中断。
+   - **冷启动回环 DNS 回退（`127.0.0.1:$RPKG_DNS_PORT`，默认 `1054`）**：中兴路由器冷启动初期 `/etc/resolv.conf` 可能短暂指向 `[::1]:53`（`connection refused`），而 ZTEPlus 本地加密 DNS `:1054` 已就绪。所有需要解析外部域名的插件（如 `ddns`、`ssh-tunnel`、`home-dns` 等），在纯 Go 标准库 `http.Transport.DialContext` 中应在系统解析失败后立即回退至限时 `net.Resolver{PreferGo: true}` 直连 `127.0.0.1:<RPKG_DNS_PORT|1054>`（无需任何第三方依赖，防止冷启动死等 DNS 超时）。
 5. **动态监听（零端口冲突）**：
    - 静态端口与动态分配互斥；动态端口范围 **`18000–19999`**，由宿主在启动前分配并注入环境变量（与静态端口自动避让）：
      - `web_ui.auto_port: true` → `RPKG_ADMIN_PORT`（`127.0.0.1:<port>`）
@@ -81,12 +84,12 @@ description: 将已有静态二进制或自定义常驻服务、页面、共享�
 
 ---
 
-## 3. Multi-call Binary 复用（`applet/` + `zteplus-box` + `-shared.rpkg` + `zteplus-compact`）
+## 3. Multi-call 官方公共组件复用（`applet/` + `zteplus-box` + `-shared.rpkg` + `zteplus-compact`）
 
 1. **Go 插件源码约定（零侵入复用）**：
    - 将插件全部核心逻辑放在 `applet/` 包中，导出 `func Main()`（内部使用局部 `flag.NewFlagSet(...)` 解析参数，**严禁**全局 `init()` 注册 `flag` 或修改全局状态导致多 applet 合并冲突）；
    - 将 `cmd/<id>/main.go` 保持为 3 行薄壳入口，直接调用 `applet.Main()`；
-   - 薄壳 `bin/run.sh` 按 `tools/multicall_box/build_box.py` 生成的优先级依次解析运行时：
+   - 轻量版 `bin/run.sh` 按 `tools/multicall_box/build_box.py` 生成的优先级依次解析运行时：
      ```sh
      # 1. manifest.requires_pkg 声明的显式共享运行时
      if [ -n "${RPKG_DEP_BIN:-}" ] && [ -x "$RPKG_DEP_BIN" ] && "$RPKG_DEP_BIN" --has <id> >/dev/null 2>&1; then
@@ -102,9 +105,10 @@ description: 将已有静态二进制或自定义常驻服务、页面、共享�
      fi
      # 4. 独立回退（若同时携带 <id>.xz 则解压执行，否则报错提示安装 zteplus-box）
      ```
-2. **薄壳包 `-shared.rpkg` 命名与市场自动选包**：
-   - Release 中可同时上传 `<id>-arm64.rpkg`（独立完整包）与 `<id>-arm64-shared.rpkg` / `<id>-any-shared.rpkg`（约 `6 KiB` 薄壳包，保持相同 `manifest.id`）；
-   - ZTEPlus v2.1 插件市场检测到已安装 `zteplus-box` 运行时、宿主 `builtin_applets` 包含对应 applet，或本机内置闪存不足以容纳独立包时，会自动优先推荐 `-shared.rpkg` 薄壳变体。
+2. **轻量版 `-shared.rpkg` 命名与市场链式安装**：
+   - Release 中可同时上传 `<id>-arm64.rpkg`（独立版备用）与 `<id>-arm64-shared.rpkg` / `<id>-any-shared.rpkg`（轻量版，纯 Go 官方插件实测约 `9–30 KiB`，保持相同 `manifest.id`）；
+   - 当插件 `applet/` 代码升级依赖新版 `zteplus-box` 时，务必同步提升 `requires_pkg.min_version`（如 `"2.3.0"`）并递增 `revision`：ZTEPlus `v2.2+` 市场会据此返回 `shared_runtime_repo` / `shared_package_id` / `standalone_package_id` 并在缺组件或版本过旧（`409 runtime_outdated`）时自动引导用户「先装/升官方公共组件 → 再装轻量版」；
+   - 备份恢复配方与自动更新队列都会把 `kind: "runtime"` 排在首位，确保公共组件先于依赖插件完成恢复与升级。
 3. **使用 `tools/multicall_box/build_box.py` 构建**：
    ```sh
    # 打包为 RPKG v1.1 共享运行时包（kind=runtime, entry_mode=xz_runtime）+ 薄壳 run.sh 示例
@@ -237,7 +241,8 @@ ZTEPlus 面板「插件 → 探索市场」通过 GitHub 搜索 `topic:zteplus-p
 - [ ] `rpkg lint`、`rpkg verify` 与 `tools/verify_rpkg.py` 全部通过；
 - [ ] 若支持 Multi-call 复用，逻辑已拆分至 `applet/`（`func Main()` + 局部 `FlagSet`），`bin/run.sh` 正确按 `RPKG_DEP_BIN` → `RPKG_SHARED_BOX` → `RPKG_BUILTIN_BOX --applet` → 回退解析；
 - [ ] 进程响应 `SIGTERM` 干净退出（必要时声明 `stop` / `reload`）；日志走 stdout/stderr，可再生缓存放 `${RPKG_RUNTIME_DIR}`，持久化放 `${RPKG_DATA_DIR}`；
-- [ ] 如使用 `host_api`，仅申请最小 `host_api` scopes；`notify` 仅在真实状态跃迁时触发、禁代理短超时不持锁；`summary:write` 不上报密钥；
+- [ ] 如使用 `host_api`，仅申请最小 `host_api` scopes（`plugins:read` 仅用于只读拓扑展示并兼容旧宿主 `403`/`404`）；`notify` 仅在真实状态跃迁时触发、禁代理短超时不持锁；`summary:write` 不上报密钥；
+- [ ] 凡有外部域名请求的插件均已配备冷启动 `127.0.0.1:$RPKG_DNS_PORT`（默认 `1054`）限时回退；订阅 `events:sub` 时兼容 `wan_changed` 的 `payload` 嵌套与扁平格式；
 - [ ] 如需第三方账号登录态，已按第 4 节选用服务端 `${RPKG_DATA_DIR}`/`secret: true`、带前缀 `Authorization: Bearer` 或 `direct_ui_url` 直连方案，未假设反代会透传 `Cookie`/`Set-Cookie`；
 - [ ] 所有前端 JS 外置满足 `script-src 'self'` CSP，且已用 `rpkg dev -dir <dir>` 在亮/暗主题下完成零路由器自测；
 - [ ] 全部敏感字段标记 `secret: true`（且升级未降级为 `text`）；USB 存储类插件未向内置 `/Plugin` 写大文件，并妥善处理 `noexec` 与 `waiting_usb`/`usb_detached`；

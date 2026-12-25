@@ -1,9 +1,26 @@
 import type { MarketRelease, MarketAsset } from '../../../web/src/rpkg.ts'
 import { MiB, type Body } from './household.ts'
 
-type CatalogItem = { id: string; name: string; description: string; svg: string; sizes: number[] }
+type CatalogItem = { id: string; name: string; description: string; svg: string }
 declare const DEMO_CATALOG: CatalogItem[]
-export const official = DEMO_CATALOG.map((p) => ({ ...p, repo: 'MiohalationM/zteplus-plugin-' + p.id }))
+// Offline fallback sizes for simulating full GitHub Release asset selection
+// (including Tailscale's slim/full variants and lightweight shared packages).
+const demoStandaloneMiB: Record<string, number[]> = {
+  box: [2.84],
+  'lan-speed': [2.07],
+  ddns: [2.11],
+  wireguard: [2.29],
+  tailscale: [4.31, 18.5],
+  'home-dns': [2.03],
+  'net-capture': [2.02],
+  'smart-qos': [2.1],
+  'ssh-tunnel': [2.39],
+}
+export const official = DEMO_CATALOG.map((p) => ({
+  ...p,
+  sizes: demoStandaloneMiB[p.id] ?? [2.0],
+  repo: 'MiohalationM/zteplus-plugin-' + p.id,
+}))
 const request = window.fetch.bind(window)
 type Repo = {
   full_name: string
@@ -53,15 +70,21 @@ async function github<T>(path: string): Promise<T | undefined> {
   } catch {}
   offlineUntil = Date.now() + 60000
 }
-function fallback(plugin: CatalogItem): MarketRelease {
+function fallback(plugin: CatalogItem & { sizes: number[] }): MarketRelease {
   const isBox = plugin.id === 'box'
-  const ver = isBox ? '2.2.0' : plugin.id === 'ssh-tunnel' ? '1.0.0' : '1.1.0'
+  const ver = isBox ? '2.2.0' : plugin.id === 'ssh-tunnel' ? '1.1.0' : '1.1.0'
   const exactStandalone: Record<string, number> = {
     box: 2980352,
     'ssh-tunnel': 2504192,
   }
   const exactShared: Record<string, number> = {
+    'lan-speed': 14848,
+    ddns: 15360,
+    wireguard: 30720,
     tailscale: Math.round(3.65 * MiB),
+    'home-dns': 14848,
+    'net-capture': 9216,
+    'smart-qos': 11776,
     'ssh-tunnel': 19968,
   }
   const assets: MarketAsset[] = plugin.sizes.map((size, i) => ({
@@ -145,6 +168,7 @@ export async function release(
   budget: number,
   includeRepo = false,
   installedRuntimes: string[] = [],
+  runtimeVersions: Record<string, string> = {},
 ) {
   const { item } = identify(repo)
   let rel = releases.get(repo)
@@ -171,6 +195,11 @@ export async function release(
     })
   const choices = assets.filter((a) => a.name.endsWith('.rpkg') && a.arch_match && a.fits_storage)
   const hasShared = installedRuntimes.includes('zteplus-box')
+  const sharedAsset = assets.find((a) => a.name.endsWith('.rpkg') && a.arch_match && a.variant === 'shared')
+  const standaloneAsset =
+    assets.find((a) => a.name.endsWith('.rpkg') && a.arch_match && a.variant === 'full' && a.fits_storage) ||
+    assets.find((a) => a.name.endsWith('.rpkg') && a.arch_match && a.variant === 'slim') ||
+    assets.find((a) => a.name.endsWith('.rpkg') && a.arch_match && a.variant === 'full')
   const recommended =
     (hasShared && choices.find((a) => a.variant === 'shared')) ||
     choices.find((a) => a.variant === 'full') ||
@@ -185,6 +214,7 @@ export async function release(
         repo_html_url: cachedRepo.html_url,
       }
     : {}
+  const isOfficialShared = Boolean(sharedAsset && /^miohalationm\/zteplus-plugin-/i.test(repo))
   return {
     assets,
     tag_name: rel.tag_name,
@@ -196,11 +226,15 @@ export async function release(
     plugin_free_bytes: free,
     plugin_budget_bytes: budget,
     installed_runtimes: installedRuntimes.length ? installedRuntimes : undefined,
+    installed_runtime_versions: Object.keys(runtimeVersions).length ? runtimeVersions : undefined,
+    shared_runtime_repo: isOfficialShared ? 'MiohalationM/zteplus-plugin-box' : undefined,
+    shared_package_id: sharedAsset?.id,
+    standalone_package_id: standaloneAsset?.id,
     total_downloads: assets.reduce((s, a) => s + (a.download_count || 0), 0),
     recommended_package_id: recommended?.id,
     recommended_reason: recommended
       ? recommended.variant === 'shared' && hasShared
-        ? '已安装共享运行时 zteplus-box，优先推荐薄壳变体。仅模拟安装，不下载或执行程序。'
+        ? '已装官方公共组件，推荐轻量版（省闪存与内存）。仅模拟安装，不下载或执行程序。'
         : '按 ARM64 与可用空间匹配，保留 2.5 MiB。仅模拟安装，不下载或执行程序。'
       : '没有符合架构和空间要求的安装包',
     ...repoExtra,
