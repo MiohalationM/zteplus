@@ -31,3 +31,22 @@ func TestUnknownControlResultNeverReplays(t *testing.T) {
 		}
 	}
 }
+
+func TestAcquireMaintenanceDistinguishesTransportErrorFromBusyLock(t *testing.T) {
+	trErr := newPWFakeTransport()
+	transportBoom := errors.New("telnet: command timed out after 10s")
+	trErr.onRun = func(cmd string) (string, string, int, error) {
+		return "", "", 1, transportBoom
+	}
+	if _, err := acquireMaintenance(context.Background(), trErr); !errors.Is(err, transportBoom) {
+		t.Fatalf("transport failure = %v, want wrapped %v", err, transportBoom)
+	}
+
+	trBusy := newPWFakeTransport()
+	trBusy.onRun = func(cmd string) (string, string, int, error) {
+		return "", "", 1, nil
+	}
+	if _, err := acquireMaintenance(context.Background(), trBusy); err == nil || !strings.Contains(err.Error(), "无法取得维护锁") {
+		t.Fatalf("busy lock = %v, want lock contention error", err)
+	}
+}
