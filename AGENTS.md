@@ -40,7 +40,7 @@ docs/             # 文档中心（docs/README.md、安装恢复、兼容矩阵�
 修改任何文件前，先阅读：
 - `skills/zteplus-device-adapt/SKILL.md`（AI 新机型适配标准工作流与三层架构分诊清单）
 - `docs/DEVICE-ADAPTATION.md`（完整 Tier 1 / Tier 2 适配规范与采集命令）
-- `docs/devices/CASE-STUDY-SR7410.md`（BE7200 Pro+ 真机双阶段适配与三层多机型架构实战案例）与 `docs/devices/README.md`（6 款已验证真机硬件档案索引）
+- `docs/devices/CASE-STUDY-SR7410.md`（BE7200 Pro+ 真机双阶段适配与三层多机型架构实战案例）与 `docs/devices/README.md`（11 款已登记机型真机硬件档案索引）
 - `docs/COMPATIBILITY.md`（现有兼容性矩阵）
 - `companion/core/ztecfg/profile.go`、`keys.go`、`telnet.go`、`container.go`
 - `companion/core/workflow/device.go`、`backup.go`、`ssh.go`、`restore.go`
@@ -49,7 +49,7 @@ docs/             # 文档中心（docs/README.md、安装恢复、兼容矩阵�
 ### 第 2 步：确定适配分级并采集脱敏真机信息
 - 先与用户确认真机验收阶段。代码能力由 `DeviceProfile.SupportTier()` 标识，具备 `/Plugin` 的 `full` 机型可先完成 Tier 1 SSH 验收：
   - **Tier 1（`tier1_config` / `/Plugin` SSH）**：适配 `ZTEPlus-Tool` 独立工具箱（原厂 `config.bin` 冷备与字节级往返校验、开关 Telnet、一键还原原厂；具备 `/Plugin` 时可进一步固化持久公钥 SSH 与关闭静默升级）。
-  - **`ZTEPlus-Lite (Beta)`（`lite_beta`）**：面向无 `/Plugin` 与 `PluginInfo`、32 位 ARMv5/v6 软浮点老机型（如 `ZXHN E2631`），仅在隔离 `/status/zteplus-lite` + `/owdptsplugin/bin/owdpts` 部署静态 Dropbear SSH 与 `cmd/zteplus-lite` 轻量增强（严守 `/status ≥ 2.50 MiB`；不含 AI MCP 与原厂无线/硬件调优）。
+  - **`ZTEPlus-Lite (Beta)`（`lite_beta`）**：面向无 `/Plugin` 与 `PluginInfo` 的 256M 机型（含 32 位 ARMv5 软浮点 `ZXHN E2631` 与 64 位 ARM64 `ZXSLC SR6110`），仅在隔离 `/status/zteplus-lite` + `/owdptsplugin/bin/owdpts` 部署静态 Dropbear SSH 与 `cmd/zteplus-lite` 轻量增强（严守 `/status ≥ 2.50 MiB`；不含 AI MCP 与原厂无线/硬件调优）。
   - **Tier 2（`full`，完整套件）**：在 Tier 1 基础上完整适配 ZTEPlus Web 控制台（需核验 ARM64 架构、`/Plugin` 可用空间与自启机制、`iptables 1.4.x` `REDIRECT` + `cgroups` / `TUN`、内存余量）。
 - 指导用户运行 `docs/DEVICE-ADAPTATION.md` §2 的只读采集命令，并**明确提醒用户粘贴输出前删除/打码 SN、MAC、公网 IP、宽带账号与 Wi-Fi 密码，绝不要直接发真实 `config.bin`**。
 - **禁止猜测参数**：Type-4 容器 Key/IV、表名（`TelnetCfg` / `PortControl` 等）、固件最低版本、升级开关表名必须来自公开社区已验证资料或用户真机实测结果；不确定的项先让用户在真机验证，不要硬猜。

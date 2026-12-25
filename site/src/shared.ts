@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 
 export const origin = 'https://zteplus.org'
 export const github = 'https://github.com/MiohalationM/zteplus'
-export const latestRelease = 'v2.2.0'
+export const latestRelease = 'v2.3.0'
 export const read = (file: string) => readFileSync(file, 'utf8')
 export const source = (file: string) => read('../' + file)
 export const escape = (s: string) =>
