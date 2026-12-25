@@ -14,8 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"zteplus/internal/rpkg"
 )
 
 // ServeUI serves a plugin's declared Web UI either by reverse-proxying to its
@@ -35,23 +33,21 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 	isUSB := isUSBRecord(p.rec)
 	quarantined := p.usbQuarantined
 	var (
-		usbMount         string
-		usbVolID         string
-		expectedManifest *rpkg.Manifest
-		expectedDigests  map[string]string
-		expectedEntrySHA string
+		usbMount        string
+		usbVolID        string
+		usbEjected      bool
+		expectedDigests map[string]string
+		gen             uint64
 	)
 	if isUSB {
+		gen = p.gen
 		if mnt, vid, _, ok := m.usbActiveForLocked(p.rec); ok {
 			usbMount, usbVolID = mnt, vid
-		}
-		if p.rec.TrustedManifest != nil {
-			expectedManifest = cloneManifest(p.rec.TrustedManifest)
+			usbEjected = m.isVolumeEjectedLocked(vid) || m.isVolumeEjectingLocked(vid)
 		} else {
-			expectedManifest = cloneManifest(&p.rec.Manifest)
+			usbEjected = m.isVolumeEjectedLocked(p.rec.USBVolumeID) || m.isVolumeEjectingLocked(p.rec.USBVolumeID)
 		}
 		expectedDigests = maps.Clone(p.rec.InstalledFileDigests)
-		expectedEntrySHA = p.rec.EntrySHA256
 	}
 	pkgDir, pkgOK := m.pkgDirForLocked(p.rec)
 	m.mu.Unlock()
@@ -160,16 +156,16 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 	}
 	rel := strings.TrimPrefix(cleanRest, "/")
 	if isUSB {
-		if usbMount == "" || usbVolID == "" {
+		if usbEjected || usbMount == "" || usbVolID == "" {
 			http.Error(w, "USB 存储卷未挂载，暂无法访问插件静态界面", http.StatusServiceUnavailable)
 			return
 		}
 		fullRel := path.Clean(path.Join(ui.StaticDir, rel))
-		data, modTime, err := verifyAndReadUSBFile(usbMount, usbVolID, id, expectedManifest, expectedDigests, expectedEntrySHA, fullRel, USBMaxExpanded)
+		data, modTime, err := verifyAndReadSingleUSBFile(usbMount, usbVolID, id, expectedDigests, fullRel, maxUSBStaticAssetBytes)
 		if err != nil {
 			if errors.Is(err, ErrUSBIntegrity) {
 				m.mu.Lock()
-				if cur := m.plugins[id]; cur != nil && isUSBRecord(cur.rec) {
+				if cur := m.plugins[id]; cur != nil && cur.gen == gen && isUSBRecord(cur.rec) {
 					cur.usbQuarantined = true
 					cur.state = "failed"
 					cur.lastErr = ErrUSBIntegrity.Error()

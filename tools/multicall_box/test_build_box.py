@@ -417,6 +417,52 @@ func main() {
             "applet-layout:compact",
         )
 
+    def test_compact_host_ldflags_version_stamp(self) -> None:
+        host_src = self.tmp / "ver-host-src"
+        host_src.mkdir()
+        (host_src / "go.mod").write_text("module zteplus\n\ngo 1.24\n", encoding="utf-8")
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        shutil.copy2(repo_root / "src" / "zteplus" / "builtin_box.go", host_src / "builtin_box.go")
+        (host_src / "main.go").write_text(
+            """package main
+
+import (
+\t"fmt"
+\t"os"
+)
+
+var (
+\tbuildVersion = "2.0.0"
+\tbuildCommit  = "unset"
+)
+
+func main() {
+\tif handled, code := maybeDispatchBuiltinApplet(os.Args, os.Stdout, os.Stderr); handled {
+\t\tos.Exit(code)
+\t}
+\tif len(os.Args) > 1 && os.Args[1] == "--version" {
+\t\tfmt.Printf("zteplus %s (%s)\\n", buildVersion, buildCommit)
+\t\treturn
+\t}
+\tfmt.Println("ok")
+}
+""",
+            encoding="utf-8",
+        )
+        out_bin = self.tmp / "zteplus-compact-ver"
+        rc = build_box.main([
+            "--compact-host-src", str(host_src),
+            "--plugins-dir", str(self.plugins_dir),
+            "--applets", "ddns",
+            "--arch", "host",
+            "--version", "2.1.0",
+            "--out", str(out_bin),
+        ])
+        self.assertEqual(rc, 0)
+        ver_out = subprocess.check_output([str(out_bin), "--version"], text=True).strip()
+        self.assertIn("2.1.0", ver_out)
+        self.assertNotIn("2.0.0", ver_out)
+
 
 if __name__ == "__main__":
     unittest.main()

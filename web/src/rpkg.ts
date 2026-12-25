@@ -850,7 +850,11 @@ export function marketPackageHint(
         : '',
       hasBuiltin ? `内置支持 ${rel.builtin_applets!.join('、')}` : '',
     ].filter(Boolean)
-    if (rel.recommended_reason && (!rel.recommended_package_id || selected.id === rel.recommended_package_id)) {
+    if (
+      rel.recommended_reason &&
+      (!rel.recommended_package_id || selected.id === rel.recommended_package_id) &&
+      (hasSupport || rel.shared_runtime_matched !== false || rel.recommended_reason.includes('需配合'))
+    ) {
       const text = hasBuiltin && !rel.recommended_reason.includes('内置')
         ? `${rel.recommended_reason} · 宿主已内置支持 ${rel.builtin_applets!.join('、')}`
         : rel.recommended_reason

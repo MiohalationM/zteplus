@@ -2455,3 +2455,92 @@ test('M13: formatDynamicPorts, PluginCard, and ConfigModal surface dynamic ports
     globalThis.__pmHarness = origHarness
   }
 })
+
+test('A5: ReleaseModal defaults to usb when upgrading an installed USB plugin and marketPackageHint guards shared_runtime_matched=false', async () => {
+  const sharedAsset = { id: 41, name: 'demo-1.0.0-arm64-shared.rpkg', size: 1024, variant: 'shared', arch_match: true, fits_storage: true, fits_usb: true }
+  // Misleading recommended_reason must NOT show blue "installed" hint when shared_runtime_matched === false.
+  assert.deepEqual(
+    marketPackageHint(
+      {
+        recommended_package_id: 41,
+        recommended_reason: '已安装共享运行时 other-rt',
+        installed_runtimes: ['other-rt'],
+        shared_runtime_matched: false,
+      },
+      sharedAsset,
+      'usb',
+    ),
+    { tone: 'amber', text: '薄壳变体不含内置运行时，需配合共享运行时（如 zteplus-box）使用' },
+  )
+
+  const { ReleaseModal } = await loadPluginMarketHarness()
+  const origPmApi = globalThis.__pmApi
+  const origPmHarness = globalThis.__pmHarness
+  const origWindow = globalThis.window
+  const installCalls = []
+  globalThis.window = {
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    dispatchEvent: () => true,
+  }
+  globalThis.__pmApi = {
+    marketSearch: async () => [],
+    async marketRelease() {
+      return {
+        tag_name: 'v2.0.0',
+        usb_bound: true,
+        usb_free_bytes: 256 * 1024 * 1024,
+        recommended_package_id: 51,
+        assets: [
+          { id: 51, name: 'demo-2.0.0-arm64.rpkg', size: 2 * 1024 * 1024, arch_match: true, fits_storage: true, fits_usb: true },
+        ],
+      }
+    },
+    async marketInstall(repo, pkgId, keyId, opts) {
+      installCalls.push({ repo, pkgId, keyId, storage: opts?.storage })
+    },
+    async marketProgress() {
+      return { active: false, downloaded_bytes: 0, total_bytes: 0 }
+    },
+    async marketCancel() {
+      return { canceled: true }
+    },
+    notify: () => {},
+  }
+  const props = {
+    repo: 'owner/demo',
+    installed: {
+      id: 'demo',
+      storage_location: 'usb',
+      manifest: { version: '1.0.0' },
+    },
+    close: () => {},
+    onInstalled: async () => {},
+    onOpenImport: () => {},
+  }
+  try {
+    const runner = createHookRunner(ReleaseModal)
+    runner.render(props)
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+    const installBtn = collectNodes(
+      runner.getTree(),
+      (n) => typeof n.type === 'function' && n.props?.kind === 'primary',
+    )[0]
+    assert.ok(installBtn, 'expected upgrade button')
+    const usbGroup = collectNodes(runner.getTree(), (n) => n.type === 'div' && n.props?.['aria-label'] === '安装位置')[0]
+    const usbBtns = collectNodes(usbGroup, (n) => n.type === 'button')
+    assert.equal(usbBtns[1].props['aria-pressed'], true)
+    installBtn.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    assert.equal(installCalls.length, 1)
+    assert.equal(installCalls[0].storage, 'usb')
+    runner.unmount()
+  } finally {
+    globalThis.__pmApi = origPmApi
+    globalThis.__pmHarness = origPmHarness
+    globalThis.window = origWindow
+  }
+})

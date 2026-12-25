@@ -749,13 +749,22 @@ func (m *Manager) verifyUSBSlotWithDigestsLocked(rec *pluginRecord, slotName str
 	return *trusted, actualDigests, nil
 }
 
-func verifyAndReadUSBFile(mountPoint, volID, id string, expectedManifest *rpkg.Manifest, expectedDigests map[string]string, expectedEntrySHA, rel string, maxBytes int64) ([]byte, time.Time, error) {
-	if expectedManifest == nil || len(expectedDigests) == 0 {
+const maxUSBStaticAssetBytes int64 = 4 << 20 // 4 MiB cap for USB-served static Web UI assets
+
+// verifyAndReadSingleUSBFile verifies and reads one file from a USB plugin's
+// confined pkg/ root against its trusted digest in expectedDigests without
+// re-hashing the entire package directory.
+func verifyAndReadSingleUSBFile(mountPoint, volID, id string, expectedDigests map[string]string, rel string, maxBytes int64) ([]byte, time.Time, error) {
+	if len(expectedDigests) == 0 {
 		return nil, time.Time{}, fmt.Errorf("%w: 缺少受信任的文件摘要记录", ErrUSBIntegrity)
 	}
 	clean, err := rpkg.SafeRelPath(path.Clean(rel))
 	if err != nil {
 		return nil, time.Time{}, err
+	}
+	wantSHA, ok := expectedDigests[clean]
+	if !ok || wantSHA == "" {
+		return nil, time.Time{}, os.ErrNotExist
 	}
 	metaRoot, pluginsRoot, pluginRoot, err := openUSBPluginRoot(mountPoint, volID, id, false)
 	if err != nil {
@@ -771,28 +780,21 @@ func verifyAndReadUSBFile(mountPoint, volID, id string, expectedManifest *rpkg.M
 	}
 	defer pkgRoot.Close()
 
-	actualDigests, err := computeDirDigestsInRoot(pkgRoot, rpkg.DefaultMaxFiles, USBMaxExpanded)
-	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
-	}
-	if _, hasManifest := actualDigests["manifest.json"]; !hasManifest || !maps.Equal(actualDigests, expectedDigests) {
-		return nil, time.Time{}, fmt.Errorf("%w: 插件文件内容摘要与安装记录不一致", ErrUSBIntegrity)
-	}
-	if entryRel := entryFileRel(*expectedManifest); entryRel != "" && expectedEntrySHA != "" && actualDigests[entryRel] != expectedEntrySHA {
-		return nil, time.Time{}, fmt.Errorf("%w: 入口文件摘要不匹配", ErrUSBIntegrity)
-	}
-	wantSHA, ok := actualDigests[clean]
-	if !ok {
-		return nil, time.Time{}, os.ErrNotExist
-	}
 	info, err := pkgRoot.Lstat(clean)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, time.Time{}, fmt.Errorf("%w: %s 文件缺失", ErrUSBIntegrity, clean)
+		}
 		return nil, time.Time{}, err
 	}
 	if !info.Mode().IsRegular() {
 		return nil, time.Time{}, fmt.Errorf("%w: %s 不是普通文件", ErrUSBIntegrity, clean)
 	}
-	if maxBytes > 0 && info.Size() > maxBytes {
+	limit := maxBytes
+	if limit <= 0 {
+		limit = maxUSBStaticAssetBytes
+	}
+	if info.Size() > limit {
 		return nil, time.Time{}, fmt.Errorf("%w: %s 超过大小上限", ErrUSBIntegrity, clean)
 	}
 	f, err := pkgRoot.Open(clean)
@@ -807,10 +809,6 @@ func verifyAndReadUSBFile(mountPoint, volID, id string, expectedManifest *rpkg.M
 	if !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
 		return nil, time.Time{}, fmt.Errorf("%w: %s 在读取期间发生变化", ErrUSBIntegrity, clean)
 	}
-	limit := maxBytes
-	if limit <= 0 {
-		limit = USBMaxExpanded
-	}
 	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, time.Time{}, err
@@ -823,6 +821,102 @@ func verifyAndReadUSBFile(mountPoint, volID, id string, expectedManifest *rpkg.M
 		return nil, time.Time{}, fmt.Errorf("%w: %s 文件摘要不匹配", ErrUSBIntegrity, clean)
 	}
 	return raw, fInfo.ModTime(), nil
+}
+
+func collectTemplateOutputsInRoot(pkgRoot *os.Root) ([]string, error) {
+	if pkgRoot == nil {
+		return nil, nil
+	}
+	tplRoot, err := openSubdirNoSymlink(pkgRoot, "templates", false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer tplRoot.Close()
+	var outs []string
+	var walk func(rel string) error
+	walk = func(rel string) error {
+		d, err := tplRoot.Open(rel)
+		if err != nil {
+			return err
+		}
+		entries, readErr := d.ReadDir(-1)
+		_ = d.Close()
+		if readErr != nil {
+			return readErr
+		}
+		for _, e := range entries {
+			if e.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: templates 目录包含符号链接 %s", ErrUSBIntegrity, e.Name())
+			}
+			child := e.Name()
+			if rel != "." {
+				child = rel + "/" + e.Name()
+			}
+			clean, cerr := rpkg.SafeRelPath(child)
+			if cerr != nil {
+				return fmt.Errorf("%w: templates 非法路径 %s", ErrUSBIntegrity, child)
+			}
+			info, lerr := tplRoot.Lstat(clean)
+			if lerr != nil {
+				return lerr
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: templates 目录包含符号链接 %s", ErrUSBIntegrity, clean)
+			}
+			if info.IsDir() {
+				if err := walk(clean); err != nil {
+					return err
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			outRel := strings.TrimSuffix(clean, ".tmpl")
+			if outClean, oerr := rpkg.SafeRelPath(outRel); oerr == nil {
+				outs = append(outs, outClean)
+			}
+		}
+		return nil
+	}
+	if err := walk("."); err != nil {
+		return nil, err
+	}
+	return outs, nil
+}
+
+func (m *Manager) legacyTemplateOutputsLocked(id string, usbPluginRoot *os.Root) ([]string, error) {
+	if usbPluginRoot != nil {
+		pkgRoot, err := openSubdirNoSymlink(usbPluginRoot, "pkg", false)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		defer pkgRoot.Close()
+		return collectTemplateOutputsInRoot(pkgRoot)
+	}
+	pkgPath := m.pkgDir(id)
+	info, err := os.Lstat(pkgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("%w: 旧版插件目录 %s 不是普通目录或为符号链接", ErrUSBIntegrity, id)
+	}
+	pkgRoot, err := os.OpenRoot(pkgPath)
+	if err != nil {
+		return nil, err
+	}
+	defer pkgRoot.Close()
+	return collectTemplateOutputsInRoot(pkgRoot)
 }
 
 func isSecretField(f rpkg.UIField) bool {

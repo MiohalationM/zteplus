@@ -320,7 +320,10 @@ export function ReleaseModal({
       const keys = rel.assets.filter((a) => a.name.toLowerCase().endsWith('.pub'))
       let nextStorage: StorageTarget = 'internal'
       let nextPkgId = pickRecommendedPackage(rel, 'internal')
-      if (rel.usb_bound) {
+      if (rel.usb_bound && installed?.storage_location === 'usb') {
+        nextStorage = 'usb'
+        nextPkgId = pickRecommendedPackage(rel, 'usb')
+      } else if (rel.usb_bound) {
         const recAsset = rel.assets.find(
           (a) => a.id === rel.recommended_package_id && a.name.toLowerCase().endsWith('.rpkg'),
         )

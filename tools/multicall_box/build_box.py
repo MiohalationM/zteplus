@@ -553,18 +553,50 @@ def generate_compact_host_module(
     (compact_dir / "builtin_applets_gen.go").write_text("\n".join(gen_lines), encoding="utf-8")
 
 
+def _resolve_git_commit(src_dir: Path) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(src_dir), "rev-parse", "--short=7", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if out:
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+def _compact_ldflags(version: str, git_src: Path) -> str:
+    ver = version.strip()
+    if not RPKG_VERSION_RE.fullmatch(ver):
+        raise ValueError(f"invalid --version {version!r}")
+    commit = _resolve_git_commit(git_src)
+    epoch = str(int(time.time()))
+    return (
+        f"{GO_LDFLAGS} "
+        f"-X main.buildVersion={ver} "
+        f"-X zteplus/internal/model.Version={ver} "
+        f"-X main.buildCommit={commit} "
+        f"-X zteplus/internal/clock.BuildEpochUnix={epoch}"
+    )
+
+
 def build_compact_host(
     compact_dir: Path,
     out_path: Path,
     arch: str,
     offline: bool = True,
+    version: str = "2.1.0",
+    git_src: Path | None = None,
 ) -> Path:
     out_path = out_path.resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    ldflags = _compact_ldflags(version, git_src or compact_dir)
     cmd = [
         "go", "build",
         "-trimpath", "-buildvcs=false",
-        f"-ldflags={GO_LDFLAGS}",
+        f"-ldflags={ldflags}",
         "-o", str(out_path),
         ".",
     ]
@@ -855,7 +887,14 @@ def main(argv: list[str] | None = None) -> int:
             out_path = args.out or (work_dir / f"zteplus-compact-{args.arch}")
             if args.out is None and tmp_root is not None:
                 raise SystemExit("specify --out <path> (or --work-dir) so the built binary is kept after exit")
-            build_compact_host(compact_dir, out_path, arch=args.arch, offline=not args.online_go)
+            build_compact_host(
+                compact_dir,
+                out_path,
+                arch=args.arch,
+                offline=not args.online_go,
+                version=args.version,
+                git_src=args.compact_host_src,
+            )
             raw_bytes = out_path.stat().st_size
             print(f"Built {out_path} ({raw_bytes:,} B / {raw_bytes/1048576:.2f} MiB) with built-in applets: {[s.name for s in specs]}")
             if args.xz:

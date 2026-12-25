@@ -1,8 +1,10 @@
 package rpkghost
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -446,7 +448,8 @@ func TestWave2AH6H7M6EjectVolumeLatchActionMutexAndDependents(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Flash plugin hard-depending on USB runtime AND soft-depending on USB runtime.
+	// Flash plugin hard-depending on USB runtime, soft-depending while actively using USB runtime,
+	// and a soft-dependent plugin NOT using USB runtime.
 	hardFlash := packTestPluginWithFiles(t, rpkg.Manifest{
 		Format:      1,
 		ID:          "flash-hard",
@@ -467,7 +470,17 @@ func TestWave2AH6H7M6EjectVolumeLatchActionMutexAndDependents(t *testing.T) {
 		Entry:       "bin/run.sh",
 		RequiresPkg: &rpkg.PackageDependency{ID: "usb-rt", Optional: true},
 	}, map[string]string{"bin/run.sh": "#!/bin/sh\nexec sleep 30\n"}, false)
-	for _, b := range [][]byte{hardFlash, softFlash} {
+	softIdleFlash := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format:      1,
+		ID:          "flash-soft-no-usb",
+		Name:        "Flash Soft No USB",
+		Version:     "1.0.0",
+		Arch:        rpkg.ArchAny,
+		Kind:        rpkg.KindService,
+		Entry:       "bin/run.sh",
+		RequiresPkg: &rpkg.PackageDependency{ID: "other-missing-rt", Optional: true},
+	}, map[string]string{"bin/run.sh": "#!/bin/sh\nexec sleep 30\n"}, false)
+	for _, b := range [][]byte{hardFlash, softFlash, softIdleFlash} {
 		if _, err := m.Install(t.Context(), bytes.NewReader(b), int64(len(b)), nil, "", 0); err != nil {
 			t.Fatal(err)
 		}
@@ -476,6 +489,9 @@ func TestWave2AH6H7M6EjectVolumeLatchActionMutexAndDependents(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := m.Start(t.Context(), "flash-soft"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(t.Context(), "flash-soft-no-usb"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -495,21 +511,30 @@ func TestWave2AH6H7M6EjectVolumeLatchActionMutexAndDependents(t *testing.T) {
 	if err := m.EjectUSB(shortCtx); !errors.Is(err, ErrBusy) {
 		t.Fatalf("EjectUSB during active action got %v, want ErrBusy", err)
 	}
-	// Now wait for action via EjectUSB with ample timeout -> succeeds, stops hard dependent, keeps soft dependent running!
+	// Now wait for action via EjectUSB with ample timeout -> succeeds, stops hard dependent AND
+	// optional dependent whose active depDir/depBin points inside the ejecting USB volume, while
+	// keeping unrelated optional plugin running!
 	if err := m.EjectUSB(context.Background()); err != nil {
 		t.Fatalf("EjectUSB wait: %v", err)
 	}
 	if aerr := <-actDone; aerr != nil {
 		t.Fatalf("in-flight action failed: %v", aerr)
 	}
+	if !m.IsVolumeEjected(volID) {
+		t.Fatalf("expected IsVolumeEjected(%s) == true after EjectUSB", volID)
+	}
 
 	itHard, _ := findItem(t, m, "flash-hard")
 	itSoft, _ := findItem(t, m, "flash-soft")
+	itSoftNoUSB, _ := findItem(t, m, "flash-soft-no-usb")
 	if itHard.Running {
 		t.Fatalf("expected flash-hard stopped on EjectUSB, got %+v", itHard)
 	}
-	if !itSoft.Running {
-		t.Fatalf("expected flash-soft (optional) kept running on EjectUSB, got %+v", itSoft)
+	if itSoft.Running {
+		t.Fatalf("expected flash-soft (active depDir/depBin on ejecting USB) stopped on EjectUSB, got %+v", itSoft)
+	}
+	if !itSoftNoUSB.Running {
+		t.Fatalf("expected flash-soft-no-usb kept running on EjectUSB, got %+v", itSoftNoUSB)
 	}
 
 	// H6: volume-level latch blocks idle scheduled usb-cron from running while volume stays mounted.
@@ -2029,4 +2054,822 @@ func TestReAuditM4H3H4H5H7H9M5M12M15M17L2(t *testing.T) {
 			t.Fatalf("unexpected uptime_s: %q", out.Metrics["uptime_s"])
 		}
 	})
+}
+
+func TestB1StartLockedStopRaceDuringNetUpNoMutexPanic(t *testing.T) {
+	m, err := New(Options{
+		Root:          t.TempDir(),
+		Runtime:       t.TempDir(),
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = m.StopAll(context.Background())
+		_ = m.Close()
+	}()
+
+	readyFile := filepath.Join(t.TempDir(), "ready")
+	netUpMarker := filepath.Join(t.TempDir(), "netup.ran")
+	pkg := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format:     1,
+		ID:         "b1-race",
+		Name:       "B1 Race",
+		Version:    "1.0.0",
+		Arch:       rpkg.ArchAny,
+		Kind:       rpkg.KindService,
+		Entry:      "bin/run.sh",
+		Privileged: true,
+		WebUI:      &rpkg.WebUISpec{UnixSocket: true},
+		Network:    &rpkg.NetworkSpec{NetUp: "bin/net_up.sh"},
+	}, map[string]string{
+		"bin/run.sh":    fmt.Sprintf("#!/bin/sh\necho ready > %q\nsleep 0.15\nexec sleep 30\n", readyFile),
+		"bin/net_up.sh": fmt.Sprintf("#!/bin/sh\necho ran > %q\n", netUpMarker),
+	}, false)
+	if _, err := m.Install(t.Context(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drive concurrent Start + Stop right as waitReady finishes so startLocked hits p.startDone != done.
+	for iter := 0; iter < 15; iter++ {
+		_ = os.Remove(readyFile)
+		startDone := make(chan error, 1)
+		go func() {
+			_, serr := m.Start(context.Background(), "b1-race")
+			startDone <- serr
+		}()
+		waitForCondition(t, 2*time.Second, "b1-race process ready", func() bool {
+			m.mu.Lock()
+			p := m.plugins["b1-race"]
+			busy := p != nil && p.startDone != nil
+			m.mu.Unlock()
+			return busy
+		})
+		// Trigger Stop directly while startLocked is in waitReady / before net_up.
+		stopErr := func() error {
+			_, serr := m.Stop(context.Background(), "b1-race", true)
+			return serr
+		}()
+		_ = stopErr
+		<-startDone
+	}
+
+	// Explicitly exercise the exact branch where waitReady returns while Stop has swapped p.startDone.
+	m.mu.Lock()
+	p := m.plugins["b1-race"]
+	var oldStartDone chan bool
+	startErrCh := make(chan error, 1)
+	go func() {
+		_, serr := m.Start(context.Background(), "b1-race")
+		startErrCh <- serr
+	}()
+	m.mu.Unlock()
+	waitForCondition(t, 2*time.Second, "p.startDone assigned", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if p.startDone != nil {
+			oldStartDone = p.startDone
+			// Simulate Stop clearing p.startDone while waitReady finishes.
+			p.startDone = nil
+			return true
+		}
+		return false
+	})
+	_ = oldStartDone
+	if err := <-startErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when p.startDone changed, got %v", err)
+	}
+	// Mutex must still be cleanly unlockable/lockable (no fatal unlock of unlocked mutex).
+	m.mu.Lock()
+	m.mu.Unlock()
+}
+
+func TestB2CompoundSensitiveKeyRedaction(t *testing.T) {
+	cases := []struct {
+		in      string
+		forbid  string
+		wantSub string
+	}{
+		{"session_id=TEST_MARKER", "TEST_MARKER", "session_id=[REDACTED]"},
+		{"api_token=ABC", "ABC", "api_token=[REDACTED]"},
+		{"user_passphrase: XYZ", "XYZ", "user_passphrase: [REDACTED]"},
+		{`"refresh_token": "SECRET"`, "SECRET", `"refresh_token": "[REDACTED]"`},
+		{"Bearer standalone-tok-9", "standalone-tok-9", "Bearer [REDACTED]"},
+		{"https://alice:s3cr3t@example.com/api?session_id=S1&api_token=T1", "s3cr3t", "https://[REDACTED]@example.com/api?session_id=[REDACTED]&api_token=[REDACTED]"},
+	}
+	for _, tc := range cases {
+		got := SanitizeMCPError(tc.in)
+		if strings.Contains(got, tc.forbid) {
+			t.Fatalf("SanitizeMCPError(%q) leaked %q: %q", tc.in, tc.forbid, got)
+		}
+		if !strings.Contains(got, tc.wantSub) {
+			t.Fatalf("SanitizeMCPError(%q) = %q, want substring %q", tc.in, got, tc.wantSub)
+		}
+	}
+
+	sum := SanitizeMCPSummary(&RuntimeSummary{
+		Text: `failed auth: session_id=TEST_MARKER api_token=ABC user_passphrase: XYZ "refresh_token": "SECRET"`,
+		Metrics: map[string]string{
+			"note":            `session_id=TEST_MARKER api_token=ABC`,
+			"user_passphrase": "XYZ",
+			"refresh_token":   "SECRET",
+			"connections":     "7",
+		},
+	})
+	for _, bad := range []string{"TEST_MARKER", "ABC", "XYZ", "SECRET"} {
+		if strings.Contains(sum.Text, bad) {
+			t.Fatalf("SanitizeMCPSummary.Text leaked %q: %q", bad, sum.Text)
+		}
+		if strings.Contains(sum.Metrics["note"], bad) {
+			t.Fatalf("SanitizeMCPSummary.Metrics[note] leaked %q: %q", bad, sum.Metrics["note"])
+		}
+	}
+	if sum.Metrics["user_passphrase"] != "[REDACTED]" || sum.Metrics["refresh_token"] != "[REDACTED]" {
+		t.Fatalf("expected sensitive summary keys redacted, got %+v", sum.Metrics)
+	}
+	if sum.Metrics["connections"] != "7" {
+		t.Fatalf("expected safe metric preserved, got %+v", sum.Metrics)
+	}
+}
+
+type failingSyncNetHook struct {
+	fakeNetHook
+	failDNS atomic.Bool
+}
+
+func (f *failingSyncNetHook) AttachPluginDNS(id string, port int, scope string, devices []string) error {
+	if f.failDNS.Load() {
+		return errors.New("dns hook rejected")
+	}
+	return f.fakeNetHook.AttachPluginDNS(id, port, scope, devices)
+}
+
+func TestB3RollbackConfigReappliesLiveProcessAfterReloadAndNetFailure(t *testing.T) {
+	hook := &failingSyncNetHook{}
+	m, err := New(Options{
+		Root:          t.TempDir(),
+		Runtime:       t.TempDir(),
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		Network:       hook,
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = m.StopAll(context.Background())
+		_ = m.Close()
+	}()
+
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available for test UDP DNS responder")
+	}
+	// Plugin binds UDP DNS port (so waitReady passes) and writes active mode from
+	// config/app.conf into data/active.mode on start and on SIGHUP.
+	sighupScript := `#!/bin/sh
+exec python3 -c '
+import os, signal, socket
+cfg = os.path.join(os.environ["RPKG_CONFIG_DIR"], "app.conf")
+out = os.path.join(os.environ["RPKG_DATA_DIR"], "active.mode")
+def sync_mode(*_args):
+    with open(cfg, "r", encoding="utf-8") as f:
+        mode = f.read()
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(mode)
+signal.signal(signal.SIGHUP, sync_mode)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", int(os.environ["RPKG_PLUGIN_DNS_PORT"])))
+sync_mode()
+while True:
+    try:
+        d, a = s.recvfrom(512)
+        if len(d) >= 12:
+            s.sendto(d[:2] + bytes([d[2] | 0x80]) + d[3:], a)
+    except InterruptedError:
+        continue
+'
+`
+	pkg := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "b3-sighup",
+		Name:    "B3 SIGHUP",
+		Version: "1.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindService,
+		Entry:   "bin/run.sh",
+		Reload:  "sighup",
+		Network: &rpkg.NetworkSpec{AutoDNSPort: true},
+		ConfigFiles: []rpkg.ConfigFile{
+			{Name: "app.conf", Default: "old\n"},
+		},
+	}, map[string]string{
+		"bin/run.sh": sighupScript,
+	}, false)
+	if _, err := m.Install(t.Context(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(t.Context(), "b3-sighup"); err != nil {
+		t.Fatal(err)
+	}
+	activeFile := filepath.Join(m.dataDir("b3-sighup"), "active.mode")
+	waitForCondition(t, 2*time.Second, "initial active.mode written", func() bool {
+		b, rerr := os.ReadFile(activeFile)
+		return rerr == nil && strings.TrimSpace(string(b)) == "old"
+	})
+
+	// Configure changes app.conf -> "new", SIGHUP reloads live process to "new",
+	// then network hook fails -> rollbackConfig restores app.conf="old" AND re-SIGHUPs live process!
+	hook.failDNS.Store(true)
+	_, err = m.Configure(t.Context(), "b3-sighup", ConfigPatch{
+		Files:   map[string]string{"app.conf": "new\n"},
+		Network: &NetworkConfig{DNSScope: "devices", Devices: []string{"192.168.1.50"}},
+		Restart: true,
+	})
+	if err == nil {
+		t.Fatal("expected Configure failure from AttachPluginDNS")
+	}
+	hook.failDNS.Store(false)
+	waitForCondition(t, 2*time.Second, "live process rolled back to old mode", func() bool {
+		b, rerr := os.ReadFile(activeFile)
+		return rerr == nil && strings.TrimSpace(string(b)) == "old"
+	})
+	confRaw, _ := os.ReadFile(filepath.Join(m.configDir("b3-sighup"), "app.conf"))
+	if strings.TrimSpace(string(confRaw)) != "old" {
+		t.Fatalf("expected app.conf rolled back to old, got %q", string(confRaw))
+	}
+
+	// Also verify script reload (non-sighup) restarts live process on restored old config.
+	scriptEntry := `#!/bin/sh
+cat "$RPKG_CONFIG_DIR/app.conf" > "$RPKG_DATA_DIR/active.mode"
+exec python3 -c '
+import os, socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", int(os.environ["RPKG_PLUGIN_DNS_PORT"])))
+while True:
+    d, a = s.recvfrom(512)
+    if len(d) >= 12:
+        s.sendto(d[:2] + bytes([d[2] | 0x80]) + d[3:], a)
+'
+`
+	pkgScript := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "b3-script",
+		Name:    "B3 Script",
+		Version: "1.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindService,
+		Entry:   "bin/run.sh",
+		Reload:  "bin/reload.sh",
+		Network: &rpkg.NetworkSpec{AutoDNSPort: true},
+		ConfigFiles: []rpkg.ConfigFile{
+			{Name: "app.conf", Default: "old\n"},
+		},
+	}, map[string]string{
+		"bin/run.sh":    scriptEntry,
+		"bin/reload.sh": "#!/bin/sh\ncat \"$RPKG_CONFIG_DIR/app.conf\" > \"$RPKG_DATA_DIR/active.mode\"\nexit 0\n",
+	}, false)
+	if _, err := m.Install(t.Context(), bytes.NewReader(pkgScript), int64(len(pkgScript)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(t.Context(), "b3-script"); err != nil {
+		t.Fatal(err)
+	}
+	activeScript := filepath.Join(m.dataDir("b3-script"), "active.mode")
+	waitForCondition(t, 2*time.Second, "b3-script initial mode", func() bool {
+		b, rerr := os.ReadFile(activeScript)
+		return rerr == nil && strings.TrimSpace(string(b)) == "old"
+	})
+	hook.failDNS.Store(true)
+	_, err = m.Configure(t.Context(), "b3-script", ConfigPatch{
+		Files:   map[string]string{"app.conf": "new\n"},
+		Network: &NetworkConfig{DNSScope: "devices", Devices: []string{"192.168.1.51"}},
+		Restart: true,
+	})
+	if err == nil {
+		t.Fatal("expected Configure failure from AttachPluginDNS on script reload")
+	}
+	waitForCondition(t, 2*time.Second, "b3-script restarted on old mode", func() bool {
+		b, rerr := os.ReadFile(activeScript)
+		return rerr == nil && strings.TrimSpace(string(b)) == "old"
+	})
+}
+
+func TestH3LegacyTemplateOutputsPurgedOnSecretRemoval(t *testing.T) {
+	m, err := New(Options{
+		Root:          t.TempDir(),
+		Runtime:       t.TempDir(),
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	base := rpkg.Manifest{
+		Format: 1, ID: "legacy-tpl", Name: "Legacy TPL", Version: "1.0.0",
+		Arch: rpkg.ArchAny, Kind: rpkg.KindTask, Entry: "bin/run.sh",
+	}
+	v1 := packTestPluginWithFiles(t, base, map[string]string{
+		"bin/run.sh":                 "#!/bin/sh\necho ok\n",
+		"ui-schema.json":             `{"fields":[{"key":"tok","label":"Token","type":"secret"},{"key":"name","label":"Name","type":"text"}]}`,
+		"templates/secret.conf.tmpl": "token={{ .tok }}\nname={{ .name }}\n",
+	}, false)
+	if _, err := m.Install(t.Context(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Configure(t.Context(), "legacy-tpl", ConfigPatch{
+		Values: map[string]any{"tok": "LEGACY_SECRET_999", "name": "alice"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	renderedPath := filepath.Join(m.configDir("legacy-tpl"), "secret.conf")
+	if b, rerr := os.ReadFile(renderedPath); rerr != nil || !strings.Contains(string(b), "LEGACY_SECRET_999") {
+		t.Fatalf("expected rendered secret.conf before upgrade, got %q err=%v", b, rerr)
+	}
+	// Simulate pre-v2.1 registry lacking GeneratedConfigFiles.
+	m.mu.Lock()
+	m.plugins["legacy-tpl"].rec.GeneratedConfigFiles = nil
+	if err := m.saveLocked(); err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	m.mu.Unlock()
+
+	// Upgrade to v2 removing the secret field -> legacy secret.conf MUST be deleted!
+	v2m := base
+	v2m.Version = "2.0.0"
+	v2 := packTestPluginWithFiles(t, v2m, map[string]string{
+		"bin/run.sh":     "#!/bin/sh\necho ok\n",
+		"ui-schema.json": `{"fields":[{"key":"name","label":"Name","type":"text"}]}`,
+	}, false)
+	if _, err := m.Install(t.Context(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(renderedPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected legacy rendered secret.conf purged on secret removal, statErr=%v", statErr)
+	}
+}
+
+func TestH4DamagedPrevSlotDoesNotQuarantineHealthyActiveUSBPlugin(t *testing.T) {
+	usbMount := t.TempDir()
+	const volID = "44444444444444444444444444444444"
+	writeTestVolumeMarker(t, usbMount, volID)
+	usb := &mockUSBState{mountPoint: usbMount, volumeID: volID, execCapable: true, freeBytes: 256 << 20}
+	m, err := New(Options{
+		Root:            t.TempDir(),
+		Runtime:         t.TempDir(),
+		LANIP:           netip.MustParseAddr("127.0.0.1"),
+		USBActiveVolume: usb.active,
+		USBFree:         usb.free,
+		DisableCgroup:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = m.StopAll(context.Background())
+		_ = m.Close()
+	}()
+
+	v1 := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format: 1, ID: "usb-h4", Name: "USB H4", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService, Entry: "bin/run.sh",
+	}, map[string]string{"bin/run.sh": "#!/bin/sh\nexec sleep 30\n"}, false)
+	v2 := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format: 1, ID: "usb-h4", Name: "USB H4", Version: "2.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService, Entry: "bin/run.sh",
+	}, map[string]string{"bin/run.sh": "#!/bin/sh\nexec sleep 30\n"}, false)
+	if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(t.Context(), "usb-h4"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt pkg.prev only -> Rollback returns ErrUSBIntegrity, active plugin remains running & NOT quarantined!
+	prevEntry := filepath.Join(usbMount, ".zteplus", "plugins", "usb-h4", "pkg.prev", "bin", "run.sh")
+	if err := os.WriteFile(prevEntry, []byte("#!/bin/sh\necho corrupted\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Rollback(t.Context(), "usb-h4"); !errors.Is(err, ErrUSBIntegrity) {
+		t.Fatalf("Rollback damaged prev got %v, want ErrUSBIntegrity", err)
+	}
+	it, _ := findItem(t, m, "usb-h4")
+	if !it.Running || it.State != "running" {
+		t.Fatalf("expected healthy active plugin untouched after damaged pkg.prev rollback, got %+v", it)
+	}
+	m.mu.Lock()
+	quarantined := m.plugins["usb-h4"].usbQuarantined
+	m.mu.Unlock()
+	if quarantined {
+		t.Fatal("expected active plugin NOT quarantined when only pkg.prev is damaged")
+	}
+}
+
+func TestH7AndA4USBStaticUIIconEjectAndSingleFileVerification(t *testing.T) {
+	usbMount := t.TempDir()
+	const volID = "77777777777777777777777777777777"
+	writeTestVolumeMarker(t, usbMount, volID)
+	usb := &mockUSBState{mountPoint: usbMount, volumeID: volID, execCapable: true, freeBytes: 256 << 20}
+	m, err := New(Options{
+		Root:            t.TempDir(),
+		Runtime:         t.TempDir(),
+		LANIP:           netip.MustParseAddr("127.0.0.1"),
+		USBActiveVolume: usb.active,
+		USBFree:         usb.free,
+		DisableCgroup:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	pngBytes := "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+	pkg := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "usb-ui",
+		Name:    "USB UI",
+		Version: "1.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindPage,
+		Icon:    "icon.png",
+		WebUI:   &rpkg.WebUISpec{StaticDir: "web"},
+	}, map[string]string{
+		"icon.png":       pngBytes,
+		"web/index.html": "<h1>hello-usb</h1>",
+		"web/other.txt":  "untouched",
+	}, false)
+	if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Single-file verification: tampering with unrelated web/other.txt does NOT block reading intact web/index.html or icon.png.
+	otherPath := filepath.Join(usbMount, ".zteplus", "plugins", "usb-ui", "pkg", "web", "other.txt")
+	if err := os.WriteFile(otherPath, []byte("modified"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	m.ServeUI(rec, httptest.NewRequest("GET", "/api/v1/rpkg-ui/usb-ui/index.html", nil), "usb-ui", "/index.html")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hello-usb") {
+		t.Fatalf("ServeUI intact index.html got %d %q", rec.Code, rec.Body.String())
+	}
+	if rawIcon, _, ierr := m.Icon("usb-ui"); ierr != nil || len(rawIcon) == 0 {
+		t.Fatalf("Icon intact png got err=%v len=%d", ierr, len(rawIcon))
+	}
+
+	// Asset exceeding 4 MiB limit is rejected cleanly by verifyAndReadSingleUSBFile.
+	m.mu.Lock()
+	digests := map[string]string{"web/big.bin": strings.Repeat("a", 64)}
+	m.mu.Unlock()
+	bigPath := filepath.Join(usbMount, ".zteplus", "plugins", "usb-ui", "pkg", "web", "big.bin")
+	if err := os.WriteFile(bigPath, make([]byte, maxUSBStaticAssetBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, berr := verifyAndReadSingleUSBFile(usbMount, volID, "usb-ui", digests, "web/big.bin", maxUSBStaticAssetBytes); !errors.Is(berr, ErrUSBIntegrity) {
+		t.Fatalf("expected >4MiB asset rejected with ErrUSBIntegrity, got %v", berr)
+	}
+
+	// Ejected volume blocks both ServeUI and Icon even though USB mount stays attached.
+	if err := m.EjectUSB(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !m.IsVolumeEjected(volID) {
+		t.Fatal("expected IsVolumeEjected true")
+	}
+	recEj := httptest.NewRecorder()
+	m.ServeUI(recEj, httptest.NewRequest("GET", "/api/v1/rpkg-ui/usb-ui/index.html", nil), "usb-ui", "/index.html")
+	if recEj.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected ServeUI 503 while ejected, got %d", recEj.Code)
+	}
+	if _, _, ierr := m.Icon("usb-ui"); !errors.Is(ierr, ErrNotFound) {
+		t.Fatalf("expected Icon ErrNotFound while ejected, got %v", ierr)
+	}
+
+	// gen-mismatch does not quarantine a freshly upgraded generation.
+	usb.detach()
+	m.Tick(context.Background())
+	usb.set(usbMount, volID, true, 256<<20)
+	m.Tick(context.Background())
+	_ = os.WriteFile(otherPath, []byte("still-tampered"), 0o644)
+	recBad := httptest.NewRecorder()
+	m.ServeUI(recBad, httptest.NewRequest("GET", "/api/v1/rpkg-ui/usb-ui/other.txt", nil), "usb-ui", "/other.txt")
+	if recBad.Code != http.StatusForbidden {
+		t.Fatalf("expected ServeUI 403 on tampered file, got %d", recBad.Code)
+	}
+}
+
+func TestM22ExpandedSizeInheritanceOnOmittedStorage(t *testing.T) {
+	usbMount := t.TempDir()
+	const volID = "22222222222222222222222222222222"
+	writeTestVolumeMarker(t, usbMount, volID)
+	usb := &mockUSBState{mountPoint: usbMount, volumeID: volID, execCapable: true, freeBytes: 512 << 20}
+	m, err := New(Options{
+		Root:            t.TempDir(),
+		Runtime:         t.TempDir(),
+		LANIP:           netip.MustParseAddr("127.0.0.1"),
+		USBActiveVolume: usb.active,
+		USBFree:         usb.free,
+		Free:            func(string) (int64, error) { return 512 << 20, nil },
+		DisableCgroup:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	// Build a highly compressible ~65 MiB payload (> rpkg.MaxExpanded=64 MiB) whose tar.gz is tiny (< 1 MiB)!
+	buildBig := func(id, ver string) []byte {
+		manifest, _ := json.Marshal(rpkg.Manifest{
+			Format: 1, ID: id, Name: id, Version: ver, Arch: rpkg.ArchAny, Kind: rpkg.KindTask, Entry: "bin/run.sh",
+		})
+		runSh := []byte("#!/bin/sh\necho ok\n")
+		const payloadSize = int64(65 << 20)
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		writeEntry := func(name string, mode int64, body []byte) {
+			if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeEntry("manifest.json", 0o644, manifest)
+		writeEntry("bin/run.sh", 0o755, runSh)
+		if err := tw.WriteHeader(&tar.Header{Name: "payload.bin", Mode: 0o644, Size: payloadSize, Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		zeroChunk := make([]byte, 1<<20)
+		for written := int64(0); written < payloadSize; written += int64(len(zeroChunk)) {
+			if _, err := tw.Write(zeroChunk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	v1 := buildBig("m22-usb", "1.0.0")
+	if int64(len(v1)) >= rpkg.MaxPackage {
+		t.Fatalf("expected compressed archive < MaxPackage, got %d", len(v1))
+	}
+	if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+		t.Fatalf("install v1 on USB: %v", err)
+	}
+	// Upgrading existing USB plugin with omitted storage inherits USB and succeeds despite >64 MiB expanded size!
+	v2 := buildBig("m22-usb", "2.0.0")
+	it2, err := m.InstallWithOptions(t.Context(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0, InstallOptions{})
+	if err != nil {
+		t.Fatalf("inherited USB upgrade with >64MiB expanded failed: %v", err)
+	}
+	if it2.StorageLocation != StorageUSB || it2.Manifest.Version != "2.0.0" {
+		t.Fatalf("unexpected upgraded item: %+v", it2)
+	}
+	// Fresh install with omitted storage targets internal flash and MUST reject >64 MiB expanded size!
+	fresh := buildBig("m22-int", "1.0.0")
+	if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(fresh), int64(len(fresh)), nil, "", 0, InstallOptions{}); !errors.Is(err, rpkg.ErrTooLarge) {
+		t.Fatalf("internal fresh install >64MiB expanded got %v, want ErrTooLarge", err)
+	}
+}
+
+func TestA1CompactBuiltinAppletsSatisfyZteplusBoxDependency(t *testing.T) {
+	boxPath := filepath.Join(t.TempDir(), "zteplus-compact")
+	if err := os.WriteFile(boxPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m, err := New(Options{
+		Root:           t.TempDir(),
+		Runtime:        t.TempDir(),
+		LANIP:          netip.MustParseAddr("127.0.0.1"),
+		HostVersion:    "2.1.0",
+		BuiltinBoxPath: boxPath,
+		BuiltinApplets: []string{"ddns", "wg-panel", "tailscale-ui"},
+		DisableCgroup:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = m.StopAll(context.Background())
+		_ = m.Close()
+	}()
+
+	// Thin-shell ddns requiring zteplus-box >= 2.1.0 installs and starts with ZERO external zteplus-box package.
+	ddnsPkg := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format:      1,
+		ID:          "ddns",
+		Name:        "DDNS",
+		Version:     "1.0.0",
+		Arch:        rpkg.ArchAny,
+		Kind:        rpkg.KindService,
+		Entry:       "bin/run.sh",
+		RequiresPkg: &rpkg.PackageDependency{ID: "zteplus-box", MinVersion: "2.1.0"},
+	}, map[string]string{
+		"bin/run.sh": "#!/bin/sh\nprintf '%s|%s|%s' \"$RPKG_BUILTIN_BOX\" \"$RPKG_DEP_DIR\" \"$RPKG_DEP_BIN\" > \"$RPKG_DATA_DIR/env.txt\"\nwhile true; do sleep 1; done\n",
+	}, false)
+	it, err := m.InstallWithOptions(t.Context(), bytes.NewReader(ddnsPkg), int64(len(ddnsPkg)), nil, "", 0, InstallOptions{CheckDeps: true})
+	if err != nil {
+		t.Fatalf("Install ddns satisfied by builtin box failed: %v", err)
+	}
+	if it.MissingDependency != "" {
+		t.Fatalf("expected empty MissingDependency, got %q", it.MissingDependency)
+	}
+	if _, err := m.Start(t.Context(), "ddns"); err != nil {
+		t.Fatalf("Start ddns satisfied by builtin box failed: %v", err)
+	}
+	envFile := filepath.Join(m.dataDir("ddns"), "env.txt")
+	waitForCondition(t, 2*time.Second, "ddns env captured", func() bool {
+		b, rerr := os.ReadFile(envFile)
+		return rerr == nil && len(b) > 0
+	})
+	envRaw, _ := os.ReadFile(envFile)
+	if string(envRaw) != boxPath+"||" {
+		t.Fatalf("expected RPKG_BUILTIN_BOX set and RPKG_DEP_DIR/BIN empty, got %q", string(envRaw))
+	}
+
+	// Alias mapping: wireguard -> wg-panel, tailscale -> tailscale-ui.
+	m.mu.Lock()
+	if _, miss := m.checkDependencyLocked(rpkg.Manifest{
+		ID:          "wireguard",
+		RequiresPkg: &rpkg.PackageDependency{ID: "zteplus-box", MinVersion: "2.1.0"},
+	}); miss != "" {
+		m.mu.Unlock()
+		t.Fatalf("expected wireguard alias satisfied by wg-panel, got %q", miss)
+	}
+	if _, miss := m.checkDependencyLocked(rpkg.Manifest{
+		ID:          "tailscale",
+		RequiresPkg: &rpkg.PackageDependency{ID: "zteplus-box", MinVersion: "2.1.0"},
+	}); miss != "" {
+		m.mu.Unlock()
+		t.Fatalf("expected tailscale alias satisfied by tailscale-ui, got %q", miss)
+	}
+	if _, miss := m.checkDependencyLocked(rpkg.Manifest{
+		ID:          "ddns",
+		RequiresPkg: &rpkg.PackageDependency{ID: "zteplus-box", MinVersion: "2.2.0"},
+	}); miss == "" {
+		m.mu.Unlock()
+		t.Fatal("expected min_version > HostVersion NOT satisfied by builtin box")
+	}
+	m.mu.Unlock()
+}
+
+func TestA2RollbackChecksCompatibility(t *testing.T) {
+	hostVer := "2.1.0"
+	m, err := New(Options{
+		Root:          t.TempDir(),
+		Runtime:       t.TempDir(),
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		HostVersion:   hostVer,
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	v1 := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format:         1,
+		ID:             "rb-compat",
+		Name:           "RB Compat",
+		Version:        "1.0.0",
+		MinHostVersion: "2.1.0",
+		Arch:           rpkg.ArchAny,
+		Kind:           rpkg.KindTask,
+		Entry:          "bin/run.sh",
+	}, map[string]string{"bin/run.sh": "#!/bin/sh\necho v1\n"}, false)
+	v2 := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "rb-compat",
+		Name:    "RB Compat",
+		Version: "2.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindTask,
+		Entry:   "bin/run.sh",
+	}, map[string]string{"bin/run.sh": "#!/bin/sh\necho v2\n"}, false)
+	if _, err := m.Install(t.Context(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Install(t.Context(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate host downgraded to 2.1.0-rc1 -> rollback to v1 requiring 2.1.0 must fail.
+	m.mu.Lock()
+	m.o.HostVersion = "2.1.0-rc1"
+	m.mu.Unlock()
+	if _, err := m.Rollback(t.Context(), "rb-compat"); !errors.Is(err, ErrIncompatibleHost) {
+		t.Fatalf("expected ErrIncompatibleHost on rollback to 2.1.0 from 2.1.0-rc1, got %v", err)
+	}
+}
+
+func TestA3ExecCacheFailClosedAndPressureEviction(t *testing.T) {
+	// 1. Fail closed when freeFn returns an error.
+	cacheRoot := filepath.Join(t.TempDir(), ".exec-cache")
+	if _, err := execCacheCopyLimit(cacheRoot, 1024, 48<<20, 64<<20, func(string) (int64, error) {
+		return 0, errors.New("statfs failed")
+	}); !errors.Is(err, ErrSpace) {
+		t.Fatalf("expected ErrSpace when freeFn fails, got %v", err)
+	}
+
+	// 2. Pressure eviction removes stopped plugin/runtime .exec-cache entries while preserving active ones.
+	rtDir := t.TempDir()
+	m, err := New(Options{
+		Root:          t.TempDir(),
+		Runtime:       rtDir,
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	stoppedDig := strings.Repeat("a", 64)
+	activeDig := strings.Repeat("b", 64)
+	for _, dig := range []string{stoppedDig, activeDig} {
+		d := filepath.Join(rtDir, ".exec-cache", dig)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "bin"), make([]byte, 4096), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.mu.Lock()
+	m.plugins["stopped-rt"] = &managedPlugin{
+		rec: &pluginRecord{ID: "stopped-rt", EntrySHA256: stoppedDig},
+	}
+	m.pinCacheDigestLocked(activeDig)
+	m.mu.Unlock()
+
+	reclaimed := m.ReclaimStoppedRuntimeCache()
+	if reclaimed < 4096 {
+		t.Fatalf("expected stopped .exec-cache entry reclaimed under pressure, got %d", reclaimed)
+	}
+	if _, err := os.Stat(filepath.Join(rtDir, ".exec-cache", stoppedDig)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stopped .exec-cache entry evicted, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rtDir, ".exec-cache", activeDig)); err != nil {
+		t.Fatalf("expected active .exec-cache entry preserved, err=%v", err)
+	}
+}
+
+func TestA4InternalXZRuntimeDigestCache(t *testing.T) {
+	if _, err := exec.LookPath("xz"); err != nil {
+		t.Skip("xz binary not available")
+	}
+	m, err := New(Options{
+		Root:          t.TempDir(),
+		Runtime:       t.TempDir(),
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	rtPkg := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format:    1,
+		ID:        "xz-rt",
+		Name:      "XZ RT",
+		Version:   "1.0.0",
+		Arch:      rpkg.ArchAny,
+		Kind:      rpkg.KindRuntime,
+		Entry:     "bin/rt",
+		EntryMode: rpkg.EntryModeXZRuntime,
+	}, map[string]string{"bin/rt": "#!/bin/sh\necho ok\n"}, true)
+	if _, err := m.Install(t.Context(), bytes.NewReader(rtPkg), int64(len(rtPkg)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	consumerManifest := rpkg.Manifest{
+		ID:          "xz-consumer",
+		RequiresPkg: &rpkg.PackageDependency{ID: "xz-rt"},
+	}
+	m.mu.Lock()
+	_, bin1, err1 := m.resolveDependencyVarsLocked(t.Context(), consumerManifest)
+	cachedDig := m.plugins["xz-rt"].entryXZDigest
+	m.mu.Unlock()
+	if err1 != nil || bin1 == "" || !isHexSHA256(cachedDig) {
+		t.Fatalf("first resolve failed: bin=%q dig=%q err=%v", bin1, cachedDig, err1)
+	}
+	// Remove the .xz file on flash to prove subsequent resolve hits entryXZDigest cache without re-reading/re-hashing .xz!
+	if err := os.Remove(filepath.Join(m.pkgDir("xz-rt"), "bin", "rt.xz")); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, bin2, err2 := m.resolveDependencyVarsLocked(t.Context(), consumerManifest)
+	m.mu.Unlock()
+	if err2 != nil || bin2 != bin1 {
+		t.Fatalf("second resolve missed entryXZDigest cache: bin2=%q want=%q err=%v", bin2, bin1, err2)
+	}
 }

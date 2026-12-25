@@ -279,12 +279,146 @@ func CompareSemver(a, b string) (int, bool) {
 	return 0, true
 }
 
+type semverFull struct {
+	major, minor, patch int
+	pre                 []string
+}
+
+func parseSemverFull(v string) (semverFull, bool) {
+	s := strings.TrimSpace(v)
+	s = strings.TrimPrefix(s, "v")
+	s = strings.TrimPrefix(s, "V")
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	core, pre, hasPre := strings.Cut(s, "-")
+	maj, min, pat, ok := ParseSemverCore(core)
+	if !ok {
+		return semverFull{}, false
+	}
+	out := semverFull{major: maj, minor: min, patch: pat}
+	if hasPre {
+		if pre == "" {
+			return semverFull{}, false
+		}
+		parts := strings.Split(pre, ".")
+		for _, p := range parts {
+			if p == "" {
+				return semverFull{}, false
+			}
+		}
+		out.pre = parts
+	}
+	return out, true
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func comparePrerelease(a, b []string) int {
+	switch {
+	case len(a) == 0 && len(b) == 0:
+		return 0
+	case len(a) == 0:
+		return 1
+	case len(b) == 0:
+		return -1
+	}
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		ai, bi := a[i], b[i]
+		if ai == bi {
+			continue
+		}
+		aNum, bNum := isASCIIDigits(ai), isASCIIDigits(bi)
+		switch {
+		case aNum && bNum:
+			av, errA := strconv.ParseUint(ai, 10, 64)
+			bv, errB := strconv.ParseUint(bi, 10, 64)
+			if errA == nil && errB == nil {
+				if av < bv {
+					return -1
+				}
+				return 1
+			}
+			// Fallback for arbitrarily long numeric identifiers.
+			if len(ai) != len(bi) {
+				if len(ai) < len(bi) {
+					return -1
+				}
+				return 1
+			}
+			if ai < bi {
+				return -1
+			}
+			return 1
+		case aNum:
+			return -1
+		case bNum:
+			return 1
+		default:
+			if ai < bi {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
+}
+
+func compareSemverFull(a, b string) (int, bool) {
+	sa, okA := parseSemverFull(a)
+	sb, okB := parseSemverFull(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	if sa.major != sb.major {
+		if sa.major < sb.major {
+			return -1, true
+		}
+		return 1, true
+	}
+	if sa.minor != sb.minor {
+		if sa.minor < sb.minor {
+			return -1, true
+		}
+		return 1, true
+	}
+	if sa.patch != sb.patch {
+		if sa.patch < sb.patch {
+			return -1, true
+		}
+		return 1, true
+	}
+	return comparePrerelease(sa.pre, sb.pre), true
+}
+
 // HostVersionSatisfies reports whether hostVersion satisfies minVersion.
-// An empty minVersion is always satisfied.
+// An empty minVersion is always satisfied. Prerelease precedence follows SemVer:
+// when major.minor.patch are equal, "2.1.0-rc1" does not satisfy "2.1.0", while
+// "2.1.0" satisfies both "2.1.0-rc1" and "2.1.0".
 func HostVersionSatisfies(hostVersion, minVersion string) bool {
 	if strings.TrimSpace(minVersion) == "" {
 		return true
 	}
-	cmp, ok := CompareSemver(hostVersion, minVersion)
+	cmp, ok := compareSemverFull(hostVersion, minVersion)
 	return ok && cmp >= 0
 }

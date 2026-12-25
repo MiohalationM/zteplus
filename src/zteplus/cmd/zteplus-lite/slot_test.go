@@ -426,3 +426,93 @@ func TestLiteSlotCommitFlashFloor(t *testing.T) {
 		t.Fatalf("retry rollback: %+v, %v", h.meta, err)
 	}
 }
+
+func TestLiteSlotRejectsUnsupportedV11Features(t *testing.T) {
+	h := &slotHost{root: t.TempDir(), tmp: t.TempDir(), etag: slotNonce(), state: "stopped"}
+	cases := []struct {
+		name     string
+		manifest string
+		wantSub  string
+	}{
+		{
+			name:     "kind_runtime",
+			manifest: `{"format":1,"id":"rt-box","name":"RT","version":"1.0.0","arch":"any","kind":"runtime","entry":"bin/run.sh"}`,
+			wantSub:  "runtime",
+		},
+		{
+			name:     "required_requires_pkg",
+			manifest: `{"format":1,"id":"dep-req","name":"Dep","version":"1.0.0","arch":"any","kind":"service","entry":"bin/run.sh","requires_pkg":{"id":"zteplus-box"}}`,
+			wantSub:  "requires_pkg",
+		},
+		{
+			name:     "schedule",
+			manifest: `{"format":1,"id":"sched-p","name":"Sched","version":"1.0.0","arch":"any","kind":"task","entry":"bin/run.sh","schedule":"@every 5m"}`,
+			wantSub:  "schedule",
+		},
+		{
+			name:     "xz_runtime",
+			manifest: `{"format":1,"id":"xz-p","name":"XZ","version":"1.0.0","arch":"any","kind":"service","entry":"bin/run.sh","entry_mode":"xz_runtime"}`,
+			wantSub:  "xz_runtime",
+		},
+		{
+			name:     "webui_unix_socket",
+			manifest: `{"format":1,"id":"ui-sock","name":"UI","version":"1.0.0","arch":"any","kind":"service","entry":"bin/run.sh","web_ui":{"unix_socket":true}}`,
+			wantSub:  "Unix Socket",
+		},
+		{
+			name:     "webui_auto_port",
+			manifest: `{"format":1,"id":"ui-auto","name":"UI","version":"1.0.0","arch":"any","kind":"service","entry":"bin/run.sh","web_ui":{"auto_port":true}}`,
+			wantSub:  "动态分配 Web 端口",
+		},
+		{
+			name:     "network_auto_dns",
+			manifest: `{"format":1,"id":"net-dns","name":"Net","version":"1.0.0","arch":"any","kind":"service","entry":"bin/run.sh","network":{"auto_dns_port":true}}`,
+			wantSub:  "自动分配 DNS",
+		},
+		{
+			name:     "network_auto_tcp",
+			manifest: `{"format":1,"id":"net-tcp","name":"Net","version":"1.0.0","arch":"any","kind":"service","entry":"bin/run.sh","network":{"auto_redirect_tcp":true}}`,
+			wantSub:  "自动分配 DNS",
+		},
+		{
+			name:     "network_auto_udp",
+			manifest: `{"format":1,"id":"net-udp","name":"Net","version":"1.0.0","arch":"any","kind":"service","entry":"bin/run.sh","network":{"auto_redirect_udp":true}}`,
+			wantSub:  "自动分配 DNS",
+		},
+		{
+			name:     "usb_required",
+			manifest: `{"format":1,"id":"usb-only","name":"USB","version":"1.0.0","arch":"any","kind":"service","entry":"bin/run.sh","requires":{"storage":"usb_required"}}`,
+			wantSub:  "usb_required",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				"bin/run.sh": "#!/bin/sh\necho ok\n",
+			}
+			if tc.name == "xz_runtime" {
+				files = map[string]string{
+					"bin/run.sh.xz": "fake-xz-payload",
+				}
+			}
+			pkg := buildLiteManifestRPKG(t, tc.manifest, files)
+			err := h.installLocked(pkg, "")
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("installLocked(%s) err = %v, want substring %q", tc.name, err, tc.wantSub)
+			}
+			if h.meta != nil {
+				t.Fatalf("expected rejected package %s not to populate slot meta", tc.name)
+			}
+			if _, statErr := os.Stat(filepath.Join(h.root, ".stage")); !os.IsNotExist(statErr) {
+				t.Fatalf("expected rejected package %s not to leave .stage dir", tc.name)
+			}
+		})
+	}
+	// Optional requires_pkg remains accepted on Lite.
+	optPkg := buildLiteManifestRPKG(t, `{"format":1,"id":"dep-opt","name":"Opt","version":"1.0.0","arch":"any","kind":"service","entry":"bin/run.sh","requires_pkg":{"id":"zteplus-box","optional":true}}`, map[string]string{
+		"bin/run.sh": "#!/bin/sh\necho ok\n",
+	})
+	if err := h.installLocked(optPkg, ""); err != nil {
+		t.Fatalf("expected optional requires_pkg to be accepted on Lite, got %v", err)
+	}
+}

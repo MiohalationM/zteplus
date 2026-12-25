@@ -632,6 +632,74 @@ func decompressLiteXZ(xzPath, outPath string) error {
 	return nil
 }
 
+func rejectLiteUnsupportedV11(obj map[string]jVal, kind string) error {
+	if kind == "runtime" {
+		return errors.New("Lite 单槽宿主不支持共享运行时包 (kind=runtime)")
+	}
+	if rp, ok := obj["requires_pkg"]; ok && rp.t != 'n' {
+		if rp.t != 'o' {
+			return errSlotFormat
+		}
+		optional, _, err := jBool(rp.o, "optional")
+		if err != nil {
+			return errSlotFormat
+		}
+		if !optional {
+			return errors.New("Lite 单槽宿主不支持必需的共享运行时依赖 (requires_pkg)")
+		}
+	}
+	if sched, ok, err := jStr(obj, "schedule"); err != nil {
+		return errSlotFormat
+	} else if ok && strings.TrimSpace(sched) != "" {
+		return errors.New("Lite 单槽宿主不支持定时调度插件 (schedule)")
+	}
+	if mode, ok, err := jStr(obj, "entry_mode"); err != nil {
+		return errSlotFormat
+	} else if ok && strings.TrimSpace(mode) == "xz_runtime" {
+		return errors.New("Lite 单槽宿主不支持运行期解压模式 (entry_mode=xz_runtime)")
+	}
+	if ui, ok := obj["web_ui"]; ok && ui.t != 'n' {
+		if ui.t != 'o' {
+			return errSlotFormat
+		}
+		unixSock, _, err1 := jBool(ui.o, "unix_socket")
+		autoPort, _, err2 := jBool(ui.o, "auto_port")
+		if err1 != nil || err2 != nil {
+			return errSlotFormat
+		}
+		if unixSock || autoPort {
+			return errors.New("Lite 单槽宿主不支持 Unix Socket 或动态分配 Web 端口")
+		}
+	}
+	if netObj, ok := obj["network"]; ok && netObj.t != 'n' {
+		if netObj.t != 'o' {
+			return errSlotFormat
+		}
+		autoDNS, _, err1 := jBool(netObj.o, "auto_dns_port")
+		autoTCP, _, err2 := jBool(netObj.o, "auto_redirect_tcp")
+		autoUDP, _, err3 := jBool(netObj.o, "auto_redirect_udp")
+		if err1 != nil || err2 != nil || err3 != nil {
+			return errSlotFormat
+		}
+		if autoDNS || autoTCP || autoUDP {
+			return errors.New("Lite 单槽宿主不支持自动分配 DNS 或透明转发端口")
+		}
+	}
+	if reqObj, ok := obj["requires"]; ok && reqObj.t != 'n' {
+		if reqObj.t != 'o' {
+			return errSlotFormat
+		}
+		storage, _, err := jStr(reqObj.o, "storage")
+		if err != nil {
+			return errSlotFormat
+		}
+		if strings.TrimSpace(storage) == "usb_required" {
+			return errors.New("Lite 单槽宿主不支持要求外接 USB 存储的插件 (usb_required)")
+		}
+	}
+	return nil
+}
+
 func (h *slotHost) installLocked(pkgBytes []byte, pubHeader string) error {
 	if !h.ready() {
 		return errSlotGuard
@@ -667,6 +735,9 @@ func (h *slotHost) installLocked(pkgBytes []byte, pubHeader string) error {
 	entry, _, _ := jStr(obj, "entry")
 	if kind == "" {
 		kind = "service"
+	}
+	if err := rejectLiteUnsupportedV11(obj, kind); err != nil {
+		return err
 	}
 	if !slotValidID(id) || strings.TrimSpace(name) == "" || strings.TrimSpace(ver) == "" {
 		return errSlotFormat

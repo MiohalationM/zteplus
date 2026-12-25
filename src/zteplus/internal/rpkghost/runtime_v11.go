@@ -169,14 +169,16 @@ func execCacheCopyLimit(cacheRoot string, needBytes, maxBudget, maxCap int64, fr
 	}
 	if freeFn != nil {
 		parent := filepath.Dir(cacheRoot)
-		if free, err := freeFn(parent); err == nil {
-			remFree := free - execCacheHeadroomBytes
-			if remFree <= 0 || (needBytes > 0 && needBytes > remFree) {
-				return 0, fmt.Errorf("%w: 内存执行缓存剩余空间不足（可用 %.1f MiB，需预留 8.0 MiB 安全余量）", ErrSpace, float64(max(free, 0))/(1024*1024))
-			}
-			if remFree < allowed {
-				allowed = remFree
-			}
+		free, err := freeFn(parent)
+		if err != nil {
+			return 0, fmt.Errorf("%w: 无法检测内存执行缓存剩余空间: %v", ErrSpace, err)
+		}
+		remFree := free - execCacheHeadroomBytes
+		if remFree <= 0 || (needBytes > 0 && needBytes > remFree) {
+			return 0, fmt.Errorf("%w: 内存执行缓存剩余空间不足（可用 %.1f MiB，需预留 8.0 MiB 安全余量）", ErrSpace, float64(max(free, 0))/(1024*1024))
+		}
+		if remFree < allowed {
+			allowed = remFree
 		}
 	}
 	return allowed, nil
@@ -347,13 +349,41 @@ func (m *Manager) referencedExecCacheDigestsLocked() map[string]bool {
 	return refs
 }
 
-func (m *Manager) pruneExecCacheLocked() int64 {
+func (m *Manager) runningExecCacheDigestsLocked() map[string]bool {
+	refs := map[string]bool{}
+	for digest, count := range m.activeCacheDigests {
+		if count > 0 && digest != "" {
+			refs[digest] = true
+		}
+	}
+	for _, p := range m.plugins {
+		if p == nil || p.rec == nil {
+			continue
+		}
+		if p.proc == nil && p.startDone == nil && !p.reloading {
+			continue
+		}
+		if p.entryXZDigest != "" {
+			refs[p.entryXZDigest] = true
+		}
+		if p.rec.EntrySHA256 != "" {
+			refs[p.rec.EntrySHA256] = true
+		}
+		if p.depBin != "" {
+			if dig := m.execCacheDigestFromPath(p.depBin); dig != "" {
+				refs[dig] = true
+			}
+		}
+	}
+	return refs
+}
+
+func (m *Manager) pruneExecCacheWithRefsLocked(refs map[string]bool) int64 {
 	cacheRoot := m.execCacheRoot()
 	entries, err := os.ReadDir(cacheRoot)
 	if err != nil {
 		return 0
 	}
-	refs := m.referencedExecCacheDigestsLocked()
 	var reclaimed int64
 	for _, e := range entries {
 		if !e.IsDir() {
@@ -368,6 +398,17 @@ func (m *Manager) pruneExecCacheLocked() int64 {
 		_ = os.RemoveAll(dir)
 	}
 	return reclaimed
+}
+
+func (m *Manager) pruneExecCacheLocked() int64 {
+	return m.pruneExecCacheWithRefsLocked(m.referencedExecCacheDigestsLocked())
+}
+
+// pruneExecCachePressureLocked evicts all .exec-cache entries not backing an
+// active operation or currently running/starting/reloading plugin. Safe because
+// compressed .xz payloads remain intact on flash and re-decompress on next start.
+func (m *Manager) pruneExecCachePressureLocked() int64 {
+	return m.pruneExecCacheWithRefsLocked(m.runningExecCacheDigestsLocked())
 }
 
 func copyExecFile(srcPath, dstPath string, limit int64) error {
@@ -404,13 +445,47 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func officialAppletNameForPlugin(consumerID string) string {
+	switch consumerID {
+	case "wireguard":
+		return "wg-panel"
+	case "tailscale":
+		return "tailscale-ui"
+	default:
+		return consumerID
+	}
+}
+
+func (m *Manager) builtinSatisfiesDepLocked(consumerID string, dep *rpkg.PackageDependency) bool {
+	if dep == nil || dep.ID != "zteplus-box" || strings.TrimSpace(m.o.BuiltinBoxPath) == "" || len(m.o.BuiltinApplets) == 0 {
+		return false
+	}
+	if dep.MinVersion != "" && m.o.HostVersion != "" && !rpkg.HostVersionSatisfies(m.o.HostVersion, dep.MinVersion) {
+		return false
+	}
+	want := officialAppletNameForPlugin(consumerID)
+	for _, name := range m.o.BuiltinApplets {
+		if name == consumerID || name == want {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) dependedByLocked(runtimeID string) []string {
 	var users []string
 	for _, id := range m.order {
 		p := m.plugins[id]
-		if p != nil && p.rec.Manifest.RequiresPkg != nil && !p.rec.Manifest.RequiresPkg.Optional && p.rec.Manifest.RequiresPkg.ID == runtimeID {
-			users = append(users, id)
+		if p == nil || p.rec.Manifest.RequiresPkg == nil || p.rec.Manifest.RequiresPkg.Optional {
+			continue
 		}
+		if p.rec.Manifest.RequiresPkg.ID != runtimeID {
+			continue
+		}
+		if m.builtinSatisfiesDepLocked(id, p.rec.Manifest.RequiresPkg) {
+			continue
+		}
+		users = append(users, id)
 	}
 	sort.Strings(users)
 	return users
@@ -419,6 +494,9 @@ func (m *Manager) dependedByLocked(runtimeID string) []string {
 func (m *Manager) checkDependencyLocked(manifest rpkg.Manifest) (dep *managedPlugin, missing string) {
 	req := manifest.RequiresPkg
 	if req == nil {
+		return nil, ""
+	}
+	if m.builtinSatisfiesDepLocked(manifest.ID, req) {
 		return nil, ""
 	}
 	miss := func(msg string) (*managedPlugin, string) {
@@ -515,6 +593,9 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 	if manifest.RequiresPkg == nil {
 		return "", "", nil
 	}
+	if m.builtinSatisfiesDepLocked(manifest.ID, manifest.RequiresPkg) {
+		return "", "", nil
+	}
 	dep, missing := m.checkDependencyLocked(manifest)
 	if missing != "" {
 		return "", "", fmt.Errorf("%w: %s", ErrDependencyMissing, missing)
@@ -560,7 +641,27 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 		if isUSBRecord(dep.rec) && (!depDirs.execCapable || dep.rec.Manifest.EntryMode == rpkg.EntryModeXZRuntime) {
 			depBin, _, err = m.stageUSBExecPathLocked(ctx, dep.rec, dep.rec.Manifest.Entry, dep.rec.Manifest.EntryMode)
 		} else {
-			depBin, _, err = m.resolveExecPathLocked(ctx, depDir, dep.rec.Manifest.Entry, dep.rec.Manifest.EntryMode, depDirs.execCapable)
+			if !isUSBRecord(dep.rec) && dep.rec.Manifest.EntryMode == rpkg.EntryModeXZRuntime {
+				hint := dep.entryXZDigest
+				if hint == "" {
+					hint = dep.rec.EntrySHA256
+				}
+				if isHexSHA256(hint) {
+					cached := filepath.Join(m.execCacheRoot(), hint, filepath.Base(dep.rec.Manifest.Entry))
+					if fi, serr := os.Stat(cached); serr == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+						if fi.Mode().Perm()&0o111 == 0 {
+							_ = os.Chmod(cached, 0o755)
+						}
+						dep.entryXZDigest = hint
+						return depDir, cached, nil
+					}
+				}
+			}
+			var digest string
+			depBin, digest, err = m.resolveExecPathLocked(ctx, depDir, dep.rec.Manifest.Entry, dep.rec.Manifest.EntryMode, depDirs.execCapable)
+			if err == nil && !isUSBRecord(dep.rec) && dep.rec.Manifest.EntryMode == rpkg.EntryModeXZRuntime && digest != "" {
+				dep.entryXZDigest = digest
+			}
 		}
 		if err != nil {
 			if manifest.RequiresPkg.Optional {

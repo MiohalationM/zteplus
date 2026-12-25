@@ -93,6 +93,7 @@ type Options struct {
 	USBFree             func(string) (int64, error)
 	USBActiveVolume     func() (mountPoint, volumeID string, execCapable bool)
 	BuiltinBoxPath      string
+	BuiltinApplets      []string
 	HostRAMMB           int
 	HostCapabilities    []string
 	HostCapabilitiesSet bool

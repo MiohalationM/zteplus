@@ -166,11 +166,21 @@ func TestHostVersionSatisfies(t *testing.T) {
 	}{
 		{"2.1.0", "", true},
 		{"2.1.0", "2.1.0", true},
+		{"2.1.0-rc1", "2.1.0", false},
+		{"2.1.0", "2.1.0-rc1", true},
+		{"2.1.0-rc2", "2.1.0-rc1", true},
+		{"2.1.0-rc1", "2.1.0-rc2", false},
+		{"2.1.0-rc.10", "2.1.0-rc.2", true},
+		{"2.1.0-alpha.1", "2.1.0-alpha", true},
+		{"2.1.0-alpha", "2.1.0-alpha.1", false},
+		{"2.1.0+build.1", "2.1.0", true},
+		{"2.1.0-rc1+build.1", "2.1.0", false},
 		{"v2.1.3-beta.1", "2.1.0", true},
 		{"2.10.0", "2.2.0", true},
 		{"2.0.5", "2.1.0", false},
 		{"1.9.9", "2.0.0", false},
 		{"dev", "2.1.0", false},
+		{"2.1.0-", "2.1.0", false},
 	}
 	for _, tc := range cases {
 		if got := HostVersionSatisfies(tc.host, tc.min); got != tc.want {
