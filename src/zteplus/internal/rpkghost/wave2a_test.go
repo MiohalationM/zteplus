@@ -2883,3 +2883,113 @@ func TestA4InternalXZRuntimeDigestCache(t *testing.T) {
 		t.Fatalf("second resolve missed entryXZDigest cache: bin2=%q want=%q err=%v", bin2, bin1, err2)
 	}
 }
+
+func TestInstallAndConfigureCancelOnStop(t *testing.T) {
+	m, err := New(Options{Root: t.TempDir(), Runtime: t.TempDir(), DisableCgroup: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	defer m.StopAll(context.Background())
+	const id = "cancel-demo"
+	pkg := func(version string) []byte {
+		return packTestPluginWithFiles(t, rpkg.Manifest{Format: 1, ID: id, Name: "Cancel", Version: version, Arch: rpkg.ArchAny, Kind: rpkg.KindService, Entry: "bin/run.sh"}, map[string]string{"bin/run.sh": "#!/bin/sh\nexec sleep 30\n"}, false)
+	}
+	install := func(data []byte) error {
+		_, err := m.Install(t.Context(), bytes.NewReader(data), int64(len(data)), nil, "", 0)
+		return err
+	}
+	if err := install(pkg("1.0.0")); err != nil {
+		t.Fatal(err)
+	}
+	upgrade := pkg("2.0.0")
+	for _, op := range []string{"upgrade", "configure"} {
+		if _, err := m.Start(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			if op == "upgrade" {
+				done <- install(upgrade)
+				return
+			}
+			_, err := m.Configure(t.Context(), id, ConfigPatch{Restart: true})
+			done <- err
+		}()
+		waitForCondition(t, 3*time.Second, op+" restart", func() bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return m.plugins[id].startDone != nil
+		})
+		if _, err := m.Stop(t.Context(), id, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != context.Canceled {
+			t.Fatalf("%s returned %v", op, err)
+		}
+		m.mu.Lock()
+		p := m.plugins[id]
+		if p.proc != nil || p.state != "stopped" || p.rec.Manifest.Version != "2.0.0" {
+			t.Errorf("%s left version %s in state %s", op, p.rec.Manifest.Version, p.state)
+		}
+		m.mu.Unlock()
+	}
+}
+
+func TestUSBQuarantineStopsService(t *testing.T) {
+	for _, asset := range []string{"icon.png", "web/index.html"} {
+		t.Run(asset, func(t *testing.T) {
+			mount := t.TempDir()
+			const vol = "77777777777777777777777777777777"
+			const id = "usb-service"
+			writeTestVolumeMarker(t, mount, vol)
+			usb := &mockUSBState{mountPoint: mount, volumeID: vol, execCapable: true, freeBytes: 256 << 20}
+			netHook := &fakeNetHook{}
+			m, err := New(Options{Root: t.TempDir(), Runtime: t.TempDir(), DisableCgroup: true, Network: netHook, USBActiveVolume: usb.active, USBFree: usb.free})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			defer m.StopAll(context.Background())
+			marker := filepath.Join(t.TempDir(), "stop-hook")
+			pkg := packTestPluginWithFiles(t, rpkg.Manifest{Format: 1, ID: id, Name: "USB service", Version: "1.0.0", Arch: rpkg.ArchAny, Kind: rpkg.KindService, Entry: "bin/run.sh", Stop: "bin/stop.sh", Icon: "icon.png", WebUI: &rpkg.WebUISpec{StaticDir: "web"}}, map[string]string{
+				"bin/run.sh": "#!/bin/sh\nexec sleep 30\n", "bin/stop.sh": fmt.Sprintf("#!/bin/sh\ntouch %q\n", marker),
+				"icon.png": "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde", "web/index.html": "safe"}, false)
+			if _, err := m.InstallWithOptions(t.Context(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0, InstallOptions{Storage: StorageUSB}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Start(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+			m.mu.Lock()
+			proc := m.plugins[id].proc
+			m.mu.Unlock()
+			if err := netHook.AttachPluginDNS(id, 1055, "lan", nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(mount, ".zteplus", "plugins", id, "pkg", asset), []byte("modified"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if asset == "icon.png" {
+				if _, _, err := m.Icon(id); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("icon err=%v", err)
+				}
+			} else {
+				rec := httptest.NewRecorder()
+				m.ServeUI(rec, httptest.NewRequest("GET", "/api/v1/rpkg-ui/"+id+"/index.html", nil), id, "/index.html")
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("UI status=%d", rec.Code)
+				}
+			}
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			p := m.plugins[id]
+			if attached, _, _ := netHook.PluginDNSStats(id); attached || proc.alive() || p.proc != nil || !p.usbQuarantined || p.state != "failed" {
+				t.Fatalf("quarantine failed: attached=%v alive=%v state=%s", attached, proc.alive(), p.state)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatal("untrusted stop hook ran")
+			}
+		})
+	}
+}

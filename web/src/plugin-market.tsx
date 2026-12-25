@@ -304,7 +304,6 @@ export function ReleaseModal({
         }
         stalePolls = 0
         if (snap.phase === 'done') {
-          setBgState(null)
           setInstallError('')
           try {
             await onInstalled()
@@ -319,6 +318,7 @@ export function ReleaseModal({
             void doInstallRef.current(targetPkgId, undefined, 'target', true)
             return
           }
+          setBgState(null)
           pendingRetryRef.current = null
           dismissRef.current()
           notify(successMessage, 'ok')

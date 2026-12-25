@@ -79,6 +79,8 @@ type PackOptions struct {
 	XZEntry bool
 	// PrivateKey optionally signs manifest.json into signature.sig.
 	PrivateKey ed25519.PrivateKey
+	// SigningKeyFile excludes the key and its aliases from directory walks.
+	SigningKeyFile os.FileInfo
 	// ArchOverride optionally overrides manifest.arch before packing.
 	ArchOverride string
 	// ExtraFiles maps archive-relative paths to local file paths (overrides/adds to srcDir).
@@ -762,6 +764,15 @@ func Pack(ctx context.Context, srcDir string, out io.Writer, opts PackOptions) (
 			clean, err := SafeRelPath(rel)
 			if err != nil {
 				return err
+			}
+			if opts.SigningKeyFile != nil {
+				info, err := os.Stat(p)
+				if err != nil {
+					return err
+				}
+				if os.SameFile(info, opts.SigningKeyFile) {
+					return nil
+				}
 			}
 			b, err := os.ReadFile(p)
 			if err != nil {

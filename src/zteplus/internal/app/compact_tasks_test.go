@@ -384,6 +384,17 @@ func TestCompactMemoryLowThresholdAndStandardIsolation(t *testing.T) {
 	}
 }
 
+func TestCompactAdMergeCapHint(t *testing.T) {
+	now := clock.BuildEpoch().Add(48 * time.Hour)
+	a := replayApp(t, hwprofile.TierCompact, &now, &atomic.Int32{})
+	for _, prev := range []int{0, 8 << 20} {
+		a.lastAdDataBytes = prev
+		if got := a.adMergeCapHint(8 << 20); got != 4<<20 {
+			t.Fatalf("previous size %d: cap hint %d", prev, got)
+		}
+	}
+}
+
 func TestCompactAdBundlesSerialInstallAndPresetFallback(t *testing.T) {
 	now := clock.BuildEpoch().Add(48 * time.Hour)
 	a := replayApp(t, hwprofile.TierCompact, &now, &atomic.Int32{})
@@ -408,6 +419,12 @@ func TestCompactAdBundlesSerialInstallAndPresetFallback(t *testing.T) {
 	}
 	if !slices.Equal(recommended, []string{"minimal"}) {
 		t.Fatalf("compact recommended bundles = %v, want [minimal]", recommended)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if st, err := a.Feed(ctx, "adblock", server.FeedRequest{Action: "install_batch", Presets: []string{"awavenue", "adguard_dns"}}); err != context.Canceled || st.Online || st.Count != 0 {
+		t.Fatalf("canceled batch: %+v, err=%v", st, err)
 	}
 
 	// Verify serial downloads (maxInFlight == 1) on TierCompact and automatic fallback on adguard_dns.

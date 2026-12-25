@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -23,11 +24,12 @@ import (
 const (
 	usbBackupsDir       = "backups"
 	usbBackupPrefix     = "zteplus-backup-"
-	usbBackupSuffix     = ".json"
+	usbBackupSuffix     = ".zteplus"
 	maxUSBBackupsRetain = 10
-	// maxUSBBackupBytes caps both written and read USB backup files, matching
-	// backup.go / snapshots.go's 14 MiB ceiling while keeping router RAM bounded.
-	maxUSBBackupBytes int64 = 14 << 20
+	// maxUSBBackupBytes caps both written and read USB backup files (base64
+	// encoding of the sealed <=14 MiB ZTEP0 payload), matching the 20 MiB
+	// panel restore upload ceiling while keeping router RAM bounded.
+	maxUSBBackupBytes int64 = 20 << 20
 )
 
 // USBBackupEntry describes one panel configuration backup stored in
@@ -308,7 +310,7 @@ func (a *App) USBBackupStatus() (server.USBBackupStatus, error) {
 	}, nil
 }
 
-// ListUSBBackups lists regular zteplus-backup-*.json files inside the active
+// ListUSBBackups lists regular zteplus-backup-*.zteplus files inside the active
 // bound USB volume's .zteplus/backups directory, sorted newest first.
 func (a *App) ListUSBBackups() ([]USBBackupEntry, error) {
 	_, metaRoot, err := a.verifyActiveUSBVolume()
@@ -331,7 +333,7 @@ func (a *App) ListUSBBackups() ([]USBBackupEntry, error) {
 
 // SyncBackupToUSB exports the current secret-free portable configuration via
 // the existing backup pipeline and writes it atomically into
-// <usb>/.zteplus/backups/zteplus-backup-YYYYMMDD-HHMMSS.json, retaining only
+// <usb>/.zteplus/backups/zteplus-backup-YYYYMMDD-HHMMSS.zteplus, retaining only
 // the newest 10 snapshots and preserving at least usbstore.MinBindBytes free.
 func (a *App) SyncBackupToUSB(ctx context.Context, includeSecrets bool) (USBBackupEntry, error) {
 	if ctx != nil && ctx.Err() != nil {
@@ -354,13 +356,13 @@ func (a *App) SyncBackupToUSB(ctx context.Context, includeSecrets bool) (USBBack
 	if err != nil {
 		return USBBackupEntry{}, err
 	}
-	payload, err := util.EncodeJSON(p)
+	sealed, err := (server.BackupRequest{Action: "export"}).Seal(p)
 	if err != nil {
 		return USBBackupEntry{}, err
 	}
-	payload = append(payload, '\n')
+	payload := []byte(base64.StdEncoding.EncodeToString(sealed.Data))
 	if int64(len(payload)) > maxUSBBackupBytes {
-		return USBBackupEntry{}, errors.New("备份超过 14 MiB 上限，请精简本地订阅或过滤列表")
+		return USBBackupEntry{}, errors.New("备份超过 20 MiB 上限，请精简本地订阅或过滤列表")
 	}
 
 	free := vol.FreeBytes

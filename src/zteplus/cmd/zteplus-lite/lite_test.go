@@ -3023,6 +3023,8 @@ func TestHTTPHealthExportRedactionAndSaveFailure(t *testing.T) {
 	runDir := t.TempDir()
 	cfg := DefaultConfig()
 	cfg.AdblockURL = "https://u:p@cdn.example.com/ads.txt?secret=ADSECRET#frag"
+	cfg.CustomUpstream = "192.0.2.1,https://dns.example.com/PRIMARY?key=TOKEN"
+	cfg.SplitDNS = []SplitDNSRule{{Domain: "example.org", Upstream: "https://split.example.com/SPLIT#frag"}}
 	dnsSrv := NewDNSServer(cfg, NewAdblock(), nil, false)
 	app := &App{
 		configPath: filepath.Join(dir, "config.json"),
@@ -3054,13 +3056,21 @@ func TestHTTPHealthExportRedactionAndSaveFailure(t *testing.T) {
 	if st != 200 {
 		t.Fatalf("export = %d", st)
 	}
-	for _, canary := range []string{"ADSECRET", "u:p@", "#frag"} {
+	for _, canary := range []string{"ADSECRET", "u:p@", "#frag", "PRIMARY", "TOKEN", "SPLIT"} {
 		if strings.Contains(exp, canary) {
 			t.Fatalf("export leaked %q:\n%s", canary, exp)
 		}
 	}
 	if !strings.Contains(exp, `"adblock_url":"https://cdn.example.com/ads.txt"`) {
 		t.Fatalf("export missing redacted adblock_url:\n%s", exp)
+	}
+
+	if !strings.Contains(exp, "192.0.2.1,https://dns.example.com/[redacted]") ||
+		!strings.Contains(exp, "https://split.example.com/[redacted]") {
+		t.Fatalf("unexpected exported upstreams: %s", exp)
+	}
+	if app.getConfig().SplitDNS[0].Upstream != "https://split.example.com/SPLIT#frag" {
+		t.Fatal("export modified live split DNS rule")
 	}
 
 	// 3. Removed proxy API endpoints return 404.
@@ -3409,6 +3419,15 @@ func TestSaveConfigSurfacesAdblockAndDataplaneErrors(t *testing.T) {
 	}
 	if len(app.getConfig().WOLPresets) != 0 {
 		t.Fatalf("WOL preset mutated in memory despite save error: %+v", app.getConfig().WOLPresets)
+	}
+}
+
+func TestStartupGuardConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PausedMACs = []string{"02:00:00:00:00:01"}
+	guard := startupGuardConfig(cfg)
+	if guard.DNSHijack || len(guard.PausedMACs) != 0 || len(cfg.PausedMACs) != 1 {
+		t.Fatal("startup guard must defer DNS hijack and device pauses until confirmation")
 	}
 }
 

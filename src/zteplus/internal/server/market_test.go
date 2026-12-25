@@ -4474,3 +4474,16 @@ func TestSelectMarketPackageUnrelatedRuntimeIgnored(t *testing.T) {
 type stageOnlyStub struct{ dir string }
 
 func (s *stageOnlyStub) ActiveUSBStageDir() (string, error) { return s.dir, nil }
+
+func TestHasMatchingSharedRuntimeBuiltinAliases(t *testing.T) {
+	for slug, alias := range map[string]string{"wireguard": "wg-panel", "tailscale": "tailscale-ui"} {
+		host := marketHostInfo{Repo: "owner/zteplus-plugin-" + slug, BuiltinApplets: []string{alias}}
+		if !hasMatchingSharedRuntime(host) {
+			t.Errorf("%s should match %s", slug, alias)
+		}
+		host.Repo = "owner/zteplus-plugin-unrelated"
+		if hasMatchingSharedRuntime(host) {
+			t.Errorf("unexpected match for %s", alias)
+		}
+	}
+}

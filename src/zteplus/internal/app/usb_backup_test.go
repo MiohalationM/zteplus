@@ -2,8 +2,10 @@ package app
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -155,12 +157,12 @@ func TestUSBBackupAtomicWriteSecretRedactionAndRecipes(t *testing.T) {
 		t.Fatalf("rejected includeSecrets=true must not create .zteplus/backups: %v", err)
 	}
 
-	// includeSecrets=false writes atomically to zteplus-backup-20261225-133000.json.
+	// includeSecrets=false writes atomically to zteplus-backup-20261225-133000.zteplus.
 	entry, err := a.SyncBackupToUSB(ctx, false)
 	if err != nil {
 		t.Fatalf("SyncBackupToUSB(false): %v", err)
 	}
-	wantName := "zteplus-backup-20261225-133000.json"
+	wantName := "zteplus-backup-20261225-133000.zteplus"
 	if entry.Name != wantName || entry.SizeBytes <= 0 {
 		t.Fatalf("unexpected entry: %+v", entry)
 	}
@@ -179,14 +181,18 @@ func TestUSBBackupAtomicWriteSecretRedactionAndRecipes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadUSBBackup: %v", err)
 	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatalf("USB backup is not valid base64 .zteplus text: %v", err)
+	}
 	for _, secret := range []string{passHash, haSecret, aiSecret, notifySecret, pluginSecret, "super-secret-admin-pass"} {
-		if secret != "" && bytes.Contains(raw, []byte(secret)) {
+		if secret != "" && (bytes.Contains(raw, []byte(secret)) || bytes.Contains(decoded, []byte(secret))) {
 			t.Fatalf("USB backup leaked secret %q", secret)
 		}
 	}
 	var parsed portableSettings
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		t.Fatalf("USB backup is not valid portableSettings JSON: %v", err)
+	if err := (server.BackupRequest{Data: decoded}).Open(&parsed); err != nil {
+		t.Fatalf("USB backup failed to open: %v", err)
 	}
 	if parsed.Devices[mac].Alias != "Studio" || parsed.SideStoreEnabled == nil || !*parsed.SideStoreEnabled {
 		t.Fatalf("portable settings mismatch: %+v", parsed)
@@ -201,13 +207,13 @@ func TestUSBBackupAtomicWriteSecretRedactionAndRecipes(t *testing.T) {
 		t.Fatalf("plugin secret key leaked in recipe: %+v", parsed.PluginRecipes[0].Values)
 	}
 
-	// Same-second collision produces -2.json.
+	// Same-second collision produces -2.zteplus.
 	entry2, err := a.SyncBackupToUSB(ctx, false)
 	if err != nil {
 		t.Fatalf("second same-second SyncBackupToUSB: %v", err)
 	}
-	if entry2.Name != "zteplus-backup-20261225-133000-2.json" {
-		t.Fatalf("collision name = %q, want zteplus-backup-20261225-133000-2.json", entry2.Name)
+	if entry2.Name != "zteplus-backup-20261225-133000-2.zteplus" {
+		t.Fatalf("collision name = %q, want zteplus-backup-20261225-133000-2.zteplus", entry2.Name)
 	}
 }
 
@@ -238,7 +244,7 @@ func TestUSBBackupRetentionPruningAndUnrelatedFiles(t *testing.T) {
 		}
 		created = append(created, e.Name)
 	}
-	if created[0] != "zteplus-backup-20261225-140000.json" || created[12] != "zteplus-backup-20261225-140000-13.json" {
+	if created[0] != "zteplus-backup-20261225-140000.zteplus" || created[12] != "zteplus-backup-20261225-140000-13.zteplus" {
 		t.Fatalf("unexpected generated names: first=%q last=%q", created[0], created[12])
 	}
 
@@ -250,7 +256,7 @@ func TestUSBBackupRetentionPruningAndUnrelatedFiles(t *testing.T) {
 		t.Fatalf("retained count = %d, want %d: %+v", len(items), maxUSBBackupsRetain, items)
 	}
 	// Newest 10 (-13 down to -4) must remain, sorted newest first.
-	if items[0].Name != "zteplus-backup-20261225-140000-13.json" || items[9].Name != "zteplus-backup-20261225-140000-4.json" {
+	if items[0].Name != "zteplus-backup-20261225-140000-13.zteplus" || items[9].Name != "zteplus-backup-20261225-140000-4.zteplus" {
 		t.Fatalf("retention order mismatch: first=%q last=%q", items[0].Name, items[9].Name)
 	}
 	for _, pruned := range created[:3] {
@@ -274,10 +280,10 @@ func TestUSBBackupSpaceEjectUnboundAndSymlinkRejection(t *testing.T) {
 	if _, err := a.SyncBackupToUSB(ctx, false); !errors.Is(err, rpkghost.ErrUSBUnavailable) {
 		t.Fatalf("unbound SyncBackupToUSB err=%v, want ErrUSBUnavailable", err)
 	}
-	if _, err := a.ReadUSBBackup("zteplus-backup-20261225-000000.json"); !errors.Is(err, rpkghost.ErrUSBUnavailable) {
+	if _, err := a.ReadUSBBackup("zteplus-backup-20261225-000000.zteplus"); !errors.Is(err, rpkghost.ErrUSBUnavailable) {
 		t.Fatalf("unbound ReadUSBBackup err=%v, want ErrUSBUnavailable", err)
 	}
-	if err := a.DeleteUSBBackup("zteplus-backup-20261225-000000.json"); !errors.Is(err, rpkghost.ErrUSBUnavailable) {
+	if err := a.DeleteUSBBackup("zteplus-backup-20261225-000000.zteplus"); !errors.Is(err, rpkghost.ErrUSBUnavailable) {
 		t.Fatalf("unbound DeleteUSBBackup err=%v, want ErrUSBUnavailable", err)
 	}
 	if st, err := a.USBBackupStatus(); err != nil || st.Available || len(st.Items) != 0 {
@@ -338,10 +344,10 @@ func TestUSBBackupSpaceEjectUnboundAndSymlinkRejection(t *testing.T) {
 	if _, err := a.SyncBackupToUSB(ctx, false); !errors.Is(err, rpkghost.ErrUSBIntegrity) {
 		t.Fatalf("symlink backups dir SyncBackupToUSB err=%v, want ErrUSBIntegrity", err)
 	}
-	if _, err := a.ReadUSBBackup("zteplus-backup-20261225-000000.json"); !errors.Is(err, rpkghost.ErrUSBIntegrity) {
+	if _, err := a.ReadUSBBackup("zteplus-backup-20261225-000000.zteplus"); !errors.Is(err, rpkghost.ErrUSBIntegrity) {
 		t.Fatalf("symlink backups dir ReadUSBBackup err=%v, want ErrUSBIntegrity", err)
 	}
-	if err := a.DeleteUSBBackup("zteplus-backup-20261225-000000.json"); !errors.Is(err, rpkghost.ErrUSBIntegrity) {
+	if err := a.DeleteUSBBackup("zteplus-backup-20261225-000000.zteplus"); !errors.Is(err, rpkghost.ErrUSBIntegrity) {
 		t.Fatalf("symlink backups dir DeleteUSBBackup err=%v, want ErrUSBIntegrity", err)
 	}
 	if outsideEntries, err := os.ReadDir(outsideDir); err != nil || len(outsideEntries) != 0 {
@@ -396,11 +402,11 @@ func TestUSBBackupSpaceEjectUnboundAndSymlinkRejection(t *testing.T) {
 	if err := os.WriteFile(outsideFile, []byte(`{"secret":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	symName := "zteplus-backup-20261225-000001.json"
+	symName := "zteplus-backup-20261225-000001.zteplus"
 	if err := os.Symlink(outsideFile, filepath.Join(backupsPath, symName)); err != nil {
 		t.Fatal(err)
 	}
-	hugeName := "zteplus-backup-20261225-000002.json"
+	hugeName := "zteplus-backup-20261225-000002.zteplus"
 	hf, err := os.Create(filepath.Join(backupsPath, hugeName))
 	if err != nil {
 		t.Fatal(err)
@@ -434,13 +440,14 @@ func TestUSBBackupSpaceEjectUnboundAndSymlinkRejection(t *testing.T) {
 	badNames := []string{
 		"",
 		"../volume-id",
-		"zteplus-backup-../x.json",
-		"zteplus-backup-a/b.json",
-		`zteplus-backup-a\b.json`,
-		"zteplus-backup-a..b.json",
-		"zteplus-backup-.json",
-		"other.json",
-		"zteplus-backup-" + strings.Repeat("a", 120) + ".json",
+		"zteplus-backup-../x.zteplus",
+		"zteplus-backup-a/b.zteplus",
+		`zteplus-backup-a\b.zteplus`,
+		"zteplus-backup-a..b.zteplus",
+		"zteplus-backup-.zteplus",
+		"other.zteplus",
+		"zteplus-backup-20261225-000000.json",
+		"zteplus-backup-" + strings.Repeat("a", 120) + ".zteplus",
 	}
 	for _, bad := range badNames {
 		if _, err := a.ReadUSBBackup(bad); !errors.Is(err, server.ErrUSBBackupInvalidName) {
@@ -554,7 +561,8 @@ func TestUSBBackupHTTPRoundtripWithRealApp(t *testing.T) {
 		t.Fatalf("unexpected sync response: %+v", syncRes)
 	}
 
-	// 3. GET download returns attachment JSON with nosniff.
+	// 3. GET download returns the base64-encoded .zteplus attachment, matching
+	// the exact browser restore path (file.text().trim() -> POST /system/backup).
 	r3 := doReq(http.MethodGet, "/api/v1/system/backup/usb/"+syncRes.Item.Name, nil, false)
 	defer r3.Body.Close()
 	if r3.StatusCode != http.StatusOK {
@@ -566,9 +574,30 @@ func TestUSBBackupHTTPRoundtripWithRealApp(t *testing.T) {
 	if nosniff := r3.Header.Get("X-Content-Type-Options"); nosniff != "nosniff" {
 		t.Fatalf("X-Content-Type-Options = %q, want nosniff", nosniff)
 	}
-	var downloaded portableSettings
-	if err := json.NewDecoder(r3.Body).Decode(&downloaded); err != nil {
-		t.Fatalf("downloaded backup invalid JSON: %v", err)
+	if ct := r3.Header.Get("Content-Type"); ct != "application/octet-stream" {
+		t.Fatalf("download MIME = %q, want application/octet-stream", ct)
+	}
+	downloaded, err := io.ReadAll(r3.Body)
+	if err != nil {
+		t.Fatalf("read download: %v", err)
+	}
+	rawSealed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(downloaded)))
+	if err != nil || !bytes.HasPrefix(rawSealed, []byte("ZTEP0")) {
+		t.Fatalf("invalid base64 ZTEP0 backup envelope: %v", err)
+	}
+	// Mimic web/src/system.tsx: JSON string data = (await file.text()).trim()
+	body, err := json.Marshal(map[string]any{
+		"action": "preview",
+		"data":   strings.TrimSpace(string(downloaded)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview := doReq(http.MethodPost, "/api/v1/system/backup", body, true)
+	defer preview.Body.Close()
+	var result server.BackupResult
+	if err := json.NewDecoder(preview.Body).Decode(&result); err != nil || preview.StatusCode != http.StatusOK || result.Confirm == "" {
+		t.Fatalf("preview status=%d err=%v, expected confirmation token", preview.StatusCode, err)
 	}
 
 	// 4. DELETE removes snapshot and returns remaining items=[].

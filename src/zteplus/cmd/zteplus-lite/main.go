@@ -198,12 +198,12 @@ func main() {
 	// Install the LAN-only listener guard before opening either port.
 	// Keep stock DNS while the candidate is awaiting confirmation.
 	dp := NewDataplane(OSRunner{})
-	guardConfig := cfg
-	guardConfig.DNSHijack = false
+	guardConfig := startupGuardConfig(cfg)
 	gc, done := context.WithTimeout(context.Background(), 10*time.Second)
 	guard := dp.Reconcile(gc, guardConfig)
 	done()
 	if !guard.LiteGuardActive {
+		shutdown(nil, nil, dp)
 		logMsg("未确认管理与 DNS 端口范围，暂停启动")
 		return
 	}
@@ -303,6 +303,12 @@ func bootCommitted(config string) bool {
 		}
 	}
 	return true
+}
+
+func startupGuardConfig(cfg Config) Config {
+	cfg.DNSHijack = false
+	cfg.PausedMACs = nil
+	return cfg
 }
 
 func shutdown(app *App, dnsSrv *DNSServer, dp *Dataplane) {

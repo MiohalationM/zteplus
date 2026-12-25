@@ -1214,6 +1214,12 @@ func (a *App) installAdBatchLocked(ctx context.Context, kind string, f *feed, pr
 	if err := a.checkFeedMerge(); err != nil {
 		return a.feedStatusView(kind, f), err
 	}
+	if err := ctx.Err(); err != nil {
+		return a.feedStatusView(kind, f), err
+	}
+	if len(staged) != total {
+		return a.feedStatusView(kind, f), fmt.Errorf("规则列表下载不完整（%d/%d）", len(staged), total)
+	}
 	if err := a.commitAdBatch(staged); err != nil {
 		return a.feedStatusView(kind, f), err
 	}

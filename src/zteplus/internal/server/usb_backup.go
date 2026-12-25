@@ -14,7 +14,7 @@ import (
 
 const (
 	usbBackupNamePrefix = "zteplus-backup-"
-	usbBackupNameSuffix = ".json"
+	usbBackupNameSuffix = ".zteplus"
 	usbBackupNameMaxLen = 128
 )
 
@@ -45,7 +45,7 @@ type USBBackupStatus struct {
 	Items      []USBBackupEntry `json:"items"`
 }
 
-// ValidUSBBackupName checks that name matches ^zteplus-backup-[0-9A-Za-z._-]+\.json$
+// ValidUSBBackupName checks that name matches ^zteplus-backup-[0-9A-Za-z._-]+\.zteplus$
 // and contains no path separators or parent-directory segments.
 func ValidUSBBackupName(name string) bool {
 	if len(name) <= len(usbBackupNamePrefix)+len(usbBackupNameSuffix) || len(name) > usbBackupNameMaxLen {
@@ -179,7 +179,7 @@ func (s *Server) handleUSBBackupDownload(w http.ResponseWriter, r *http.Request)
 		writeUSBBackupError(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)

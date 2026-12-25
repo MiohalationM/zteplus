@@ -1109,9 +1109,25 @@ func redactSecretURL(raw string, redactPath bool) string {
 	return scheme + "://" + auth + path
 }
 
+func redactUpstream(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") {
+		return redactSecretURL(raw, true)
+	}
+	return raw
+}
+
 func (a *App) handleConfigExport(w io.Writer) {
 	cfg := a.getConfig()
 	cfg.AdblockURL = redactSecretURL(cfg.AdblockURL, false)
+	upstreams := strings.Split(cfg.CustomUpstream, ",")
+	for i, upstream := range upstreams {
+		upstreams[i] = redactUpstream(upstream)
+	}
+	cfg.CustomUpstream = strings.Join(upstreams, ",")
+	for i, rule := range cfg.SplitDNS {
+		cfg.SplitDNS[i].Upstream = redactUpstream(rule.Upstream)
+	}
 	var j jsonW
 	j.writeCfg(cfg, false)
 	j.b.WriteByte('\n')

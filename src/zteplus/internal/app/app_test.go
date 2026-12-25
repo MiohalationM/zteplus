@@ -1197,3 +1197,33 @@ func TestReconcileDataplaneCleansOrphanStandaloneDNSCapture(t *testing.T) {
 		}
 	})
 }
+
+type shutdownPlane struct {
+	Plane
+	bypass func(context.Context)
+}
+
+func (p shutdownPlane) Bypass(ctx context.Context) error { p.bypass(ctx); return nil }
+
+func TestCloseBypassesBeforeDNSWithExpiredContext(t *testing.T) {
+	a, plane := newDecoupleApp(t)
+	if err := a.dns.Start(); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	a.dp = shutdownPlane{plane, func(ctx context.Context) {
+		called = true
+		deadline, ok := ctx.Deadline()
+		if !a.dns.Running() || ctx.Err() != nil || !ok || time.Until(deadline) > 5*time.Second {
+			t.Errorf("expected live DNS and fresh bounded bypass context, got running=%v ctx=%v", a.dns.Running(), ctx)
+		}
+	}}
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := a.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !called || a.dns.Running() {
+		t.Fatalf("bypass called=%v DNS running=%v", called, a.dns.Running())
+	}
+}

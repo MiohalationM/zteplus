@@ -793,13 +793,16 @@ func (a *App) Close(ctx context.Context) error {
 			}
 		}
 		a.modeMu.Unlock()
-		_ = a.dns.Close()
-		a.mon.Flush()
 		if !a.dpEngineFailed.Load() {
-			if err := a.dp.Bypass(ctx); err != nil && first == nil {
+			// Remove DNS redirection while the listener is still available.
+			bypassCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := a.dp.Bypass(bypassCtx); err != nil && first == nil {
 				first = err
 			}
+			cancel()
 		}
+		_ = a.dns.Close()
+		a.mon.Flush()
 	})
 	return first
 }

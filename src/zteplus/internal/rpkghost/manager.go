@@ -1835,6 +1835,9 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	// Auto-restart if previously running; rollback automatically on immediate failure.
 	if wasRunning {
 		if err := m.startLocked(ctx, mp); err != nil {
+			if err == context.Canceled {
+				return m.itemLocked(mp), err
+			}
 			rbCtx, rbCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer rbCancel()
 			if inPlace {
@@ -2513,6 +2516,9 @@ func (m *Manager) configureLocked(ctx context.Context, p *managedPlugin, patch C
 				p.crashes = nil
 				p.retryAt = time.Time{}
 				if err := m.startLocked(ctx, p); err != nil {
+					if err == context.Canceled {
+						return m.itemLocked(p), err
+					}
 					return rollbackConfig(err, true, false)
 				}
 			}
@@ -2997,6 +3003,30 @@ func (m *Manager) Stop(ctx context.Context, id string, clearAutostart bool) (Ite
 	return m.itemLocked(p), err
 }
 
+func (m *Manager) quarantineUSB(id string, gen uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.plugins[id]
+	if p == nil || p.gen != gen || !isUSBRecord(p.rec) || p.usbQuarantined {
+		return
+	}
+	m.quarantineUSBLocked(p)
+}
+
+func (m *Manager) quarantineUSBLocked(p *managedPlugin) {
+	id := p.rec.ID
+	p.usbQuarantined = true
+	p.retryAt = time.Time{}
+	qCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := m.stopLocked(qCtx, p)
+	if m.plugins[id] != p {
+		return
+	}
+	p.state, p.lastErr, p.etag = "failed", errors.Join(ErrUSBIntegrity, err).Error(), newNonce()
+	m.publishLocked()
+}
+
 func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 	id := p.rec.ID
 	for p.stopping {
@@ -3037,11 +3067,13 @@ func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 	dirs := m.pluginDirsLocked(p.rec)
 	manifest := p.rec.Manifest
 	logs := p.logs
-	runNetDown := p.netUpRan && dirs.usbOK && manifest.Network != nil && manifest.Network.NetDown != ""
+	// Never execute hooks from a quarantined package.
+	hooksOK := dirs.usbOK && !p.usbQuarantined
+	runNetDown := p.netUpRan && hooksOK && manifest.Network != nil && manifest.Network.NetDown != ""
 	p.netUpRan = false
 	proc := p.proc
 	p.proc = nil
-	runStopHook := proc != nil && dirs.usbOK && manifest.Stop != ""
+	runStopHook := proc != nil && hooksOK && manifest.Stop != ""
 	var stopHookRel string
 	if runStopHook {
 		clean, pathErr := rpkg.SafeRelPath(manifest.Stop)
@@ -4315,10 +4347,7 @@ func (m *Manager) RunAction(ctx context.Context, id, actionID string) (ActionRes
 			expManifest = &p.rec.Manifest
 		}
 		if _, _, verr := m.verifyUSBSlotWithDigestsLocked(p.rec, "pkg", expManifest, p.rec.InstalledFileDigests, p.rec.EntrySHA256, spec.Command); verr != nil {
-			p.usbQuarantined = true
-			p.state = "failed"
-			p.lastErr = ErrUSBIntegrity.Error()
-			p.etag = newNonce()
+			m.quarantineUSBLocked(p)
 			m.mu.Unlock()
 			return ActionResult{}, ErrUSBIntegrity
 		}
@@ -4513,14 +4542,7 @@ func (m *Manager) Icon(id string) ([]byte, string, error) {
 		raw, _, err = verifyAndReadSingleUSBFile(usbMount, usbVolID, id, expectedDigests, filename, rpkg.MaxIconSize)
 		if err != nil {
 			if errors.Is(err, ErrUSBIntegrity) {
-				m.mu.Lock()
-				if cur := m.plugins[id]; cur != nil && cur.gen == gen && isUSBRecord(cur.rec) {
-					cur.usbQuarantined = true
-					cur.state = "failed"
-					cur.lastErr = ErrUSBIntegrity.Error()
-					cur.etag = newNonce()
-				}
-				m.mu.Unlock()
+				m.quarantineUSB(id, gen)
 			}
 			return nil, "", ErrNotFound
 		}

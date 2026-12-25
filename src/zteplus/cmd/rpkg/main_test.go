@@ -22,7 +22,7 @@ func TestKeygenPackLintVerifyRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	keyPath := filepath.Join(dir, "author.key")
+	keyPath := filepath.Join(src, "publisher.seed")
 	pubPath := filepath.Join(dir, "author.pub")
 	pkgPath := filepath.Join(dir, "hello.rpkg")
 	unsignedPath := filepath.Join(dir, "hello-unsigned.rpkg")
@@ -37,9 +37,21 @@ func TestKeygenPackLintVerifyRoundTrip(t *testing.T) {
 		t.Fatalf("lint: %v", err)
 	}
 
+	alias := filepath.Join(src, "alias.seed")
+	if err := os.Link(keyPath, alias); err != nil {
+		t.Fatal(err)
+	}
 	out.Reset()
 	if err := run([]string{"pack", "-dir", src, "-key", keyPath, "-out", pkgPath}, &out); err != nil {
 		t.Fatalf("pack signed: %v", err)
+	}
+	if bytes.Contains(out.Bytes(), []byte(".seed")) {
+		t.Fatal("signing seed or hard link included in package report")
+	}
+	for _, path := range []string{alias, keyPath} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var packed map[string]any
 	if err := json.Unmarshal(out.Bytes(), &packed); err != nil || packed["signature_status"] != "verified" {

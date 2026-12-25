@@ -580,6 +580,9 @@ export function system(req: RequestData) {
       return body.action === 'export'
         ? { data: JSON.stringify({ demo: true, summary: plan() }) }
         : { ...plan(), confirm: 'demo' }
+    case '/system/backup/usb':
+      if (method === 'GET') return { available: false, items: [] }
+      break
     case '/system/backup/plugin-recipes':
       return method === 'DELETE' ? { ok: true } : { recipes: [] }
     case '/system/update':

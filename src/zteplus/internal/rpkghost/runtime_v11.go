@@ -445,7 +445,7 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func officialAppletNameForPlugin(consumerID string) string {
+func OfficialAppletNameForPlugin(consumerID string) string {
 	switch consumerID {
 	case "wireguard":
 		return "wg-panel"
@@ -463,7 +463,7 @@ func (m *Manager) builtinSatisfiesDepLocked(consumerID string, dep *rpkg.Package
 	if dep.MinVersion != "" && m.o.HostVersion != "" && !rpkg.HostVersionSatisfies(m.o.HostVersion, dep.MinVersion) {
 		return false
 	}
-	want := officialAppletNameForPlugin(consumerID)
+	want := OfficialAppletNameForPlugin(consumerID)
 	for _, name := range m.o.BuiltinApplets {
 		if name == consumerID || name == want {
 			return true

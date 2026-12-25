@@ -164,14 +164,7 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 		data, modTime, err := verifyAndReadSingleUSBFile(usbMount, usbVolID, id, expectedDigests, fullRel, maxUSBStaticAssetBytes)
 		if err != nil {
 			if errors.Is(err, ErrUSBIntegrity) {
-				m.mu.Lock()
-				if cur := m.plugins[id]; cur != nil && cur.gen == gen && isUSBRecord(cur.rec) {
-					cur.usbQuarantined = true
-					cur.state = "failed"
-					cur.lastErr = ErrUSBIntegrity.Error()
-					cur.etag = newNonce()
-				}
-				m.mu.Unlock()
+				m.quarantineUSB(id, gen)
 				http.Error(w, ErrUSBIntegrity.Error(), http.StatusForbidden)
 				return
 			}

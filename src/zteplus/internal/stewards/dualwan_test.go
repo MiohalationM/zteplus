@@ -179,3 +179,30 @@ func TestMonitorSingleWANStaysLegacyShape(t *testing.T) {
 		t.Fatalf("single-WAN unexpectedly emitted multi-WAN fields: sample=%+v wan=%+v", s, wan)
 	}
 }
+
+func TestDualWANInterfaceSwitchResetsBaseline(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	proc := &fakeDualProc{files: map[string]string{}}
+	mon := NewMonitor(proc, "", func() time.Time { return now }, nil)
+	mon.SetIfaceIPChecker(func(string) bool { return true })
+	line := func(name string, n int) string {
+		return fmt.Sprintf("%s: %d 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0\n", name, n, n)
+	}
+	for i, n := range []int{100, 200, 10000, 10005} {
+		now = now.Add(time.Second)
+		proc.files["/proc/net/dev"] = line("nbif0", n) + line("nbif1", 100+i)
+		if i == 1 {
+			proc.files["/proc/net/dev"] += line("ppp0", 10)
+		}
+		s := mon.Tick()
+		if len(s.WANs) != 2 {
+			t.Fatalf("missing WANs: %+v", s)
+		}
+		if i == 2 && (s.RxBps != 8 || s.TxBps != 8 || s.WANs[0].RxBps != 0) {
+			t.Fatalf("stale delta on return: %+v", s)
+		}
+	}
+	if d := mon.dailyWANBytes["wan1"]; d.RxBytes != 5 || d.TxBytes != 5 {
+		t.Fatalf("incorrect daily totals: %+v", d)
+	}
+}

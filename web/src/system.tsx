@@ -798,6 +798,7 @@ export function BackupCard() {
           )}
         </div>
       )}
+      {!isMock && <Failure error={usbBackups.error} retry={usbBackups.reload} />}
       {!isMock && usbBackups.data?.available && (
         <div class="inset stack tight usb-backup-section">
           <div class="snapshot-head">
@@ -819,7 +820,6 @@ export function BackupCard() {
           <small class="muted">
             仅保存在已绑定 USB 卷的 <code>.zteplus/backups/</code> 目录（与面板导出一致，不含登录密码与访问令牌），自动保留最新 10 份。
           </small>
-          <Failure error={usbBackups.error} retry={usbBackups.reload} />
           <Failure error={usbAction.error} />
           {usbItems.length === 0 ? (
             <div class="hint">尚未同步 USB 配置备份。点击「立即同步到 USB」可将当前脱敏配置保存至外接 U 盘。</div>

@@ -483,6 +483,23 @@ func (a *App) mergeAds(slot int, candidate *snapshot) (*dnsguard.Import, error) 
 	return a.mergeAdsMulti(map[int]*snapshot{slot: candidate})
 }
 
+func (a *App) adMergeCapHint(estBytes int64) int {
+	capHint := 0
+	a.adsMetaMu.RLock()
+	prevData := a.lastAdDataBytes
+	a.adsMetaMu.RUnlock()
+	if prevData > 0 {
+		capHint = prevData
+	} else if estBytes > 0 {
+		maxHint := min(max(int64(16<<20), a.adblockFlashBudget()*2), int64(32<<20))
+		capHint = int(min(estBytes*2, maxHint))
+	}
+	if a.compactTier() && capHint > 4<<20 {
+		capHint = 4 << 20
+	}
+	return capHint
+}
+
 func (a *App) mergeAdsMulti(overrides map[int]*snapshot) (*dnsguard.Import, error) {
 	lists := a.ads.Lists
 	if len(lists) < server.MaxAdLists {
@@ -510,19 +527,7 @@ func (a *App) mergeAdsMulti(overrides map[int]*snapshot) (*dnsguard.Import, erro
 		}
 	}
 
-	capHint := 0
-	a.adsMetaMu.RLock()
-	prevData := a.lastAdDataBytes
-	a.adsMetaMu.RUnlock()
-	if prevData > 0 {
-		capHint = prevData
-	} else if estBytes > 0 {
-		maxHint := min(max(int64(16<<20), a.adblockFlashBudget()*2), int64(32<<20))
-		if a.compactTier() {
-			maxHint = 4 << 20
-		}
-		capHint = int(min(estBytes*2, maxHint))
-	}
+	capHint := a.adMergeCapHint(estBytes)
 
 	maxRules := a.adblockMaxRules()
 	if len(slots) == 0 {

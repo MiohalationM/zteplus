@@ -103,8 +103,8 @@ func TestUSBBackupEndpointsAuthAndGracefulUnavailable(t *testing.T) {
 	for _, ep := range []struct{ method, path string }{
 		{http.MethodGet, "/api/v1/system/backup/usb"},
 		{http.MethodPost, "/api/v1/system/backup/usb"},
-		{http.MethodGet, "/api/v1/system/backup/usb/zteplus-backup-20261225-000000.json"},
-		{http.MethodDelete, "/api/v1/system/backup/usb/zteplus-backup-20261225-000000.json"},
+		{http.MethodGet, "/api/v1/system/backup/usb/zteplus-backup-20261225-000000.zteplus"},
+		{http.MethodDelete, "/api/v1/system/backup/usb/zteplus-backup-20261225-000000.zteplus"},
 	} {
 		resp, _, _ := c.do(ep.method, ep.path, nil, ep.method != http.MethodGet)
 		if resp.StatusCode != http.StatusUnauthorized {
@@ -117,7 +117,7 @@ func TestUSBBackupEndpointsAuthAndGracefulUnavailable(t *testing.T) {
 	// Missing CSRF on mutating endpoints returns 403.
 	for _, ep := range []struct{ method, path string }{
 		{http.MethodPost, "/api/v1/system/backup/usb"},
-		{http.MethodDelete, "/api/v1/system/backup/usb/zteplus-backup-20261225-000000.json"},
+		{http.MethodDelete, "/api/v1/system/backup/usb/zteplus-backup-20261225-000000.zteplus"},
 	} {
 		resp, _, _ := c.do(ep.method, ep.path, nil, false)
 		if resp.StatusCode != http.StatusForbidden {
@@ -163,7 +163,7 @@ func TestUSBBackupEndpointsLifecycleAndValidation(t *testing.T) {
 			Items:      []server.USBBackupEntry{},
 		},
 		syncItem: server.USBBackupEntry{
-			Name:      "zteplus-backup-20261225-150000.json",
+			Name:      "zteplus-backup-20261225-150000.zteplus",
 			SizeBytes: 34,
 			ModTime:   "2026-12-25T15:00:00Z",
 		},
@@ -202,13 +202,16 @@ func TestUSBBackupEndpointsLifecycleAndValidation(t *testing.T) {
 		t.Fatalf("POST include_secrets=true = %d %+v", resp.StatusCode, body)
 	}
 
-	// 4. GET download returns JSON attachment with nosniff.
+	// 4. GET download returns .zteplus attachment with nosniff.
 	resp, _, raw := c.do(http.MethodGet, "/api/v1/system/backup/usb/"+mock.syncItem.Name, nil, false)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET download = %d %s", resp.StatusCode, raw)
 	}
-	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, `attachment; filename="zteplus-backup-20261225-150000.json"`) {
+	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, `attachment; filename="zteplus-backup-20261225-150000.zteplus"`) {
 		t.Fatalf("Content-Disposition = %q", cd)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/octet-stream" {
+		t.Fatalf("Content-Type = %q, want application/octet-stream", ct)
 	}
 	if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("X-Content-Type-Options = %q", resp.Header.Get("X-Content-Type-Options"))
@@ -218,7 +221,7 @@ func TestUSBBackupEndpointsLifecycleAndValidation(t *testing.T) {
 	}
 
 	// 5. Invalid names and missing files return 400 / 404.
-	for _, bad := range []string{"bad.json", "zteplus-backup-a..b.json", "zteplus-backup-.json"} {
+	for _, bad := range []string{"bad.zteplus", "zteplus-backup-a..b.zteplus", "zteplus-backup-.zteplus", "zteplus-backup-20261225-150000.json"} {
 		resp, body, _ = c.do(http.MethodGet, "/api/v1/system/backup/usb/"+bad, nil, false)
 		if resp.StatusCode != http.StatusBadRequest || body["error"] != "invalid_name" {
 			t.Fatalf("GET invalid %q = %d %+v", bad, resp.StatusCode, body)
@@ -228,7 +231,7 @@ func TestUSBBackupEndpointsLifecycleAndValidation(t *testing.T) {
 			t.Fatalf("DELETE invalid %q = %d %+v", bad, resp.StatusCode, body)
 		}
 	}
-	resp, _, _ = c.do(http.MethodGet, "/api/v1/system/backup/usb/zteplus-backup-missing.json", nil, false)
+	resp, _, _ = c.do(http.MethodGet, "/api/v1/system/backup/usb/zteplus-backup-missing.zteplus", nil, false)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("GET missing = %d, want 404", resp.StatusCode)
 	}

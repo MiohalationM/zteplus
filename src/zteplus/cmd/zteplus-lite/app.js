@@ -13,8 +13,10 @@ const cpuT=(a,o)=>{const n=cntC(a)||o||0,l=n==2?"双核":n==1?"单核":n?n+"核"
 const pl=(e,t,c)=>{e.textContent=t;e.className="pl "+c};
 function showA(ps){clearSlot();S.ps=ps;$("mv").classList.add("hd");$("av").classList.remove("hd");$("ae").textContent="";$("ad").textContent=ps?"请输入管理密码进入控制台。":"首次使用，请设置至少 8 位管理密码。";$("ab").textContent=ps?"登录":"设置密码并进入";clearInterval(tm);tm=null}
 function showM(){refreshSlot();$("av").classList.add("hd");$("mv").classList.remove("hd");load(true);if(!tm)tm=setInterval(()=>{if(!document.hidden&&!S.ed)load(false)},5000)}
-async function load(sy){try{rend(await api("/api/status"),sy)}catch(e){msg(e.message,1)}}
-const sv=(p,ok,sy,cb,b)=>busy(b,async()=>{try{await po("/api/config",p);if(cb)cb();msg(ok);load(sy)}catch(e){msg(e.message,1);api("/api/status").then(d=>rend(d,false)).catch(()=>{})}});
+let saves=Promise.resolve(),revision=0;
+async function load(sy){const rev=revision;try{const d=await api("/api/status");if(rev===revision)rend(d,sy)}catch(e){if(rev===revision)msg(e.message,1)}}
+const macs=c=>{S.bm=c.bypass_macs||[];S.pm=c.paused_macs||[]};
+const sv=(p,ok,sy,cb,b)=>busy(b,()=>saves=saves.then(async()=>{try{const d=await po("/api/config",typeof p=="function"?p():p);revision++;macs(d.config);if(cb)cb();msg(ok);load(sy)}catch(e){revision++;msg(e.message,1);await load(false)}}));
 function rend(d,sy){
 $("hv").textContent="v"+d.version;const s=d.system||{},dp=d.dataplane||{},dn=d.dns||{},tf=d.traffic||{};
 $("sm").textContent=s.model||"ZTE Router";$("sf").textContent=s.firmware||"-";$("sc").textContent=cpuT(s.cpus_allowed,s.cpu_online);$("su").textContent=up(s.uptime_sec||0);
@@ -36,13 +38,13 @@ if(sy&&d.config){const c=d.config,sl=$("cp");if(!sl.options.length&&d.presets)fo
 $("ch").checked=!!c.dns_hijack;$("c6").checked=!!c.ipv6_dns_guard;$("ca").checked=!!c.adblock_enabled;$("cf").checked=!!c.allow_udp_fallback;
 sl.value=c.upstream_preset||"alidns-dot";$("cm").value=c.block_mode||"zero";$("cr").value=String(c.adblock_refresh_hours||0);$("cu").value=c.custom_upstream||"";$("cl").value=c.adblock_url||"";
 $("wl").value=(c.whitelist||[]).join("\n");$("bl").value=(c.blacklist||[]).join("\n");$("cw").classList.toggle("hd",sl.value!="custom");
-if(!S.hDirty){S.h=Object.assign({},c.hosts||{});rH()}if(!S.sdDirty){S.sd=(c.split_dns||[]).map(x=>({domain:x.domain,upstream:x.upstream}));rSD()}S.bm=(c.bypass_macs||[]).slice();S.pm=(c.paused_macs||[]).slice();rBM();rPM();rW(c.wol_presets||[])}
-else if(d.config&&!S.ed){S.bm=(d.config.bypass_macs||[]).slice();S.pm=(d.config.paused_macs||[]).slice();rBM();rPM()}
+if(!S.hDirty){S.h=Object.assign({},c.hosts||{});rH()}if(!S.sdDirty){S.sd=(c.split_dns||[]).map(x=>({domain:x.domain,upstream:x.upstream}));rSD()}macs(c);rBM();rPM();rW(c.wol_presets||[])}
+else if(d.config&&!S.ed){macs(d.config);rBM();rPM()}
 rCL(d.clients||[])}
 function rSD(){const tb=$("sfb");tb.textContent="";if(!S.sd.length)return em(tb,3,"暂无域名规则");S.sd.forEach((r,i)=>{const tr=E("tr"),td=E("td");td.append(B("删除",()=>{S.sd.splice(i,1);S.sdDirty=true;rSD()},"d"));tr.append(E("td",r.domain),E("td",r.upstream),td);tb.append(tr)})}
-function rBM(){const box=$("bms");box.textContent="";for(const m of S.bm){const sp=E("span",null,"ch");sp.append(E("span",m),B("×",()=>sv({bypass_macs:S.bm.filter(x=>x!=m)},"已恢复接管 "+m,1)));box.append(sp)}}
-function rPM(){const box=$("pms");box.textContent="";for(const m of S.pm){const sp=E("span",null,"ch");sp.append(E("span","已暂停 "+m),B("×",()=>sv({paused_macs:S.pm.filter(x=>x!=m)},"已恢复上网 "+m,1)));box.append(sp)}}
-function rCL(ls){const tb=$("clb");tb.textContent="";if(!ls.length)return em(tb,4,"暂无在线设备");for(const c of ls){const tr=E("tr"),td=E("td");td.append(B(c.paused?"恢复上网":"暂停上网",()=>sv({paused_macs:c.paused?S.pm.filter(x=>x!=c.mac):S.pm.concat([c.mac])},(c.paused?"已恢复上网 ":"已暂停上网 ")+c.mac,1),c.paused?"p":"d"),B(c.bypassed?"恢复接管":"绕过 DNS",()=>sv({bypass_macs:c.bypassed?S.bm.filter(x=>x!=c.mac):S.bm.concat([c.mac])},(c.bypassed?"已恢复接管 ":"已绕过 ")+c.mac,1),c.bypassed?"":"d"));tr.append(E("td",c.ip),E("td",c.mac),E("td",c.hostname||"-"),td);tb.append(tr)}}
+function rBM(){const box=$("bms");box.textContent="";for(const m of S.bm){const sp=E("span",null,"ch");sp.append(E("span",m),B("×",()=>sv(()=>({bypass_macs:S.bm.filter(x=>x!=m)}),"已恢复接管 "+m,1)));box.append(sp)}}
+function rPM(){const box=$("pms");box.textContent="";for(const m of S.pm){const sp=E("span",null,"ch");sp.append(E("span","已暂停 "+m),B("×",()=>sv(()=>({paused_macs:S.pm.filter(x=>x!=m)}),"已恢复上网 "+m,1)));box.append(sp)}}
+function rCL(ls){const tb=$("clb");tb.textContent="";if(!ls.length)return em(tb,4,"暂无在线设备");for(const c of ls){const tr=E("tr"),td=E("td");td.append(B(c.paused?"恢复上网":"暂停上网",()=>sv(()=>({paused_macs:c.paused?S.pm.filter(x=>x!=c.mac):S.pm.concat([c.mac])}),(c.paused?"已恢复上网 ":"已暂停上网 ")+c.mac,1),c.paused?"p":"d"),B(c.bypassed?"恢复接管":"绕过 DNS",()=>sv(()=>({bypass_macs:c.bypassed?S.bm.filter(x=>x!=c.mac):S.bm.concat([c.mac])}),(c.bypassed?"已恢复接管 ":"已绕过 ")+c.mac,1),c.bypassed?"":"d"));tr.append(E("td",c.ip),E("td",c.mac),E("td",c.hostname||"-"),td);tb.append(tr)}}
 function rH(){const tb=$("hb");tb.textContent="";const ks=Object.keys(S.h).sort();if(!ks.length)return em(tb,3,"暂无条目");for(const k of ks){const tr=E("tr"),td=E("td");td.append(B("删除",()=>{delete S.h[k];S.hDirty=true;rH()},"d"));tr.append(E("td",k),E("td",S.h[k]),td);tb.append(tr)}}
 function rW(ls){const box=$("wp");box.textContent="";for(const p of ls){const sp=E("span",null,"ch");sp.append(E("span",p.name+"("+p.mac+")"),B("唤醒",()=>wol(p.mac,p.name,false)),B("×",()=>sv({wol_presets:ls.filter(i=>i.mac!=p.mac)},"已删除预设",1)));box.append(sp)}}
 async function wol(mac,name,save,b){return busy(b,async()=>{try{const d=await po("/api/wol",{mac,name,save});msg("已发送唤醒包 "+d.mac);if(save)load(true)}catch(e){msg(e.message,1)}})}
@@ -55,8 +57,8 @@ $("sd").onclick=()=>sv({dns_hijack:$("ch").checked,ipv6_dns_guard:$("c6").checke
 $("ar").onclick=()=>busy($("ar"),async()=>{try{const d=await po("/api/adblock/refresh",{url:$("cl").value.trim()});msg("刷新成功："+d.rules+" 条("+d.elapsed_ms+"ms)");load(false)}catch(e){msg(e.message,1)}});
 $("sfa").onclick=()=>{const d=$("sfd").value.trim().toLowerCase().replace(/^\.+|\.+$/g,""),u=$("sfu").value.trim();if(!d||!u)return msg("请输入域名后缀和上游 DNS",1);const i=S.sd.findIndex(x=>x.domain==d);if(i>=0)S.sd[i].upstream=u;else S.sd.push({domain:d,upstream:u});S.sdDirty=true;$("sfd").value=$("sfu").value="";rSD()};
 $("sfs").onclick=()=>sv({split_dns:S.sd},"域名规则已保存",1,()=>{S.sdDirty=false},$("sfs"));
-$("ba").onclick=()=>{const m=$("bm").value.trim();if(!m)return msg("请输入 MAC 地址",1);sv({bypass_macs:S.bm.concat([m])},"已添加绕过",1,()=>{$("bm").value=""},$("ba"))};
-$("pa").onclick=()=>{const m=$("pm").value.trim();if(!m)return msg("请输入 MAC 地址",1);sv({paused_macs:S.pm.concat([m])},"已暂停上网",1,()=>{$("pm").value=""},$("pa"))};
+$("ba").onclick=()=>{const m=$("bm").value.trim();if(!m)return msg("请输入 MAC 地址",1);sv(()=>({bypass_macs:S.bm.concat([m])}),"已添加绕过",1,()=>{$("bm").value=""},$("ba"))};
+$("pa").onclick=()=>{const m=$("pm").value.trim();if(!m)return msg("请输入 MAC 地址",1);sv(()=>({paused_macs:S.pm.concat([m])}),"已暂停上网",1,()=>{$("pm").value=""},$("pa"))};
 $("ha").onclick=()=>{const d=$("hd").value.trim().toLowerCase(),ip=$("hi").value.trim();if(!d||!ip)return msg("请输入域名和 IP",1);S.h[d]=ip;S.hDirty=true;$("hd").value=$("hi").value="";rH()};
 $("sh").onclick=()=>sv({hosts:S.h},"Hosts 已保存",1,()=>{S.hDirty=false},$("sh"));
 $("ws").onclick=()=>wol($("wm").value,$("wn").value,false,$("ws"));$("wv").onclick=()=>wol($("wm").value,$("wn").value,true,$("wv"));

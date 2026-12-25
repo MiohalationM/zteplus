@@ -220,7 +220,13 @@ func buildPackOptions(dir, manifestPath, mainPath, target, format string, xzEntr
 		extra[entry] = mainPath
 	}
 	var priv ed25519.PrivateKey
+	var keyFile os.FileInfo
 	if keyPath != "" {
+		var err error
+		keyFile, err = os.Stat(keyPath)
+		if err != nil {
+			return rpkg.PackOptions{}, err
+		}
 		raw, err := os.ReadFile(keyPath)
 		if err != nil {
 			return rpkg.PackOptions{}, err
@@ -231,11 +237,12 @@ func buildPackOptions(dir, manifestPath, mainPath, target, format string, xzEntr
 		}
 	}
 	return rpkg.PackOptions{
-		Format:       format,
-		XZEntry:      xzEntry,
-		PrivateKey:   priv,
-		ArchOverride: target,
-		ExtraFiles:   extra,
+		Format:         format,
+		XZEntry:        xzEntry,
+		PrivateKey:     priv,
+		SigningKeyFile: keyFile,
+		ArchOverride:   target,
+		ExtraFiles:     extra,
 	}, nil
 }
 

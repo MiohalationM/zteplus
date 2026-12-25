@@ -3077,6 +3077,36 @@ test('ReleaseModal performs 2-step chained install and shows inline SpaceCleanup
     assert.equal(closedAfterChain, true)
     chainDropRunner.unmount()
 
+    // A background runtime completion must survive a render during onInstalled.
+    stepCalls.length = 0
+    step1Done = false
+    closedAfterChain = false
+    let pollRuntime
+    const oldTimer = globalThis.window.setTimeout
+    globalThis.window.setTimeout = (fn) => { pollRuntime = fn; return 1 }
+    const doneProgress = globalThis.__pmApi.marketProgress
+    globalThis.__pmApi.marketProgress = async () => {
+      globalThis.__pmApi.marketProgress = doneProgress
+      return { ...(await doneProgress()), active: true, phase: 'installing' }
+    }
+    const bgRunner = createHookRunner(ReleaseModal)
+    bgRunner.render({ ...baseProps, preferredVariant: 'shared', onInstalled: async () => { bgRunner.render() } })
+    await new Promise((r) => setImmediate(r))
+    bgRunner.render()
+    collectNodes(bgRunner.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0].props.onClick()
+    await new Promise((r) => setImmediate(r))
+    bgRunner.render()
+    assert.equal(stepCalls.length, 1)
+    pollRuntime()
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(stepCalls, [
+      [OFFICIAL_RUNTIME_REPO, 920, undefined],
+      [props.repo, 501, undefined],
+    ])
+    assert.equal(closedAfterChain, true)
+    bgRunner.unmount()
+    globalThis.window.setTimeout = oldTimer
+
     // 5. H1: step 1 failure keeps retry targeting step 1 (runtime), NOT skipping to step 2!
     //    M2: when runtimeStorage='internal' and target is USB, step 1 preserves 'internal'.
     const retryCalls = []

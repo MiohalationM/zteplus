@@ -195,8 +195,10 @@ func hasMatchingSharedRuntime(host marketHostInfo) bool {
 				return true
 			}
 		}
+		alias := rpkghost.OfficialAppletNameForPlugin(slug)
 		for _, applet := range host.BuiltinApplets {
-			if strings.EqualFold(strings.TrimSpace(applet), slug) {
+			applet = strings.TrimSpace(applet)
+			if strings.EqualFold(applet, slug) || strings.EqualFold(applet, alias) {
 				return true
 			}
 		}

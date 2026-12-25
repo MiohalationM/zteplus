@@ -166,6 +166,8 @@ func (m *Monitor) Tick() model.TrafficSample {
 		if m.dailyWANBytes == nil {
 			m.dailyWANBytes = map[string]model.WANBucketBytes{}
 		}
+		// Only consecutive samples on active interfaces share a baseline.
+		nextNet := make(map[string]netCounters, len(slots))
 		for _, sl := range slots {
 			nc := nets[sl.Iface]
 			var rxD, txD uint64
@@ -180,7 +182,7 @@ func (m *Monitor) Tick() model.TrafficSample {
 				rxB = int64(float64(rxD) * 8 / dt)
 				txB = int64(float64(txD) * 8 / dt)
 			}
-			m.lastNet[sl.Iface] = nc
+			nextNet[sl.Iface] = nc
 			aggRxDelta += rxD
 			aggTxDelta += txD
 			aggRxBps += rxB
@@ -202,6 +204,7 @@ func (m *Monitor) Tick() model.TrafficSample {
 				DailyRxBytes: dcur.RxBytes, DailyTxBytes: dcur.TxBytes,
 			})
 		}
+		m.lastNet = nextNet
 		primary := slots[0].Iface
 		for _, sl := range slots {
 			if sl.Up {
@@ -275,6 +278,7 @@ func (m *Monitor) Tick() model.TrafficSample {
 			txBps = int64(float64(txDelta) * 8 / dt)
 		}
 	}
+	clear(m.lastNet)
 	m.lastNet[iface] = nc
 	m.lastIface = iface
 	m.lastAt, m.lastRx, m.lastTx, m.haveLast = now, nc.Rx, nc.Tx, true

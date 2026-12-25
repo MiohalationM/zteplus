@@ -266,7 +266,7 @@ test('conditional random_upgrade switch row and About copy remain intact', async
 
 test('USB backup helpers build distinct API path vs download URL and BackupCard renders cleanly', async () => {
   const { usbBackupPath, usbBackupDownloadURL } = await systemModPromise
-  const sampleName = 'zteplus-backup-20261225-213000.json'
+  const sampleName = 'zteplus-backup-20261225-213000.zteplus'
   assert.equal(usbBackupPath(sampleName), `/system/backup/usb/${sampleName}`)
   assert.equal(usbBackupDownloadURL(sampleName), `/api/v1/system/backup/usb/${sampleName}`)
 
