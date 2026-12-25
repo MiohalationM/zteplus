@@ -5,14 +5,22 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"zteplus/internal/config"
 	"zteplus/internal/model"
+	"zteplus/internal/rpkg"
 	"zteplus/internal/rpkghost"
 	"zteplus/internal/util"
+)
+
+const (
+	defaultPluginWANWaitMax     = 20 * time.Second
+	defaultPluginWANWaitPoll    = 500 * time.Millisecond
+	defaultPluginWANSettleDelay = 1 * time.Second
 )
 
 var errPluginHostUnavailable = errors.New("插件登记或更新记录不可用，请在本机检查原件并重启主程序")
@@ -31,6 +39,10 @@ type pluginHost struct {
 	waitForConfirm bool
 	confirmed      chan struct{}
 	confirmOnce    sync.Once
+	wanWaitForce   atomic.Bool
+	wanWaitMax     time.Duration
+	wanWaitPoll    time.Duration
+	wanSettleDelay time.Duration
 }
 
 func (a *App) pluginDisablePath() string { return a.store.Path() + ".plugins-disabled" }
@@ -127,6 +139,104 @@ func (a *App) pluginTrialConfirmed() {
 	}
 }
 
+func hasAutostartNetworkPlugin(m *rpkghost.Manager) bool {
+	if m == nil {
+		return false
+	}
+	for _, item := range m.List().Items {
+		if !item.Autostart || item.Manifest.Kind == rpkg.KindRuntime {
+			continue
+		}
+		if item.NetworkStatus.DNSActive || item.NetworkStatus.RedirectActive {
+			return true
+		}
+		dnsScope := strings.ToLower(strings.TrimSpace(item.NetworkConfig.DNSScope))
+		redirScope := strings.ToLower(strings.TrimSpace(item.NetworkConfig.RedirectScope))
+		if dnsScope == "lan" || dnsScope == "devices" || redirScope == "lan" || redirScope == "devices" {
+			return true
+		}
+		if n := item.Manifest.Network; n != nil {
+			hasDNS := n.DNSPort > 0 || n.AutoDNSPort
+			hasRedir := n.RedirectTCPPort > 0 || n.AutoRedirectTCP || n.RedirectUDPPort > 0 || n.AutoRedirectUDP
+			if (hasDNS && dnsScope != "off") || (hasRedir && redirScope != "off") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *App) shouldWaitPluginWAN(m *rpkghost.Manager) bool {
+	if a.opts.Plane != nil && !a.pluginHost.wanWaitForce.Load() {
+		return false
+	}
+	if a.mon != nil && a.wanLinkUp(a.mon.WAN()) {
+		return false
+	}
+	return hasAutostartNetworkPlugin(m)
+}
+
+func (a *App) pluginWANWaitTiming() (maxWait, pollInterval, settleDelay time.Duration) {
+	h := &a.pluginHost
+	maxWait = h.wanWaitMax
+	if maxWait <= 0 {
+		maxWait = defaultPluginWANWaitMax
+	}
+	pollInterval = h.wanWaitPoll
+	if pollInterval <= 0 {
+		pollInterval = defaultPluginWANWaitPoll
+	}
+	settleDelay = h.wanSettleDelay
+	if settleDelay <= 0 {
+		settleDelay = defaultPluginWANSettleDelay
+	}
+	return maxWait, pollInterval, settleDelay
+}
+
+func (a *App) waitForPluginWAN(ctx, boot context.Context) bool {
+	h := &a.pluginHost
+	maxWait, pollInterval, settleDelay := a.pluginWANWaitTiming()
+	start := time.Now()
+	deadline := time.NewTimer(maxWait)
+	defer deadline.Stop()
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		if boot.Err() != nil || h.closing.Load() || a.pluginsDisabled() {
+			return false
+		}
+		if a.mon != nil && a.wanLinkUp(a.mon.WAN()) {
+			if settleDelay > 0 {
+				settle := time.NewTimer(settleDelay)
+				select {
+				case <-boot.Done():
+					settle.Stop()
+					return false
+				case <-settle.C:
+				}
+			}
+			if boot.Err() != nil || h.closing.Load() || a.pluginsDisabled() {
+				return false
+			}
+			a.maybeRetrySNTP(ctx, true)
+			a.log.Printf("plugins: WAN link ready after %s, starting plugins", time.Since(start).Round(time.Millisecond))
+			return true
+		}
+		select {
+		case <-boot.Done():
+			return false
+		case <-deadline.C:
+			if boot.Err() != nil || h.closing.Load() || a.pluginsDisabled() {
+				return false
+			}
+			a.log.Printf("plugins: WAN wait timed out after %s, proceeding with plugin autostart", maxWait)
+			return true
+		case <-ticker.C:
+		}
+	}
+}
+
 // ActivatePlugins waits independently of daemon startup. The caller must pass
 // a nil probe if the private maintenance socket could not be opened.
 func (a *App) ActivatePlugins(ctx context.Context, probe func(context.Context) error) {
@@ -160,7 +270,12 @@ func (a *App) ActivatePlugins(ctx context.Context, probe func(context.Context) e
 		}
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	muLocked := true
+	defer func() {
+		if muLocked {
+			h.mu.Unlock()
+		}
+	}()
 	if checkCtx.Err() != nil || h.ready.Load() {
 		return
 	}
@@ -179,6 +294,34 @@ func (a *App) ActivatePlugins(ctx context.Context, probe func(context.Context) e
 		a.pluginWarning("部分插件登记异常，已隔离并保留原件")
 	}
 	go a.runSignedHost(ctx, m)
+	if a.shouldWaitPluginWAN(m) {
+		if a.pluginsDisabled() || h.closing.Load() || ctx.Err() != nil {
+			return
+		}
+		boot, bootCancel := context.WithCancel(ctx)
+		h.bootCancel.Store(&bootCancel)
+		defer func() {
+			h.bootCancel.Store(nil)
+			bootCancel()
+		}()
+		muLocked = false
+		h.mu.Unlock()
+		proceed := a.waitForPluginWAN(ctx, boot)
+		h.mu.Lock()
+		muLocked = true
+		if !proceed || boot.Err() != nil || a.pluginsDisabled() || h.closing.Load() {
+			return
+		}
+		if err := a.corePluginError(); err != nil {
+			a.pluginWarning(err.Error())
+			return
+		}
+		if h.signed.Load() != m {
+			return
+		}
+		m.Autostart(boot)
+		return
+	}
 	a.autostartUntilRescue(ctx, m.Autostart)
 }
 

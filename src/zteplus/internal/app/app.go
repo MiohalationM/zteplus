@@ -153,12 +153,18 @@ type App struct {
 	hwRefreshed time.Time
 	wifiDrv     wifi.Driver
 
-	started     time.Time
-	clockMu     sync.Mutex
-	clockRes    clock.StartupResult
-	alerts      *util.Ring[model.Alert]
-	alertReady  chan struct{}
-	deviceReads chan struct{}
+	started         time.Time
+	clockMu         sync.Mutex
+	clockRes        clock.StartupResult
+	sntpRetryMu     sync.Mutex
+	sntpRetryActive bool
+	sntpRetryLast   time.Time
+	sntpBaseCtx     context.Context
+	sntpBaseCancel  context.CancelFunc
+	sntpClosed      bool
+	alerts          *util.Ring[model.Alert]
+	alertReady      chan struct{}
+	deviceReads     chan struct{}
 
 	// modeMu serialises every operation that changes capture/DNS state.
 	// Lock hierarchy: snapMu -> feedMu -> pluginHost.mu -> m.mu -> modeMu -> dnsSyncMu -> leaf locks.
@@ -468,9 +474,10 @@ func New(opts Options) (*App, error) {
 	a.vendor = stewards.NewVendorOrch("/proc", cfg.Dataplane.UUDPorts)
 	a.notify = stewards.NewCenter(
 		cfg.Notifications,
-		notifyHTTPClientWithGuard(
+		notifyHTTPClientWithDNSGuard(
 			filepath.Join(filepath.Dir(store.Path()), "ca-certificates.crt"),
 			bindAddr,
+			realDNSPort,
 			consolePort(cfg.Listen), 9090, 9099, 8085, 8086,
 		),
 		stewards.DefaultEndpoints(),
@@ -548,16 +555,20 @@ func (a *App) dpBlocked() bool {
 	return a.dpEngineBlockedErr() != nil
 }
 
-func (a *App) healStockDevAndLegacySSH(ctx context.Context, cfg config.Config) {
+func (a *App) isStockZTERouter(ctx context.Context) bool {
 	// Never touch host /dev or /Plugin/ssh32/start.sh in offline tests (mock Plane)
 	// or on non-ZTE platforms (Generic / OpenWrt / MiWiFi).
 	if a.opts.Plane != nil {
-		return
+		return false
 	}
 	if a.plat != nil && !a.plat.SupportsStockTuning() {
-		return
+		return false
 	}
-	if !(platform.ZTEAdapter{}).Detect(ctx, nil) {
+	return (platform.ZTEAdapter{}).Detect(ctx, nil)
+}
+
+func (a *App) healStockDevAndLegacySSH(ctx context.Context, cfg config.Config) {
+	if !a.isStockZTERouter(ctx) {
 		return
 	}
 	res, err := platform.HealShadowedDev(cfg.RuntimeDir)
@@ -579,13 +590,39 @@ func (a *App) healStockDevAndLegacySSH(ctx context.Context, cfg config.Config) {
 	}
 }
 
+func (a *App) recheckStockDevAfterBoot(ctx context.Context, delay time.Duration) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+		if ctx.Err() != nil {
+			return
+		}
+		a.healStockDevAndLegacySSH(ctx, a.store.Get())
+	}
+}
+
 // Start brings the daemon up in the mandated order.
 func (a *App) Start(ctx context.Context) (outcomeErr error) {
 	defer func() { a.recordOutcome("system.start", outcomeErr) }()
+	a.sntpRetryMu.Lock()
+	if a.sntpBaseCancel != nil {
+		a.sntpBaseCancel()
+	}
+	daemonCtx, daemonCancel := context.WithCancel(ctx)
+	a.sntpBaseCtx = daemonCtx
+	a.sntpBaseCancel = daemonCancel
+	a.sntpClosed = false
+	a.sntpRetryMu.Unlock()
 	a.live.Store(true)
 	cfg := a.store.Get()
 	a.sweepStaleUpdateStagingFiles(cfg.RuntimeDir)
 	a.healStockDevAndLegacySSH(ctx, cfg)
+	if a.isStockZTERouter(ctx) {
+		go a.recheckStockDevAfterBoot(daemonCtx, 30*time.Second)
+	}
 	// 1. Clock guard first: never start TLS-dependent work on a 1970 clock.
 	a.setClockResult(a.clockStartup(ctx))
 	// 2. Verify the iptables generation before touching anything.
@@ -616,6 +653,9 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 	a.mon.Tick()
 	a.publishWANEvent(a.mon.WAN())
 	a.applyDeviceTraffic(devs, true)
+	if a.opts.Plane == nil {
+		a.vendor.Scan()
+	}
 	if !dpBlocked {
 		a.syncAccess(ctx, true)
 
@@ -682,6 +722,18 @@ func (a *App) Close(ctx context.Context) error {
 	var first error
 	a.closeOnce.Do(func() {
 		a.pluginHost.closing.Store(true)
+		if cancel := a.pluginHost.bootCancel.Load(); cancel != nil {
+			(*cancel)()
+		}
+		a.sntpRetryMu.Lock()
+		a.sntpClosed = true
+		sntpCancel := a.sntpBaseCancel
+		a.sntpBaseCancel = nil
+		a.sntpBaseCtx = nil
+		a.sntpRetryMu.Unlock()
+		if sntpCancel != nil {
+			sntpCancel()
+		}
 		// Wait briefly for any in-flight control-plane flash update to finish
 		// before tearing down or syscall.Exec relaunching.
 		waitUpdateOp := func() bool {
@@ -801,6 +853,71 @@ func (a *App) setClockResult(res clock.StartupResult) {
 	a.clockMu.Unlock()
 }
 
+const (
+	sntpRetryCooldown        = 2 * time.Minute
+	sntpRetryTimeout         = 8 * time.Second
+	notifyFallbackDNSTimeout = 3 * time.Second
+)
+
+func (a *App) sntpParentCtx() context.Context {
+	a.sntpRetryMu.Lock()
+	ctx := a.sntpBaseCtx
+	a.sntpRetryMu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+// maybeRetrySNTP triggers a bounded background SNTP sync after WAN becomes
+// ready when cold-boot clockStartup failed before ppp0 finished dialing.
+func (a *App) maybeRetrySNTP(ctx context.Context, wanJustUp bool) {
+	if !a.live.Load() || a.opts.NoClockWrite || a.ClockResult().SNTPOK {
+		return
+	}
+	// Keep offline mock-plane tests from ever firing real SNTP traffic.
+	if a.opts.Plane != nil && a.opts.ClockSync == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = a.sntpParentCtx()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	now := a.now()
+	a.sntpRetryMu.Lock()
+	if a.sntpClosed || a.sntpRetryActive {
+		a.sntpRetryMu.Unlock()
+		return
+	}
+	bypassCooldown := wanJustUp && a.sntpRetryLast.IsZero()
+	if !bypassCooldown && !a.sntpRetryLast.IsZero() {
+		elapsed := now.Sub(a.sntpRetryLast)
+		if elapsed >= 0 && elapsed < sntpRetryCooldown {
+			a.sntpRetryMu.Unlock()
+			return
+		}
+	}
+	a.sntpRetryActive = true
+	a.sntpRetryLast = now
+	a.sntpRetryMu.Unlock()
+
+	go func() {
+		defer func() {
+			a.sntpRetryMu.Lock()
+			a.sntpRetryActive = false
+			a.sntpRetryMu.Unlock()
+		}()
+		retryCtx, cancel := context.WithTimeout(ctx, sntpRetryTimeout)
+		defer cancel()
+		st, _ := a.SyncClock(retryCtx)
+		if st.SNTPOK {
+			a.log.Printf("clock guard: post-wan sntp synced (%s)", st.Time)
+		}
+	}()
+}
+
 // Store exposes the config store.
 func (a *App) Store() *config.Store { return a.store }
 
@@ -864,9 +981,13 @@ func notifyHTTPClient(caPath string) *http.Client {
 }
 
 func notifyHTTPClientWithGuard(caPath, routerIP string, blockedPorts ...int) *http.Client {
+	return notifyHTTPClientWithDNSGuard(caPath, routerIP, 0, blockedPorts...)
+}
+
+func notifyHTTPClientWithDNSGuard(caPath, routerIP string, realDNSPort int, blockedPorts ...int) *http.Client {
 	tr := &http.Transport{
 		DisableKeepAlives: true,
-		DialContext:       notifyDialer(routerIP, blockedPorts),
+		DialContext:       notifyDialer(routerIP, realDNSPort, blockedPorts),
 	}
 	if pool, err := util.LoadCertPool(caPath); err == nil {
 		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
@@ -882,8 +1003,18 @@ func notifyHTTPClientWithGuard(caPath, routerIP string, blockedPorts ...int) *ht
 	}
 }
 
-func notifyDialer(routerIP string, blockedPorts []int) func(context.Context, string, string) (net.Conn, error) {
+func notifyDialer(routerIP string, realDNSPort int, blockedPorts []int) func(context.Context, string, string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: -1}
+	return notifyDialerWithDeps(routerIP, realDNSPort, blockedPorts, net.DefaultResolver.LookupNetIP, dialer.DialContext)
+}
+
+func notifyDialerWithDeps(
+	routerIP string,
+	realDNSPort int,
+	blockedPorts []int,
+	primaryLookup func(context.Context, string, string) ([]netip.Addr, error),
+	dialFn func(context.Context, string, string) (net.Conn, error),
+) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -897,7 +1028,23 @@ func notifyDialer(routerIP string, blockedPorts []int) func(context.Context, str
 		if ip, err := netip.ParseAddr(host); err == nil {
 			ips = []netip.Addr{ip}
 		} else {
-			ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			ips, err = primaryLookup(ctx, "ip", host)
+			if err != nil && ctx.Err() == nil && realDNSPort > 0 && realDNSPort <= 65535 {
+				fbCtx, fbCancel := context.WithTimeout(ctx, notifyFallbackDNSTimeout)
+				fbAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(realDNSPort))
+				fbRes := &net.Resolver{
+					PreferGo: true,
+					Dial: func(dctx context.Context, netName, _ string) (net.Conn, error) {
+						var d net.Dialer
+						if netName == "" {
+							netName = "udp"
+						}
+						return d.DialContext(dctx, netName, fbAddr)
+					},
+				}
+				ips, err = fbRes.LookupNetIP(fbCtx, "ip", host)
+				fbCancel()
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -914,7 +1061,7 @@ func notifyDialer(routerIP string, blockedPorts []int) func(context.Context, str
 		var lastErr error
 		for _, raw := range ips {
 			ip := raw.Unmap()
-			c, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), portStr))
+			c, err := dialFn(ctx, network, net.JoinHostPort(ip.String(), portStr))
 			if err == nil {
 				return c, nil
 			}
@@ -1256,6 +1403,9 @@ func (a *App) reconcileLoop(ctx context.Context) {
 				_ = a.sec.CheckCached(ctx, 60*time.Second)
 			}
 			a.vendor.Scan()
+			if a.wanLinkUp(a.mon.WAN()) {
+				a.maybeRetrySNTP(ctx, false)
+			}
 			a.inspectHealth()
 		}
 	}
@@ -1521,6 +1671,9 @@ func (a *App) publishWANEvent(wan model.WANStatus) {
 	if !emit {
 		return
 	}
+	if up {
+		a.maybeRetrySNTP(a.sntpParentCtx(), true)
+	}
 	if m := a.pluginHost.signed.Load(); m != nil {
 		m.PublishHostEvent("wan_changed", map[string]any{
 			"iface": iface,
@@ -1729,6 +1882,10 @@ func (a *App) Status() model.Status {
 	if safe {
 		recoveryState = "safe_mode"
 	}
+	vendorState := a.vendor.Last().UU.State
+	if vendorState == "" {
+		vendorState = "ready"
+	}
 	st := model.Status{
 		CPU:  cpuStatus(),
 		Time: time.Now(), Version: model.Version, Build: buildStamp,
@@ -1750,7 +1907,7 @@ func (a *App) Status() model.Status {
 			a.secGuardSteward(),
 			{ID: "net-monitor", Name: "流量监控", Enabled: true, State: "active", Summary: "2s 实时 + 24h 曲线"},
 			{ID: "device-policy", Name: "设备策略", Enabled: true, State: "active"},
-			{ID: "vendor-orch", Name: "UU/玩辰共存", Enabled: true, State: a.vendor.Last().UU.State},
+			{ID: "vendor-orch", Name: "UU/玩辰共存", Enabled: true, State: vendorState},
 			{ID: "notify-center", Name: "通知中心", Enabled: true, State: "ready"},
 			{ID: "home-ha-bridge", Name: "Home Assistant", Enabled: true, State: "ready"},
 			{ID: "ipv6-guard", Name: "IPv6 端口放行", Enabled: true, State: "ready"},
