@@ -176,6 +176,7 @@ See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and [`docs/devices/README.m
 | **ZTE BE5100 Pro+** | `SR7110` | `V1.0.0.4B8.8000+` | ✅ Verified | ✅ Full |
 | **ZTE BE5100** | `SR7100` | `V1.0.0.4B8.8000+` | ✅ Verified | ✅ Full |
 | **ZTE BE3600 Pro** | `SR7011` | `V1.0.0.2B4.8000+` | ✅ Verified | ✅ Compact |
+| **[ZTE AX3000 Pro+](docs/devices/SR6110.md)** | `SR6110` | `V1.0.0.5B7.8000+` | ✅ Verified | 🧪 Lite ARM64 (Beta) |
 | **ZTE AX3000** | `E2631` | `V1.0.0.7B6.8000+` | ✅ Verified | 🧪 Lite (Beta) |
 | **Other ZTE / ZXHN Models** | Retail & Carrier `ZXHN` | — | 🤝 PRs Welcome | 🤝 AI-Assisted |
 

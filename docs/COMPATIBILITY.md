@@ -1,6 +1,6 @@
 # 兼容性矩阵
 
-当前公开发行版本为 **`v2.2.0`**（主程序正式版，插件生态与 USB 扩展存储标注 Beta），已登记 **8 款**中兴原厂路由器（其中 7 款完成全链路实机验收，问天 BE7200 Max 已完成装机/运行/重启实测、卸载待补验）。下表的实机标记适用于档案中记录的固件与功能。
+当前公开发行版本为 **`v2.2.0`**（主程序正式版，插件生态与 USB 扩展存储标注 Beta），已登记 **9 款**中兴原厂路由器（其中 8 款完成全链路实机验收，问天 BE7200 Max 已完成装机/运行/重启实测、卸载待补验）。下表的实机标记适用于档案中记录的固件与功能。
 
 | 新增功能 | 首发目标 | 当前证据与后续验证 |
 |---|---|---|
@@ -13,7 +13,7 @@
 ## 支持级别说明
 
 - **Tier 1（`ZTEPlus-Tool` 独立工具箱）**：支持原厂 `config.bin` 冷备与往返校验、开关 Telnet、一键固化公钥 SSH（Dropbear）与关闭静默升级，无需安装 ZTEPlus 面板。
-- **`ZTEPlus-Lite (Beta)`（`lite_beta`）**：面向无独立 `/Plugin` 分区的 32 位 ARMv5/v6 软浮点机型（如 `ZXHN E2631`），提供隔离驻留 `/status/zteplus-lite` 的静态 Dropbear SSH 与轻量增强面板（双核解锁、加密 DoT DNS、全屋通用隐私/恶意/追踪域名过滤与定时自动刷新、IPv6 DNS 防逃逸、在线设备列表与 `bypass_macs` 单设备免劫持、自定义 Hosts、WOL、原厂 UU 安全暂停开关、离线 `:9099` 控制台及单槽 `.rpkg` 插件 Beta），不含 AI MCP、原厂无线/硬件调优与 `cgroups` 硬隔离。
+- **`ZTEPlus-Lite (Beta)`（`lite_beta`）**：面向无独立 `/Plugin` 分区的 `256 MiB` 内存机型（涵盖 32 位 ARMv5 软浮点 `ZXHN E2631` 与 64 位 ARM64 `ZXSLC SR6110`），提供隔离驻留 `/status/zteplus-lite` 的静态 Dropbear SSH 与轻量增强面板（双核解锁、加密 DoT DNS、全屋通用隐私/恶意/追踪域名过滤与定时自动刷新、IPv6 DNS 防逃逸、在线设备列表与 `bypass_macs` 单设备免劫持、自定义 Hosts、WOL、原厂 UU 安全暂停开关、离线 `:9099` 控制台及单槽 `.rpkg` 插件 Beta），不含 AI MCP、原厂无线/硬件调优与 `cgroups` 硬隔离。
 - **Tier 2（完整 `ZTEPlus` 套件）**：在 Tier 1 基础上完整支持零刷机 `/Plugin` Web 控制台、全屋加密 DNS（DoT/DoH）与通用隐私/恶意/追踪域名过滤、设备管控、家庭实用工具、`.rpkg` 扩展插件（Beta）、原厂硬件调优与 AI MCP（公开纯净合规版不预置任何第三方转发核心）。对于 `256 MiB` RAM 且具备 `/Plugin` 分区的机型（如 `ZXSLC SR7011`），启用 **`Tier 2 紧凑档 · 256M`**（`TierCompact` + Layout 2 Direct-ELF、`GOMEMLIMIT=24MiB`、`cgroup v1` memory `64 MiB`）。
 
 | 机型 | 后台型号 | 固件 | Tier 1 (`ZTEPlus-Tool`) | Tier 2 (`ZTEPlus`) | 说明 |
@@ -25,6 +25,7 @@
 | **巡天 BE5100 Pro+** | **ZXSLC SR7110**（主板 `E3710P`） | **V1.0.0.4B8.8000+** | ✅ **真机验证** | ✅ **真机验证** | 与 BE5100 / SR7310 同属 4B8 固件族（`ZX279133` + 512 MiB DDR + 128 MiB NAND + MT7992 Wi-Fi 7 + 双 2.5G/双 1G + `/proc/tempsensor`）；已完成 Type-4 纯净冷备往返校验（实机发现并修复 `plain_size % 16 == 0` 满块补零边界）、纯原厂 Web 开 Telnet、独立 `PluginInfo` 永久 SSH 与 `:9099` / `ZTEPLUS_DNS6_GUARD` 双冷启自启、Level-3 微创写/回滚与 `standard`/`full` 零残留彻底还原原厂（安装后 `/Plugin` 仍余 `20.1 MiB`），详见 [`docs/devices/SR7110.md`](devices/SR7110.md) |
 | **巡天 BE5100** | **ZXSLC SR7100** | **V1.0.0.4B8.8000+** | ✅ **真机验证** | ✅ **现行主力** | 首批主力实测基线（512 MiB 标准档位参考机）；已完成带载只读验证、独立 `PluginInfo` 永久 SSH 自启与静默升级闭锁，双槽已同步为 4/4 |
 | **巡天 BE3600 Pro** | **ZXSLC SR7011**（`FwDescription: ZXSLC SR7010`） | **V1.0.0.2B4.8000+** | ✅ **真机验证** | ✅ **真机验证**<br /><sub>Tier 2 紧凑档 · 256M</sub> | `ZX279129` 双核 A53 `aarch64` @ 1 GHz（含真硬件 `AES/PMULL/SHA1/SHA2` CE）+ `Linux 6.1.33` + `256 MiB` Winbond RAM（`MemTotal 201.1 MiB`，无 Swap/ZRAM）+ `128 MiB` NAND（`/Plugin` `30 MiB` 总计 / `25.94 MiB` 空余）+ `MT7993` Wi-Fi 7（暴露标准 2 行 `WLANBase`）+ 1×2.5G/3×1G + `FFE v3.6.6`（`20,000` 流）；已完成全链路真机验收：Type-4 往返校验（`SR7010Key80718010`）、精简 `BusyBox v1.17.2` 免降级校验与静态 `aarch64-linux-musl` Dropbear 2026.94（含 `musl libc` MIT）+ `QDCfg` 离线自启（保护 `/Plugin/ybb/`；路由模式有效，桥接模式跳过）、Layout 2 Direct-ELF 安装（`/Plugin` 仍余 `11.56 MiB`）、离线冷启 `60.6s` 全自动就绪（`cgroup v1` `64 MiB` 硬限）及 `standard` / `full + config.bin` 两档零残留彻底还原原厂，详见 [`docs/devices/SR7011.md`](devices/SR7011.md) |
+| **巡天 AX3000 Pro+** | **ZXSLC SR6110** | **V1.0.0.5B7.8000+** | ✅ **真机验证（`lite_beta`）**<br /><sub>冷备 / 开关 Telnet / 静态 ARM64 持久 SSH / 还原</sub> | 🧪 **`ZTEPlus-Lite (ARM64 Beta)`**<br /><sub>✅ 真机验证</sub> | Wi-Fi 6 双 2.5G + 双 1G 机型（`ZX279133` 双核 `aarch64` @ 1 GHz + `Linux 5.4.196` + `256 MiB` DDR + `128 MiB` NAND 18 分区全 `0` 坏块 + `MT7916` Wi-Fi 6 + `FFE 3.6.6` `12,288` 流，无独立 `/Plugin` 分区与 `PluginInfo`）；已完成全链路真机验收：`SR6110Key80618010` 往返校验、内置静态 ARM64 Dropbear 2026.94 + `owdpts` 持久 SSH（`t=61s` 冷启自启，关 `:23` 与 5 项静默升级）、`ZTEPlus-Lite ARM64`（`1.52 MiB`，装后 `/status` 余 **`2.80–2.82 MiB`**，常驻 **`VmRSS 7.61 MiB`**，双核解锁 `0-1`，在线 `:1055` DNS **`8,327.9 QPS`**，`t=133s` 冷启双自启）及 `standard` / `full + config.bin` 两档零残留彻底还原原厂。**诚实边界**：受无 `/Plugin` 分区与 256 MiB 内存限制，不含 AI MCP 与原厂无线/FFE 调优。详见 [`docs/devices/SR6110.md`](devices/SR6110.md) |
 | **巡天 AX3000** | **ZXHN E2631**（主板 `E1630`） | **V1.0.0.7B6.8000+**（实测 `7B6` / `8B8`） | ✅ **真机验证（`lite_beta`）**<br /><sub>冷备 / 开关 Telnet / 静态 ARMv5 持久 SSH / 还原</sub> | 🧪 **`ZTEPlus-Lite (Beta)`**<br /><sub>✅ 真机验证</sub> | Wi-Fi 6 代际平台（32 位 `armv7l` 软浮点 `ZX279128S` 无 VFP/NEON + `256 MiB` DDR + `Linux 4.1.25` 无 `cgroups` + uClibc `0.9.33.2` + 无独立 `/Plugin` 分区与 `PluginInfo`）；已完成 `7B6` 与 `8B8` 双版本全链路实测：`E2631Key13515211` 往返校验、免重启关断 `:23`、`/status/zteplus-lite/ssh` 静态 Dropbear（`musl libc` MIT）、`ZTEPlus-Lite`（安装后 `/status` 余 `2.76 MiB`；双核解锁、1970 时钟护栏、严格无 `'unsafe-inline'` CSP、DoT DNS、在线设备 + `bypass_macs`、定时自动刷新广告规则、Hosts、WOL、UU 安全暂停开关）及两档零残留还原。**诚实边界**：不支持 AI MCP、原厂无线与 FFE 调优及 `cgroups` 硬隔离。详见 [`docs/devices/E2631.md`](devices/E2631.md) |
 | 晴天 BE5100 Pro+ | ZXSLC SR7115 | V1.0.0.3B7 / 4B8+ | 🟡 同平台推断 | ⚪ 待实测 | 同一 CSP 固件族、同系 Type-4 密钥前缀；欢迎提交实测 PR |
 | 巡天 BE5100 | ZXSLC SR7100 | V1.0.0.3B7.8000 | ✅ 历史基线 | ⚪ 已停止维护 | 早期研究基线（备份/SSH/基准已实测）；Phase 1 聚焦 4B8+，不再维护旧代兼容 |

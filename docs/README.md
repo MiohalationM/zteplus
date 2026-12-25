@@ -41,6 +41,7 @@ docs/
 │   ├── SR7410.md                      # 中兴问天 BE7200 Pro+（ZXSLC SR7410）
 │   ├── SR7420.md                      # 中兴问天 BE7200 Max（ZXSLC SR7420）
 │   ├── SR1010.md                      # 中兴星云 MAX（ZXSLC SR1010 · 纯有线全 2.5G）
+│   ├── SR6110.md                      # 中兴巡天 AX3000 Pro+（ZXSLC SR6110 · ZTEPlus-Lite ARM64 Beta）
 │   ├── E2631.md                       # 中兴巡天 AX3000（ZXHN E2631 · ZTEPlus-Lite Beta）
 │   ├── CASE-STUDY-SR7410.md           # 问天 BE7200 Pro+ 双阶段适配与三层架构实战案例
 │   └── profiles-contract.json         # 机型公开白名单契约（供离线一致性校验）
