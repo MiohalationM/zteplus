@@ -838,12 +838,28 @@ func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, pre
 		telErr error
 	)
 	const maxTelnetAttempts = 60
+	shellTimeouts := 0
 	waitStart := time.Now()
 	for attempt := 0; attempt < maxTelnetAttempts; attempt++ {
 		tr, telErr = deps.openTelnet(ctx, telReq)
 		if telErr == nil && tr != nil {
-			Emit(emit, StepTelnet, TotalSteps, "Telnet 登录成功", "临时管理通道已就绪", LevelInfo, 32)
-			return tr, true, true, telReq.TelnetPassword, nil
+			if _, _, rc, probeErr := tr.Run(ctx, ":"); probeErr == nil && rc == 0 {
+				Emit(emit, StepTelnet, TotalSteps, "Telnet 登录成功", "临时管理通道已就绪", LevelInfo, 32)
+				return tr, true, true, telReq.TelnetPassword, nil
+			} else {
+				_ = tr.Close()
+				if probeErr != nil {
+					telErr = fmt.Errorf("Telnet 登录后 Shell 未就绪: %w", probeErr)
+					if errors.Is(probeErr, telnet.ErrTimeout) {
+						shellTimeouts++
+						if shellTimeouts >= 2 {
+							break
+						}
+					}
+				} else {
+					telErr = fmt.Errorf("Telnet 登录后 Shell 探针返回 rc=%d", rc)
+				}
+			}
 		}
 		if errors.Is(telErr, telnet.ErrAuthFailed) {
 			break
