@@ -1092,7 +1092,7 @@ func dialPublicWithTimeout(perIP time.Duration) func(context.Context, string, st
 		if err != nil {
 			return nil, err
 		}
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		ips, err := lookupFeedIPs(ctx, "ip", host)
 		if err != nil {
 			return nil, err
 		}

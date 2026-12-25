@@ -472,6 +472,7 @@ func New(opts Options) (*App, error) {
 		MinUploadMiB: cfg.PCDN.MinUploadMiB, WindowMinutes: cfg.PCDN.WindowMinutes,
 	})
 	a.vendor = stewards.NewVendorOrch("/proc", cfg.Dataplane.UUDPorts)
+	setFeedLocalDNSPort(realDNSPort)
 	a.notify = stewards.NewCenter(
 		cfg.Notifications,
 		notifyHTTPClientWithDNSGuard(
