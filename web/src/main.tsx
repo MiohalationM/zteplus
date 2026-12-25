@@ -12,6 +12,7 @@ import {
   CircleUserRound,
   Cpu,
   Ellipsis,
+  Globe,
   LayoutDashboard,
   History,
   LoaderCircle,
@@ -85,6 +86,7 @@ const pages = {
   traffic: lazyPage(() => import('./traffic').then((m) => ({ default: m.Traffic }))),
   devices: lazyPage(() => import('./devices').then((m) => ({ default: m.Devices }))),
   adblock: lazyPage(() => import('./adblock').then((m) => ({ default: m.Adblock }))),
+  remote: lazyPage(() => import('./remote')),
   plugins: lazyPage(() => import('./plugins')),
   network: lazyPage(() => import('./network')),
   ai: lazyPage(() => import('./ai').then((m) => ({ default: m.AIPage }))),
@@ -97,6 +99,7 @@ const icons = {
   traffic: Activity,
   devices: MonitorSmartphone,
   adblock: ShieldCheck,
+  remote: Globe,
   plugins: Box,
   network: Wrench,
   ai: Sparkles,
@@ -105,7 +108,7 @@ const icons = {
 const mobilePages: Page[] = ['home', 'devices', 'adblock', 'plugins']
 const groups: Page[][] = [
   ['home', 'devices', 'traffic'],
-  ['adblock', 'network', 'plugins'],
+  ['adblock', 'remote', 'network', 'plugins'],
   ['ai', 'system'],
 ]
 // Old bookmarks keep working: /dns opens the DNS tab, /mcp opens AI & MCP,
@@ -119,7 +122,7 @@ const aliases: Record<string, { page: Page; tab?: string }> = {
 function resolveRoute(): { page: Page; tab?: string } {
   const path = location.pathname.replace(/\/$/, '')
   const name = path.replace(/^\//, '')
-  if (name === 'plugins') return { page: 'plugins', tab: location.search || undefined }
+  if (name === 'plugins' || name === 'remote') return { page: name, tab: location.search || undefined }
   if (aliases[name]) return aliases[name]
   const page = names(pages).find((p) => href(p) === path)
   const queryTab = new URLSearchParams(location.search).get('tab') || undefined
@@ -849,7 +852,7 @@ function Console({ leave }: { leave: () => void }) {
       </a>
     )
   }
-  const moreOrder: Page[] = ['traffic', 'network', 'ai', 'system']
+  const moreOrder: Page[] = ['traffic', 'remote', 'network', 'ai', 'system']
   const pluginNav = (more: boolean) =>
     menu.length > 0 ? (
       <div key="mounted-plugins">

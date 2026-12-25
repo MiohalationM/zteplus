@@ -100,6 +100,12 @@ export async function pluginControl(
   return api(`/rpkg/${encodeURIComponent(id)}/${action}`, 'POST', {})
 }
 
+export function clearPluginRollback(
+  id: string,
+): Promise<{ ok: boolean; id: string; freed_bytes: number; item?: PluginItem }> {
+  return api(`/rpkg/${encodeURIComponent(id)}/rollback`, 'DELETE')
+}
+
 export async function fetchPluginLogs(id: string): Promise<string> {
   const res = await api<{ logs: string }>(`/rpkg/${encodeURIComponent(id)}/logs`)
   return res.logs ?? ''

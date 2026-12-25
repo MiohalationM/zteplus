@@ -1,6 +1,7 @@
 import { useState } from 'preact/hooks'
 import { HousePlug, LockKeyhole, Network, Plus, Power, RefreshCw, Settings2, Smartphone, Trash2, Wifi } from 'lucide-preact'
 import { api, useRemote } from './api'
+import { ExtensionStrip } from './ext-strip'
 import { t } from './i18n'
 import type { Device } from './model'
 import {
@@ -731,6 +732,17 @@ export default function NetworkTools() {
         <SideStoreCard />
         <Bridge />
       </div>
+      <ExtensionStrip
+        title="网络扩展"
+        items={[
+          {
+            id: 'ddns',
+            repo: 'MiohalationM/zteplus-plugin-ddns',
+            name: '动态域名 DDNS',
+            desc: '自动将变化的公网 IPv4 / IPv6 同步到域名解析。',
+          },
+        ]}
+      />
     </div>
   )
 }

@@ -7,15 +7,19 @@ import { api, useRemote } from './api'
 import type { Device, HardwareProfile } from './model'
 import { Marketplace, ReleaseModal } from './plugin-market'
 import {
-  allSchemaFields, describeUploadProgress, formatCpuAffinity, formatDynamicPorts, hasNetworkHook, mergeReleaseStats, recommendedStorageTarget, sigLabel,
+  allSchemaFields, canSwitchToLightVariant, describeUploadProgress, formatCpuAffinity, formatDynamicPorts,
+  hasNetworkHook, isSpaceShortageError, mergeReleaseStats, OFFICIAL_RUNTIME_ID, parseRuntimeOutdatedError,
+  recommendedStorageTarget, sigLabel,
   type ActionResult, type BackupPluginRecipe, type MarketRelease, type MarketReleaseStat, type NetworkScope,
-  type PluginInventory, type PluginItem, type RpkgReport, type StorageTarget, type UIField, type USBStorageStatus,
+  type PluginInventory, type PluginItem, type RpkgReport, type RuntimeOutdatedInfo, type StorageTarget,
+  type UIField, type USBStorageStatus,
 } from './rpkg'
 import {
   applyBackupPluginRecipe, bindUSBVolume, clearBackupPluginRecipes, configurePlugin, deletePluginIcon,
   ejectUSBVolume, fetchPluginConfig, fetchPluginLogs, inspectPackage, installPackage,
   pluginControl, runCustomAction, unbindUSBVolume, uploadPluginIcon, type UploadProgress,
 } from './rpkg-api'
+import { SpaceCleanupPanel } from './space-cleanup'
 import { Badge, Button, bytes, Card, Confirm, Failure, Loader, Modal, Password, Select, Selection, Toggle, useAction, useConsole, useModalClose, type Close } from './ui'
 
 const dnsScopeOptions = [
@@ -56,7 +60,7 @@ type Dialog =
   | { kind: 'config'; item: PluginItem }
   | { kind: 'logs'; item: PluginItem }
   | { kind: 'usb' }
-  | { kind: 'market-release'; repo: string }
+  | { kind: 'market-release'; repo: string; preferredVariant?: 'shared' }
 
 const sameRec = (a: Record<string, unknown>, b: Record<string, unknown>) => {
   const keys = new Set([...Object.keys(a), ...Object.keys(b)])
@@ -79,7 +83,14 @@ export function ImportModal({
   reload,
   initialFile,
   usbStatus,
-}: Close & { items: PluginItem[]; reload: () => Promise<void>; initialFile?: File; usbStatus?: USBStorageStatus }) {
+  onOpenMarketRepo,
+}: Close & {
+  items: PluginItem[]
+  reload: (installed?: PluginItem) => Promise<void>
+  initialFile?: File
+  usbStatus?: USBStorageStatus
+  onOpenMarketRepo?: (repo: string, preferredVariant?: 'shared') => void
+}) {
   const { notify } = useConsole()
   const action = useAction()
   const dismissRef = useRef(close)
@@ -95,6 +106,7 @@ export function ImportModal({
   const [report, setReport] = useState<RpkgReport>()
   const [inspecting, setInspecting] = useState(false)
   const [inspectError, setInspectError] = useState('')
+  const [runtimeOutdated, setRuntimeOutdated] = useState<RuntimeOutdatedInfo>()
   const [busyOp, setBusyOp] = useState<'' | 'install' | 'install_start'>('')
   const [transferStage, setTransferStage] = useState<'' | 'inspect' | 'install' | 'start'>('')
   const [uploadState, setUploadState] = useState<UploadProgress>({ loaded: 0, total: 0, speedBps: 0 })
@@ -132,6 +144,7 @@ export function ImportModal({
     const reqId = ++reqIdRef.current
     setReport(undefined)
     setInspectError('')
+    setRuntimeOutdated(undefined)
     if (!file) {
       setInspecting(false)
       setTransferStage('')
@@ -188,6 +201,7 @@ export function ImportModal({
     if (!pkgFile || usbRequiredBlocked) return
     setBusyOp(startNow ? 'install_start' : 'install')
     setTransferStage('install')
+    setRuntimeOutdated(undefined)
     setUploadState({ loaded: 0, total: pkgFile.size, speedBps: 0 })
     try {
       const installed = await installPackage(pkgFile, (p) => setUploadState(p), requestStorage)
@@ -201,7 +215,7 @@ export function ImportModal({
           startErr = e instanceof Error ? e.message : String(e)
         }
       }
-      await reload()
+      await reload(installed)
       dismissRef.current()
       const verb = isUpgrade ? '更新' : '安装'
       notify(
@@ -214,6 +228,10 @@ export function ImportModal({
             : `插件已${verb}`,
         startErr ? 'warn' : 'ok',
       )
+    } catch (e) {
+      const outdated = parseRuntimeOutdatedError(e)
+      if (outdated) setRuntimeOutdated(outdated)
+      throw e
     } finally {
       setBusyOp('')
       setTransferStage('')
@@ -388,7 +406,29 @@ export function ImportModal({
           </div>
         )}
 
-        <Failure error={inspectError || action.error} />
+        <Failure error={inspectError || action.error}>
+          {runtimeOutdated?.requiredRepo && onOpenMarketRepo && !action.busy && (
+            <div class="market-err-actions">
+              <button
+                type="button"
+                class="market-err-action"
+                onClick={() => onOpenMarketRepo(runtimeOutdated.requiredRepo!)}
+              >
+                安装或升级官方公共组件
+              </button>
+            </div>
+          )}
+        </Failure>
+        {(isSpaceShortageError(inspectError || action.error) || !!report?.warnings?.some(isSpaceShortageError)) && !action.busy && (
+          <SpaceCleanupPanel
+            onFreed={() => reload()}
+            onRetry={() => {
+              if (inspectError && pkgFile) void runInspect(pkgFile, requestStorage)
+              else if (canInstall) void action.run(() => doInstall(!isNonRunnable))
+            }}
+            onSwitchLight={onOpenMarketRepo ? (repo) => onOpenMarketRepo(repo, 'shared') : undefined}
+          />
+        )}
         <div class="modal-foot">
           <Button disabled={action.busy} onClick={() => dismissRef.current()}>取消</Button>
           {isNonRunnable ? (
@@ -1032,12 +1072,16 @@ function LogsModal({ item, close }: Close & { item: PluginItem }) {
 export function PluginCard({
   item,
   available,
+  hasBoxInstalled = false,
   onOpenDialog,
+  onRemoved,
   reload,
 }: {
   item: PluginItem
   available: boolean
+  hasBoxInstalled?: boolean
   onOpenDialog: (d: Dialog) => void
+  onRemoved?: (item: PluginItem) => void
   reload: () => Promise<void>
 }) {
   const { notify } = useConsole()
@@ -1112,7 +1156,7 @@ export function PluginCard({
   const stateLabel = isPage
     ? '可访问'
     : isRuntime
-      ? '共享运行时'
+      ? '官方公共组件'
       : item.running
         ? '运行中'
         : item.state === 'starting'
@@ -1131,8 +1175,10 @@ export function PluginCard({
   const hasWebUI = !!(item.web_ui_path && (item.running || isPage))
   const customActions = m.actions ?? []
   const canRestart = item.running && !isPage && !isRuntime
+  const canLight = canSwitchToLightVariant(item, hasBoxInstalled)
   const hasTopMenuItems =
     canRestart ||
+    canLight ||
     customActions.length > 0 ||
     hasWebUI ||
     !!(item.direct_ui_url && item.running) ||
@@ -1200,7 +1246,7 @@ export function PluginCard({
           <div class="hint"><small>{item.runtime_summary.text}</small></div>
         )}
         {item.missing_dependency && (
-          <div class="hint amber"><small>缺少共享运行时：{item.missing_dependency}</small></div>
+          <div class="hint amber"><small>缺少官方公共组件：{item.missing_dependency}</small></div>
         )}
         {item.last_error && (
           <div class="hint amber rpkg-err"><small>{item.last_error}</small></div>
@@ -1236,9 +1282,18 @@ export function PluginCard({
           )}
           {cpuLabel && <span class="rpkg-meta-item">{cpuLabel}</span>}
           {dynamicPorts.length > 0 && (
-            <span class="rpkg-meta-item" title="当前运行时动态分配的本机端口">
+            <span class="rpkg-meta-item" title="动态分配的本机端口">
               {dynamicPorts.join(' · ')}
             </span>
+          )}
+          {canLight && item.market_repo && (
+            <button
+              type="button"
+              class="rpkg-meta-btn"
+              onClick={() => onOpenDialog({ kind: 'market-release', repo: item.market_repo!, preferredVariant: 'shared' })}
+            >
+              切轻量版
+            </button>
           )}
           {item.network_status.dns_active && (
             <Badge
@@ -1332,6 +1387,18 @@ export function PluginCard({
                 <span>重启插件</span>
               </button>
             )}
+            {canLight && item.market_repo && (
+              <button
+                type="button"
+                class="rpkg-menu-item"
+                role="menuitem"
+                disabled={action.busy}
+                onClick={() => { closeMore(); onOpenDialog({ kind: 'market-release', repo: item.market_repo!, preferredVariant: 'shared' }) }}
+              >
+                <Zap size={15} />
+                <span>切轻量版</span>
+              </button>
+            )}
             {customActions.map((act) => (
               <button
                 key={act.id}
@@ -1407,6 +1474,7 @@ export function PluginCard({
           success={confirmOp === 'remove' ? `已卸载 ${m.name}` : `已回退至 v${item.previous_version}`}
           task={async () => {
             await pluginControl(item.id, confirmOp)
+            if (confirmOp === 'remove') onRemoved?.(item)
             await reload()
           }}
         >
@@ -1588,6 +1656,9 @@ export default function PluginsPage() {
   }, [syncKey, source.reload])
   const [dialog, setDialog] = useState<Dialog>()
   const [view, setView] = useState<'installed' | 'market'>('installed')
+  const [orphanRuntimeHint, setOrphanRuntimeHint] = useState<boolean>(false)
+  const [runtimeRestartIds, setRuntimeRestartIds] = useState<string[]>([])
+  const [hintBusy, setHintBusy] = useState(false)
   const [releaseStats, setReleaseStats] = useState<Record<string, MarketReleaseStat>>({})
   const handleReleaseLoaded = (repoName: string, rel: MarketRelease) => {
     setReleaseStats((prev) => mergeReleaseStats(prev, repoName, rel))
@@ -1596,6 +1667,67 @@ export default function PluginsPage() {
   const pageDragDepth = useRef(0)
   const inv = source.data
   const items = inv?.items ?? []
+  const boxItem = items.find((i) => i.id === OFFICIAL_RUNTIME_ID)
+  const hasBoxInstalled = !!boxItem
+
+  function handlePluginRemoved(removed: PluginItem) {
+    if (removed.id === OFFICIAL_RUNTIME_ID) {
+      setOrphanRuntimeHint(false)
+      setRuntimeRestartIds([])
+      return
+    }
+    const deps = boxItem?.depended_by ?? []
+    if (boxItem && deps.length === 1 && deps[0] === removed.id) {
+      setOrphanRuntimeHint(true)
+    }
+  }
+
+  async function refreshAfterInstall(installed?: PluginItem) {
+    if (installed && (installed.id === OFFICIAL_RUNTIME_ID || installed.manifest.kind === 'runtime')) {
+      const prevRunningDeps = items
+        .filter(
+          (i) =>
+            i.running &&
+            i.id !== installed.id &&
+            (i.manifest.requires_pkg?.id === installed.id || (boxItem?.depended_by?.includes(i.id) ?? false)),
+        )
+        .map((i) => i.id)
+      if (prevRunningDeps.length > 0) setRuntimeRestartIds(prevRunningDeps)
+    }
+    await refreshAll()
+  }
+
+  async function removeOrphanBox() {
+    if (hintBusy) return
+    setHintBusy(true)
+    try {
+      await pluginControl(OFFICIAL_RUNTIME_ID, 'remove')
+      setOrphanRuntimeHint(false)
+      await refreshAll()
+      notify('已卸载官方公共组件 zteplus-box')
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e), 'warn')
+    } finally {
+      setHintBusy(false)
+    }
+  }
+
+  async function restartDependentPlugins() {
+    if (hintBusy || !runtimeRestartIds.length) return
+    setHintBusy(true)
+    try {
+      for (const id of runtimeRestartIds) {
+        await pluginControl(id, 'restart')
+      }
+      setRuntimeRestartIds([])
+      await refreshAll()
+      notify('已重启依赖插件')
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e), 'warn')
+    } finally {
+      setHintBusy(false)
+    }
+  }
   const usbStatus = usbSource.data
   const showUSBButton = Boolean(
     status.hardware?.usb?.present ||
@@ -1779,6 +1911,43 @@ export default function PluginsPage() {
 
       {view === 'installed' ? (
         <>
+          {orphanRuntimeHint && boxItem && (boxItem.depended_by?.length ?? 0) === 0 && (
+            <div class="hint amber rpkg-banner" role="status">
+              <div class="rpkg-banner-copy">
+                <small>
+                  官方公共组件 zteplus-box 已无依赖插件，卸载可释放{' '}
+                  {boxItem.disk_bytes ? bytes(boxItem.disk_bytes) : '约 2.8 MiB'} 闪存空间。
+                </small>
+              </div>
+              <div class="row wrap rpkg-gap-xs">
+                <Button kind="danger" class="inline-btn" busy={hintBusy} onClick={() => void removeOrphanBox()}>
+                  一键卸载
+                </Button>
+                <Button kind="ghost" class="inline-btn" disabled={hintBusy} onClick={() => setOrphanRuntimeHint(false)}>
+                  暂不
+                </Button>
+              </div>
+            </div>
+          )}
+          {runtimeRestartIds.length > 0 && (
+            <div class="hint blue rpkg-banner" role="status">
+              <div class="rpkg-banner-copy">
+                <small>
+                  官方公共组件已更新，建议重启{' '}
+                  {runtimeRestartIds.map((id) => items.find((i) => i.id === id)?.manifest.name || id).join('、')}
+                  以使用新版组件。
+                </small>
+              </div>
+              <div class="row wrap rpkg-gap-xs">
+                <Button kind="primary" class="inline-btn" busy={hintBusy} onClick={() => void restartDependentPlugins()}>
+                  一键重启
+                </Button>
+                <Button kind="ghost" class="inline-btn" disabled={hintBusy} onClick={() => setRuntimeRestartIds([])}>
+                  忽略
+                </Button>
+              </div>
+            </div>
+          )}
           {recipes.length > 0 && (
             <Card
               title={`待恢复的插件配置配方 (${recipes.length})`}
@@ -1888,7 +2057,9 @@ export default function PluginsPage() {
                   key={item.id}
                   item={item}
                   available={!!inv?.available}
+                  hasBoxInstalled={hasBoxInstalled}
                   onOpenDialog={setDialog}
+                  onRemoved={handlePluginRemoved}
                   reload={refreshAll}
                 />
               ))}
@@ -1900,7 +2071,7 @@ export default function PluginsPage() {
           installedItems={items}
           releaseStats={releaseStats}
           onReleaseLoaded={handleReleaseLoaded}
-          onInstalled={refreshAll}
+          onInstalled={refreshAfterInstall}
           onOpenImport={() => setDialog({ kind: 'import' })}
         />
       )}
@@ -1909,9 +2080,10 @@ export default function PluginsPage() {
         <ImportModal
           close={() => setDialog(undefined)}
           items={items}
-          reload={refreshAll}
+          reload={refreshAfterInstall}
           initialFile={dialog.file}
           usbStatus={usbStatus}
+          onOpenMarketRepo={(repo, preferredVariant) => setDialog({ kind: 'market-release', repo, preferredVariant })}
         />
       )}
       {dialog?.kind === 'config' && <ConfigModal item={dialog.item} close={() => setDialog(undefined)} reload={refreshAll} />}
@@ -1922,11 +2094,13 @@ export default function PluginsPage() {
       {dialog?.kind === 'market-release' && (
         <ReleaseModal
           repo={dialog.repo}
+          preferredVariant={dialog.preferredVariant}
           installed={items.find((i) => i.market_repo?.toLowerCase() === dialog.repo.toLowerCase())}
           close={() => setDialog(undefined)}
-          onInstalled={refreshAll}
+          onInstalled={refreshAfterInstall}
           onOpenImport={() => setDialog({ kind: 'import' })}
           onReleaseLoaded={handleReleaseLoaded}
+          onSwitchRepo={(nextRepo) => setDialog({ kind: 'market-release', repo: nextRepo, preferredVariant: 'shared' })}
         />
       )}
     </div>

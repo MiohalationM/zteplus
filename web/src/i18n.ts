@@ -6,6 +6,7 @@ export const t = {
     traffic: '流量监控',
     devices: '联网设备',
     adblock: 'DNS 与域名过滤',
+    remote: '远程访问',
     plugins: '插件中心',
     network: '实用工具',
     ai: 'AI 与 MCP',

@@ -8,7 +8,7 @@ async function loadModule(relPath) {
   const stubPlugin = {
     name: 'stub-ui-deps',
     setup(build) {
-      build.onResolve({ filter: /^(preact|lucide-preact|\.\/api|\.\/ui|\.\/devices|\.\/adblock|\.\/chart|\.\/ai|\.\/maintenance|\.\/notifications|\.\/network-summary)$/ }, (args) => ({
+      build.onResolve({ filter: /^(preact|lucide-preact|\.\/api|\.\/ui|\.\/devices|\.\/adblock|\.\/chart|\.\/ai|\.\/ext-strip|\.\/maintenance|\.\/notifications|\.\/network-summary)$/ }, (args) => ({
         path: args.path,
         namespace: 'stub',
       }))
@@ -22,7 +22,7 @@ async function loadModule(relPath) {
           export const useCallback = noop, useEffect = noop, useLayoutEffect = noop, useMemo = noop, useRef = () => ({ current: 0 }), useState = () => [null, noop]
           export const jsx = noop, jsxs = noop, Fragment = noop, lazy = noop, Suspense = noop
           export const api = noop, useRemote = noop, waitAndReload = noop
-          export const chartScale = () => 1, DeviceList = noop, GuardQuick = noop, AICard = noop, DiagnosticsCard = noop, MaintenanceSection = noop, Notifications = noop, UpdateCard = noop, networkRows = () => []
+          export const chartScale = () => 1, DeviceList = noop, ExtensionStrip = noop, GuardQuick = noop, AICard = noop, DiagnosticsCard = noop, MaintenanceSection = noop, Notifications = noop, UpdateCard = noop, networkRows = () => []
           export const Activity = noop, AlertTriangle = noop, Archive = noop, ArrowDown = noop, ArrowUp = noop, ArrowUpRight = noop, BookOpen = noop, Bot = noop, Box = noop, Cable = noop, Check = noop, CheckCircle2 = noop, ChevronDown = noop, ChevronRight = noop, Clock = noop, Clock3 = noop, Copy = noop, Cpu = noop, Download = noop, Eye = noop, EyeOff = noop, FileDown = noop, Globe = noop, HardDrive = noop, HeartPulse = noop, Info = noop, ListFilter = noop, LoaderCircle = noop, Lock = noop, MemoryStick = noop, Network = noop, Pencil = noop, Pin = noop, Plus = noop, RefreshCw = noop, RotateCcw = noop, Router = noop, Search = noop, Shield = noop, ShieldAlert = noop, ShieldCheck = noop, Sparkles = noop, Stethoscope = noop, Trash2 = noop, TrendingUp = noop, Upload = noop, Wifi = noop, X = noop, Zap = noop
           export const Badge = noop, Button = noop, Card = noop, Confirm = noop, CopyButton = noop, Empty = noop, Facts = noop, Failure = noop, Link = noop, Loader = noop, Meter = noop, Metric = noop, Modal = noop, Password = noop, Read = noop, Select = noop, Selection = noop, State = noop, Tabs = noop, Toggle = noop
           export const bytes = String, copyText = noop, count = String, names = Object.keys, percent = String, speed = String, time = (v) => v || '—', uptime = String, useAction = noop, useConsole = noop

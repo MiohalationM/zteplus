@@ -160,6 +160,8 @@ export type PluginItem = {
   usb_volume_id?: string
   pid?: number
   rss_bytes?: number
+  disk_bytes?: number
+  prev_bytes?: number
   cgroup_active?: boolean
   started_at?: string
   last_error?: string
@@ -259,8 +261,58 @@ export function hasNetworkHook(m: RpkgManifest): boolean {
   )
 }
 
+export const OFFICIAL_RUNTIME_ID = 'zteplus-box'
+export const OFFICIAL_RUNTIME_REPO = 'MiohalationM/zteplus-plugin-box'
+
+export const CATEGORY_OWNED_PLUGINS: Readonly<Record<string, 'remote'>> = {
+  'ssh-tunnel': 'remote',
+  'wg-panel': 'remote',
+  'tailscale-ui': 'remote',
+}
+
 export function menuPlacements(list: Placement[]): Placement[] {
-  return (list ?? []).filter((p) => p.mount === 'menu' && (p.running || p.kind === 'page'))
+  return (list ?? []).filter(
+    (p) =>
+      p.mount === 'menu' &&
+      (p.running || p.kind === 'page') &&
+      !Object.prototype.hasOwnProperty.call(CATEGORY_OWNED_PLUGINS, p.id),
+  )
+}
+
+export function canSwitchToLightVariant(item: PluginItem, hasBoxInstalled: boolean): boolean {
+  if (!hasBoxInstalled || item.manifest.kind === 'runtime' || item.id === OFFICIAL_RUNTIME_ID) return false
+  const repo = (item.market_repo ?? '').trim().toLowerCase()
+  if (!repo.startsWith('miohalationm/zteplus-plugin-')) return false
+  return !item.manifest.requires_pkg || (item.disk_bytes ?? 0) > 512 * 1024
+}
+
+export function isSpaceShortageError(err?: string): boolean {
+  if (!err) return false
+  return /可用闪存空间不足|insufficient_space|\bspace\b|空间不足|闪存空间/i.test(err)
+}
+
+export type RuntimeOutdatedInfo = {
+  message: string
+  requiredId?: string
+  requiredMinVersion?: string
+  installedVersion?: string
+  requiredRepo?: string
+}
+
+export function parseRuntimeOutdatedError(err: unknown): RuntimeOutdatedInfo | undefined {
+  if (!err || typeof err !== 'object') return undefined
+  const e = err as { code?: unknown; message?: unknown; details?: Record<string, unknown> }
+  const code = typeof e.code === 'string' ? e.code : ''
+  const detailErr = typeof e.details?.error === 'string' ? e.details.error : ''
+  if (code !== 'runtime_outdated' && detailErr !== 'runtime_outdated') return undefined
+  const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
+  return {
+    message: typeof e.message === 'string' && e.message.trim() ? e.message.trim() : '官方公共组件版本过低或未安装',
+    requiredId: str(e.details?.required_id),
+    requiredMinVersion: str(e.details?.required_min_version),
+    installedVersion: str(e.details?.installed_version),
+    requiredRepo: str(e.details?.required_repo) ?? OFFICIAL_RUNTIME_REPO,
+  }
 }
 
 export type StorageTarget = 'internal' | 'usb'
@@ -414,7 +466,11 @@ export type MarketRelease = {
   usb_free_bytes?: number
   usb_budget_bytes?: number
   installed_runtimes?: string[]
+  installed_runtime_versions?: Record<string, string>
   shared_runtime_matched?: boolean
+  shared_runtime_repo?: string
+  shared_package_id?: number
+  standalone_package_id?: number
   builtin_applets?: string[]
   repo_topics?: string[]
   repo_topics_known?: boolean
@@ -747,10 +803,47 @@ export function pickRecommendedPackage(
 }
 
 export function marketVariantLabel(variant?: MarketAsset['variant']): string {
-  if (variant === 'full') return '完整版'
+  if (variant === 'full') return '独立版'
   if (variant === 'slim') return '精简版'
-  if (variant === 'shared') return '薄壳 · 共享运行时'
+  if (variant === 'shared') return '轻量版'
   return ''
+}
+
+export type SmartInstallPlan = {
+  mode: 'normal' | 'shared_ready' | 'chain_runtime'
+  sharedAsset?: MarketAsset
+  standaloneAsset?: MarketAsset
+  sharedRuntimeRepo?: string
+}
+
+export function resolveSmartInstallPlan(
+  rel: Pick<
+    MarketRelease,
+    | 'assets'
+    | 'shared_package_id'
+    | 'standalone_package_id'
+    | 'shared_runtime_repo'
+    | 'shared_runtime_matched'
+    | 'plugin_budget_bytes'
+  >,
+  storage: StorageTarget = 'internal',
+): SmartInstallPlan {
+  const sharedId = (rel.shared_package_id ?? 0) > 0 ? rel.shared_package_id! : 0
+  const sharedRepo = rel.shared_runtime_repo?.trim() || ''
+  const standaloneId = (rel.standalone_package_id ?? 0) > 0 ? rel.standalone_package_id! : 0
+  const sharedAsset = sharedId ? rel.assets.find((a) => a.id === sharedId) : undefined
+  const standaloneAsset = standaloneId ? rel.assets.find((a) => a.id === standaloneId) : undefined
+  if (!sharedAsset || !sharedRepo || !canInstallMarketPackage(sharedAsset, storage)) {
+    return { mode: 'normal' }
+  }
+  if (rel.shared_runtime_matched === true) {
+    return { mode: 'shared_ready', sharedAsset, standaloneAsset, sharedRuntimeRepo: sharedRepo }
+  }
+  const budgetFits = storage === 'usb' || rel.plugin_budget_bytes == null || rel.plugin_budget_bytes >= 3 * 1024 * 1024
+  if (budgetFits) {
+    return { mode: 'chain_runtime', sharedAsset, standaloneAsset, sharedRuntimeRepo: sharedRepo }
+  }
+  return { mode: 'normal', sharedAsset, standaloneAsset, sharedRuntimeRepo: sharedRepo }
 }
 
 export function formatPackageOptionLabel(
@@ -846,7 +939,7 @@ export function marketPackageHint(
     const hasSupport = hasRuntime || hasBuiltin
     const runtimeParts = [
       hasRuntime
-        ? (rel.installed_runtimes?.length ? `已安装 ${rel.installed_runtimes.join('、')}` : '已安装兼容运行时')
+        ? (rel.installed_runtimes?.length ? `已安装 ${rel.installed_runtimes.join('、')}` : '已安装官方公共组件')
         : '',
       hasBuiltin ? `内置支持 ${rel.builtin_applets!.join('、')}` : '',
     ].filter(Boolean)
@@ -864,8 +957,8 @@ export function marketPackageHint(
       }
     }
     return hasSupport
-      ? { tone: 'blue', text: `薄壳变体需配合共享运行时（${runtimeParts.join('，')}）` }
-      : { tone: 'amber', text: '薄壳变体不含内置运行时，需配合共享运行时（如 zteplus-box）使用' }
+      ? { tone: 'blue', text: `轻量版需配合官方公共组件：${runtimeParts.join('，')}` }
+      : { tone: 'amber', text: '轻量版需配合官方公共组件 zteplus-box 使用' }
   }
   if (rel.recommended_reason && (!rel.recommended_package_id || selected.id === rel.recommended_package_id)) {
     return { tone: 'blue', text: rel.recommended_reason }

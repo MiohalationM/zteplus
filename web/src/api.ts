@@ -15,33 +15,41 @@ export function parseApiFailure(
   status: number,
   raw: string,
   errorMap: Record<string, string> = {},
-): { code: string; message: string } {
-  let failure: { error?: string; code?: string; message?: string } = {}
+): { code: string; message: string; details?: Record<string, unknown> } {
+  let failure: Record<string, unknown> = {}
   try {
-    failure = JSON.parse(raw)
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      failure = parsed as Record<string, unknown>
+    }
   } catch {
     /* upstream can send plain text */
   }
-  const code = failure?.code || failure?.error || `HTTP ${status}`
-  const fallback = failure?.message || (failure?.code && failure?.error ? failure.error : code)
-  return { code, message: errorMap[code] || fallback }
+  const fCode = typeof failure.code === 'string' ? failure.code : ''
+  const fError = typeof failure.error === 'string' ? failure.error : ''
+  const fMsg = typeof failure.message === 'string' ? failure.message : ''
+  const code = fCode || fError || `HTTP ${status}`
+  const fallback = fMsg || (fCode && fError ? fError : code)
+  return { code, message: errorMap[code] || fallback, details: Object.keys(failure).length ? failure : undefined }
 }
 
 export class ApiError extends Error {
   code: string
   retryAfter: number
   status: number
-  constructor(code: string, message: string, retryAfter = 0, status = 0) {
+  details?: Record<string, unknown>
+  constructor(code: string, message: string, retryAfter = 0, status = 0, details?: Record<string, unknown>) {
     super(message)
     this.code = code
     this.retryAfter = retryAfter
     this.status = status
+    this.details = details
   }
 }
 
 export function parseApiError(status: number, raw: string, retryAfterHeader?: string | null): ApiError {
-  const { code, message } = parseApiFailure(status, raw, t.errors)
-  return new ApiError(code, message, Number(retryAfterHeader), status)
+  const { code, message, details } = parseApiFailure(status, raw, t.errors)
+  return new ApiError(code, message, Number(retryAfterHeader), status, details)
 }
 
 export class RequestAbortedError extends Error {

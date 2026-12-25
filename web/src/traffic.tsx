@@ -16,6 +16,7 @@ import {
 import { useRemote } from './api'
 import { chartScale } from './chart'
 import { DeviceList } from './devices'
+import { ExtensionStrip } from './ext-strip'
 import { GuardQuick } from './adblock'
 import { t } from './i18n'
 import type { Rate } from './model'
@@ -609,6 +610,29 @@ export function Traffic() {
       <Plot />
       <WANStats />
       <DeviceList view="rank" />
+      <ExtensionStrip
+        title="流量与诊断扩展"
+        items={[
+          {
+            id: 'smart-qos',
+            repo: 'MiohalationM/zteplus-plugin-smart-qos',
+            name: '智能 QoS 流控',
+            desc: '大流量下载时保障游戏与音视频通话低延迟。',
+          },
+          {
+            id: 'lan-speed',
+            repo: 'MiohalationM/zteplus-plugin-lan-speed',
+            name: '内网测速',
+            desc: '实测手机、电脑到路由器的无线与有线速率。',
+          },
+          {
+            id: 'net-capture',
+            repo: 'MiohalationM/zteplus-plugin-net-capture',
+            name: '抓包诊断',
+            desc: '按设备抓包排查断流、慢加载与协议异常。',
+          },
+        ]}
+      />
     </div>
   )
 }

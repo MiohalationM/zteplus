@@ -3,14 +3,18 @@ import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import * as esbuild from 'esbuild'
 import {
-  allSchemaFields, canInstallMarketPackage, classifyMarketRepo, describeMarketProgress,
+  allSchemaFields, canInstallMarketPackage, canSwitchToLightVariant, CATEGORY_OWNED_PLUGINS,
+  classifyMarketRepo, describeMarketProgress,
   describeUploadProgress, devicePluginBadges, formatCpuAffinity, formatDynamicPorts, formatHookLabel,
   formatPackageOptionLabel, formatTransferBytes, hasNetworkHook, isOfficialMarketRepo,
+  isSpaceShortageError,
   MARKET_CATEGORIES, marketCategoryLabel, marketHardwareTags, marketHotScore,
   marketPackageHint, marketReleasePageUrl, marketVariantLabel, MAX_INTERNAL_PACKAGE_BYTES,
   MAX_USB_PACKAGE_BYTES, menuPlacements,
   mergeMarketProgress, mergeReleaseStats, newMarketOpId,
-  parseMarketRepoInput, pickRecommendedPackage, recommendedStorageTarget, reconcileAmbiguousInstallError,
+  OFFICIAL_RUNTIME_ID, OFFICIAL_RUNTIME_REPO,
+  parseMarketRepoInput, parseRuntimeOutdatedError, pickRecommendedPackage, recommendedStorageTarget,
+  reconcileAmbiguousInstallError, resolveSmartInstallPlan,
   sigLabel, sortMarketRepos,
   validateIconFile, validateUploadFile, visibleMarketTopics,
 } from '../src/rpkg.ts'
@@ -187,19 +191,19 @@ test('market package recommendation, labels, and hints', () => {
     pickRecommendedPackage({ assets: [liteAsset, fullAsset, pubAsset] }),
     10,
   )
-  assert.equal(marketVariantLabel('full'), '完整版')
+  assert.equal(marketVariantLabel('full'), '独立版')
   assert.equal(marketVariantLabel('slim'), '精简版')
-  assert.equal(marketVariantLabel('shared'), '薄壳 · 共享运行时')
+  assert.equal(marketVariantLabel('shared'), '轻量版')
   assert.equal(marketVariantLabel(''), '')
 
   assert.equal(
     formatPackageOptionLabel(fullAsset, 10, '19 MiB', '120 次下载'),
-    '完整版 · tailscale-arm64.rpkg · 19 MiB · 120 次下载 · 推荐',
+    '独立版 · tailscale-arm64.rpkg · 19 MiB · 120 次下载 · 推荐',
   )
   const tightFull = { ...fullAsset, fits_storage: false }
   assert.equal(
     formatPackageOptionLabel(tightFull, 11, '19 MiB'),
-    '完整版 · tailscale-arm64.rpkg · 19 MiB · 空间不足',
+    '独立版 · tailscale-arm64.rpkg · 19 MiB · 空间不足',
   )
   assert.equal(
     formatPackageOptionLabel(slimAsset, 11, '6.0 MiB'),
@@ -236,10 +240,10 @@ test('shared thin-shell variant labels, recommendation, and runtime dependency h
   const slimAsset = { id: 11, name: 'ddns-arm64-slim.rpkg', size: 5 * 1024 * 1024, variant: 'slim', arch_match: true, fits_storage: true }
   const sharedAsset = { id: 12, name: 'ddns-any-shared.rpkg', size: 2048, variant: 'shared', arch_match: true, fits_storage: true }
 
-  assert.equal(marketVariantLabel('shared'), '薄壳 · 共享运行时')
+  assert.equal(marketVariantLabel('shared'), '轻量版')
   assert.equal(
     formatPackageOptionLabel(sharedAsset, 12, '2 KiB'),
-    '薄壳 · 共享运行时 · ddns-any-shared.rpkg · 2 KiB · 推荐',
+    '轻量版 · ddns-any-shared.rpkg · 2 KiB · 推荐',
   )
 
   // Honors backend recommendation when present
@@ -278,7 +282,7 @@ test('shared thin-shell variant labels, recommendation, and runtime dependency h
       { recommended_package_id: 10, recommended_reason: '本机空间充裕，已自动匹配完整版', installed_runtimes: ['zteplus-box'] },
       sharedAsset,
     ),
-    { tone: 'blue', text: '薄壳变体需配合共享运行时（已安装 zteplus-box）' },
+    { tone: 'blue', text: '轻量版需配合官方公共组件：已安装 zteplus-box' },
   )
 
   // Hints without runtime installed
@@ -297,7 +301,7 @@ test('shared thin-shell variant labels, recommendation, and runtime dependency h
       { recommended_package_id: 10, recommended_reason: '本机空间充裕，已自动匹配完整版' },
       sharedAsset,
     ),
-    { tone: 'amber', text: '薄壳变体不含内置运行时，需配合共享运行时（如 zteplus-box）使用' },
+    { tone: 'amber', text: '轻量版需配合官方公共组件 zteplus-box 使用' },
   )
 
   // Storage and arch errors still take precedence over shared runtime hints
@@ -1057,7 +1061,7 @@ async function loadPluginMarketHarness() {
   const stubPlugin = {
     name: 'stub-plugin-market',
     setup(build) {
-      build.onResolve({ filter: /^(preact\/hooks|preact\/jsx-runtime|lucide-preact|\.\/rpkg-api|\.\/ui)$/ }, (args) => ({
+      build.onResolve({ filter: /^(preact\/hooks|preact\/jsx-runtime|lucide-preact|\.\/rpkg-api|\.\/space-cleanup|\.\/ui)$/ }, (args) => ({
         path: args.path,
         namespace: 'stub',
       }))
@@ -1101,6 +1105,12 @@ async function loadPluginMarketHarness() {
           export const marketInstall = (...args) => globalThis.__pmApi.marketInstall(...args)
           export const marketCancel = (...args) => globalThis.__pmApi.marketCancel(...args)
           export const marketProgress = (...args) => globalThis.__pmApi.marketProgress(...args)
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/space-cleanup$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const SpaceCleanupPanel = (props) => ({ type: 'SpaceCleanupPanel', props })
         `,
         loader: 'js',
       }))
@@ -1565,7 +1575,7 @@ test('ReleaseModal displays shared thin-shell badge and runtime hint for single 
     await new Promise((r) => setImmediate(r))
     multiRunner.render(props)
     const multiBadges = collectNodes(multiRunner.getTree(), (n) => typeof n.type === 'function' && n.props?.tone === 'green')
-    assert.ok(multiBadges.some((b) => flattenText(b) === '薄壳 · 共享运行时'))
+    assert.ok(multiBadges.some((b) => flattenText(b) === '轻量版'))
     assert.match(flattenText(multiRunner.getTree()), /已安装共享运行时，优先推荐薄壳变体/)
     multiRunner.unmount()
 
@@ -1586,7 +1596,7 @@ test('ReleaseModal displays shared thin-shell badge and runtime hint for single 
     await new Promise((r) => setImmediate(r))
     singleRunner.render(props)
     const singleBadges = collectNodes(singleRunner.getTree(), (n) => typeof n.type === 'function' && n.props?.tone === 'green')
-    assert.ok(singleBadges.some((b) => flattenText(b) === '薄壳 · 共享运行时'))
+    assert.ok(singleBadges.some((b) => flattenText(b) === '轻量版'))
     const amberHints = collectNodes(singleRunner.getTree(), (n) => n.type === 'div' && n.props?.class === 'hint amber')
     assert.ok(amberHints.some((h) => /需配合共享运行时如 zteplus-box 使用/.test(flattenText(h))))
     singleRunner.unmount()
@@ -1683,11 +1693,11 @@ test('validateUploadFile, recommendedStorageTarget, and USB market helpers handl
   const sharedAsset = { id: 30, name: 'tool-shared.rpkg', size: 2048, variant: 'shared', arch_match: true, fits_storage: true }
   assert.deepEqual(
     marketPackageHint({ builtin_applets: ['curl', 'jq'] }, sharedAsset),
-    { tone: 'blue', text: '薄壳变体需配合共享运行时（内置支持 curl、jq）' },
+    { tone: 'blue', text: '轻量版需配合官方公共组件：内置支持 curl、jq' },
   )
   assert.deepEqual(
     marketPackageHint({ installed_runtimes: ['zteplus-box'], builtin_applets: ['curl'] }, sharedAsset),
-    { tone: 'blue', text: '薄壳变体需配合共享运行时（已安装 zteplus-box，内置支持 curl）' },
+    { tone: 'blue', text: '轻量版需配合官方公共组件：已安装 zteplus-box，内置支持 curl' },
   )
   assert.deepEqual(
     marketPackageHint(
@@ -1724,11 +1734,11 @@ test('validateUploadFile, recommendedStorageTarget, and USB market helpers handl
   )
   assert.deepEqual(
     marketPackageHint({ installed_runtimes: ['other-rt'], shared_runtime_matched: false }, sharedUsbAsset, 'usb'),
-    { tone: 'amber', text: '薄壳变体不含内置运行时，需配合共享运行时（如 zteplus-box）使用' },
+    { tone: 'amber', text: '轻量版需配合官方公共组件 zteplus-box 使用' },
   )
   assert.deepEqual(
     marketPackageHint({ installed_runtimes: ['zteplus-box'], shared_runtime_matched: true }, sharedUsbAsset, 'usb'),
-    { tone: 'blue', text: '薄壳变体需配合共享运行时（已安装 zteplus-box）' },
+    { tone: 'blue', text: '轻量版需配合官方公共组件：已安装 zteplus-box' },
   )
 })
 
@@ -1853,7 +1863,7 @@ async function loadPluginsHarness() {
     name: 'stub-plugins',
     setup(build) {
       build.onResolve(
-        { filter: /^(preact\/hooks|preact\/jsx-runtime|lucide-preact|\.\/api|\.\/plugin-market|\.\/rpkg-api|\.\/ui)$/ },
+        { filter: /^(preact\/hooks|preact\/jsx-runtime|lucide-preact|\.\/api|\.\/plugin-market|\.\/rpkg-api|\.\/space-cleanup|\.\/ui)$/ },
         (args) => ({ path: args.path, namespace: 'stub' }),
       )
       build.onLoad({ filter: /^preact\/hooks$/, namespace: 'stub' }, () => ({
@@ -1908,6 +1918,12 @@ async function loadPluginsHarness() {
           const comp = (name) => (props) => ({ type: name, props })
           export const Marketplace = comp('Marketplace')
           export const ReleaseModal = comp('ReleaseModal')
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/space-cleanup$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const SpaceCleanupPanel = (props) => ({ type: 'SpaceCleanupPanel', props })
         `,
         loader: 'js',
       }))
@@ -2402,7 +2418,7 @@ test('M13: formatDynamicPorts, PluginCard, and ConfigModal surface dynamic ports
     const cardRunner = createHookRunner(PluginCard)
     cardRunner.render({ item: baseItem, available: true, onOpenDialog: () => {}, reload: async () => {} })
     const cardTree = cardRunner.getTree()
-    const portChip = collectNodes(cardTree, (n) => n.type === 'span' && n.props?.title === '当前运行时动态分配的本机端口')[0]
+    const portChip = collectNodes(cardTree, (n) => n.type === 'span' && n.props?.title === '动态分配的本机端口')[0]
     assert.ok(portChip)
     assert.equal(flattenText(portChip), 'Web :18080 · DNS :10531 · TCP :17892 · UDP :17893')
     const badges = collectNodes(cardTree, (n) => typeof n.type === 'function' && n.props?.tone === 'teal')
@@ -2427,7 +2443,7 @@ test('M13: formatDynamicPorts, PluginCard, and ConfigModal surface dynamic ports
       reload: async () => {},
     })
     assert.equal(
-      collectNodes(staticCardRunner.getTree(), (n) => n.type === 'span' && n.props?.title === '当前运行时动态分配的本机端口').length,
+      collectNodes(staticCardRunner.getTree(), (n) => n.type === 'span' && n.props?.title === '动态分配的本机端口').length,
       0,
     )
     const staticBadges = collectNodes(staticCardRunner.getTree(), (n) => typeof n.type === 'function' && n.props?.tone === 'teal')
@@ -2470,7 +2486,7 @@ test('A5: ReleaseModal defaults to usb when upgrading an installed USB plugin an
       sharedAsset,
       'usb',
     ),
-    { tone: 'amber', text: '薄壳变体不含内置运行时，需配合共享运行时（如 zteplus-box）使用' },
+    { tone: 'amber', text: '轻量版需配合官方公共组件 zteplus-box 使用' },
   )
 
   const { ReleaseModal } = await loadPluginMarketHarness()
@@ -2542,5 +2558,576 @@ test('A5: ReleaseModal defaults to usb when upgrading an installed USB plugin an
     globalThis.__pmApi = origPmApi
     globalThis.__pmHarness = origPmHarness
     globalThis.window = origWindow
+  }
+})
+
+test('CATEGORY_OWNED_PLUGINS deduplicates remote-access plugins from sidebar menu while keeping community plugins', () => {
+  assert.deepEqual(CATEGORY_OWNED_PLUGINS, {
+    'ssh-tunnel': 'remote',
+    'wg-panel': 'remote',
+    'tailscale-ui': 'remote',
+  })
+  const mounted = menuPlacements([
+    { id: 'ssh-tunnel', title: 'SSH 内网穿透', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/ssh-tunnel/', running: true, kind: 'service' },
+    { id: 'wg-panel', title: 'WireGuard', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/wg-panel/', running: true, kind: 'service' },
+    { id: 'tailscale-ui', title: 'Tailscale', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/tailscale-ui/', running: true, kind: 'service' },
+    { id: 'community-tool', title: '社区工具', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/community-tool/', running: true, kind: 'service' },
+    { id: 'static-page', title: '静态页', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/static-page/', running: false, kind: 'page' },
+    { id: 'stopped-svc', title: '已停止', mount: 'menu', web_ui_path: '/api/v1/rpkg-ui/stopped-svc/', running: false, kind: 'service' },
+  ])
+  assert.deepEqual(mounted.map((p) => p.id), ['community-tool', 'static-page'])
+})
+
+test('smart install plan, light-variant eligibility, space shortage detection, and runtime_outdated parsing', () => {
+  const shared = { id: 101, name: 'ddns-shared.rpkg', size: 120 * 1024, variant: 'shared', arch_match: true, fits_storage: true, fits_usb: true }
+  const full = { id: 102, name: 'ddns-full.rpkg', size: 3.2 * 1024 * 1024, variant: 'full', arch_match: true, fits_storage: true, fits_usb: true }
+
+  const chainPlan = resolveSmartInstallPlan({
+    assets: [shared, full],
+    shared_package_id: 101,
+    standalone_package_id: 102,
+    shared_runtime_repo: OFFICIAL_RUNTIME_REPO,
+    shared_runtime_matched: false,
+    plugin_budget_bytes: 5 * 1024 * 1024,
+  })
+  assert.equal(chainPlan.mode, 'chain_runtime')
+  assert.equal(chainPlan.sharedAsset?.id, 101)
+  assert.equal(chainPlan.standaloneAsset?.id, 102)
+
+  const tightPlan = resolveSmartInstallPlan({
+    assets: [shared, full],
+    shared_package_id: 101,
+    standalone_package_id: 102,
+    shared_runtime_repo: OFFICIAL_RUNTIME_REPO,
+    shared_runtime_matched: false,
+    plugin_budget_bytes: 2 * 1024 * 1024,
+  })
+  assert.equal(tightPlan.mode, 'normal')
+
+  const usbPlan = resolveSmartInstallPlan({
+    assets: [shared, full],
+    shared_package_id: 101,
+    standalone_package_id: 102,
+    shared_runtime_repo: OFFICIAL_RUNTIME_REPO,
+    shared_runtime_matched: false,
+    plugin_budget_bytes: 1 * 1024 * 1024,
+  }, 'usb')
+  assert.equal(usbPlan.mode, 'chain_runtime')
+
+  const readyPlan = resolveSmartInstallPlan({
+    assets: [shared, full],
+    shared_package_id: 101,
+    standalone_package_id: 102,
+    shared_runtime_repo: OFFICIAL_RUNTIME_REPO,
+    shared_runtime_matched: true,
+    plugin_budget_bytes: 1 * 1024 * 1024,
+  })
+  assert.equal(readyPlan.mode, 'shared_ready')
+
+  assert.equal(
+    canSwitchToLightVariant({
+      id: 'ddns',
+      market_repo: 'MiohalationM/zteplus-plugin-ddns',
+      manifest: { format: 1, id: 'ddns', name: 'DDNS', version: '1.0.0', arch: 'arm64', kind: 'service' },
+      disk_bytes: 2 * 1024 * 1024,
+    }, true),
+    true,
+  )
+  assert.equal(
+    canSwitchToLightVariant({
+      id: 'ddns',
+      market_repo: 'MiohalationM/zteplus-plugin-ddns',
+      manifest: { format: 1, id: 'ddns', name: 'DDNS', version: '1.0.0', arch: 'arm64', kind: 'service' },
+      disk_bytes: 2 * 1024 * 1024,
+    }, false),
+    false,
+  )
+  assert.equal(
+    canSwitchToLightVariant({
+      id: 'ddns',
+      market_repo: 'MiohalationM/zteplus-plugin-ddns',
+      manifest: { format: 1, id: 'ddns', name: 'DDNS', version: '1.0.0', arch: 'arm64', kind: 'service', requires_pkg: { id: OFFICIAL_RUNTIME_ID } },
+      disk_bytes: 120 * 1024,
+    }, true),
+    false,
+  )
+  assert.equal(
+    canSwitchToLightVariant({
+      id: OFFICIAL_RUNTIME_ID,
+      market_repo: OFFICIAL_RUNTIME_REPO,
+      manifest: { format: 1, id: OFFICIAL_RUNTIME_ID, name: 'Box', version: '2.2.0', arch: 'arm64', kind: 'runtime' },
+      disk_bytes: 3 * 1024 * 1024,
+    }, true),
+    false,
+  )
+  assert.equal(
+    canSwitchToLightVariant({
+      id: 'community-app',
+      market_repo: 'other/zteplus-plugin-app',
+      manifest: { format: 1, id: 'community-app', name: 'App', version: '1.0.0', arch: 'arm64', kind: 'service' },
+      disk_bytes: 3 * 1024 * 1024,
+    }, true),
+    false,
+  )
+
+  assert.equal(isSpaceShortageError('可用闪存空间不足，请先清理'), true)
+  assert.equal(isSpaceShortageError('insufficient_space'), true)
+  assert.equal(isSpaceShortageError('out of space'), true)
+  assert.equal(isSpaceShortageError('network timeout'), false)
+
+  assert.deepEqual(
+    parseRuntimeOutdatedError({
+      code: 'runtime_outdated',
+      message: '请先升级官方公共组件',
+      details: {
+        error: 'runtime_outdated',
+        required_id: 'zteplus-box',
+        required_min_version: '2.2.0',
+        installed_version: '2.1.0',
+        required_repo: OFFICIAL_RUNTIME_REPO,
+      },
+    }),
+    {
+      message: '请先升级官方公共组件',
+      requiredId: 'zteplus-box',
+      requiredMinVersion: '2.2.0',
+      installedVersion: '2.1.0',
+      requiredRepo: OFFICIAL_RUNTIME_REPO,
+    },
+  )
+  assert.equal(parseRuntimeOutdatedError({ code: 'other', message: 'boom' }), undefined)
+})
+
+test('ReleaseModal performs 2-step chained install and shows inline SpaceCleanupPanel on flash shortage', async () => {
+  const { ReleaseModal } = await loadPluginMarketHarness()
+  const origWindow = globalThis.window
+  const origPmApi = globalThis.__pmApi
+  const origPmHarness = globalThis.__pmHarness
+  const origClearTimeout = globalThis.clearTimeout
+  const origClearInterval = globalThis.clearInterval
+
+  globalThis.window = {
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    dispatchEvent: () => true,
+  }
+  globalThis.clearTimeout = () => {}
+  globalThis.clearInterval = () => {}
+
+  try {
+    // 1. Smart 2-step chained install
+    const calls = []
+    globalThis.__pmApi = {
+      marketSearch: async () => [],
+      marketRelease: async (repo) => {
+        calls.push(['release', repo])
+        if (repo === OFFICIAL_RUNTIME_REPO) {
+          return {
+            tag_name: 'v2.2.0',
+            recommended_package_id: 900,
+            assets: [
+              { id: 900, name: 'zteplus-box-arm64.rpkg', size: 2.8 * 1024 * 1024, arch_match: true, fits_storage: true },
+              { id: 901, name: 'zteplus-box.pub', size: 64 },
+            ],
+          }
+        }
+        return {
+          tag_name: 'v1.0.0',
+          shared_runtime_repo: OFFICIAL_RUNTIME_REPO,
+          shared_package_id: 201,
+          standalone_package_id: 202,
+          shared_runtime_matched: false,
+          plugin_budget_bytes: 6 * 1024 * 1024,
+          assets: [
+            { id: 201, name: 'ssh-tunnel-shared.rpkg', size: 120 * 1024, variant: 'shared', arch_match: true, fits_storage: true },
+            { id: 202, name: 'ssh-tunnel-arm64.rpkg', size: 3.1 * 1024 * 1024, variant: 'full', arch_match: true, fits_storage: true },
+          ],
+        }
+      },
+      marketInstall: async (repo, pkgId, keyId) => {
+        calls.push(['install', repo, pkgId, keyId])
+        return { id: 'ssh-tunnel', manifest: { name: 'SSH 内网穿透', kind: 'service' } }
+      },
+      marketCancel: async () => ({ ok: true, canceled: true }),
+      marketProgress: async () => ({ active: false, downloaded_bytes: 0, total_bytes: 0 }),
+      notify: () => {},
+    }
+
+    const runner = createHookRunner(ReleaseModal)
+    const props = {
+      repo: 'MiohalationM/zteplus-plugin-ssh-tunnel',
+      repoMeta: { full_name: 'MiohalationM/zteplus-plugin-ssh-tunnel', description: 'tunnel', stargazers_count: 1, topics: [], topics_known: true },
+      close: () => {},
+      onInstalled: async () => {},
+      onOpenImport: () => {},
+    }
+    runner.render(props)
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+    const primaryBtn = collectNodes(runner.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0]
+    assert.match(flattenText(primaryBtn), /推荐安装（自动配好官方公共组件）/)
+    const altBtn = collectNodes(runner.getTree(), (n) => n.type === 'button' && n.props?.class === 'market-alt-link')[0]
+    assert.match(flattenText(altBtn), /仅装独立版 \(3\.1 MiB\)/)
+
+    primaryBtn.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(calls, [
+      ['release', 'MiohalationM/zteplus-plugin-ssh-tunnel'],
+      ['release', OFFICIAL_RUNTIME_REPO],
+      ['install', OFFICIAL_RUNTIME_REPO, 900, 901],
+      ['install', 'MiohalationM/zteplus-plugin-ssh-tunnel', 201, 0],
+    ])
+    runner.unmount()
+
+    // 2. All arch-matched packages out of internal flash -> inline SpaceCleanupPanel shown immediately
+    globalThis.__pmApi = {
+      ...globalThis.__pmApi,
+      marketRelease: async () => ({
+        tag_name: 'v1.0.0',
+        plugin_free_bytes: 1200 * 1024,
+        assets: [
+          { id: 301, name: 'big-arm64.rpkg', size: 4 * 1024 * 1024, arch_match: true, fits_storage: false },
+        ],
+      }),
+    }
+    const shortageRunner = createHookRunner(ReleaseModal)
+    shortageRunner.render(props)
+    await new Promise((r) => setImmediate(r))
+    shortageRunner.render(props)
+    assert.equal(
+      collectNodes(shortageRunner.getTree(), (n) => typeof n.type === 'function' && n.type.name === 'SpaceCleanupPanel').length,
+      1,
+    )
+    shortageRunner.unmount()
+
+    // 3. HTTP 409 runtime_outdated offers 1-click upgrade chain
+    const pmAndApi = await esbuild.build({
+      stdin: {
+        contents: `export * from './plugin-market.tsx'; export { ApiError } from './api.ts'`,
+        resolveDir: fileURLToPath(new URL('../src', import.meta.url)),
+        loader: 'ts',
+      },
+      bundle: true,
+      write: false,
+      format: 'esm',
+      jsx: 'automatic',
+      jsxImportSource: 'preact',
+      plugins: [
+        {
+          name: 'stub-outdated',
+          setup(build) {
+            build.onResolve({ filter: /^(preact\/hooks|preact\/jsx-runtime|lucide-preact|\.\/rpkg-api|\.\/space-cleanup|\.\/ui)$/ }, (args) => ({
+              path: args.path,
+              namespace: 'stub',
+            }))
+            build.onLoad({ filter: /^preact\/hooks$/, namespace: 'stub' }, () => ({
+              contents: `
+                export const useCallback = (fn) => fn
+                export const useState = (init) => globalThis.__pmHarness.useState(init)
+                export const useRef = (init) => globalThis.__pmHarness.useRef(init)
+                export const useEffect = (fn, deps) => globalThis.__pmHarness.useEffect(fn, deps)
+              `,
+              loader: 'js',
+            }))
+            build.onLoad({ filter: /^preact\/jsx-runtime$/, namespace: 'stub' }, () => ({
+              contents: `
+                export const Fragment = 'Fragment'
+                export const jsx = (type, props) => ({ type, props })
+                export const jsxs = (type, props) => ({ type, props })
+              `,
+              loader: 'js',
+            }))
+            build.onLoad({ filter: /^lucide-preact$/, namespace: 'stub' }, () => ({
+              contents: `
+                const Icon = (name) => (props) => ({ type: name, props })
+                export const ArrowUpRight = Icon('ArrowUpRight')
+                export const Clock = Icon('Clock')
+                export const Download = Icon('Download')
+                export const LoaderCircle = Icon('LoaderCircle')
+                export const Package = Icon('Package')
+                export const RotateCw = Icon('RotateCw')
+                export const Search = Icon('Search')
+                export const Star = Icon('Star')
+                export const Store = Icon('Store')
+                export const X = Icon('X')
+              `,
+              loader: 'js',
+            }))
+            build.onLoad({ filter: /^\.\/rpkg-api$/, namespace: 'stub' }, () => ({
+              contents: `
+                export const marketSearch = (...args) => globalThis.__pmApi.marketSearch(...args)
+                export const marketRelease = (...args) => globalThis.__pmApi.marketRelease(...args)
+                export const marketInstall = (...args) => globalThis.__pmApi.marketInstall(...args)
+                export const marketCancel = (...args) => globalThis.__pmApi.marketCancel(...args)
+                export const marketProgress = (...args) => globalThis.__pmApi.marketProgress(...args)
+              `,
+              loader: 'js',
+            }))
+            build.onLoad({ filter: /^\.\/space-cleanup$/, namespace: 'stub' }, () => ({
+              contents: `export const SpaceCleanupPanel = (props) => ({ type: 'SpaceCleanupPanel', props })`,
+              loader: 'js',
+            }))
+            build.onLoad({ filter: /^\.\/ui$/, namespace: 'stub' }, () => ({
+              contents: `
+                const comp = (name) => (props) => ({ type: name, props })
+                export const Badge = comp('Badge')
+                export const Button = comp('Button')
+                export const Failure = comp('Failure')
+                export const Loader = comp('Loader')
+                export const Modal = comp('Modal')
+                export const Select = comp('Select')
+                export const Selection = comp('Selection')
+                export const bytes = (v) => String(v ?? 0) + ' B'
+                export const useConsole = () => ({ notify: (...args) => globalThis.__pmApi.notify(...args) })
+                export const useModalClose = (fallback) => fallback
+              `,
+              loader: 'js',
+            }))
+          },
+        },
+      ],
+    })
+    const { ReleaseModal: OutdatedModal, ApiError: BundledApiError } = await import(
+      `data:text/javascript;base64,${Buffer.from(pmAndApi.outputFiles[0].text, 'utf8').toString('base64')}`
+    )
+    const outdatedCalls = []
+    let outdatedAttempt = 0
+    globalThis.__pmApi = {
+      ...globalThis.__pmApi,
+      marketRelease: async (repo) => {
+        outdatedCalls.push(['release', repo])
+        if (repo === OFFICIAL_RUNTIME_REPO) {
+          return {
+            tag_name: 'v2.2.0',
+            recommended_package_id: 910,
+            assets: [{ id: 910, name: 'zteplus-box-arm64.rpkg', size: 2.8 * 1024 * 1024, arch_match: true, fits_storage: true }],
+          }
+        }
+        return {
+          tag_name: 'v1.0.0',
+          shared_runtime_repo: OFFICIAL_RUNTIME_REPO,
+          shared_package_id: 401,
+          shared_runtime_matched: true,
+          assets: [{ id: 401, name: 'ddns-shared.rpkg', size: 120 * 1024, variant: 'shared', arch_match: true, fits_storage: true }],
+        }
+      },
+      marketInstall: async (repo, pkgId) => {
+        outdatedCalls.push(['install', repo, pkgId])
+        if (repo !== OFFICIAL_RUNTIME_REPO && outdatedAttempt++ === 0) {
+          throw new BundledApiError('runtime_outdated', '官方公共组件版本过低，请先升级', 0, 409, {
+            error: 'runtime_outdated',
+            required_id: OFFICIAL_RUNTIME_ID,
+            required_repo: OFFICIAL_RUNTIME_REPO,
+            required_min_version: '2.2.0',
+          })
+        }
+        return { id: 'ddns', manifest: { name: 'DDNS', kind: 'service' } }
+      },
+    }
+    const outdatedRunner = createHookRunner(OutdatedModal)
+    outdatedRunner.render(props)
+    await new Promise((r) => setImmediate(r))
+    outdatedRunner.render(props)
+    const firstBtn = collectNodes(outdatedRunner.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0]
+    firstBtn.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    outdatedRunner.render(props)
+    const upgradeLink = collectNodes(
+      outdatedRunner.getTree(),
+      (n) => n.type === 'button' && n.props?.class === 'market-err-action' && flattenText(n) === '升级官方公共组件并继续安装',
+    )[0]
+    assert.ok(upgradeLink, 'expected 1-click runtime upgrade action button')
+    upgradeLink.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(outdatedCalls, [
+      ['release', 'MiohalationM/zteplus-plugin-ssh-tunnel'],
+      ['install', 'MiohalationM/zteplus-plugin-ssh-tunnel', 401],
+      ['release', OFFICIAL_RUNTIME_REPO],
+      ['install', OFFICIAL_RUNTIME_REPO, 910],
+      ['install', 'MiohalationM/zteplus-plugin-ssh-tunnel', 401],
+    ])
+    outdatedRunner.unmount()
+  } finally {
+    globalThis.window = origWindow
+    globalThis.__pmApi = origPmApi
+    globalThis.__pmHarness = origPmHarness
+    globalThis.clearTimeout = origClearTimeout
+    globalThis.clearInterval = origClearInterval
+  }
+})
+
+test('SpaceCleanupPanel cleans system backup, plugin rollback, sorts by disk_bytes, and reveals retry', async () => {
+  const entry = fileURLToPath(new URL('../src/space-cleanup.tsx', import.meta.url))
+  const stubPlugin = {
+    name: 'stub-space-cleanup',
+    setup(build) {
+      build.onResolve({ filter: /^(preact\/hooks|preact\/jsx-runtime|lucide-preact|\.\/api|\.\/rpkg-api|\.\/ui)$/ }, (args) => ({
+        path: args.path,
+        namespace: 'stub',
+      }))
+      build.onLoad({ filter: /^preact\/hooks$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const useCallback = (fn) => fn
+          export const useState = (init) => globalThis.__pmHarness.useState(init)
+          export const useEffect = (fn, deps) => globalThis.__pmHarness.useEffect(fn, deps)
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^preact\/jsx-runtime$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const Fragment = 'Fragment'
+          export const jsx = (type, props) => ({ type, props })
+          export const jsxs = (type, props) => ({ type, props })
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^lucide-preact$/, namespace: 'stub' }, () => ({
+        contents: `
+          const Icon = (name) => (props) => ({ type: name, props })
+          export const HardDrive = Icon('HardDrive')
+          export const RefreshCw = Icon('RefreshCw')
+          export const Trash2 = Icon('Trash2')
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/api$/, namespace: 'stub' }, () => ({
+        contents: `export const api = (...args) => globalThis.__scApi.api(...args)`,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/rpkg-api$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const clearPluginRollback = (...args) => globalThis.__scApi.clearPluginRollback(...args)
+          export const pluginControl = (...args) => globalThis.__scApi.pluginControl(...args)
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/ui$/, namespace: 'stub' }, () => ({
+        contents: `
+          const comp = (name) => (props) => ({ type: name, props })
+          export const Badge = comp('Badge')
+          export const Button = comp('Button')
+          export const Failure = comp('Failure')
+          export const bytes = (v) => String(v ?? 0) + ' B'
+          export const useConsole = () => ({ status: { storage: { plugin_free_bytes: 1024 } }, reload: async () => {}, notify: (...args) => globalThis.__scApi.notify(...args) })
+        `,
+        loader: 'js',
+      }))
+    },
+  }
+  const built = await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    jsx: 'automatic',
+    jsxImportSource: 'preact',
+    plugins: [stubPlugin],
+  })
+  const { SpaceCleanupPanel } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, 'utf8').toString('base64')}`)
+  const calls = []
+  let retried = false
+  let hasBackup = true
+  let hasRollback = true
+  globalThis.__scApi = {
+    api: async (path, method = 'GET') => {
+      calls.push([method, path])
+      if (path === '/system/update/backup' && method === 'DELETE') {
+        hasBackup = false
+        return {}
+      }
+      if (path === '/system/update') {
+        return { pending: false, backup: { exists: hasBackup, size: 2 * 1024 * 1024, version: '2.1.0' } }
+      }
+      if (path === '/rpkg') {
+        return {
+          available: true,
+          quarantined: 0,
+          items: [
+            {
+              id: 'small-svc',
+              manifest: { format: 1, id: 'small-svc', name: '小插件', version: '1.0.0', arch: 'arm64', kind: 'service' },
+              disk_bytes: 300 * 1024,
+              rollback_available: hasRollback,
+              prev_bytes: hasRollback ? 200 * 1024 : 0,
+            },
+            {
+              id: OFFICIAL_RUNTIME_ID,
+              manifest: { format: 1, id: OFFICIAL_RUNTIME_ID, name: '官方公共组件', version: '2.2.0', arch: 'arm64', kind: 'runtime' },
+              disk_bytes: 3 * 1024 * 1024,
+              depended_by: ['small-svc'],
+              rollback_available: false,
+            },
+          ],
+        }
+      }
+      return {}
+    },
+    clearPluginRollback: async (id) => {
+      calls.push(['DELETE_RB', id])
+      hasRollback = false
+      return { ok: true, id, freed_bytes: 200 * 1024 }
+    },
+    pluginControl: async (id, act) => {
+      calls.push(['CTRL', id, act])
+      return { ok: true }
+    },
+    notify: () => {},
+  }
+  const origPmHarness = globalThis.__pmHarness
+  try {
+    const runner = createHookRunner(SpaceCleanupPanel)
+    const props = { freeBytes: 1024, onRetry: () => { retried = true } }
+    runner.render(props)
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+
+    const text = flattenText(runner.getTree())
+    assert.match(text, /主程序旧版备份/)
+    assert.match(text, /清理旧版备份/)
+    assert.match(text, /清理回滚备份/)
+    // Sorted by disk_bytes descending: 官方公共组件 (3 MiB) before 小插件 (300 KiB)
+    assert.ok(text.lastIndexOf('官方公共组件') < text.lastIndexOf('小插件'))
+
+    const rmBtns = collectNodes(
+      runner.getTree(),
+      (n) => typeof n.type === 'function' && flattenText(n) === '卸载',
+    )
+    assert.equal(rmBtns[0].props.disabled, true)
+
+    const cleanSysBtn = collectNodes(
+      runner.getTree(),
+      (n) => typeof n.type === 'function' && flattenText(n) === '清理旧版备份',
+    )[0]
+    cleanSysBtn.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+    assert.ok(calls.some((c) => c[0] === 'DELETE' && c[1] === '/system/update/backup'))
+
+    const cleanRbBtn = collectNodes(
+      runner.getTree(),
+      (n) => typeof n.type === 'function' && flattenText(n) === '清理回滚备份',
+    )[0]
+    cleanRbBtn.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    runner.render(props)
+    assert.ok(calls.some((c) => c[0] === 'DELETE_RB' && c[1] === 'small-svc'))
+
+    const retryBtn = collectNodes(
+      runner.getTree(),
+      (n) => typeof n.type === 'function' && flattenText(n) === '重试安装',
+    )[0]
+    assert.ok(retryBtn)
+    retryBtn.props.onClick()
+    assert.equal(retried, true)
+    runner.unmount()
+  } finally {
+    delete globalThis.__scApi
+    globalThis.__pmHarness = origPmHarness
   }
 })

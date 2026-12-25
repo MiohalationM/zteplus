@@ -11,6 +11,7 @@ import {
   describeMarketProgress,
   formatPackageOptionLabel,
   isOfficialMarketRepo,
+  isSpaceShortageError,
   MARKET_CATEGORIES,
   marketCategoryLabel,
   marketHardwareTags,
@@ -21,8 +22,10 @@ import {
   mergeReleaseStats,
   newMarketOpId,
   parseMarketRepoInput,
+  parseRuntimeOutdatedError,
   pickRecommendedPackage,
   reconcileAmbiguousInstallError,
+  resolveSmartInstallPlan,
   sortMarketRepos,
   visibleMarketTopics,
   type MarketCategoryId,
@@ -31,12 +34,14 @@ import {
   type MarketReleaseStat,
   type MarketSourceFilter,
   type PluginItem,
+  type RuntimeOutdatedInfo,
   type StorageTarget,
 } from './rpkg'
 import {
   marketCancel, marketInstall, marketProgress, marketRelease, marketSearch,
   type MarketRelease, type MarketRepo, type MarketSort,
 } from './rpkg-api'
+import { SpaceCleanupPanel } from './space-cleanup'
 import { Badge, Button, bytes, Failure, Loader, Modal, Select, Selection, useConsole, useModalClose } from './ui'
 
 const sortOptions: { value: MarketListSort; label: string }[] = [
@@ -147,18 +152,22 @@ export function ReleaseModal({
   repo,
   repoMeta,
   installed,
+  preferredVariant,
   close,
   onInstalled,
   onOpenImport,
   onReleaseLoaded,
+  onSwitchRepo,
 }: {
   repo: string
   repoMeta?: MarketRepo
   installed?: PluginItem
+  preferredVariant?: 'shared'
   close: () => void
-  onInstalled: () => Promise<void>
+  onInstalled: (item?: PluginItem) => Promise<void>
   onOpenImport: () => void
   onReleaseLoaded?: (repo: string, rel: MarketRelease) => void
+  onSwitchRepo?: (repo: string) => void
 }) {
   const { notify } = useConsole()
   const dismissRef = useRef(close)
@@ -183,6 +192,8 @@ export function ReleaseModal({
   const [backgroundInstalling, setBackgroundInstalling] = useState(false)
   const [canceling, setCanceling] = useState(false)
   const [installError, setInstallError] = useState('')
+  const [runtimeOutdated, setRuntimeOutdated] = useState<RuntimeOutdatedInfo>()
+  const [chainLabel, setChainLabel] = useState('')
   const [progress, setProgress] = useState<MarketProgress>()
   const [elapsedSec, setElapsedSec] = useState(0)
 
@@ -311,6 +322,7 @@ export function ReleaseModal({
     setLoading(true)
     setLoadError('')
     setInstallError('')
+    setRuntimeOutdated(undefined)
     setRelease(undefined)
     try {
       const rel = await marketRelease(repo, { signal: controller.signal, refresh, includeRepo: !repoMetaTopicsKnown })
@@ -343,6 +355,17 @@ export function ReleaseModal({
           }
         }
       }
+      if (preferredVariant === 'shared' && (rel.shared_package_id ?? 0) > 0) {
+        const sharedAsset = rel.assets.find((a) => a.id === rel.shared_package_id)
+        if (canInstallMarketPackage(sharedAsset, nextStorage)) {
+          nextPkgId = sharedAsset!.id
+        }
+      } else {
+        const plan = resolveSmartInstallPlan(rel, nextStorage)
+        if ((plan.mode === 'shared_ready' || plan.mode === 'chain_runtime') && plan.sharedAsset) {
+          nextPkgId = plan.sharedAsset.id
+        }
+      }
       setStorageTarget(nextStorage)
       setPkgId(nextPkgId)
       setKeyId(keys.length === 1 ? keys[0].id : 0)
@@ -368,19 +391,55 @@ export function ReleaseModal({
     }
   }, [repo])
 
+  async function refreshReleaseSilently() {
+    try {
+      const rel = await marketRelease(repo, { refresh: true, includeRepo: !repoMetaTopicsKnown })
+      if (!mountedRef.current) return
+      setRelease(rel)
+      onReleaseLoadedRef.current?.(repo, rel)
+      const rec = pickRecommendedPackage(rel, rel.usb_bound ? storageTarget : 'internal')
+      if (rec > 0 && !canInstallMarketPackage(rel.assets.find((a) => a.id === pkgId), rel.usb_bound ? storageTarget : 'internal')) {
+        setPkgId(rec)
+      }
+    } catch {
+      /* keep existing release snapshot while user continues cleanup */
+    }
+  }
+
   const effectiveStorage: StorageTarget = release?.usb_bound ? storageTarget : 'internal'
   const requestStorage: StorageTarget | undefined = release?.usb_bound ? effectiveStorage : undefined
   const pkgs = release?.assets.filter((a) => a.name.toLowerCase().endsWith('.rpkg')) ?? []
   const selectedPkg = pkgs.find((a) => a.id === pkgId)
+  const smartPlan = release ? resolveSmartInstallPlan(release, effectiveStorage) : { mode: 'normal' as const }
+  const isChainMode =
+    smartPlan.mode === 'chain_runtime' &&
+    !!smartPlan.sharedAsset &&
+    !!smartPlan.sharedRuntimeRepo &&
+    selectedPkg?.id === smartPlan.sharedAsset.id
+  const standaloneAlt =
+    isChainMode &&
+    smartPlan.standaloneAsset &&
+    canInstallMarketPackage(smartPlan.standaloneAsset, effectiveStorage)
+      ? smartPlan.standaloneAsset
+      : undefined
+  const archMatchedPkgs = pkgs.filter((a) => a.arch_match === true)
+  const allArchOutOfSpace =
+    effectiveStorage === 'internal' &&
+    archMatchedPkgs.length > 0 &&
+    archMatchedPkgs.every((a) => a.fits_storage === false)
+  const showSpaceCleanup = isSpaceShortageError(installError) || allArchOutOfSpace
   const canInstall = canInstallMarketPackage(selectedPkg, effectiveStorage) && !installing && !backgroundInstalling
   const pkgHint = release ? marketPackageHint(release, selectedPkg, effectiveStorage) : undefined
   const cancelLocked = progress?.phase === 'installing' || progress?.phase === 'done'
   const effectiveProgress = canceling && !cancelLocked
     ? { ...(progress ?? { active: true, downloaded_bytes: 0, total_bytes: 0 }), phase: 'canceled' as const }
     : progress
-  const progressView = installing
+  const baseProgressView = installing
     ? describeMarketProgress(effectiveProgress, selectedPkg?.name ?? '', elapsedSec)
     : undefined
+  const progressView = baseProgressView && chainLabel
+    ? { ...baseProgressView, label: chainLabel }
+    : baseProgressView
   const needRefreshRelease = installError.includes('发布附件不匹配')
   const waitBackgroundInstall = backgroundInstalling
   const { name } = splitRepo(repo)
@@ -393,6 +452,22 @@ export function ReleaseModal({
   const topicsUnknown = Boolean(release && !repoMetaTopicsKnown && !release.repo_topics_known)
   const published = formatUpdated(release?.published_at)
   const notes = release?.body?.trim() ?? ''
+  const standaloneSizeLabel = standaloneAlt
+    ? standaloneAlt.size >= 1024 * 1024
+      ? `${(standaloneAlt.size / (1024 * 1024)).toFixed(1)} MiB`
+      : bytes(standaloneAlt.size)
+    : ''
+  const primaryLabel = installing
+    ? (chainLabel || '正在下载安装…')
+    : backgroundInstalling
+      ? '路由器正在后台安装…'
+      : isChainMode
+        ? '推荐安装（自动配好官方公共组件）'
+        : smartPlan.mode === 'shared_ready' && selectedPkg?.id === smartPlan.sharedAsset?.id
+          ? (installed ? '更新为轻量版' : '安装轻量版')
+          : installed
+            ? '下载并更新'
+            : '下载并安装'
 
   async function handleCancelDownload() {
     const opId = activeOpIdRef.current
@@ -436,29 +511,60 @@ export function ReleaseModal({
     }
   }
 
-  async function doInstall() {
-    if (!canInstall) return
+  async function doInstall(overridePkgId?: number, chainRuntimeRepo?: string) {
+    const targetPkgId = overridePkgId ?? pkgId
+    const targetAsset = pkgs.find((a) => a.id === targetPkgId)
+    if (!canInstallMarketPackage(targetAsset, effectiveStorage) || installing || backgroundInstalling) return
     const opId = newMarketOpId()
     const successMessage = installed
       ? `${name} 已更新，可在「已安装」中查看`
       : `${name} 已安装，可在「已安装」中配置并启动`
     activeOpIdRef.current = opId
     bgOpIdRef.current = ''
-    installPkgIdRef.current = pkgId
+    installPkgIdRef.current = targetPkgId
     canceledByUserRef.current = false
     setBackgroundInstalling(false)
     setCanceling(false)
     setProgress(undefined)
     setInstalling(true)
     setInstallError('')
+    setRuntimeOutdated(undefined)
+    setChainLabel('')
     const controller = new AbortController()
     installAbortRef.current = controller
     try {
-      await marketInstall(repo, pkgId, keyId, { signal: controller.signal, opId, storage: requestStorage })
-      await onInstalled()
+      if (chainRuntimeRepo) {
+        setChainLabel('1/2 正在安装官方公共组件…')
+        const boxOpId = newMarketOpId()
+        activeOpIdRef.current = boxOpId
+        const boxRel = await marketRelease(chainRuntimeRepo, { signal: controller.signal, refresh: true })
+        const boxPkgId = pickRecommendedPackage(boxRel, effectiveStorage)
+        if (!boxPkgId) {
+          throw new Error('官方公共组件暂无适配本机或当前空间的版本，请先释放闪存空间')
+        }
+        const boxKeys = boxRel.assets.filter((a) => a.name.toLowerCase().endsWith('.pub'))
+        const boxKeyId = boxKeys.length === 1 ? boxKeys[0].id : 0
+        installPkgIdRef.current = boxPkgId
+        await marketInstall(chainRuntimeRepo, boxPkgId, boxKeyId, {
+          signal: controller.signal,
+          opId: boxOpId,
+          storage: requestStorage,
+        })
+        if (!mountedRef.current) return
+        setChainLabel('2/2 正在安装轻量版插件…')
+        setProgress(undefined)
+        activeOpIdRef.current = opId
+        installPkgIdRef.current = targetPkgId
+      }
+      const installedItem = await marketInstall(repo, targetPkgId, keyId, {
+        signal: controller.signal,
+        opId,
+        storage: requestStorage,
+      })
+      await onInstalled(installedItem)
       if (!mountedRef.current) return
       dismissRef.current()
-      notify(successMessage, 'ok')
+      notify(chainRuntimeRepo ? `${name} 及官方公共组件已安装` : successMessage, 'ok')
     } catch (e) {
       if (!mountedRef.current) return
       if (isRequestAborted(e) || isApiDownloadCanceled(e) || canceledByUserRef.current) {
@@ -493,6 +599,8 @@ export function ReleaseModal({
           setInstallError(outcome.error)
         }
       } else {
+        const outdated = parseRuntimeOutdatedError(e)
+        if (outdated) setRuntimeOutdated(outdated)
         setInstallError(e.message)
       }
     } finally {
@@ -500,6 +608,7 @@ export function ReleaseModal({
       if (activeOpIdRef.current === opId) activeOpIdRef.current = ''
       if (mountedRef.current) {
         setCanceling(false)
+        setChainLabel('')
         setInstalling(false)
       }
     }
@@ -713,6 +822,15 @@ export function ReleaseModal({
               }
             >
               <div class="market-err-actions">
+                {runtimeOutdated?.requiredRepo && !installing && !waitBackgroundInstall && (
+                  <button
+                    type="button"
+                    class="market-err-action"
+                    onClick={() => void doInstall(pkgId, runtimeOutdated.requiredRepo)}
+                  >
+                    升级官方公共组件并继续安装
+                  </button>
+                )}
                 {releaseUrl && (
                   <a
                     class="market-err-link"
@@ -735,6 +853,14 @@ export function ReleaseModal({
                 </button>
               </div>
             </Failure>
+            {showSpaceCleanup && !installing && (
+              <SpaceCleanupPanel
+                freeBytes={release.plugin_free_bytes}
+                onFreed={() => Promise.all([onInstalled(), refreshReleaseSilently()]).then(() => undefined)}
+                onRetry={() => void doInstall(pkgId, isChainMode ? smartPlan.sharedRuntimeRepo : runtimeOutdated?.requiredRepo)}
+                onSwitchLight={onSwitchRepo}
+              />
+            )}
             <div class="modal-foot">
               {installing ? (
                 <Button disabled={canceling || cancelLocked} onClick={() => void handleCancelDownload()}>
@@ -744,21 +870,29 @@ export function ReleaseModal({
                 <Button onClick={() => dismissRef.current()}>取消</Button>
               )}
               {pkgs.length > 0 && (
-                <Button
-                  kind="primary"
-                  icon={<Download />}
-                  busy={installing || backgroundInstalling}
-                  disabled={!canInstall}
-                  onClick={() => void doInstall()}
-                >
-                  {installing
-                    ? '正在下载安装…'
-                    : backgroundInstalling
-                      ? '路由器正在后台安装…'
-                      : installed
-                        ? '下载并更新'
-                        : '下载并安装'}
-                </Button>
+                <div class="stack tight" style={{ alignItems: 'flex-end', gap: '4px' }}>
+                  <Button
+                    kind="primary"
+                    icon={<Download />}
+                    busy={installing || backgroundInstalling}
+                    disabled={!canInstall}
+                    onClick={() => void doInstall(pkgId, isChainMode ? smartPlan.sharedRuntimeRepo : undefined)}
+                  >
+                    {primaryLabel}
+                  </Button>
+                  {standaloneAlt && !installing && !backgroundInstalling && (
+                    <button
+                      type="button"
+                      class="market-alt-link"
+                      onClick={() => {
+                        setPkgId(standaloneAlt.id)
+                        void doInstall(standaloneAlt.id)
+                      }}
+                    >
+                      仅装独立版 ({standaloneSizeLabel})
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           </>
@@ -778,7 +912,7 @@ export function Marketplace({
   installedItems: PluginItem[]
   releaseStats?: Record<string, MarketReleaseStat>
   onReleaseLoaded?: (repo: string, rel: MarketRelease) => void
-  onInstalled: () => Promise<void>
+  onInstalled: (item?: PluginItem) => Promise<void>
   onOpenImport: () => void
 }) {
   const reqIdRef = useRef(0)
@@ -794,7 +928,7 @@ export function Marketplace({
   const [repos, setRepos] = useState<MarketRepo[]>()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [selected, setSelected] = useState<{ repo: string; meta?: MarketRepo }>()
+  const [selected, setSelected] = useState<{ repo: string; meta?: MarketRepo; preferredVariant?: 'shared' }>()
   const [localReleaseStats, setLocalReleaseStats] = useState<Record<string, MarketReleaseStat>>({})
   const releaseStats = externalReleaseStats ?? localReleaseStats
 
@@ -1189,11 +1323,13 @@ export function Marketplace({
         <ReleaseModal
           repo={selected.repo}
           repoMeta={selected.meta}
+          preferredVariant={selected.preferredVariant}
           installed={installedByRepo.get(selected.repo.toLowerCase())}
           close={() => setSelected(undefined)}
           onInstalled={onInstalled}
           onOpenImport={onOpenImport}
           onReleaseLoaded={handleReleaseLoaded}
+          onSwitchRepo={(nextRepo) => setSelected({ repo: nextRepo, preferredVariant: 'shared' })}
         />
       )}
     </div>

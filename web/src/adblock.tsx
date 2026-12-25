@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'preact/hooks'
 import { BookOpenCheck, ChevronRight, ListChecks, MonitorSmartphone, Pause, Play, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-preact'
 import { lazy, Suspense } from 'preact/compat'
 import { api, useRemote, type Remote } from './api'
+import { ExtensionStrip } from './ext-strip'
 import { FeedCard, reasons } from './feed'
 import { t } from './i18n'
 import {
@@ -782,6 +783,17 @@ function AdblockTab({ data, rules, openDNS }: { data: AdStatus; rules: Remote<Ma
         <RuleCard data={data} rules={rules} />
       </div>
       <DNSLog rules={rules} changed={rules.reload} />
+      <ExtensionStrip
+        title="DNS 扩展"
+        items={[
+          {
+            id: 'home-dns',
+            repo: 'MiohalationM/zteplus-plugin-home-dns',
+            name: '家庭 DNS 增强',
+            desc: '自定义分流解析、上游策略与本地缓存优化。',
+          },
+        ]}
+      />
     </>
   )
 }
