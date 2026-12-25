@@ -1993,3 +1993,22 @@ func TestVirtualCardWiredOnlyGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestProbeCapabilitiesWiredOnlySR1010IgnoresVirtualWlanMgr(t *testing.T) {
+	fs := newMemFS()
+	fs.files["/bin/sendcmd"] = ""
+	csp := newFakeCSP()
+	csp.static["sendcmd 1 wlan_mgr cardbase"] = "CardBaseInfo [0]:\nbCardIn: 1\nbRadioEnabled: 1\niCardIndex: 0\n"
+
+	caps := ProbeCapabilities(context.Background(), fs, csp)
+	if caps.HasWlanMgr || caps.WiFiApplyMode != "unsupported" {
+		t.Fatalf("wired-only router without local Wi-Fi stack should stay unsupported, got %+v", caps)
+	}
+
+	// Adding a real local Wi-Fi tool restores wlan_mgr_hot detection.
+	fs.files["/sbin/iw"] = ""
+	capsWithWiFi := ProbeCapabilities(context.Background(), fs, csp)
+	if !capsWithWiFi.HasWlanMgr || capsWithWiFi.WiFiApplyMode != "wlan_mgr_hot" {
+		t.Fatalf("wireless router with /sbin/iw should detect wlan_mgr_hot, got %+v", capsWithWiFi)
+	}
+}
