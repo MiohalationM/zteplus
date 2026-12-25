@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"zteplus/internal/platform"
 	"zteplus/internal/rpkg"
 	"zteplus/internal/rpkghost"
+	"zteplus/internal/usbstore"
 )
 
 type fakePlatformAdapter struct {
@@ -545,5 +547,277 @@ func TestWANLinkStateAndSameIfaceLossRecovery(t *testing.T) {
 	ev, data = readEvt()
 	if ev != "event: usb_mounted" || !strings.Contains(data, `"volume_id":"vol-1"`) {
 		t.Fatalf("expected re-mounted usb_mounted vol-1 after eject, got ev=%q data=%q", ev, data)
+	}
+}
+
+func TestSignedHostOptionsTierExecCacheAndBuiltinApplets(t *testing.T) {
+	cases := []struct {
+		name string
+		tier hwprofile.Tier
+		want int64
+	}{
+		{name: "compact", tier: hwprofile.TierCompact, want: 16 << 20},
+		{name: "standard", tier: hwprofile.TierStandard, want: 32 << 20},
+		{name: "pro", tier: hwprofile.TierPro, want: 48 << 20},
+		{name: "ultra", tier: hwprofile.TierUltra, want: 48 << 20},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := New(Options{
+				DataDir:        filepath.Join(t.TempDir(), "data"),
+				RuntimeDir:     filepath.Join(t.TempDir(), "run"),
+				Plane:          &fakePlane{},
+				BuiltinApplets: []string{"wg-panel", "ddns"},
+			})
+			if err != nil {
+				t.Fatalf("app.New: %v", err)
+			}
+			defer func() { _ = a.Close(context.Background()) }()
+			a.hw.Tier = tc.tier
+
+			opts := a.signedHostOptions()
+			if opts.MaxExecCacheBytes != tc.want {
+				t.Fatalf("tier %s MaxExecCacheBytes = %d, want %d", tc.tier, opts.MaxExecCacheBytes, tc.want)
+			}
+			if !reflect.DeepEqual(opts.BuiltinApplets, []string{"ddns", "wg-panel"}) {
+				t.Fatalf("tier %s BuiltinApplets = %v, want [ddns wg-panel]", tc.tier, opts.BuiltinApplets)
+			}
+		})
+	}
+}
+
+func TestUSBStorageBindEjectEventsAndGuards(t *testing.T) {
+	ctx := t.Context()
+	a := newTestApp(t)
+	a.pluginIP = netip.MustParseAddr("127.0.0.1")
+
+	evalDir := func() string {
+		t.Helper()
+		d, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	vol1Dir := evalDir()
+	vol2Dir := evalDir()
+	vol3Dir := evalDir()
+
+	var volsMu sync.Mutex
+	var vols []usbstore.Volume
+	setVols := func(next ...usbstore.Volume) {
+		volsMu.Lock()
+		vols = append([]usbstore.Volume(nil), next...)
+		volsMu.Unlock()
+		a.invalidateUSBCache()
+	}
+	a.usbProbe.discover = func() ([]usbstore.Volume, error) {
+		volsMu.Lock()
+		out := append([]usbstore.Volume(nil), vols...)
+		volsMu.Unlock()
+		for i := range out {
+			if raw, err := os.ReadFile(filepath.Join(out[i].MountPoint, usbstore.MetaDir, usbstore.VolumeIDFile)); err == nil {
+				out[i].VolumeID = strings.TrimSpace(string(raw))
+			}
+		}
+		return out, nil
+	}
+
+	opts := a.signedHostOptions()
+	opts.Floor = 0
+	opts.DisableCgroup = true
+	m, err := rpkghost.New(opts)
+	if err != nil {
+		t.Fatalf("rpkghost.New: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	a.pluginHost.signed.Store(m)
+
+	// Install event subscriber plugin on internal flash.
+	cfg := a.store.Get()
+	subPkg := packBackupTestPlugin(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "evt-usb-m18",
+		Name:    "Event USB M18",
+		Version: "1.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindService,
+		Entry:   "bin/run.sh",
+		HostAPI: []string{rpkg.ScopeEventsSub},
+	}, nil, map[string]string{
+		"bin/run.sh": "#!/bin/sh\nprintf '%s\\n%s\\n' \"$RPKG_HOST_API\" \"$RPKG_HOST_TOKEN\" > \"$RPKG_DATA_DIR/api.env\"\nexec sleep 30\n",
+	})
+	if _, err := m.Install(ctx, bytes.NewReader(subPkg), int64(len(subPkg)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(ctx, "evt-usb-m18"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.Stop(ctx, "evt-usb-m18", false) }()
+
+	envPath := filepath.Join(cfg.Plugins.Dir, "rpkg-v1", "evt-usb-m18", "data", "api.env")
+	var baseURL, tok string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(envPath); err == nil {
+			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if len(lines) == 2 {
+				baseURL, tok = lines[0], lines[1]
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if baseURL == "" || tok == "" {
+		t.Fatal("timed out waiting for evt-usb-m18 api.env")
+	}
+
+	sseCtx, sseCancel := context.WithCancel(ctx)
+	defer sseCancel()
+	req, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/v1/events", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE open failed: err=%v resp=%v", err, resp)
+	}
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	_, _ = reader.ReadString('\n')
+	_, _ = reader.ReadString('\n')
+
+	type sseEvt struct{ name, data string }
+	evtCh := make(chan sseEvt, 16)
+	go func() {
+		for {
+			evLine, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			dataLine, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			_, _ = reader.ReadString('\n')
+			evtCh <- sseEvt{name: strings.TrimSpace(evLine), data: strings.TrimSpace(dataLine)}
+		}
+	}()
+
+	makeVol := func(dir, vid string) usbstore.Volume {
+		return usbstore.Volume{
+			MountPoint:  dir,
+			Device:      "/dev/sda1",
+			FSType:      "ext4",
+			TotalBytes:  1 << 30,
+			FreeBytes:   512 << 20,
+			ExecCapable: true,
+			VolumeID:    vid,
+		}
+	}
+
+	// M18: bind -> tick -> tick -> eject -> tick -> eject produces exactly 1 usb_mounted and 1 usb_detached.
+	setVols(makeVol(vol1Dir, ""))
+	st, err := a.BindUSBVolume(vol1Dir)
+	if err != nil {
+		t.Fatalf("BindUSBVolume(vol1Dir): %v", err)
+	}
+	vol1ID := st.BoundVolumeID
+	if vol1ID == "" {
+		t.Fatal("expected non-empty BoundVolumeID")
+	}
+
+	m.Tick(ctx)
+	m.Tick(ctx)
+	if err := a.EjectUSBVolume(ctx); err != nil {
+		t.Fatalf("EjectUSBVolume: %v", err)
+	}
+	m.Tick(ctx)
+	if err := a.EjectUSBVolume(ctx); err != nil {
+		t.Fatalf("repeat EjectUSBVolume: %v", err)
+	}
+
+	// H7: OpenUSBStageRoot must fail closed after eject even though volume remains mounted & writable.
+	if root, _, err := a.OpenUSBStageRoot(); !errors.Is(err, rpkghost.ErrUSBUnavailable) || root != nil {
+		if root != nil {
+			_ = root.Close()
+		}
+		t.Fatalf("OpenUSBStageRoot after eject = (%v, %v), want (nil, ErrUSBUnavailable)", root, err)
+	}
+
+	var gotMounted, gotDetached []sseEvt
+	collectTimer := time.NewTimer(250 * time.Millisecond)
+	defer collectTimer.Stop()
+collectLoop:
+	for {
+		select {
+		case e := <-evtCh:
+			switch e.name {
+			case "event: usb_mounted":
+				gotMounted = append(gotMounted, e)
+			case "event: usb_detached":
+				gotDetached = append(gotDetached, e)
+			}
+		case <-collectTimer.C:
+			break collectLoop
+		}
+	}
+	if len(gotMounted) != 1 || !strings.Contains(gotMounted[0].data, vol1ID) {
+		t.Fatalf("usb_mounted events = %+v, want exactly 1 for %s", gotMounted, vol1ID)
+	}
+	if len(gotDetached) != 1 || !strings.Contains(gotDetached[0].data, `"ejected":true`) {
+		t.Fatalf("usb_detached events = %+v, want exactly 1 ejected:true", gotDetached)
+	}
+
+	// A5: BindUSBVolume returns ErrBusy while packageWork is held.
+	release, ok := a.TryPackageWork()
+	if !ok {
+		t.Fatal("TryPackageWork failed")
+	}
+	if _, err := a.BindUSBVolume(vol1Dir); !errors.Is(err, rpkghost.ErrBusy) {
+		release()
+		t.Fatalf("BindUSBVolume while busy = %v, want ErrBusy", err)
+	}
+	release()
+
+	// A5: Re-binding the SAME volume ID remains idempotent.
+	if st2, err := a.BindUSBVolume(vol1Dir); err != nil || st2.BoundVolumeID != vol1ID {
+		t.Fatalf("idempotent re-bind failed: st=%+v err=%v", st2, err)
+	}
+
+	// A5: Switching to a different volume while vol1 is still mounted is rejected without touching vol2.
+	setVols(makeVol(vol1Dir, vol1ID), makeVol(vol2Dir, ""))
+	if _, err := a.BindUSBVolume(vol2Dir); err == nil || !strings.Contains(err.Error(), "请先解除当前 USB 扩展盘绑定") {
+		t.Fatalf("expected error switching away from live mounted volume, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(vol2Dir, usbstore.MetaDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected BindUSBVolume must not stamp .zteplus on vol2Dir: %v", err)
+	}
+
+	// Unmounting vol1 with no installed plugin on vol1 allows binding vol2.
+	setVols(makeVol(vol2Dir, ""))
+	st2, err := a.BindUSBVolume(vol2Dir)
+	if err != nil {
+		t.Fatalf("BindUSBVolume(vol2Dir) after vol1 detached: %v", err)
+	}
+	vol2ID := st2.BoundVolumeID
+	setVols(makeVol(vol2Dir, vol2ID), makeVol(vol3Dir, ""))
+
+	// Installing a USB plugin on vol2 protects vol2 even when vol2 is detached.
+	usbPkg := packBackupTestPlugin(t, rpkg.Manifest{
+		Format:  1,
+		ID:      "usb-guard-plug",
+		Name:    "USB Guard Plug",
+		Version: "1.0.0",
+		Arch:    rpkg.ArchAny,
+		Kind:    rpkg.KindPage,
+		WebUI:   &rpkg.WebUISpec{StaticDir: "web"},
+	}, nil, map[string]string{
+		"web/index.html": "<html><body>ok</body></html>",
+	})
+	if _, err := m.InstallWithOptions(ctx, bytes.NewReader(usbPkg), int64(len(usbPkg)), nil, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB}); err != nil {
+		t.Fatalf("InstallWithOptions USB: %v", err)
+	}
+	setVols(makeVol(vol3Dir, ""))
+	if _, err := a.BindUSBVolume(vol3Dir); err == nil || !strings.Contains(err.Error(), "请先解除当前 USB 扩展盘绑定") {
+		t.Fatalf("expected error switching away from detached volume with installed plugin, got %v", err)
 	}
 }

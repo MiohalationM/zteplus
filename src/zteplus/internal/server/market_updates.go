@@ -108,7 +108,8 @@ func checkRelease(ctx context.Context, c *http.Client, b marketUpdater, t rpkgho
 		if !host.USBBound || host.USBFreeBytes < 0 {
 			return "manual"
 		}
-		host.USBFreeBytes += max(0, t.DiskBytes)
+		// Dual-slot USB upgrades keep the live slot intact while staging the new slot,
+		// so do not credit live t.DiskBytes against available USB free space.
 	}
 	_, rec, _, _, ambiguous := selectMarketPackageWithTarget(candidates, host, isUSB)
 	fits := rec.FitsStorage

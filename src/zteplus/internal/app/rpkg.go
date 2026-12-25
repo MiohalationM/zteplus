@@ -13,6 +13,7 @@ import (
 
 	"zteplus/internal/dataplane"
 	"zteplus/internal/dnsguard"
+	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
 	"zteplus/internal/rpkg"
 	"zteplus/internal/rpkghost"
@@ -203,6 +204,15 @@ func (a *App) openSignedHost() (*rpkghost.Manager, error) {
 
 func (a *App) signedHostOptions() rpkghost.Options {
 	cfg := a.store.Get()
+	var maxExecCache int64
+	switch a.hw.Tier {
+	case hwprofile.TierCompact:
+		maxExecCache = 16 << 20
+	case hwprofile.TierStandard:
+		maxExecCache = 32 << 20
+	default:
+		maxExecCache = 48 << 20
+	}
 	return rpkghost.Options{
 		Root:                filepath.Join(cfg.Plugins.Dir, "rpkg-v1"),
 		Runtime:             filepath.Join(cfg.RuntimeDir, "rpkg-v1"),
@@ -221,6 +231,8 @@ func (a *App) signedHostOptions() rpkghost.Options {
 		EnableHostBridge:    true,
 		USBActiveVolume:     a.activeUSBVolume,
 		BuiltinBoxPath:      a.builtinBoxPath,
+		BuiltinApplets:      a.BuiltinApplets(),
+		MaxExecCacheBytes:   maxExecCache,
 		DevicesSnapshot: func() any {
 			return a.Devices()
 		},

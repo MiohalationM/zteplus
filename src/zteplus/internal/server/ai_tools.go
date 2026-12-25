@@ -69,7 +69,7 @@ The 30 built-in tools are independent of plugin_status_<id>. Refresh tools/list 
 - **Health, summaries & dynamic listeners**: health_state reports healthy/unhealthy liveness probe results; runtime_summary is strictly sanitized (secret-redacted and capped via rpkghost.SanitizeMCPSummary). Dynamic listeners expose active_admin_port, active_dns_port, active_redirect_tcp, and active_redirect_udp when non-zero.
 - **USB external storage (Beta)**: Call router_status(include_plugins=true) or router_status(include_usb=true) to inspect storage_location ("internal"/"usb") and read-only usb_storage volume status. States waiting_usb and usb_detached mean the bound volume is unmounted or ejected (never write large files to /Plugin). On noexec FAT32/exFAT volumes, executable entries stage by SHA-256 in tmpfs .exec-cache.
 - **Portable backup recipes**: After restoring a .zteplus backup or snapshot, router_status(include_plugins=true) / router_status(include_usb=true) exposes pending_plugin_recipes_count (integer count only, never raw recipe values or secrets). Restores never auto-download plugins.
-- **Cross-vendor platforms (internal/platform)**: On non-ZTE generic Linux/OpenWrt platforms (GenericAdapter), stock_tuning degrades cleanly (features.stock_tuning=false, Level-3 stock tuning unsupported/locked) while core DNS, adblock, devices, and RPKG plugins continue operating.
+- **Cross-vendor platforms (internal/platform)**: On non-ZTE generic Linux/OpenWrt platforms (GenericAdapter), stock_tuning degrades cleanly (features.stock_tuning=false, Level-3 stock tuning unsupported/locked) while core DNS, adblock, devices, and RPKG plugins continue operating. The dataplane currently requires legacy iptables (1.4/1.6/1.8-legacy) and degrades cleanly when an nftables-only environment is detected (native nftables dataplane is not supported).
 
 ### Wired links and routing
 Use stock_hardware_perf. Compare ethernet counters across two samples. Missing results are unknown. A down carrier may mean an unused port. Driver speed is not an end-to-end throughput measurement. Do not infer the physical WAN jack from an eth index. ipv4_default_route describes the kernel main table only. It does not confirm the stock WAN address, DNS readiness or policy routing.
@@ -2996,8 +2996,10 @@ func enrichPluginReadView(in rpkghost.Inventory) map[string]any {
 		if item.HealthState != "" {
 			row["health_state"] = item.HealthState
 		}
-		if sum := rpkghost.SanitizeMCPSummary(item.RuntimeSummary); sum != nil {
-			row["runtime_summary"] = sum
+		if item.MCPEnabled {
+			if sum := rpkghost.SanitizeMCPSummary(item.RuntimeSummary); sum != nil {
+				row["runtime_summary"] = sum
+			}
 		}
 		if item.MissingDependency != "" {
 			row["missing_dependency"] = item.MissingDependency

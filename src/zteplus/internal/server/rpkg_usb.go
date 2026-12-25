@@ -67,6 +67,11 @@ func (s *Server) handleRPKGUSBBind(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_mount", "请提供有效的 USB 挂载路径")
 		return
 	}
+	if !s.rpkgGate.TryLock() {
+		writeError(w, http.StatusConflict, "busy", "已有插件正在安装或下载，请稍后再绑定 USB")
+		return
+	}
+	defer s.rpkgGate.Unlock()
 	st, err := b.BindUSBVolumeAny(req.MountPoint)
 	if err != nil {
 		writeError(w, http.StatusConflict, "usb_bind_failed", err.Error())

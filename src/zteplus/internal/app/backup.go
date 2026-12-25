@@ -504,43 +504,12 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 		}
 		recipeBytes = int64(len(recipePayload))
 	}
-	freeFn := a.freeFunc
-	if freeFn == nil {
-		freeFn = util.FreeSpace
-	}
-	floor := max(5<<20, cfg.Plugins.FlashFloorBytes) + int64(len(configData)) + recipeBytes + 65536
-	adData, err := json.Marshal(adStore{Version: 1, Lists: p.Lists})
-	if err != nil {
-		return err
-	}
-	adBudget := a.adblockFlashBudget()
-	if int64(len(adData)) > adBudget+(adBudget/2) {
-		return errors.New("过滤缓存超过大小上限")
-	}
-	old, err := os.ReadFile(a.feedPath("adblock"))
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	adChanged := !bytes.Equal(adData, old)
-	if adChanged || len(p.PluginRecipes) > 0 {
-		adNeed := int64(0)
-		if adChanged {
-			adNeed = int64(len(adData))
-		}
-		if free, e := freeFn(dir); e != nil || free-adNeed < floor {
-			return errors.New("闪存可用空间不足，无法恢复")
-		}
-	}
-	if adChanged {
-		journal.Changed = true
-		journal.Existed = err == nil
-		if err = util.AtomicWriteFile(filepath.Join(dir, "adblock.new"), adData, 0600); err != nil {
-			return err
-		}
-	}
 	recipePath := a.pendingPluginRecipesPath()
-	var oldRecipes []byte
-	var oldRecipesErr error
+	var (
+		oldRecipes     []byte
+		oldRecipesErr  error
+		oldRecipeBytes int64
+	)
 	if recipePath != "" {
 		oldRecipes, oldRecipesErr = os.ReadFile(recipePath)
 		if oldRecipesErr != nil && !os.IsNotExist(oldRecipesErr) {
@@ -556,9 +525,46 @@ func (a *App) commitRestoreWithMode(p *portableSettings, hot bool) (err error) {
 			journal.RecipesExisted = true
 		}
 		if journal.RecipesChanged && journal.RecipesExisted {
-			if err = util.AtomicWriteFile(filepath.Join(dir, "recipes.old"), oldRecipes, 0600); err != nil {
-				return err
-			}
+			oldRecipeBytes = int64(len(oldRecipes))
+		}
+	}
+	freeFn := a.freeFunc
+	if freeFn == nil {
+		freeFn = util.FreeSpace
+	}
+	floor := max(5<<20, cfg.Plugins.FlashFloorBytes) + int64(len(configData)) + recipeBytes + oldRecipeBytes + 65536
+	adData, err := json.Marshal(adStore{Version: 1, Lists: p.Lists})
+	if err != nil {
+		return err
+	}
+	adBudget := a.adblockFlashBudget()
+	if int64(len(adData)) > adBudget+(adBudget/2) {
+		return errors.New("过滤缓存超过大小上限")
+	}
+	old, err := os.ReadFile(a.feedPath("adblock"))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	adChanged := !bytes.Equal(adData, old)
+	if adChanged || len(p.PluginRecipes) > 0 || journal.RecipesChanged {
+		adNeed := int64(0)
+		if adChanged {
+			adNeed = int64(len(adData))
+		}
+		if free, e := freeFn(dir); e != nil || free-adNeed < floor {
+			return errors.New("闪存可用空间不足，无法恢复")
+		}
+	}
+	if adChanged {
+		journal.Changed = true
+		journal.Existed = err == nil
+		if err = util.AtomicWriteFile(filepath.Join(dir, "adblock.new"), adData, 0600); err != nil {
+			return err
+		}
+	}
+	if journal.RecipesChanged && journal.RecipesExisted {
+		if err = util.AtomicWriteFile(filepath.Join(dir, "recipes.old"), oldRecipes, 0600); err != nil {
+			return err
 		}
 	}
 	raw, err := json.Marshal(journal)

@@ -110,7 +110,7 @@ type marketRelease struct {
 	USBBudgetBytes       int64         `json:"usb_budget_bytes,omitempty"`
 	InstalledRuntimes    []string      `json:"installed_runtimes,omitempty"`
 	BuiltinApplets       []string      `json:"builtin_applets,omitempty"`
-	SharedRuntimeMatched bool          `json:"shared_runtime_matched,omitempty"`
+	SharedRuntimeMatched bool          `json:"shared_runtime_matched"`
 	Assets               []marketAsset `json:"assets"`
 }
 
@@ -2612,7 +2612,9 @@ func (s *Server) marketHostForRelease(repo string, rb rpkgBackend) marketHostInf
 		items = rb.RPKGList().Items
 		for _, item := range items {
 			if strings.EqualFold(item.MarketRepo, repo) {
-				reclaimable = max(0, item.DiskBytes)
+				if item.StorageLocation != rpkghost.StorageUSB {
+					reclaimable = max(0, item.DiskBytes)
+				}
 				break
 			}
 		}

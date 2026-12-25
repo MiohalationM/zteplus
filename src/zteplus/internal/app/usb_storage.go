@@ -27,10 +27,11 @@ type USBStorageStatus struct {
 }
 
 type usbProbeCacheEntry struct {
-	mu      sync.Mutex
-	gen     uint64
-	checked time.Time
-	vols    []usbstore.Volume
+	mu       sync.Mutex
+	gen      uint64
+	checked  time.Time
+	vols     []usbstore.Volume
+	discover func() ([]usbstore.Volume, error)
 }
 
 func (a *App) discoverUSBVolumes(force bool) []usbstore.Volume {
@@ -44,9 +45,18 @@ func (a *App) discoverUSBVolumes(force bool) []usbstore.Volume {
 		return out
 	}
 	gen := c.gen
+	discover := c.discover
 	c.mu.Unlock()
 
-	vols, err := usbstore.DiscoverVolumes(nil, nil)
+	var (
+		vols []usbstore.Volume
+		err  error
+	)
+	if discover != nil {
+		vols, err = discover()
+	} else {
+		vols, err = usbstore.DiscoverVolumes(nil, nil)
+	}
 	if err != nil {
 		vols = nil
 	}
@@ -129,6 +139,9 @@ func (a *App) OpenUSBStageRoot() (*os.Root, string, error) {
 	if boundID == "" {
 		return nil, "", rpkghost.ErrUSBUnavailable
 	}
+	if m := a.pluginHost.signed.Load(); m != nil && m.IsVolumeEjected(boundID) {
+		return nil, "", rpkghost.ErrUSBUnavailable
+	}
 	vols := a.discoverUSBVolumes(true)
 	vol, ok := usbstore.ResolveBoundVolume(vols, boundID)
 	if !ok || vol.ReadOnly {
@@ -196,6 +209,11 @@ func (a *App) BindUSBVolume(mountPoint string) (USBStorageStatus, error) {
 	if err := a.pluginMutationError(); err != nil {
 		return USBStorageStatus{}, err
 	}
+	release, ok := a.TryPackageWork()
+	if !ok {
+		return USBStorageStatus{}, rpkghost.ErrBusy
+	}
+	defer release()
 	clean := filepath.Clean(strings.TrimSpace(mountPoint))
 	vols := a.discoverUSBVolumes(true)
 	var matched *usbstore.Volume
@@ -211,6 +229,16 @@ func (a *App) BindUSBVolume(mountPoint string) (USBStorageStatus, error) {
 	if matched.ReadOnly {
 		return USBStorageStatus{}, usbstore.ErrReadOnly
 	}
+	if prevID := strings.TrimSpace(a.store.Get().Plugins.USBVolumeID); prevID != "" && prevID != matched.VolumeID {
+		if _, prevActive := usbstore.ResolveBoundVolume(vols, prevID); prevActive {
+			return USBStorageStatus{}, errors.New("请先解除当前 USB 扩展盘绑定后再更换新卷")
+		}
+		for _, item := range a.RPKGList().Items {
+			if item.StorageLocation == rpkghost.StorageUSB && strings.TrimSpace(item.USBVolumeID) == prevID {
+				return USBStorageStatus{}, errors.New("请先解除当前 USB 扩展盘绑定后再更换新卷")
+			}
+		}
+	}
 	volID, err := usbstore.BindVolume(matched.MountPoint, nil)
 	if err != nil {
 		return USBStorageStatus{}, err
@@ -222,11 +250,10 @@ func (a *App) BindUSBVolume(mountPoint string) (USBStorageStatus, error) {
 		return USBStorageStatus{}, err
 	}
 	a.invalidateUSBCache()
-	a.publishUSBMounted(matched.MountPoint, volID, matched.ExecCapable)
 	return a.USBStorageStatus(), nil
 }
 
-func (a *App) ejectUSBVolumeWithWork(ctx context.Context) error {
+func (a *App) ejectUSBVolumeWithWork(ctx context.Context, emitDetached bool) error {
 	h := &a.pluginHost
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -234,12 +261,16 @@ func (a *App) ejectUSBVolumeWithWork(ctx context.Context) error {
 	if m == nil {
 		return nil
 	}
+	_, volID, _ := a.activeUSBVolume()
+	alreadyEjected := volID != "" && m.IsVolumeEjected(volID)
 	err := m.EjectUSB(ctx)
 	if err == nil {
 		a.hostEvents.mu.Lock()
 		a.hostEvents.lastPublishedUSBID = ""
 		a.hostEvents.mu.Unlock()
-		m.PublishHostEvent("usb_detached", map[string]any{"ejected": true})
+		if emitDetached && !alreadyEjected {
+			m.PublishHostEvent("usb_detached", map[string]any{"ejected": true})
+		}
 	}
 	a.invalidateUSBCache()
 	return err
@@ -255,7 +286,7 @@ func (a *App) EjectUSBVolume(ctx context.Context) error {
 		return rpkghost.ErrBusy
 	}
 	defer release()
-	return a.ejectUSBVolumeWithWork(ctx)
+	return a.ejectUSBVolumeWithWork(ctx, true)
 }
 
 // UnbindUSBVolume stops USB-resident plugins and clears the saved USB volume ID.
@@ -268,7 +299,9 @@ func (a *App) UnbindUSBVolume(ctx context.Context) (USBStorageStatus, error) {
 		return USBStorageStatus{}, rpkghost.ErrBusy
 	}
 	defer release()
-	if err := a.ejectUSBVolumeWithWork(ctx); err != nil {
+	// Defer usb_detached emission to rpkghost.syncUSBStateLocked on the next tick
+	// when clearing USBVolumeID transitions the observed volume to absent.
+	if err := a.ejectUSBVolumeWithWork(ctx, false); err != nil {
 		return USBStorageStatus{}, err
 	}
 	if err := a.store.Update(func(c *config.Config) error {

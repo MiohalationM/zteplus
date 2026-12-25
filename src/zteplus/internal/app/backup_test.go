@@ -20,6 +20,7 @@ import (
 	"zteplus/internal/rpkg"
 	"zteplus/internal/rpkghost"
 	"zteplus/internal/server"
+	"zteplus/internal/util"
 )
 
 func TestBackupRoundtrip(t *testing.T) {
@@ -1143,5 +1144,103 @@ func TestExportSnapshotValidatesPluginRecipes(t *testing.T) {
 
 	if _, _, err := a.ExportSnapshot(snap.ID, ""); err == nil {
 		t.Fatal("expected ExportSnapshot to reject snapshot with oversized plugin_recipes")
+	}
+}
+
+func TestBackupRestoreHeadroomIncludesOldRecipes(t *testing.T) {
+	ctx := t.Context()
+	src := newTestApp(t)
+	newRecipes := []PluginRecipe{{
+		ID:      "new-plug",
+		Name:    "New Plug",
+		Version: "1.0.0",
+		Kind:    rpkg.KindTask,
+		Values:  map[string]any{"note": strings.Repeat("n", 2048)},
+	}}
+	p, err := src.captureSettingsWithRecipes(src.store.Get(), newRecipes)
+	if err != nil {
+		t.Fatalf("captureSettingsWithRecipes: %v", err)
+	}
+	exp, err := (server.BackupRequest{Action: "export"}).Seal(p)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+
+	target := newTestApp(t)
+	if err := target.store.UpdateHotRestore(func(c *config.Config) error {
+		c.RestoreID = "prev-restore-id"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldRecipes := make([]PluginRecipe, 0, 20)
+	for i := range 20 {
+		oldRecipes = append(oldRecipes, PluginRecipe{
+			ID:      fmt.Sprintf("old-plug-%02d", i),
+			Name:    "Old Plug",
+			Version: "1.0.0",
+			Kind:    rpkg.KindTask,
+			Values:  map[string]any{"blob": strings.Repeat("x", 4096)},
+		})
+	}
+	oldPayload, err := json.Marshal(persistedPluginRecipes{
+		RestoreID: "prev-restore-id",
+		Recipes:   oldRecipes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target.pendingPluginRecipesPath(), oldPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := target.store.Get()
+	p.apply(&cfg)
+	cfg.DNS.CacheSize = target.clampDNSCacheSize(cfg.DNS.CacheSize)
+	configData, err := util.EncodeJSON(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPayload, err := json.Marshal(persistedPluginRecipes{
+		RestoreID: strings.Repeat("a", 36), // util.RandomToken(18) -> 36 hex chars
+		Recipes:   newRecipes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	floorWithoutOld := max(5<<20, cfg.Plugins.FlashFloorBytes) + int64(len(configData)) + int64(len(newPayload)) + 65536
+	adData, err := json.Marshal(adStore{Version: 1, Lists: p.Lists})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adNeed := int64(len(adData))
+	freeOnlyNewFits := floorWithoutOld + adNeed + int64(len(oldPayload))/2
+	freeBothFit := floorWithoutOld + adNeed + int64(len(oldPayload)) + 1
+
+	// When free space fits new recipes but NOT oldRecipes + newRecipes, restore must fail.
+	target.freeFunc = func(string) (int64, error) { return freeOnlyNewFits, nil }
+	prev, err := target.Backup(ctx, server.BackupRequest{Action: "preview", Data: exp.Data})
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	if _, err := target.Backup(ctx, server.BackupRequest{Action: "restore", Data: exp.Data, Confirm: prev.Confirm}); err == nil || !strings.Contains(err.Error(), "闪存可用空间不足") {
+		t.Fatalf("expected flash headroom error covering recipes.old + new recipes, got %v", err)
+	}
+	if target.store.Get().RestoreID != "prev-restore-id" {
+		t.Fatalf("restore committed despite insufficient peak headroom: restoreID=%q", target.store.Get().RestoreID)
+	}
+	gotDisk, err := os.ReadFile(target.pendingPluginRecipesPath())
+	if err != nil || !bytes.Equal(gotDisk, oldPayload) {
+		t.Fatalf("old pending-plugin-recipes.json was modified on rejected restore: err=%v len=%d", err, len(gotDisk))
+	}
+
+	// Restoring with enough free space for both recipes.old and newPayload succeeds.
+	target.freeFunc = func(string) (int64, error) { return freeBothFit, nil }
+	prev2, err := target.Backup(ctx, server.BackupRequest{Action: "preview", Data: exp.Data})
+	if err != nil {
+		t.Fatalf("preview2: %v", err)
+	}
+	if _, err := target.Backup(ctx, server.BackupRequest{Action: "restore", Data: exp.Data, Confirm: prev2.Confirm}); err != nil {
+		t.Fatalf("restore with sufficient peak headroom failed: %v", err)
 	}
 }

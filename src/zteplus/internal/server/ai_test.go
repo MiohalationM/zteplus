@@ -344,7 +344,7 @@ func TestMCPCatalogReadOnlyModeResourcesAndPrompts(t *testing.T) {
 			if !strings.Contains(string(raw), "config_backups_list") || !strings.Contains(string(raw), "baseline") {
 				t.Fatalf("zteplus://guide missing snapshot baseline guidance: %s", raw)
 			}
-			for _, term := range []string{"requires_pkg", "waiting_usb", "usb_detached", "pending_plugin_recipes", "GenericAdapter", "stock_tuning"} {
+			for _, term := range []string{"requires_pkg", "waiting_usb", "usb_detached", "pending_plugin_recipes", "GenericAdapter", "stock_tuning", "iptables", "1.8-legacy", "nftables-only", "not supported"} {
 				if !strings.Contains(string(raw), term) {
 					t.Fatalf("zteplus://guide missing v2.1 guidance term %q", term)
 				}
@@ -1846,6 +1846,7 @@ func TestMCPRouterStatusPluginsV21AndRedaction(t *testing.T) {
 					ActiveDNSPort:     18153,
 					ActiveRedirectTCP: 18200,
 					ActiveRedirectUDP: 18201,
+					MCPEnabled:        true,
 					Manifest: rpkg.Manifest{
 						ID:      "usb-demo",
 						Name:    "USB Demo",
@@ -1854,21 +1855,24 @@ func TestMCPRouterStatusPluginsV21AndRedaction(t *testing.T) {
 						Kind:    "service",
 					},
 					RuntimeSummary: &rpkghost.RuntimeSummary{
-						Text:      "sync failed token=sum-secret-11 Bearer bearer-secret-33",
+						Text:      "session_id=TEST_MARKER ok token=sum-secret-11 Bearer bearer-secret-33",
 						UpdatedAt: "2026-12-25T00:00:00Z",
 						Metrics: map[string]string{
-							"api_key": "metric-secret-22",
-							"peers":   "4",
+							"api_key":    "metric-secret-22",
+							"passphrase": "SECRET",
+							"peers":      "4",
 						},
 					},
 				},
 				{
-					ID:         "zteplus-box",
-					State:      "stopped",
-					DependedBy: []string{"demo-thin"},
-					LastRunAt:  "2026-12-25T00:00:00Z",
-					LastRunOK:  &lastRunOK,
-					NextRunAt:  "2026-12-25T04:00:00Z",
+					ID:          "zteplus-box",
+					State:       "stopped",
+					HealthState: "healthy",
+					MCPEnabled:  false,
+					DependedBy:  []string{"demo-thin"},
+					LastRunAt:   "2026-12-25T00:00:00Z",
+					LastRunOK:   &lastRunOK,
+					NextRunAt:   "2026-12-25T04:00:00Z",
 					Manifest: rpkg.Manifest{
 						ID:       "zteplus-box",
 						Name:     "ZTEPlus Box",
@@ -1876,6 +1880,13 @@ func TestMCPRouterStatusPluginsV21AndRedaction(t *testing.T) {
 						Arch:     "arm64",
 						Kind:     "task",
 						Schedule: "0 4 * * *",
+					},
+					RuntimeSummary: &rpkghost.RuntimeSummary{
+						Text:      "unapproved-summary-secret",
+						UpdatedAt: "2026-12-25T00:00:00Z",
+						Metrics: map[string]string{
+							"status": "ok",
+						},
 					},
 				},
 			},
@@ -1917,7 +1928,7 @@ func TestMCPRouterStatusPluginsV21AndRedaction(t *testing.T) {
 		t.Fatalf("router_status(include_plugins=true) failed: code=%d isErr=%v raw=%s", code, isErr, raw)
 	}
 	rawStr := string(raw)
-	for _, leaked := range []string{"sum-secret-11", "bearer-secret-33", "metric-secret-22", "recipe-secret-should-not-appear"} {
+	for _, leaked := range []string{"TEST_MARKER", "SECRET", "sum-secret-11", "bearer-secret-33", "metric-secret-22", "unapproved-summary-secret", "recipe-secret-should-not-appear"} {
 		if strings.Contains(rawStr, leaked) {
 			t.Fatalf("router_status leaked sensitive value %q: %s", leaked, rawStr)
 		}
@@ -1952,13 +1963,19 @@ func TestMCPRouterStatusPluginsV21AndRedaction(t *testing.T) {
 		}
 	}
 	sum := first["runtime_summary"].(map[string]any)
+	if text, _ := sum["text"].(string); !strings.Contains(text, "[REDACTED]") {
+		t.Fatalf("expected redacted runtime_summary text, got %q", text)
+	}
 	metrics := sum["metrics"].(map[string]any)
-	if metrics["api_key"] != "[REDACTED]" || metrics["peers"] != "4" {
+	if metrics["api_key"] != "[REDACTED]" || metrics["passphrase"] != "[REDACTED]" || metrics["peers"] != "4" {
 		t.Fatalf("unexpected sanitized runtime_summary metrics: %+v", metrics)
 	}
 
 	second := items[1].(map[string]any)
-	if second["storage_location"] != "internal" || second["schedule"] != "0 4 * * *" ||
+	if _, hasSummary := second["runtime_summary"]; hasSummary {
+		t.Fatalf("expected runtime_summary omitted when MCPEnabled=false: %+v", second)
+	}
+	if second["storage_location"] != "internal" || second["health_state"] != "healthy" || second["schedule"] != "0 4 * * *" ||
 		second["last_run_at"] != "2026-12-25T00:00:00Z" || second["last_run_ok"] != true ||
 		second["next_run_at"] != "2026-12-25T04:00:00Z" {
 		t.Fatalf("unexpected second plugin v2.1 fields: %+v", second)

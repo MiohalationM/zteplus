@@ -20,10 +20,16 @@ import (
 
 type usbGateStub struct {
 	Backend
+	bound    bool
 	ejected  bool
 	unbound  bool
 	optsSeen []rpkghost.InstallOptions
 	legacy   int
+}
+
+func (b *usbGateStub) BindUSBVolumeAny(string) (any, error) {
+	b.bound = true
+	return map[string]any{"ok": true}, nil
 }
 
 func (b *usbGateStub) EjectUSBVolume(context.Context) error {
@@ -91,6 +97,12 @@ func TestRPKGUSBEjectAndUnbindReturn409WhenGateHeld(t *testing.T) {
 	s.handleRPKGUSBUnbind(w, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/usb/unbind", nil))
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"busy"`) || stub.unbound {
 		t.Fatalf("unbind while rpkgGate held = %d %s (unbound=%v), want 409 busy", w.Code, w.Body.String(), stub.unbound)
+	}
+
+	w = httptest.NewRecorder()
+	s.handleRPKGUSBBind(w, httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/usb/bind", strings.NewReader(`{"mount_point":"/mnt/usb0"}`)))
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"busy"`) || stub.bound {
+		t.Fatalf("bind while rpkgGate held = %d %s (bound=%v), want 409 busy", w.Code, w.Body.String(), stub.bound)
 	}
 }
 

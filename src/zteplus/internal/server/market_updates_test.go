@@ -676,3 +676,38 @@ func TestCheckReleasePrefersOpenUSBStageRootWithoutFallback(t *testing.T) {
 		t.Fatalf("expected manual without fallback, got=%s picked=%d dirCalls=%d", got, stub.pickedID, stub.dirCalls.Load())
 	}
 }
+
+func TestCheckReleaseUSBDoesNotCreditLiveSlotDiskBytes(t *testing.T) {
+	const MiB = int64(1 << 20)
+	origFree := tmpFreeSpace
+	t.Cleanup(func() { tmpFreeSpace = origFree })
+	tmpFreeSpace = func(string) (int64, error) { return 256 * MiB, nil }
+
+	// Asset is 10 MiB; USB free is USBFloorBytes + 4 MiB (budget < 4 MiB).
+	// If live t.DiskBytes (12 MiB) were credited, budget would appear to fit 10 MiB.
+	relJSON := fmt.Sprintf(`{"tag_name":"v2","assets":[{"state":"uploaded","name":"usb-arm64.rpkg","id":95,"size":%d}]}`, 10*MiB)
+	client := &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/repos/example/usb/releases/latest" {
+			t.Fatalf("must not download when dual-slot USB free space is insufficient: %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(relJSON)), Request: req}, nil
+	})}
+	stub := &usbUpdateStub{
+		client:   client,
+		usbBound: true,
+		usbFree:  rpkghost.USBFloorBytes + 4*MiB,
+		stageDir: t.TempDir(),
+	}
+	target := rpkghost.UpdateTarget{
+		ID:              "usb",
+		Repo:            "example/usb",
+		AssetID:         1,
+		Auto:            true,
+		Verified:        true,
+		DiskBytes:       12 * MiB,
+		StorageLocation: rpkghost.StorageUSB,
+	}
+	if got := checkRelease(t.Context(), client, stub, target); got != "manual" || stub.pickedID != 0 {
+		t.Fatalf("USB dual-slot update overestimated budget: got=%s picked=%d, want manual/0", got, stub.pickedID)
+	}
+}

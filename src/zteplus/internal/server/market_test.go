@@ -886,6 +886,7 @@ func TestMarketHostInfoPopulatesInstalledRuntimes(t *testing.T) {
 				{ID: "zteplus-box", Manifest: rpkg.Manifest{ID: "zteplus-box", Kind: rpkg.KindRuntime, Version: "1.2.0"}},
 				{ID: "alpha-rt", Manifest: rpkg.Manifest{ID: "alpha-rt", Kind: rpkg.KindRuntime, Version: "0.9.0"}},
 				{ID: "ddns", MarketRepo: "Example/DDNS", DiskBytes: 4096, Manifest: rpkg.Manifest{ID: "ddns", Kind: rpkg.KindService, Version: "1.0.0"}},
+				{ID: "usb-app", MarketRepo: "Example/USB-App", StorageLocation: rpkghost.StorageUSB, DiskBytes: 8 << 20, Manifest: rpkg.Manifest{ID: "usb-app", Kind: rpkg.KindService, Version: "1.0.0"}},
 				{ID: "cron", Manifest: rpkg.Manifest{ID: "cron", Kind: rpkg.KindTask, Version: "1.0.0"}},
 				{ID: "page", Manifest: rpkg.Manifest{ID: "page", Kind: rpkg.KindPage, Version: "1.0.0"}},
 			},
@@ -902,6 +903,10 @@ func TestMarketHostInfoPopulatesInstalledRuntimes(t *testing.T) {
 	hostForRel := s.marketHostForRelease("example/ddns", be)
 	if !hostForRel.HasSharedRuntime || hostForRel.ReclaimableBytes != 4096 || len(hostForRel.InstalledRuntimes) != 2 {
 		t.Fatalf("marketHostForRelease=%+v", hostForRel)
+	}
+	usbHostForRel := s.marketHostForRelease("example/usb-app", be)
+	if usbHostForRel.ReclaimableBytes != 0 {
+		t.Fatalf("USB plugin must not credit internal ReclaimableBytes, got %d", usbHostForRel.ReclaimableBytes)
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/rpkg/market", strings.NewReader(`{"repo":"example/ddns"}`))
@@ -4229,8 +4234,8 @@ func TestMarketUSBStorageAndBuiltinApplets(t *testing.T) {
 	if noMatch.SharedRuntimeMatched {
 		t.Fatalf("expected SharedRuntimeMatched=false for unrelated runtimes/applets")
 	}
-	if b, _ := json.Marshal(noMatch); strings.Contains(string(b), `"shared_runtime_matched":true`) {
-		t.Fatalf("unexpected shared_runtime_matched:true in JSON: %s", b)
+	if b, _ := json.Marshal(noMatch); !strings.Contains(string(b), `"shared_runtime_matched":false`) {
+		t.Fatalf("expected explicit \"shared_runtime_matched\":false in JSON: %s", b)
 	}
 
 	// 10. Omitted storage with install=true inherits existing USB placement before the 32 MiB cap (M22)
