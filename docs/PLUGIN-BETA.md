@@ -1,6 +1,6 @@
 # ZTEPlus 插件 Beta 使用与验收
 
-**`v2.0.5` 为当前已发布正式版（`v2.1` 插件运行时增强已在开发分支完成离线实现，待真机补验与发版），插件功能标注 Beta。** 7 款官方实用插件维护在各自独立开源仓库（索引见 [`plugins/`](../plugins/README.md)），可在面板「插件 → 探索市场」一键安装更新。插件支持热加载，安装、配置、启停与卸载无需重启路由器或面板。
+**`v2.1.0` 为当前已发布正式版（含 RPKG v1.1 共享运行时与 USB 外置存储 Beta），插件功能标注 Beta。** 7 款官方实用插件维护在各自独立开源仓库（索引见 [`plugins/`](../plugins/README.md)），可在面板「插件 → 探索市场」一键安装更新。插件支持热加载，安装、配置、启停与卸载无需重启路由器或面板。
 
 完整版与 Lite 单槽宿主均已通过离线回归。BE5100 已真机验收 `lan-speed`、`ddns`、`wireguard`、`tailscale` 精简版（slim）、`home-dns` 与 `net-capture`。`tailscale` 完整版（full）与 `smart-qos` 待补验，`ZTEPlus-Lite` 单槽待在 E2631 上[真机验收](versions/v2.0.0-validation.md)。
 

@@ -59,7 +59,7 @@
 | **三层多机型架构与 6 款真机验收** | `DeviceProfile` + `hwprofile`（`compact`/`standard`/`pro`/`ultra` + ARMv8 `aes_ce` 探测）+ `internal/wifi`（联发科 `iw` / 高通 `wlanconfig`+`apstats`）+ `internal/stocktune`（TR-181 `NatPtMapping` / `FWPM`），完成 `SR7100`、`SR7110`、`SR7011`（256M 紧凑档 + Direct-ELF + `QDCfg`）、`SR7310`、`SR7410`（`7B4`/`8B4`）与 `ZXHN E2631`（`ZTEPlus-Lite Beta`，`7B6`/`8B8`）全链路验收 | ✅ 已验证 |
 | **三级 AI MCP 与双端回滚** | 历史版本的 `30 + 6` 工具权限隔离（2.0 取消六项工具箱本机 AI 操作，当前保留 30 路由器工具）、同固件真实冷备门禁、双端免责确认、两阶段射频就绪自动回滚与 `:9099` 失联 SSH 救援回滚 | ✅ 已验证 |
 | **`v2.0.0–v2.0.5` 公开发行基线** | 完整版多插件与 Lite 单槽独立宿主、7 大市场分类、弱网断点续传、`dl.zteplus.org` 加速、宿主通知桥与 `redirect_cidrs` 按网段接管 | ✅ 已发布 |
-| **`v2.1` 插件运行时与架构演进** | RPKG v1.1（`runtime`/软复用/`xz_runtime`/定时 `task`/`reload`/`healthcheck`/`host_api` 权限桥/动态端口与 Unix Socket）、`zteplus-box` 共享运行时与 `zteplus-compact`、USB 外置存储（Beta）、`internal/platform` 多品牌适配接口、无密钥 `.zteplus` 备份插件配方、`rpkg init` / `rpkg dev` 零路由器开发流 | 🚧 离线全绿（待真机验收与发版） |
+| **`v2.1.0` 插件运行时与生态更新** | RPKG v1.1（`runtime`/软复用/`xz_runtime`/定时 `task`/`reload`/`healthcheck`/`host_api` 权限桥/动态端口与 Unix Socket）、`zteplus-box` 共享运行时与 `zteplus-compact`、USB 外置存储（Beta）、`internal/platform` 多品牌适配接口、无密钥 `.zteplus` 备份插件配方、`rpkg init` / `rpkg dev` 零路由器开发流 | ✅ 已发布（USB 存储为 Beta） |
 
 ## 3. `v2.0.0` 首发范围与实施顺序
 
