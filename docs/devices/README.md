@@ -21,6 +21,7 @@
 | **中兴巡天 BE3600 Pro**<br />`ZXSLC SR7011`（`SR7010`） | Tier 2 完整版<br />**`紧凑档 · 256M`**（Direct-ELF） | `ZX279129` 双核 A53 `aarch64` @ 1 GHz（**含硬件 AES-CE**） | `Linux 6.1.33` | `256 MiB` / `/Plugin` `30 MiB`（装后余 `11.56 MiB`） | 联发科 `MT7993` Wi-Fi 7 | `QDCfg` + `uuplugind`（仅路由模式） | `V1.0.0.2B4.8000+` | [`SR7011.md`](SR7011.md) |
 | **中兴巡天 AX3000 Pro+**<br />`ZXSLC SR6110` | **`ZTEPlus-Lite (ARM64 Beta)`**<br />`lite_beta`（无 `/Plugin`） | `ZX279133` 双核 A53 `aarch64` @ 1 GHz（无 AES-CE） | `Linux 5.4.196` | `256 MiB` / `/status`（装后余 `2.80 MiB`） | 联发科 `MT7916` Wi-Fi 6 | `QDCfg` + `/owdptsplugin/bin/owdpts` | `V1.0.0.5B7.8000+` | [`SR6110.md`](SR6110.md) |
 | **中兴巡天 AX3000**<br />`ZXHN E2631`（`E1630`） | **`ZTEPlus-Lite (Beta)`**<br />`lite_beta`（无 `/Plugin`） | `ZX279128S` 双核 `armv7l` 软浮点（无 VFP/NEON） | `Linux 4.1.25` | `256 MiB` / `/status`（装后余 `2.76 MiB`） | 联发科 Wi-Fi 6 | `QDCfg` + `/owdptsplugin/bin/owdpts` | `V1.0.0.7B6.8000+`（实测 `7B6`/`8B8`） | [`E2631.md`](E2631.md) |
+| **中兴巡天青春版 AX1500**<br />`ZXSLC SR6001_T`（`SR6001T`） | **Tier 1 基础工具箱**<br />`tier1_config`（仅冷备 / Telnet / 还原） | `ZX279128R/S` 双核 `armv7l` 软浮点（无 VFP/NEON） | `Linux 4.1.25` | `128 MiB` / `/Plugin` `4 MiB`（余 `3.60 MiB`，不装面板） | Realtek `RTL8192FR` + `RTL8832BR` Wi-Fi 6 | 无自启守护（`none`） | `V1.0.0.4B3.8000+` | [`SR6001T.md`](SR6001T.md) |
 
 ---
 

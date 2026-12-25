@@ -178,6 +178,7 @@ See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and [`docs/devices/README.m
 | **ZTE BE3600 Pro** | `SR7011` | `V1.0.0.2B4.8000+` | ✅ Verified | ✅ Compact |
 | **[ZTE AX3000 Pro+](docs/devices/SR6110.md)** | `SR6110` | `V1.0.0.5B7.8000+` | ✅ Verified | 🧪 Lite ARM64 (Beta) |
 | **ZTE AX3000** | `E2631` | `V1.0.0.7B6.8000+` | ✅ Verified | 🧪 Lite (Beta) |
+| **[ZTE AX1500 Youth](docs/devices/SR6001T.md)** | `SR6001T` | `V1.0.0.4B3.8000+` | ✅ Backup & Telnet (No SSH) | ❌ Toolbox Only |
 | **Other ZTE / ZXHN Models** | Retail & Carrier `ZXHN` | — | 🤝 PRs Welcome | 🤝 AI-Assisted |
 
 > <sub>**ZTE BE3600 Pro (`SR7011`) note**: Uses stock `uuplugind` autostart (routed mode only; not supported in AP/bridge mode). If stock NetEase UU Accelerator is installed on `/Plugin/uuplugin`, `ZTEPlus-Tool` protects it read-only by default and provides an opt-in **Beta safe backup + chain-load coexistence** toggle (original stock UU files are automatically restored on full restore). See [`docs/devices/SR7011.md`](docs/devices/SR7011.md).</sub>

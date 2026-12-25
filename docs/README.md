@@ -43,6 +43,7 @@ docs/
 │   ├── SR1010.md                      # 中兴星云 MAX（ZXSLC SR1010 · 纯有线全 2.5G）
 │   ├── SR6110.md                      # 中兴巡天 AX3000 Pro+（ZXSLC SR6110 · ZTEPlus-Lite ARM64 Beta）
 │   ├── E2631.md                       # 中兴巡天 AX3000（ZXHN E2631 · ZTEPlus-Lite Beta）
+│   ├── SR6001T.md                     # 中兴巡天青春版 AX1500（ZXSLC SR6001_T · Tier 1 仅基础工具箱）
 │   ├── CASE-STUDY-SR7410.md           # 问天 BE7200 Pro+ 双阶段适配与三层架构实战案例
 │   └── profiles-contract.json         # 机型公开白名单契约（供离线一致性校验）
 │
@@ -80,7 +81,7 @@ docs/
 | [`companion/README.md`](../companion/README.md) | 四端工具箱 `ZTEPlus-Tool`（Win / macOS / Linux / Android）使用与构建说明 |
 | [`web/README.md`](../web/README.md) | 离线 Preact + Vite Web 控制台设计、交互规范与本地开发指南 |
 | [`tools/README.md`](../tools/README.md) | 零 pip 依赖 Python 3.10+ 离线核验/只读巡检脚本与静态 Dropbear 可复现构建脚本 |
-| [`plugins/README.md`](../plugins/README.md) | 7 款官方独立开源插件（`lan-speed`/`ddns`/`wireguard`/`tailscale`/`home-dns`/`net-capture`/`smart-qos`）、开发模板与单插件单仓库上架指南 |
+| [`plugins/README.md`](../plugins/README.md) | 8 款官方独立开源插件（`lan-speed`/`ddns`/`wireguard`/`tailscale`/`home-dns`/`net-capture`/`smart-qos`/`ssh-tunnel`）与官方公共组件 `zteplus-box`、开发模板及上架指南 |
 | [`skills/zteplus-router/SKILL.md`](../skills/zteplus-router/SKILL.md) | AI 路由日常排障、加密 DNS / 通用域名过滤、设备管控与原厂硬件调优运维手册 |
 | [`skills/zteplus-device-adapt/SKILL.md`](../skills/zteplus-device-adapt/SKILL.md) | AI 辅助新机型三层分诊与全流程适配工作流 |
 | [`skills/zteplus-plugin-adapt/SKILL.md`](../skills/zteplus-plugin-adapt/SKILL.md) | 为现有服务选择插件实现方式，检查程序、权限、页面和升级，离线预演双端安装 |

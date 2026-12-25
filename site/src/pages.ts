@@ -341,7 +341,7 @@ export function devicePage() {
     .join('')}</div>
   <div id="empty" hidden>没有找到匹配的机型。<button type="button">清除筛选</button></div>
   ${benchmarkSection(false)}
-  <aside class="notice">${icon('info')}<div>紧凑完整版适配 256 MiB 内存；其中 <strong>BE3600 Pro（SR7011）</strong>采用原厂 <code>uuplugind</code> 自启（仅路由模式生效），若已安装原厂网易 UU 加速器，工具箱默认只读保护并提供 Beta 链式共存开关，详见<a href="/docs/devices/sr7011/">SR7011 硬件档案</a>。Lite (Beta) 提供轻量控制台和加密 DoT，不含 AI MCP 或原厂无线调优。插件 Beta 的实测范围请查看<a href="/docs/versions/v2.0.0-validation/">版本验证记录</a>。</div></aside>
+  <aside class="notice">${icon('info')}<div>紧凑完整版适配 256 MiB 内存；其中 <strong>BE3600 Pro（SR7011）</strong>采用原厂 <code>uuplugind</code> 自启（仅路由模式生效），若已安装原厂网易 UU 加速器，工具箱默认只读保护并提供 Beta 链式共存开关，详见<a href="/docs/devices/sr7011/">SR7011 硬件档案</a>。Lite (Beta) 提供轻量控制台、加密 DoT/DoH、实时流量与单设备暂停，不含 AI MCP 或原厂无线调优。<strong>Tier 1 工具箱</strong>机型（如 128 MiB 内存的巡天青春版 AX1500（<code>SR6001T</code>））受闪存与原厂权限限制，仅支持配置冷备、开关 Telnet 与还原原厂，不支持持久 SSH 或控制台。插件 Beta 的实测范围请查看<a href="/docs/versions/v2.0.0-validation/">版本验证记录</a>。</div></aside>
   <div class="actions">${textLink(github + '/issues/new?template=device_adaptation.yml', '申请适配机型')}${textLink('/docs/device-adaptation/', '参与机型适配')}</div></div>`
 }
 

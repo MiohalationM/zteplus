@@ -94,7 +94,7 @@ export interface Profile {
   board: string
   aliases: string[]
   min_firmware: string
-  support_tier: 'full' | 'lite_beta'
+  support_tier: 'full' | 'lite_beta' | 'tier1_config'
 }
 
 const profiles: Profile[] = JSON.parse(source('docs/devices/profiles-contract.json')).profiles
@@ -111,7 +111,13 @@ export const devices = hardware.map((row) => {
   if (!profile) throw new Error('Missing profile for ' + board)
   const name = model.match(/\*\*中兴(.+?)\*\*/)![1]
   const tier =
-    profile.support_tier === 'lite_beta' ? 'Lite (Beta)' : grade.includes('紧凑') ? '紧凑完整版' : '完整版'
+    profile.support_tier === 'lite_beta'
+      ? 'Lite (Beta)'
+      : profile.support_tier === 'tier1_config'
+        ? 'Tier 1 工具箱'
+        : grade.includes('紧凑')
+          ? '紧凑完整版'
+          : '完整版'
   const compatRow = compatRows.find((line) => line.includes(board)) ?? ''
   const verified = !compatRow.includes('🟡')
   const statusLabel = verified ? tier : `${tier} · 卸载待验`
