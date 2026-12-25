@@ -571,7 +571,8 @@ class SR1010ContainerRoundTripTests(unittest.TestCase):
         sr1010 = zte_cfg.profile_by_id("sr1010")
         self.assertIsNotNone(sr1010)
         self.assertEqual(sr1010["board_type"], "SR1010")
-        self.assertEqual(sr1010["aliases"], ["星云MAX"])
+        self.assertEqual(sr1010["aliases"], ["星云MAX", "NebulaMax"])
+        self.assertEqual(zte_cfg.profile_by_board_or_model("NebulaMax")["id"], "sr1010")
         self.assertEqual(sr1010["firmware_min"], "V1.0.0.2B7.8000")
         self.assertEqual(sr1010["chunk_size"], 65536)
         self.assertEqual(
