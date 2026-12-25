@@ -85,6 +85,13 @@ type Monitor struct {
 	pcdn       PCDNConfig
 	pcdnActive bool
 	lastStatus model.WANStatus
+
+	dualWANProvider  DualWANMetaProvider
+	ifaceIPCheck     IfaceIPChecker
+	dualWANMeta      DualWANMeta
+	dualWANCheckedAt time.Time
+	curWANBytes      map[string]model.WANBucketBytes
+	dailyWANBytes    map[string]model.WANBucketBytes
 }
 
 // NewMonitor creates a monitor.  wanIface may be empty for auto-detection.
@@ -114,15 +121,125 @@ func (m *Monitor) SetPCDN(c PCDNConfig) {
 	m.mu.Unlock()
 }
 
+// SetDualWANProvider configures the optional low-frequency dual-WAN metadata
+// provider (e.g. ZTE stock CSP dualWan/loadbalance/WANC tables).
+func (m *Monitor) SetDualWANProvider(p DualWANMetaProvider) {
+	m.mu.Lock()
+	m.dualWANProvider = p
+	m.dualWANCheckedAt = time.Time{}
+	m.mu.Unlock()
+}
+
+// SetIfaceIPChecker overrides the live interface IP presence probe (used by
+// tests and wired to DefaultIfaceHasIP on Linux hosts).
+func (m *Monitor) SetIfaceIPChecker(fn IfaceIPChecker) {
+	m.mu.Lock()
+	m.ifaceIPCheck = fn
+	m.mu.Unlock()
+}
+
 // Tick reads all counters and appends one live sample.
 func (m *Monitor) Tick() model.TrafficSample {
 	m.mu.Lock()
 	now := m.now()
 	m.rollDayLocked(now)
+	meta := m.refreshDualWANMetaLocked(now)
 	nets := m.readNetDevLocked()
 	if m.lastNet == nil {
 		m.lastNet = map[string]netCounters{}
 	}
+
+	slots := m.resolveWANSlotsLocked(nets, meta)
+	if len(slots) > 1 {
+		dt := 0.0
+		if m.haveLast {
+			dt = now.Sub(m.lastAt).Seconds()
+		}
+		var (
+			aggRxDelta, aggTxDelta uint64
+			aggRxBps, aggTxBps     int64
+			aggRxTotal, aggTxTotal uint64
+			wanSamples             = make([]model.WANLinkSample, 0, len(slots))
+			wanDelta               = make(map[string]model.WANBucketBytes, len(slots))
+			wanIfaces              = make([]model.WANInterfaceStatus, 0, len(slots))
+		)
+		if m.dailyWANBytes == nil {
+			m.dailyWANBytes = map[string]model.WANBucketBytes{}
+		}
+		for _, sl := range slots {
+			nc := nets[sl.Iface]
+			var rxD, txD uint64
+			var rxB, txB int64
+			if prev, havePrev := m.lastNet[sl.Iface]; m.haveLast && havePrev && dt > 0 {
+				if nc.Rx >= prev.Rx {
+					rxD = nc.Rx - prev.Rx
+				}
+				if nc.Tx >= prev.Tx {
+					txD = nc.Tx - prev.Tx
+				}
+				rxB = int64(float64(rxD) * 8 / dt)
+				txB = int64(float64(txD) * 8 / dt)
+			}
+			m.lastNet[sl.Iface] = nc
+			aggRxDelta += rxD
+			aggTxDelta += txD
+			aggRxBps += rxB
+			aggTxBps += txB
+			aggRxTotal += nc.Rx
+			aggTxTotal += nc.Tx
+			wanDelta[sl.ID] = model.WANBucketBytes{RxBytes: rxD, TxBytes: txD}
+			dcur := m.dailyWANBytes[sl.ID]
+			dcur.RxBytes += rxD
+			dcur.TxBytes += txD
+			m.dailyWANBytes[sl.ID] = dcur
+			wanSamples = append(wanSamples, model.WANLinkSample{
+				ID: sl.ID, Iface: sl.Iface, Up: sl.Up, RxBps: rxB, TxBps: txB,
+			})
+			wanIfaces = append(wanIfaces, model.WANInterfaceStatus{
+				ID: sl.ID, Label: sl.Label, Iface: sl.Iface, Proto: sl.Proto,
+				Role: sl.Role, Up: sl.Up, RxBps: rxB, TxBps: txB,
+				RxBytesTotal: nc.Rx, TxBytesTotal: nc.Tx,
+				DailyRxBytes: dcur.RxBytes, DailyTxBytes: dcur.TxBytes,
+			})
+		}
+		primary := slots[0].Iface
+		for _, sl := range slots {
+			if sl.Up {
+				primary = sl.Iface
+				break
+			}
+		}
+		m.wanIface = primary
+		m.lastIface = primary
+		m.lastAt, m.lastRx, m.lastTx, m.haveLast = now, aggRxTotal, aggTxTotal, true
+		m.addBytesLocked(aggRxDelta, aggTxDelta, wanDelta, now)
+		if dt > 0 {
+			m.curSeconds += dt
+		}
+		m.readMemoryLocked()
+		m.readCPULocked()
+		m.readConntrackLocked()
+		m.readFFELocked()
+
+		sample := model.TrafficSample{
+			Time: now, RxBps: aggRxBps, TxBps: aggTxBps, RxTotal: aggRxTotal, TxTotal: aggTxTotal,
+			MemTotal: m.memTotal, MemAvailable: m.memAvail,
+			CPUPercent: m.cpuPct, Conntrack: m.conntrack,
+			WANs: wanSamples,
+		}
+		m.samples.Add(sample)
+		status, alertEvt := m.wanStatusLocked(now, aggRxBps, aggTxBps, netCounters{Rx: aggRxTotal, Tx: aggTxTotal})
+		status.Interfaces = wanIfaces
+		status.DualWAN = buildDualWANInfo(meta, slots)
+		m.lastStatus = status
+		alertFn := m.alert
+		m.mu.Unlock()
+		if alertEvt != nil && alertFn != nil {
+			alertFn(*alertEvt)
+		}
+		return sample
+	}
+
 	iface := m.pinnedIface
 	if iface != "" {
 		if _, ok := nets[iface]; !ok {
@@ -161,7 +278,7 @@ func (m *Monitor) Tick() model.TrafficSample {
 	m.lastNet[iface] = nc
 	m.lastIface = iface
 	m.lastAt, m.lastRx, m.lastTx, m.haveLast = now, nc.Rx, nc.Tx, true
-	m.addBytesLocked(rxDelta, txDelta, now)
+	m.addBytesLocked(rxDelta, txDelta, nil, now)
 	m.curSeconds += seconds
 	m.readMemoryLocked()
 	m.readCPULocked()
@@ -189,10 +306,11 @@ func (m *Monitor) rollDayLocked(now time.Time) {
 	if !day.Equal(m.day) {
 		m.day = day
 		m.dailyRx, m.dailyTx = 0, 0
+		m.dailyWANBytes = nil
 	}
 }
 
-func (m *Monitor) addBytesLocked(rx, tx uint64, now time.Time) {
+func (m *Monitor) addBytesLocked(rx, tx uint64, wanDelta map[string]model.WANBucketBytes, now time.Time) {
 	minute := util.MinuteFloor(now)
 	if m.curMinute.IsZero() {
 		m.curMinute = minute
@@ -204,15 +322,34 @@ func (m *Monitor) addBytesLocked(rx, tx uint64, now time.Time) {
 		m.curSeconds = 0
 		m.curMinute = minute
 		m.curRx, m.curTx = 0, 0
+		m.curWANBytes = nil
 	}
 	m.curRx += rx
 	m.curTx += tx
 	m.dailyRx += rx
 	m.dailyTx += tx
+	if len(wanDelta) > 0 {
+		if m.curWANBytes == nil {
+			m.curWANBytes = make(map[string]model.WANBucketBytes, len(wanDelta))
+		}
+		for id, wb := range wanDelta {
+			cur := m.curWANBytes[id]
+			cur.RxBytes += wb.RxBytes
+			cur.TxBytes += wb.TxBytes
+			m.curWANBytes[id] = cur
+		}
+	}
 }
 
 func (m *Monitor) currentBucket() model.TrafficBucket {
-	return model.TrafficBucket{Time: m.curMinute, RxBytes: m.curRx, TxBytes: m.curTx, SampledSeconds: m.curSeconds}
+	b := model.TrafficBucket{Time: m.curMinute, RxBytes: m.curRx, TxBytes: m.curTx, SampledSeconds: m.curSeconds}
+	if len(m.curWANBytes) > 0 {
+		b.WANs = make(map[string]model.WANBucketBytes, len(m.curWANBytes))
+		for id, wb := range m.curWANBytes {
+			b.WANs[id] = wb
+		}
+	}
+	return b
 }
 
 // Flush persists the current partial minute into the ring.
@@ -223,6 +360,7 @@ func (m *Monitor) Flush() {
 		m.buckets.Add(m.currentBucket())
 		m.curSeconds = 0
 		m.curRx, m.curTx = 0, 0
+		m.curWANBytes = nil
 	}
 }
 

@@ -19,7 +19,8 @@ import { DeviceList } from './devices'
 import { ExtensionStrip } from './ext-strip'
 import { GuardQuick } from './adblock'
 import { t } from './i18n'
-import type { Rate } from './model'
+import { dualWanModeLabel, projectLiveWanPoints, wanSharePercent } from './dualwan'
+import type { Rate, WANInterface } from './model'
 import {
   Badge,
   bytes,
@@ -41,7 +42,14 @@ import {
 
 type Direction = 'rx_bps' | 'tx_bps'
 type Range = keyof typeof t.ranges
-type History = { bucket_seconds: number; points: { time: string; rx_bytes: number; tx_bytes: number; sampled_seconds?: number }[] | null }
+type HistoryPoint = {
+  time: string
+  rx_bytes: number
+  tx_bytes: number
+  sampled_seconds?: number
+  wans?: Record<string, { rx_bytes: number; tx_bytes: number }>
+}
+type History = { bucket_seconds: number; points: HistoryPoint[] | null }
 const directions: Direction[] = ['rx_bps', 'tx_bps']
 export const ifaceLabel = (iface: string) =>
   iface === 'br0' || iface === 'br-lan' || iface.startsWith('br-')
@@ -203,7 +211,17 @@ function formatTick(d: Date, range: Range) {
   return `${hh}:${mm}`
 }
 
-function RateChart({ points, range }: { points: Rate[]; range: Range }) {
+function RateChart({
+  points,
+  range,
+  seriesClasses = ['blue', 'upload'],
+  seriesLabels,
+}: {
+  points: Rate[]
+  range: Range
+  seriesClasses?: [string, string]
+  seriesLabels?: [string, string]
+}) {
   const [cursor, highlight] = useState<string | null>(null)
   const index = cursor === null ? -1 : points.findIndex(p => p.time === cursor)
   const target = useMemo(() => chartView(points), [points])
@@ -233,6 +251,7 @@ function RateChart({ points, range }: { points: Rate[]; range: Range }) {
       Math.abs(p.x - x) < Math.abs(data[best].x - x) ? i : best, 0)
     if (nearest !== index) highlight(points[nearest].time)
   }
+  const gradPrefix = seriesLabels ? 'compare-grad' : 'gradient'
   return (
     <div
       class="chart"
@@ -264,31 +283,31 @@ function RateChart({ points, range }: { points: Rate[]; range: Range }) {
       ))}
       <svg viewBox={`${-span} ${-scale} ${span} ${scale}`} preserveAspectRatio="none" aria-hidden="true">
         {paths.map(({ path, area }, i) => (
-          <g key={i} class={i ? 'upload' : 'blue'}>
-            <linearGradient id={`gradient-${i}`} x1="0" y1="0" x2="0" y2="1">
+          <g key={i} class={seriesClasses[i]}>
+            <linearGradient id={`${gradPrefix}-${i}`} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0" stop-color="currentColor" stop-opacity=".29" />
               <stop offset="1" stop-color="currentColor" stop-opacity=".015" />
             </linearGradient>
-            <path d={area} fill={`url(#gradient-${i})`} />
+            <path d={area} fill={`url(#${gradPrefix}-${i})`} />
             <path d={path} fill="none" stroke="currentColor" stroke-linejoin="round"
               vector-effect="non-scaling-stroke" stroke-width={points.length > 240 ? 1.4 : 2.6} />
           </g>
         ))}
       </svg>
       {directions.map((key, i) => (
-        <i key={key} class={`dot ${i ? 'upload' : 'blue'}`}
+        <i key={key} class={`dot ${seriesClasses[i]}`}
           style={{ left: `${left}%`, bottom: `${(marker[key] / scale) * 100}%` }} />
       ))}
       {index >= 0 && (
         <div class="cursor" style={{ left: `${left}%` }}>
           <div role="status" class={`tooltip ${left > 50 ? 'flip' : ''}`}>
             {range === '24h' || range === 'all' ? formatTick(new Date(focus.time), range) : time(focus.time, false)}
-            <span class="blue">
-              <ArrowDown />
+            <span class={seriesClasses[0]}>
+              {seriesLabels ? <b>{seriesLabels[0]}</b> : <ArrowDown />}
               {speed(focus.rx_bps)}
             </span>
-            <span class="upload">
-              <ArrowUp />
+            <span class={seriesClasses[1]}>
+              {seriesLabels ? <b>{seriesLabels[1]}</b> : <ArrowUp />}
               {speed(focus.tx_bps)}
             </span>
           </div>
@@ -304,16 +323,72 @@ function RateChart({ points, range }: { points: Rate[]; range: Range }) {
 function Plot({ compact = false }: { compact?: boolean }) {
   const { status, history, sample, live, connecting } = useConsole()
   const [range, setRange] = useState<Range>(compact ? 'live' : '24h')
+  const [wanView, setWanView] = useState<string>('all')
+  const [compareDir, setCompareDir] = useState<Direction>('rx_bps')
+  const wanList = status.wan.interfaces ?? []
+  const multiWAN = wanList.length > 1
+  const activeWanView =
+    !multiWAN
+      ? 'all'
+      : wanView === 'all' || wanView === 'compare' || wanList.some((w) => w.id === wanView)
+        ? wanView
+        : 'all'
+  const isCompare = multiWAN && activeWanView === 'compare'
+  const selectedWan: WANInterface | undefined =
+    multiWAN && activeWanView !== 'all' && activeWanView !== 'compare'
+      ? wanList.find((w) => w.id === activeWanView)
+      : undefined
+
+  // Merge live 2 s SSE per-WAN rates over polled status.wan.interfaces so the
+  // dual-WAN strip updates seamlessly on every sample.
+  const liveWans = useMemo(() => {
+    const liveMap = new Map(((live || connecting) && sample?.wans ? sample.wans : []).map((w) => [w.id, w]))
+    return wanList.map((w) => {
+      const lw = liveMap.get(w.id)
+      return lw ? { ...w, up: lw.up, rx_bps: lw.rx_bps, tx_bps: lw.tx_bps } : w
+    })
+  }, [wanList, live, connecting, sample])
+
   const path = range === 'live' ? null : `/telemetry/history?range=${range}`
   const source = useRemote<History>(path, 60000, { reuseWithinPoll: true })
-  const archived = useMemo(() => {
+
+  const livePoints = useMemo<Rate[]>(
+    () => projectLiveWanPoints(history, activeWanView, wanList.map((w) => w.id), compareDir),
+    [history, activeWanView, wanList, compareDir],
+  )
+
+  const archived = useMemo<Rate[]>(() => {
     const bucket = source.data?.bucket_seconds || 60
-    return (source.data?.points || []).map((p) => ({
-      time: p.time,
-      rx_bps: (p.rx_bytes * 8) / (p.sampled_seconds || bucket),
-      tx_bps: (p.tx_bytes * 8) / (p.sampled_seconds || bucket),
-    }))
-  }, [source.data])
+    const pts = source.data?.points || []
+    if (!multiWAN || activeWanView === 'all') {
+      return pts.map((p) => ({
+        time: p.time,
+        rx_bps: (p.rx_bytes * 8) / (p.sampled_seconds || bucket),
+        tx_bps: (p.tx_bytes * 8) / (p.sampled_seconds || bucket),
+      }))
+    }
+    if (isCompare) {
+      const id0 = wanList[0]?.id
+      const id1 = wanList[1]?.id
+      const byteKey = compareDir === 'rx_bps' ? 'rx_bytes' : 'tx_bytes'
+      return pts.map((p) => {
+        const sec = p.sampled_seconds || bucket
+        const b0 = p.wans?.[id0]?.[byteKey] ?? 0
+        const b1 = p.wans?.[id1]?.[byteKey] ?? 0
+        return { time: p.time, rx_bps: (b0 * 8) / sec, tx_bps: (b1 * 8) / sec }
+      })
+    }
+    return pts.map((p) => {
+      const sec = p.sampled_seconds || bucket
+      const wb = p.wans?.[activeWanView]
+      return {
+        time: p.time,
+        rx_bps: ((wb?.rx_bytes ?? 0) * 8) / sec,
+        tx_bps: ((wb?.tx_bytes ?? 0) * 8) / sec,
+      }
+    })
+  }, [source.data, multiWAN, activeWanView, isCompare, wanList, compareDir])
+
   const windowStats = useMemo(() => {
     if (!archived.length) return undefined
     let rxSum = 0
@@ -331,10 +406,23 @@ function Plot({ compact = false }: { compact?: boolean }) {
       peak: { rx_bps: rxPeak, tx_bps: txPeak },
     }
   }, [archived])
+
+  const liveRates = useMemo(() => {
+    const base = ((live || connecting) && sample) || status.wan
+    if (!multiWAN || activeWanView === 'all') return base
+    if (isCompare) {
+      const w0 = liveWans[0]
+      const w1 = liveWans[1]
+      return { rx_bps: w0 ? w0[compareDir] : 0, tx_bps: w1 ? w1[compareDir] : 0 }
+    }
+    const w = liveWans.find((x) => x.id === activeWanView)
+    return w ? { rx_bps: w.rx_bps, tx_bps: w.tx_bps } : { rx_bps: 0, tx_bps: 0 }
+  }, [live, connecting, sample, status.wan, multiWAN, activeWanView, isCompare, liveWans, compareDir])
+
   // Keep the title, rates and graph on the same time range until its replacement arrives.
   const pending = range !== 'live' && !source.data && !source.error
   const current = range === 'live'
-    ? { range, points: history, rates: ((live || connecting) && sample) || status.wan, peak: undefined }
+    ? { range, points: livePoints, rates: liveRates, peak: undefined }
     : { range, points: archived, rates: windowStats?.avg, peak: windowStats?.peak }
   const last = useRef(current)
   useLayoutEffect(() => {
@@ -343,6 +431,19 @@ function Plot({ compact = false }: { compact?: boolean }) {
   const { range: displayed, points, rates, peak } = pending ? last.current : current
   const title = displayed === 'live' ? t.burst : `${t.ranges[displayed]}均速`
   const ranges: Range[] = compact ? ['live', '1h', '24h'] : names(t.ranges)
+  const modeTag = dualWanModeLabel(status.wan.dual_wan)
+  const totalLiveBps = liveWans.reduce((sum, w) => sum + w.rx_bps + w.tx_bps, 0)
+  const dailyDown = selectedWan ? selectedWan.daily_rx_bytes : status.wan.daily_rx_bytes
+  const dailyUp = selectedWan ? selectedWan.daily_tx_bytes : status.wan.daily_tx_bytes
+  const footerIface = selectedWan
+    ? `${selectedWan.label} · ${selectedWan.iface}`
+    : multiWAN
+      ? liveWans.map((w) => w.iface).join(' + ')
+      : status.wan.iface
+  const compareLabels: [string, string] | undefined = isCompare
+    ? [liveWans[0]?.label || 'WAN1', liveWans[1]?.label || 'WAN2']
+    : undefined
+  const chartClasses: [string, string] = isCompare ? ['blue', 'wan2'] : ['blue', 'upload']
   return (
     <Card
       class="plot"
@@ -365,14 +466,59 @@ function Plot({ compact = false }: { compact?: boolean }) {
         </div>
       }
     >
+      {multiWAN && (
+        <div class="wan-bar">
+          <div class="wan-pills" role="group" aria-label="双 WAN 视图切换">
+            <button type="button" class="wan-pill" aria-pressed={activeWanView === 'all'} onClick={() => setWanView('all')}>
+              聚合总计
+            </button>
+            <button type="button" class="wan-pill" aria-pressed={isCompare} onClick={() => setWanView('compare')}>
+              分线对比
+            </button>
+            {liveWans.map((w) => (
+              <button
+                key={w.id}
+                type="button"
+                class="wan-pill"
+                aria-pressed={activeWanView === w.id}
+                onClick={() => setWanView(w.id)}
+              >
+                <i class={`wan-dot ${w.up ? 'up' : 'down'}`} />
+                {w.label}
+              </button>
+            ))}
+          </div>
+          <div class="wan-bar-right">
+            {isCompare && (
+              <div class="wan-pills" role="group" aria-label="对比方向">
+                <button type="button" class="wan-pill" aria-pressed={compareDir === 'rx_bps'} onClick={() => setCompareDir('rx_bps')}>
+                  下载
+                </button>
+                <button type="button" class="wan-pill" aria-pressed={compareDir === 'tx_bps'} onClick={() => setCompareDir('tx_bps')}>
+                  上传
+                </button>
+              </div>
+            )}
+            {modeTag && <small class="wan-mode-tag">{modeTag}</small>}
+          </div>
+        </div>
+      )}
       <div class="speeds">
         {directions.map((key, i) => {
           const [value, unit] = rates ? speed(rates[key]).split(' ') : ['—', '']
-          const label = displayed === 'live' ? (i ? t.upload : t.download) : i ? '上传均速' : '下载均速'
+          const cls = isCompare ? (i ? 'wan2' : 'blue') : i ? 'upload' : 'blue'
+          const w = isCompare ? liveWans[i] : undefined
+          const label = isCompare
+            ? `${w?.label || (i ? 'WAN2' : 'WAN1')} ${compareDir === 'rx_bps' ? '下载' : '上传'}${displayed === 'live' ? '' : '均速'}`
+            : selectedWan
+              ? `${selectedWan.label} ${displayed === 'live' ? (i ? t.upload : t.download) : i ? '上传均速' : '下载均速'}`
+              : displayed === 'live'
+                ? (i ? t.upload : t.download)
+                : i ? '上传均速' : '下载均速'
           return (
-            <div key={key} class={i ? 'upload' : 'blue'}>
+            <div key={key} class={cls}>
               <span>
-                {i ? <ArrowUp /> : <ArrowDown />}
+                {isCompare ? (compareDir === 'rx_bps' ? <ArrowDown /> : <ArrowUp />) : i ? <ArrowUp /> : <ArrowDown />}
                 <span class="speed-label">{label}</span>
               </span>
               <strong>{value}</strong> <small>{unit}</small>
@@ -382,24 +528,65 @@ function Plot({ compact = false }: { compact?: boolean }) {
         })}
       </div>
       <div class="chart-wrap" aria-busy={pending}>
-        {points.length > 1 && <RateChart points={points} range={displayed} />}
+        {points.length > 1 && (
+          <RateChart
+            points={points}
+            range={displayed}
+            seriesClasses={chartClasses}
+            seriesLabels={compareLabels}
+          />
+        )}
         {source.error ? (
           <Failure error={source.error} retry={source.reload} />
         ) : pending ? (
           <small class="chart-loading" role="status">{t.ranges[range]} · {t.loading}</small>
         ) : points.length < 2 && <small class="chart-empty">正在收集流量样本…</small>}
       </div>
+      {multiWAN && (
+        <div class="wan-strip" aria-label="多 WAN 分线实时状态">
+          {liveWans.map((w, idx) => {
+            const share = wanSharePercent(w, totalLiveBps)
+            const active = activeWanView === w.id
+            return (
+              <button
+                key={w.id}
+                type="button"
+                class={`wan-row ${active ? 'active' : ''} ${w.up ? '' : 'offline'}`}
+                onClick={() => setWanView(active ? 'all' : w.id)}
+                title={`点击查看 ${w.label}（${w.iface}）独立流量`}
+              >
+                <div class="wan-row-head">
+                  <span class="wan-row-name">
+                    <i class={`wan-dot ${w.up ? 'up' : 'down'}`} />
+                    <b>{w.label}</b>
+                    <small>{[w.proto, w.iface].filter(Boolean).join(' · ')}</small>
+                    {!w.up && <span class="wan-off-tag">未连接</span>}
+                  </span>
+                  <span class="wan-row-rates">
+                    <span class={idx === 1 ? 'wan2' : 'blue'}>↓ {speed(w.rx_bps)}</span>
+                    <span class="upload">↑ {speed(w.tx_bps)}</span>
+                    <small class="wan-row-daily">今日 {bytes(w.daily_rx_bytes + w.daily_tx_bytes)}</small>
+                  </span>
+                </div>
+                <div class="wan-share-track" aria-hidden="true">
+                  <span class={`wan-share-fill ${idx === 1 ? 'wan2' : 'blue'}`} style={{ width: `${share}%` }} />
+                </div>
+              </button>
+            )
+          })}
+        </div>
+      )}
       <div class="summary">
         <span>
-          {t.dailyDown} <b>{bytes(status.wan.daily_rx_bytes)}</b>
+          {selectedWan ? `${selectedWan.label} ` : ''}{t.dailyDown} <b>{bytes(dailyDown)}</b>
         </span>
         <span>
-          {t.dailyUp} <b>{bytes(status.wan.daily_tx_bytes)}</b>
+          {selectedWan ? `${selectedWan.label} ` : ''}{t.dailyUp} <b>{bytes(dailyUp)}</b>
         </span>
         {compact ? (
           <Link page="traffic" class="subtle-link push">{t.transferDetails}</Link>
         ) : (
-          <small class="push">{ifaceLabel(status.wan.iface)}</small>
+          <small class="push">{multiWAN ? `WAN · ${footerIface}` : ifaceLabel(footerIface)}</small>
         )}
       </div>
     </Card>

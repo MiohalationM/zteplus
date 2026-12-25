@@ -368,7 +368,10 @@ export function useTelemetry(status?: Status) {
   }, [])
   useEffect(() => {
     if (!status || streamState !== 'polling') return
-    const point = { time: status.time, rx_bps: status.wan.rx_bps, tx_bps: status.wan.tx_bps }
+    const wans = status.wan.interfaces?.length
+      ? status.wan.interfaces.map((w) => ({ id: w.id, iface: w.iface, up: w.up, rx_bps: w.rx_bps, tx_bps: w.tx_bps }))
+      : undefined
+    const point = { time: status.time, rx_bps: status.wan.rx_bps, tx_bps: status.wan.tx_bps, wans }
     setHistory((prev) => {
       const last = prev.at(-1)
       if (last && Date.parse(last.time) >= Date.parse(point.time)) return prev
