@@ -389,7 +389,7 @@ export function ReleaseModal({
       reqIdRef.current += 1
       releaseAbortRef.current?.abort()
     }
-  }, [repo])
+  }, [repo, preferredVariant])
 
   async function refreshReleaseSilently() {
     try {
@@ -567,6 +567,8 @@ export function ReleaseModal({
       notify(chainRuntimeRepo ? `${name} 及官方公共组件已安装` : successMessage, 'ok')
     } catch (e) {
       if (!mountedRef.current) return
+      const currentOpId = activeOpIdRef.current || opId
+      const isRuntimeStep = Boolean(chainRuntimeRepo && currentOpId !== opId)
       if (isRequestAborted(e) || isApiDownloadCanceled(e) || canceledByUserRef.current) {
         setInstallError('')
         notify('已取消下载')
@@ -578,7 +580,7 @@ export function ReleaseModal({
           /* router unreachable during reconciliation; fall back to original error */
         }
         if (!mountedRef.current) return
-        const outcome = reconcileAmbiguousInstallError(opId, snap, e)
+        const outcome = reconcileAmbiguousInstallError(currentOpId, snap, e)
         if (outcome.kind === 'done') {
           try {
             await onInstalled()
@@ -586,10 +588,17 @@ export function ReleaseModal({
             /* install completed on router; ignore transient list refresh failure */
           }
           if (!mountedRef.current) return
-          dismissRef.current()
-          notify(successMessage, 'ok')
+          if (isRuntimeStep) {
+            await refreshReleaseSilently()
+            if (!mountedRef.current) return
+            setInstallError('官方公共组件已安装，请点击重试完成插件安装')
+            notify('官方公共组件已安装，可继续安装插件', 'ok')
+          } else {
+            dismissRef.current()
+            notify(successMessage, 'ok')
+          }
         } else if (outcome.kind === 'installing') {
-          bgOpIdRef.current = opId
+          bgOpIdRef.current = currentOpId
           setBackgroundInstalling(true)
           setInstallError(outcome.error)
         } else if (outcome.kind === 'canceled') {
@@ -604,8 +613,9 @@ export function ReleaseModal({
         setInstallError(e.message)
       }
     } finally {
+      const currentOpId = activeOpIdRef.current
       if (installAbortRef.current === controller) installAbortRef.current = null
-      if (activeOpIdRef.current === opId) activeOpIdRef.current = ''
+      if (currentOpId === opId || installAbortRef.current === null) activeOpIdRef.current = ''
       if (mountedRef.current) {
         setCanceling(false)
         setChainLabel('')

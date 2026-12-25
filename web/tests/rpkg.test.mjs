@@ -2951,6 +2951,80 @@ test('ReleaseModal performs 2-step chained install and shows inline SpaceCleanup
       ['install', 'MiohalationM/zteplus-plugin-ssh-tunnel', 401],
     ])
     outdatedRunner.unmount()
+
+    // 4. Switching preferredVariant on the same repo re-applies shared selection,
+    //    and a dropped response in step 1 reconciles activeOpIdRef (boxOpId), not stale plugin opId.
+    let dropStep1OpId = ''
+    let step1Done = false
+    let fetchCount = 0
+    globalThis.__pmApi = {
+      ...globalThis.__pmApi,
+      marketRelease: async (repo) => {
+        fetchCount++
+        if (repo === OFFICIAL_RUNTIME_REPO) {
+          return {
+            tag_name: 'v2.2.0',
+            recommended_package_id: 920,
+            assets: [{ id: 920, name: 'zteplus-box-arm64.rpkg', size: 2.8 * 1024 * 1024, arch_match: true, fits_storage: true }],
+          }
+        }
+        return {
+          tag_name: 'v1.0.0',
+          recommended_package_id: 502,
+          shared_runtime_repo: OFFICIAL_RUNTIME_REPO,
+          shared_package_id: 501,
+          standalone_package_id: 502,
+          shared_runtime_matched: step1Done,
+          plugin_budget_bytes: 6 * 1024 * 1024,
+          assets: [
+            { id: 501, name: 'demo-shared.rpkg', size: 120 * 1024, variant: 'shared', arch_match: true, fits_storage: true },
+            { id: 502, name: 'demo-full.rpkg', size: 3 * 1024 * 1024, variant: 'full', arch_match: true, fits_storage: true },
+          ],
+        }
+      },
+      marketInstall: async (repo, _pkgId, _keyId, opts) => {
+        if (repo === OFFICIAL_RUNTIME_REPO) {
+          dropStep1OpId = opts?.opId ?? ''
+          step1Done = true
+          throw new Error('网络中断')
+        }
+        return { id: 'demo', manifest: { name: 'Demo', kind: 'service' } }
+      },
+      marketProgress: async () => ({
+        active: false,
+        op_id: dropStep1OpId,
+        repo: OFFICIAL_RUNTIME_REPO,
+        package_id: 920,
+        phase: 'done',
+        downloaded_bytes: 100,
+        total_bytes: 100,
+      }),
+    }
+    let closedAfterStep1 = false
+    const chainDropRunner = createHookRunner(ReleaseModal)
+    const baseProps = { ...props, close: () => { closedAfterStep1 = true } }
+    chainDropRunner.render(baseProps)
+    await new Promise((r) => setImmediate(r))
+    chainDropRunner.render(baseProps)
+    const fetchesBeforeSwitch = fetchCount
+    chainDropRunner.render({ ...baseProps, preferredVariant: 'shared' })
+    await new Promise((r) => setImmediate(r))
+    chainDropRunner.render({ ...baseProps, preferredVariant: 'shared' })
+    assert.ok(fetchCount > fetchesBeforeSwitch, 'switching preferredVariant on same repo should re-fetch release')
+
+    const chainBtn = collectNodes(chainDropRunner.getTree(), (n) => typeof n.type === 'function' && n.props?.kind === 'primary')[0]
+    chainBtn.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    chainDropRunner.render({ ...baseProps, preferredVariant: 'shared' })
+    assert.equal(closedAfterStep1, false, 'step 1 runtime done must not falsely close modal as if plugin installed')
+    const failureNode = collectNodes(
+      chainDropRunner.getTree(),
+      (n) => n.props?.error === '官方公共组件已安装，请点击重试完成插件安装',
+    )[0]
+    assert.ok(failureNode, 'expected Failure error message after step-1 recovery')
+    assert.match(flattenText(chainDropRunner.getTree()), /安装轻量版/)
+    chainDropRunner.unmount()
   } finally {
     globalThis.window = origWindow
     globalThis.__pmApi = origPmApi
