@@ -210,6 +210,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: src/zteplus/go.mod
+          cache: false
+      - name: Cache Go build cache (stdlib-only module)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: ${{ runner.os }}-zteplus-go-core-${{ hashFiles('src/zteplus/go.mod', 'src/zteplus/**/*.go') }}
+          restore-keys: |
+            ${{ runner.os }}-zteplus-go-core-
       - name: Verify stdlib-only go.mod
         run: |
           if grep -qE '^require\b' go.mod; then
@@ -225,7 +233,12 @@ jobs:
             exit 1
           fi
       - run: go vet ./...
-      - run: CGO_ENABLED=1 go test -race -count=1 ./...
+      - name: Run race tests (non-heavy packages)
+        run: |
+          set -euo pipefail
+          mapfile -t PKGS < <(go list ./... | grep -vE '/internal/(app|rpkghost|server)$')
+          test "${#PKGS[@]}" -gt 0
+          CGO_ENABLED=1 go test -race -count=1 "${PKGS[@]}"
       - name: Cross-compile static ARM64 binary
         run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o /tmp/zteplus .
       - name: Verify unsigned ARM64 release layout
@@ -374,6 +387,43 @@ jobs:
           print(f"Verified zteplus-lite-arm64.xz: {size} bytes (<= 1730070 B; 80 B reserved for ZTEPSIG1), XZ CRC32 header ok (byte[7]=0x{hdr[7]:02x})")
           PY
 
+  go-test-heavy:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.go == 'true' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: app
+            pkg: ./internal/app
+          - name: rpkghost
+            pkg: ./internal/rpkghost
+          - name: server
+            pkg: ./internal/server
+    defaults:
+      run:
+        working-directory: src/zteplus
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache: false
+      - name: Cache Go build cache (${{ matrix.name }})
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: ${{ runner.os }}-zteplus-go-${{ matrix.name }}-${{ hashFiles('src/zteplus/go.mod', 'src/zteplus/**/*.go') }}
+          restore-keys: |
+            ${{ runner.os }}-zteplus-go-${{ matrix.name }}-
+            ${{ runner.os }}-zteplus-go-core-
+      - name: Run race tests (${{ matrix.pkg }})
+        run: CGO_ENABLED=1 go test -race -count=1 ${{ matrix.pkg }}
+
   companion:
     needs: [changes]
     if: ${{ needs.changes.outputs.companion == 'true' }}
@@ -447,25 +497,6 @@ jobs:
     needs: [changes]
     if: ${{ needs.changes.outputs.companion_desktop == 'true' }}
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - goos: windows
-            goarch: amd64
-            artifact: ZTEPlus-Tool-windows-amd64.exe
-          - goos: darwin
-            goarch: arm64
-            artifact: ZTEPlus-Tool-darwin-arm64
-          - goos: darwin
-            goarch: amd64
-            artifact: ZTEPlus-Tool-darwin-amd64
-          - goos: linux
-            goarch: amd64
-            artifact: ZTEPlus-Tool-linux-amd64
-          - goos: linux
-            goarch: arm64
-            artifact: ZTEPlus-Tool-linux-arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -475,22 +506,35 @@ jobs:
         with:
           go-version-file: src/zteplus/go.mod
           cache-dependency-path: companion/go.sum
-      - name: Cross-compile ${{ matrix.goos }}/${{ matrix.goarch }}
-        working-directory: companion
+      - name: Cross-compile all 5 desktop targets and verify macOS .zip bundles
         run: |
-          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath \
-            -ldflags "-s -w -X main.buildVersion=0.0.0-ci" \
-            -o "/tmp/${{ matrix.artifact }}" ./cmd/zteplus-tool
-          test -s "/tmp/${{ matrix.artifact }}"
-      - name: Package & verify macOS .zip (${{ matrix.goarch }})
-        if: matrix.goos == 'darwin'
-        run: |
-          bash companion/scripts/package-macos-app.sh \
-            "/tmp/${{ matrix.artifact }}" \
-            "/tmp/${{ matrix.artifact }}.zip" \
-            "0.0.0-ci" \
-            "${{ matrix.goarch }}"
-          test -s "/tmp/${{ matrix.artifact }}.zip"
+          set -euo pipefail
+          targets=(
+            "windows amd64 ZTEPlus-Tool-windows-amd64.exe"
+            "darwin arm64 ZTEPlus-Tool-darwin-arm64"
+            "darwin amd64 ZTEPlus-Tool-darwin-amd64"
+            "linux amd64 ZTEPlus-Tool-linux-amd64"
+            "linux arm64 ZTEPlus-Tool-linux-arm64"
+          )
+          for entry in "${targets[@]}"; do
+            read -r goos goarch artifact <<< "$entry"
+            echo "Building ${goos}/${goarch} -> ${artifact}"
+            (
+              cd companion
+              CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
+                -ldflags "-s -w -X main.buildVersion=0.0.0-ci" \
+                -o "/tmp/${artifact}" ./cmd/zteplus-tool
+            )
+            test -s "/tmp/${artifact}"
+            if [ "${goos}" = "darwin" ]; then
+              bash companion/scripts/package-macos-app.sh \
+                "/tmp/${artifact}" \
+                "/tmp/${artifact}.zip" \
+                "0.0.0-ci" \
+                "${goarch}"
+              test -s "/tmp/${artifact}.zip"
+            fi
+          done
 
   companion-android:
     needs: [changes]
