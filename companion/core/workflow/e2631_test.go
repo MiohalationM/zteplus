@@ -2353,14 +2353,26 @@ func TestLiteRunStopDaemonStagingAndFallback(t *testing.T) {
 	if got := string(sh.files[liteStopScriptPath]); !strings.HasPrefix(got, "#!/bin/sh\n") || !strings.Contains(got, "killall -TERM zteplus-lite") {
 		t.Fatalf("staged stop script unexpected: %q", got)
 	}
-	var sawRun bool
+	var sawRun, sawCheck bool
 	for _, cmd := range sh.seen {
 		if cmd == liteStopRunCmd() {
 			sawRun = true
 		}
+		if cmd == liteStoppedCheck {
+			sawCheck = true
+		}
 	}
-	if !sawRun {
-		t.Fatalf("expected staged exec command %q, seen=%v", liteStopRunCmd(), sh.seen)
+	if !sawRun || !sawCheck {
+		t.Fatalf("expected staged exec %q followed by liteStoppedCheck, seen=%v", liteStopRunCmd(), sh.seen)
+	}
+	// Regression: outer staged command must never embed supervise.sh in sh -c
+	// cmdline (otherwise legacy /status/zteplus-lite/bin/stop.sh pgrep -f kills
+	// its own grandparent SSH shell with SIGTERM / rc=143).
+	if strings.Contains(liteStopRunCmd(), "supervise.sh") {
+		t.Fatalf("liteStopRunCmd must not mention supervise.sh in outer sh -c cmdline: %q", liteStopRunCmd())
+	}
+	if strings.Contains(liteBinStopScript, `*"/tmp/zteplus-lite/supervise.sh"*`) || strings.Contains(stopLiteDaemonBody(), `*"$B/supervise.sh"*`) {
+		t.Fatal("is_lite_sup_pid must match arg0/arg1 strictly rather than substring-matching sh -c cmdline")
 	}
 
 	// Fallback to stopLiteDaemonCmd() when tmpfs upload fails.

@@ -382,9 +382,15 @@ is_lite_sup_pid() {
     case "$p" in ''|*[!0-9]*) return 1 ;; esac
     [ "$p" = "$$" ] || [ "$p" = "$PPID" ] && return 1
     [ -r "/proc/$p/cmdline" ] || return 1
-    cmd=$(tr '\000' ' ' < "/proc/$p/cmdline" 2>/dev/null)
-    case "$cmd" in
-        *"/tmp/zteplus-lite/supervise.sh"*) return 0 ;;
+    arg0=$(tr '\000' '\n' < "/proc/$p/cmdline" 2>/dev/null | sed -n 1p)
+    arg1=$(tr '\000' '\n' < "/proc/$p/cmdline" 2>/dev/null | sed -n 2p)
+    case "$arg0" in
+        /tmp/zteplus-lite/supervise.sh) return 0 ;;
+        /bin/sh|sh|*/sh)
+            case "$arg1" in
+                /tmp/zteplus-lite/supervise.sh) return 0 ;;
+            esac
+            ;;
     esac
     return 1
 }
@@ -540,9 +546,15 @@ is_lite_sup_pid() {
     case "$p" in ''|*[!0-9]*) return 1 ;; esac
     [ "$p" = "$$" ] || [ "$p" = "$PPID" ] && return 1
     [ -r "/proc/$p/cmdline" ] || return 1
-    cmd=$(tr '\000' ' ' < "/proc/$p/cmdline" 2>/dev/null)
-    case "$cmd" in
-        *"/tmp/zteplus-lite/supervise.sh"*) return 0 ;;
+    arg0=$(tr '\000' '\n' < "/proc/$p/cmdline" 2>/dev/null | sed -n 1p)
+    arg1=$(tr '\000' '\n' < "/proc/$p/cmdline" 2>/dev/null | sed -n 2p)
+    case "$arg0" in
+        /tmp/zteplus-lite/supervise.sh) return 0 ;;
+        /bin/sh|sh|*/sh)
+            case "$arg1" in
+                /tmp/zteplus-lite/supervise.sh) return 0 ;;
+            esac
+            ;;
     esac
     return 1
 }
@@ -1296,19 +1308,24 @@ func stopLiteDaemonBody() string {
 		`B=/tmp/zteplus-lite; ` +
 		`k(){ kill "$s" "$1" 2>/dev/null||:; }; ` +
 		`ck(){ case "$1" in ""|*[!0-9]*) return 1;; esac; [ "$1" != "$$" ]&&[ "$1" != "$PPID" ]&&[ -r "/proc/$1/cmdline" ]; }; ` +
+		`ks(){ ck "$1"||return; a=$(tr "\000" "\n"<"/proc/$1/cmdline" 2>/dev/null|sed -n "1,2p"); ` +
+		`case "$(printf "%s\n" "$a"|sed -n 1p)" in $B/supervise.sh) k "$1";; /bin/sh|sh|*/sh) case "$(printf "%s\n" "$a"|sed -n 2p)" in $B/supervise.sh) k "$1";; esac;; esac; }; ` +
 		`kp(){ s=$1; ` +
-		`for p in $(cat /var/run/zteplus-lite-sup.pid 2>/dev/null) $(pgrep -f "[/]tmp/zteplus-lite/supervise.sh" 2>/dev/null); do ck "$p"&&case "$(tr "\000" " "<"/proc/$p/cmdline" 2>/dev/null)" in *"$B/supervise.sh"*) k "$p";; esac; done; ` +
+		`for p in $(cat /var/run/zteplus-lite-sup.pid 2>/dev/null) $(pgrep -f "[/]tmp/zteplus-lite/supervise.sh" 2>/dev/null); do ks "$p"; done; ` +
 		`for p in $(cat /var/run/zteplus-lite.pid 2>/dev/null) $(pgrep -f "[/]tmp/zteplus-lite/bin/zteplus-lite" 2>/dev/null); do ck "$p"&&case "$(tr "\000" "\n"<"/proc/$p/cmdline" 2>/dev/null|sed -n 1p)" in $B/bin/zteplus-lite|*/zteplus-lite|zteplus-lite) k "$p";; esac; done; ` +
-		`for d in /proc/[0-9]*; do p=${d#/proc/}; ck "$p"||continue; a=$(tr "\000" "\n"<"$d/cmdline" 2>/dev/null|sed -n "1,2p"); ` +
-		`case "$(printf "%s\n" "$a"|sed -n 1p)" in $B/bin/zteplus-lite|*/zteplus-lite|zteplus-lite|$B/supervise.sh) k "$p";; esac; ` +
-		`case "$(printf "%s\n" "$a"|sed -n 2p)" in $B/supervise.sh) k "$p";; esac; done; }; ` +
+		`for d in /proc/[0-9]*; do p=${d#/proc/}; ck "$p"||continue; ks "$p"; ` +
+		`case "$(tr "\000" "\n"<"$d/cmdline" 2>/dev/null|sed -n 1p)" in $B/bin/zteplus-lite|*/zteplus-lite|zteplus-lite) k "$p";; esac; done; }; ` +
 		`kp -TERM; killall -TERM zteplus-lite 2>/dev/null||:; sleep 1; kp -KILL; killall -KILL zteplus-lite 2>/dev/null||:; rm -f /var/run/zteplus-lite-sup.pid /var/run/zteplus-lite.pid`
 }
 
 const liteStopScriptPath = "/tmp/zteplus-lite-stop.sh"
 
+// liteStopRunCmd intentionally omits liteStoppedCheck so the outer `sh -c`
+// cmdline never contains "/tmp/zteplus-lite/supervise.sh" — preventing even
+// legacy pre-fix /status/zteplus-lite/bin/stop.sh (whose pgrep -f matched its
+// own grandparent `sh -c`) from sending SIGTERM (rc=143) to the SSH shell.
 func liteStopRunCmd() string {
-	return "/bin/sh " + liteStopScriptPath + "; rm -f " + liteStopScriptPath + "; " + liteStoppedCheck
+	return "/bin/sh " + liteStopScriptPath + "; rc=$?; rm -f " + liteStopScriptPath + "; exit $rc"
 }
 
 func stopLiteDaemonCmd() string {
@@ -1317,7 +1334,8 @@ func stopLiteDaemonCmd() string {
 
 // runLiteStopDaemon stages stopLiteDaemonBody() to tmpfs using uploadFileLite
 // (SSH stdin or Telnet-safe printf chunks without base64/sha256sum) so the
-// executed command stays safely under E2631's ~1,024-byte telnetd line buffer.
+// executed command stays safely under E2631's ~1,024-byte telnetd line buffer,
+// then verifies stopped state in a separate command invocation.
 func runLiteStopDaemon(ctx context.Context, tr Transport) (string, string, int, error) {
 	script := []byte("#!/bin/sh\n" + stopLiteDaemonBody() + "\n")
 	if err := uploadFileLite(ctx, tr, "", liteStopScriptPath, script, 0o700); err != nil {
@@ -1326,7 +1344,11 @@ func runLiteStopDaemon(ctx context.Context, tr Transport) (string, string, int, 
 		}
 		return tr.Run(ctx, stopLiteDaemonCmd())
 	}
-	return tr.Run(ctx, liteStopRunCmd())
+	out, stderr, code, err := tr.Run(ctx, liteStopRunCmd())
+	if err != nil || code != 0 {
+		return out, stderr, code, err
+	}
+	return tr.Run(ctx, liteStoppedCheck)
 }
 
 func joinShellOneLine(script string) string {
