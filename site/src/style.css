@@ -699,6 +699,9 @@ p a,
   grid-template-columns: repeat(5, 1fr);
   margin-top: 36px;
 }
+.plugin-grid:not(.complete) {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
 .plugin-grid a,
 .model,
 .platforms section,
@@ -1536,7 +1539,7 @@ dialog::backdrop {
     padding: 15px 8px;
     gap: 8px;
   }
-  .plugin-grid:not(.complete) a:last-child {
+  .plugin-grid:not(.complete) a:last-child:nth-child(odd) {
     grid-column: 1/-1;
     flex-direction: row;
     justify-content: center;

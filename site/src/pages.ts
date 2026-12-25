@@ -92,13 +92,22 @@ const ai = [
     '/docs/skills/zteplus-device-adapt/',
   ],
 ]
-export const plugins = [
+export const plugins: [string, string, string, string, string, string?][] = [
+  [
+    'box',
+    '共享运行时',
+    'box',
+    '官方 7 合 1 Multi-call 共享 Go 运行时，配合下方薄壳插件共享代码页，节省约 81% 闪存与 60% 物理内存。',
+    '2.54 MiB',
+    '共享基座',
+  ],
   [
     'gauge',
     '内网测速',
     'lan-speed',
     '在浏览器测 Wi-Fi 上下行、延迟和抖动，比较不同房间的网络表现。',
     '2.1 MiB',
+    '薄壳 15 KiB',
   ],
   [
     'globe',
@@ -106,6 +115,7 @@ export const plugins = [
     'ddns',
     '公网地址变化时同步更新域名记录，支持 IPv6 动态前缀与设备后缀拼接。',
     '2.1 MiB',
+    '薄壳 15 KiB',
   ],
   [
     'shield-check',
@@ -113,13 +123,15 @@ export const plugins = [
     'wireguard',
     '使用 WireGuard，手机扫码连回家中内网，保留原厂 FFE 硬件加速。',
     '2.3 MiB',
+    '薄壳 30 KiB',
   ],
   [
     'network',
     '异地组网',
     'tailscale',
-    '通过 Tailscale 连接异地设备，无需公网 IP。按空间匹配精简版或完整版。',
+    '通过 Tailscale 连接异地设备，无需公网 IP。按空间与运行时自动匹配精简薄壳、精简版或完整版。',
     '4.3 / 18.5 MiB',
+    '薄壳 3.65 MiB',
   ],
   [
     'house',
@@ -127,6 +139,7 @@ export const plugins = [
     'home-dns',
     '给 NAS 和家中设备设置好记的域名，支持通配符、内网解析和家庭守护。',
     '2.0 MiB',
+    '薄壳 15 KiB',
   ],
   [
     'radar',
@@ -134,6 +147,7 @@ export const plugins = [
     'net-capture',
     '在路由器按设备观察协议、域名与连接异常，短时纯内存抓包并导出 Wireshark PCAP。',
     '2.0 MiB',
+    '薄壳 9 KiB',
   ],
   [
     'sliders-horizontal',
@@ -141,18 +155,19 @@ export const plugins = [
     'smart-qos',
     'HTB + 内核 fq_codel 上行防卡顿、游戏/交互优先与单设备限速，保留 FFE 加速且内网互传不限速。',
     '2.1 MiB',
+    '薄壳 12 KiB',
   ],
 ]
 
 function pluginCards(full = false) {
   return `<div class="plugin-grid ${full ? 'complete' : ''}">${plugins
     .map(
-      ([glyph, name, id, text, size]) =>
-        `<a href="${github}-plugin-${id}" class="plugin-card"><span class="glyph">${icon(glyph)}</span><div><h3>${name}</h3><small>${id}</small></div>
-    ${full ? `<p>${text}</p><div class="row meta"><span class="pkg">ARM64　约 ${size}</span><span class="repo">${githubIcon}GitHub ${icon('arrow-up-right')}</span></div>` : ''}</a>`,
+      ([glyph, name, id, text, size, sharedNote]) =>
+        `<a href="${github}-plugin-${id}" class="plugin-card"><span class="glyph">${icon(glyph)}</span><div><h3>${name}</h3><small>${id === 'box' ? 'zteplus-box' : id}</small></div>
+    ${full ? `<p>${text}</p><div class="row meta"><span class="pkg">ARM64　${size}${sharedNote ? ` · ${sharedNote}` : ''}</span><span class="repo">${githubIcon}GitHub ${icon('arrow-up-right')}</span></div>` : ''}</a>`,
     )
     .join('')}
-    ${full ? `<a class="author" href="/docs/plugins/"><span class="glyph">${icon('code-xml')}</span><h3>发布你的插件</h3><p>使用 RPKG v1 打包，在独立仓库添加 zteplus-plugin 与 zteplus-cat-* 分类话题，上传 Release 后即可按分类进入市场。</p><span class="author-cta">查看上架指南${icon('arrow-right')}</span></a>` : ''}</div>`
+    ${full ? `<a class="author" href="/docs/plugins/"><span class="glyph">${icon('code-xml')}</span><h3>发布你的插件</h3><p>使用 RPKG v1 / v1.1 打包，在独立仓库添加 zteplus-plugin 与 zteplus-cat-* 分类话题，上传 Release 后即可按分类进入市场。</p><span class="author-cta">查看上架指南${icon('arrow-right')}</span></a>` : ''}</div>`
 }
 
 const benchmarks: {
@@ -245,7 +260,7 @@ const pluginDevPillars: [string, string, string][] = [
   [
     'box',
     'RPKG v1.1 与共享运行时省空间',
-    '支持 -shared.rpkg 薄壳与 zteplus-box 7 合 1 共享运行时（Flash 节省 -82%、5 进程并发内存 PSS -60%），同时保留独立进程、权限与 cgroup 隔离，并支持只读发现的 USB 外置存储（Beta）。',
+    '官方已发布 2.54 MiB 的 zteplus-box 7 合 1 共享运行时与 9–30 KiB 薄壳包（Flash 省约 81%、5 进程并发内存 PSS -60%），同时保留独立进程、权限与 cgroup 隔离，并支持只读发现的 USB 外置存储（Beta）。',
   ],
   [
     'sparkles',
@@ -294,7 +309,7 @@ export function home() {
         ${shot('ai-mcp-light', 'AI 与 MCP 授权设置')}</div></section>
     <section class="band"><div class="wrap space"><div class="eyebrow">${icon('blocks')}插件生态 · Beta</div>
       <div class="row"><h2>需要什么，就装什么</h2>${textLink('/plugins/', '探索插件生态')}</div>
-      <p>插件安装、换图标、启停和卸载都无需重启，市场按架构和剩余空间自动匹配版本。无需固件 SDK，也欢迎用 AI 辅助封装你自己的插件。</p>${pluginCards()}</div></section>
+      <p>插件安装、换图标、启停和卸载都无需重启，市场按架构、共享运行时（zteplus-box）与内置/USB 空间自动匹配版本。无需固件 SDK，支持 rpkg dev 免真机本地调试，欢迎用 AI 辅助封装插件。</p>${pluginCards()}</div></section>
     <section class="wrap space"><div class="eyebrow">${icon('router')}支持机型</div>
       <div class="row"><h2>已支持 ${devices.length} 款路由器（${verifiedCount} 款真机实测）</h2>${textLink('/devices/', '查询固件与硬件')}</div>
       <div class="model-list">${devices.map((d) => `<a href="${d.path}"><strong>${d.name}</strong><span>${d.code}</span><small>${d.statusLabel}</small>${icon('chevron-right')}</a>`).join('')}</div>
@@ -334,7 +349,7 @@ export function pluginPage() {
     <p>在控制台打开「插件 → 探索市场」，按 7 大固定分类与近期热度浏览或直接粘贴任意 GitHub 仓库链接安装。全部公开社区仓库均走 SHA-256 验签镜像加速，自动匹配架构、共享运行时薄壳（-shared.rpkg）与目标存储（内置 /Plugin 或 USB 外置卷），并支持弱网自动断点续传与一键取消。</p></div>
     <div class="row"><h2>官方插件 <small>MIT</small></h2>${textLink('/docs/plugin-beta/', '安装与救援手册')}</div>
     ${pluginCards(true)}
-    <aside class="notice">${icon('info')}<div>这七款插件面向 <a href="/devices/">ARM64 完整版机型</a>，不适用于 Lite。BE5100 已实测其中 5 款完整插件（lan-speed、ddns、wireguard、home-dns、net-capture）及 Tailscale 精简版（共 6 款），仅 Tailscale 完整版与智能流控（smart-qos）持续补测中；v2.1 的 RPKG v1.1、zteplus-box 共享运行时（Flash -82% / 内存 PSS -60%）、USB 外置存储（Beta）与 rpkg init / dev 零路由器开发流已在开发分支完成离线实现，待真机验收后随新版发布。安装社区插件前请核对来源、签名和权限。</div></aside>
+    <aside class="notice">${icon('info')}<div>官方插件与共享运行时面向 <a href="/devices/">ARM64 完整版机型</a>，不适用于 Lite。ZTEPlus <code>v2.1.0</code> 现已正式支持 RPKG v1.1、官方 7 合 1 共享运行时（<code>zteplus-box</code>）与全部 7 款官方 <code>v1.1.0</code> 薄壳包、外接 USB 扩展存储（Beta）及 <code>rpkg init / dev</code> 零路由器开发流；BE5100 已真机验证其中 5 款完整插件及 Tailscale 精简版，Tailscale 完整版与智能流控（smart-qos）持续补测中。安装社区插件前请核对来源、签名和权限。</div></aside>
     <section class="split developer"><div>
       <div class="eyebrow">${icon('code-xml')}RPKG v1.1 · 低门槛开发 · 欢迎用 AI 辅助</div>
       <h2>自己做插件其实很简单</h2>

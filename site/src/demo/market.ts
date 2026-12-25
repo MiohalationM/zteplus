@@ -14,6 +14,7 @@ type Repo = {
   html_url: string
 }
 const officialCategoryTopics: Record<string, string[]> = {
+  box: ['zteplus-cat-tools', 'runtime'],
   'lan-speed': ['zteplus-cat-monitor', 'speedtest'],
   ddns: ['zteplus-cat-network', 'ddns', 'ipv6'],
   wireguard: ['zteplus-cat-network', 'vpn', 'wireguard'],
@@ -52,19 +53,38 @@ async function github<T>(path: string): Promise<T | undefined> {
   offlineUntil = Date.now() + 60000
 }
 function fallback(plugin: CatalogItem): MarketRelease {
+  const isBox = plugin.id === 'box'
   const assets: MarketAsset[] = plugin.sizes.map((size, i) => ({
     id: i + 1,
-    name: plugin.id + '-arm64' + (!i && plugin.sizes.length > 1 ? '-slim' : '') + '.rpkg',
+    name: isBox
+      ? 'zteplus-box-2.1.0-arm64.rpkg'
+      : plugin.id + '-1.1.0-arm64' + (!i && plugin.sizes.length > 1 ? '-slim' : '') + '.rpkg',
     size: Math.round(size * MiB),
     download_count: 0,
   }))
-  assets.push({ id: 3, name: 'zteplus-official-plugins.pub', size: 65 })
-  return { tag_name: 'v1.0.0', name: plugin.name, body: plugin.description + '（离线演示目录）', assets }
+  if (!isBox) {
+    assets.push({
+      id: assets.length + 1,
+      name: plugin.id + '-1.1.0-arm64-shared.rpkg',
+      size: plugin.id === 'tailscale' ? Math.round(3.65 * MiB) : 15360,
+      download_count: 0,
+    })
+  }
+  assets.push({ id: assets.length + 1, name: 'zteplus-official-plugins.pub', size: 80 })
+  return {
+    tag_name: isBox ? 'v2.1.0' : 'v1.1.0',
+    name: plugin.name,
+    body: plugin.description + '（离线演示目录）',
+    assets,
+  }
 }
 export function identify(repo: string) {
   if (!validRepo(repo)) throw Error('无效仓库名')
   const item = official.find((p) => p.repo.toLowerCase() === repo.toLowerCase())
-  const id = item?.id || repo.toLowerCase().replace('/zteplus-plugin-', '/').replace('/', '-')
+  const id =
+    item?.id === 'box'
+      ? 'zteplus-box'
+      : item?.id || repo.toLowerCase().replace('/zteplus-plugin-', '/').replace('/', '-')
   const name = item?.name || repo.split('/')[1].replace(/^zteplus-plugin-/, '')
   const description = item?.description || repositories.get(repo)?.description || repo
   return { id, name, description, item }
@@ -93,7 +113,29 @@ export async function search({ query = '', sort }: Body) {
   }
   return [...matches.values()]
 }
-export async function release(repo: string, free: number, budget: number, includeRepo = false) {
+function classifyVariant(name: string): 'shared' | 'slim' | 'full' {
+  const tokens = name.replace(/\.rpkg$/i, '').toLowerCase().split(/[-_.]+/)
+  let suffix = true
+  let variant: 'shared' | 'slim' | 'full' | '' = ''
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const t = tokens[i]
+    if (['arm64', 'aarch64', 'armv5', 'armel', 'any', 'all', 'noarch'].includes(t)) continue
+    let kind: 'shared' | 'slim' | 'full' | '' = ''
+    if (t === 'shared' || t === 'thin' || t === 'box') kind = 'shared'
+    else if (t === 'slim' || t === 'lite' || t === 'mini' || t === 'compact' || t === 'small') kind = 'slim'
+    else if (t === 'full' || t === 'complete' || t === 'plus') kind = 'full'
+    if (!kind) suffix = false
+    else if (suffix && i > 0 && !variant) variant = kind
+  }
+  return variant || 'full'
+}
+export async function release(
+  repo: string,
+  free: number,
+  budget: number,
+  includeRepo = false,
+  installedRuntimes: string[] = [],
+) {
   const { item } = identify(repo)
   let rel = releases.get(repo)
   if (!rel) {
@@ -114,11 +156,16 @@ export async function release(repo: string, free: number, budget: number, includ
         download_count: a.download_count || 0,
         arch_match,
         fits_storage: a.size > 0 && a.size <= budget,
-        variant: /[-_.](slim|lite)[-.]/.test(name) ? 'slim' : 'full',
+        variant: a.name.endsWith('.rpkg') ? classifyVariant(name) : undefined,
       }
     })
   const choices = assets.filter((a) => a.name.endsWith('.rpkg') && a.arch_match && a.fits_storage)
-  const recommended = choices.find((a) => a.variant === 'full') || choices[0]
+  const hasShared = installedRuntimes.includes('zteplus-box')
+  const recommended =
+    (hasShared && choices.find((a) => a.variant === 'shared')) ||
+    choices.find((a) => a.variant === 'full') ||
+    choices.find((a) => a.variant === 'slim') ||
+    choices[0]
   const cachedRepo = [...repositories.values()].find((r) => r.full_name.toLowerCase() === repo.toLowerCase())
   const repoExtra = includeRepo && cachedRepo
     ? {
@@ -138,10 +185,13 @@ export async function release(repo: string, free: number, budget: number, includ
     host_arch: 'arm64',
     plugin_free_bytes: free,
     plugin_budget_bytes: budget,
+    installed_runtimes: installedRuntimes.length ? installedRuntimes : undefined,
     total_downloads: assets.reduce((s, a) => s + (a.download_count || 0), 0),
     recommended_package_id: recommended?.id,
     recommended_reason: recommended
-      ? '按 ARM64 与可用空间匹配，保留 2.5 MiB。仅模拟安装，不下载或执行程序。'
+      ? recommended.variant === 'shared' && hasShared
+        ? '已安装共享运行时 zteplus-box，优先推荐薄壳变体。仅模拟安装，不下载或执行程序。'
+        : '按 ARM64 与可用空间匹配，保留 2.5 MiB。仅模拟安装，不下载或执行程序。'
       : '没有符合架构和空间要求的安装包',
     ...repoExtra,
   }

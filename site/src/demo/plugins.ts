@@ -102,7 +102,8 @@ function install(
       redirect_active: false,
       ipv6_nat: false,
     },
-    web_ui_path: options.script ? undefined : '/api/v1/rpkg-ui/' + encodeURIComponent(id) + '/',
+    web_ui_path:
+      options.script || manifest.kind === 'runtime' ? undefined : '/api/v1/rpkg-ui/' + encodeURIComponent(id) + '/',
     icon_url: options.icon,
     mcp_enabled: true,
     market_repo: options.repo,
@@ -130,12 +131,13 @@ function install(
       item.icon_url = previous.item.icon_url
     }
   }
-  if (manifest.kind !== 'page') start(plugin, options.autoStart !== false)
+  if (manifest.kind !== 'page' && manifest.kind !== 'runtime') start(plugin, options.autoStart !== false)
   installed.set(id, plugin)
   return item
 }
 function marketInstall(repo: string, version: string, bytes: number) {
   const { id, name, description, item } = identify(repo)
+  const isRuntime = id === 'zteplus-box'
   const icon = item
     ? 'data:image/svg+xml;charset=utf-8,' +
       encodeURIComponent(item.svg.replaceAll('currentColor', '#129587'))
@@ -146,27 +148,31 @@ function marketInstall(repo: string, version: string, bytes: number) {
     description,
     version: version.replace(/^v/, ''),
     format: 1,
-    kind: 'service',
+    kind: isRuntime ? 'runtime' : 'service',
     arch: 'arm64',
     author: repo.split('/')[0],
     homepage: 'https://github.com/' + repo,
-    memory_mb: 16,
-    revision: 1,
-    web_ui: { title: name, mount: 'menu', path: '/' },
+    memory_mb: isRuntime ? 0 : 16,
+    revision: isRuntime ? 1 : 2,
+    entry: isRuntime ? 'bin/zteplus-box' : 'bin/run.sh',
+    entry_mode: isRuntime ? 'xz_runtime' : undefined,
+    web_ui: isRuntime ? undefined : { title: name, mount: 'menu', path: '/' },
     network: item?.id === 'home-dns' ? { dns_port: 1056 } : undefined,
   }
-  const schema: UISchema = {
-    version: 1,
-    fields: [
-      { label: '实例名称', key: 'name', type: 'text', default: name },
-      { key: 'interval', label: '状态检查间隔（秒）', type: 'integer', default: 60, min: 5, max: 3600 },
-      { key: 'verbose', label: '详细日志', type: 'bool', default: false },
-    ],
-  }
+  const schema: UISchema | undefined = isRuntime
+    ? undefined
+    : {
+        version: 1,
+        fields: [
+          { label: '实例名称', key: 'name', type: 'text', default: name },
+          { key: 'interval', label: '状态检查间隔（秒）', type: 'integer', default: 60, min: 5, max: 3600 },
+          { key: 'verbose', label: '详细日志', type: 'bool', default: false },
+        ],
+      }
   return install(manifest, bytes, { schema, repo, icon })
 }
 for (const item of official.filter((p) => ['lan-speed', 'ddns', 'home-dns'].includes(p.id)))
-  marketInstall(item.repo, '1.0.0', Math.round(item.sizes[0] * MiB))
+  marketInstall(item.repo, '1.1.0', Math.round(item.sizes[0] * MiB))
 
 function configure(p: Installed, patch: ConfigPatch) {
   const item = p.item
@@ -203,6 +209,8 @@ export function saveScript(id: string, name: string, script: Script) {
 
 export async function plugins({ path, method, body }: RequestData) {
   if (path === '/rpkg') return { items: items(), available: true, quarantined: 0 }
+  if (path === '/rpkg/usb') return { bound_volume_id: '', volumes: [], beta: true }
+  if (path.startsWith('/rpkg/usb/')) throw Error('演示环境未接入真实 USB 设备')
   if (path === '/rpkg/placements')
     return items()
       .filter((i) => i.web_ui_path)
@@ -223,11 +231,15 @@ export async function plugins({ path, method, body }: RequestData) {
     if (!body.repo) return search(body)
     const { id } = identify(body.repo)
     const s = storage()
+    const installedRuntimes = items()
+      .filter((it) => it.manifest.kind === 'runtime')
+      .map((it) => it.id)
     const rel = await release(
       body.repo,
       s.plugin_free_bytes,
       s.plugin_installable_bytes + (getPlugin(id)?.bytes || 0),
       Boolean(body.include_repo),
+      installedRuntimes,
     )
     if (!body.install) return rel
     const pkg = rel.assets.find(
