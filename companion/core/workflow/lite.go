@@ -139,6 +139,16 @@ while [ "$n" -lt 10 ]; do
 done
 iptables -t filter -F ZTEPLUS_LITE_GUARD 2>/dev/null || true
 iptables -t filter -X ZTEPLUS_LITE_GUARD 2>/dev/null || true
+n=0
+while [ "$n" -lt 10 ]; do
+    line=$(iptables -t filter -S FORWARD 2>/dev/null | grep -E -- '-j ZTEPLUS_PAUSED([[:space:]]|$)' | sed -n 1p)
+    [ -n "$line" ] || break
+    args=${line#-A FORWARD }
+    iptables -t filter -D FORWARD $args 2>/dev/null || break
+    n=$((n + 1))
+done
+iptables -t filter -F ZTEPLUS_PAUSED 2>/dev/null || true
+iptables -t filter -X ZTEPLUS_PAUSED 2>/dev/null || true
 for parent in INPUT FORWARD; do
     n=0
     while [ "$n" -lt 10 ]; do
@@ -150,7 +160,17 @@ for parent in INPUT FORWARD; do
     done
 done
 ip6tables -t filter -F ZTEPLUS_DNS6_GUARD 2>/dev/null || true
-ip6tables -t filter -X ZTEPLUS_DNS6_GUARD 2>/dev/null || true`
+ip6tables -t filter -X ZTEPLUS_DNS6_GUARD 2>/dev/null || true
+n=0
+while [ "$n" -lt 10 ]; do
+    line=$(ip6tables -t filter -S FORWARD 2>/dev/null | grep -E -- '-j ZTEPLUS_PAUSED([[:space:]]|$)' | sed -n 1p)
+    [ -n "$line" ] || break
+    args=${line#-A FORWARD }
+    ip6tables -t filter -D FORWARD $args 2>/dev/null || break
+    n=$((n + 1))
+done
+ip6tables -t filter -F ZTEPLUS_PAUSED 2>/dev/null || true
+ip6tables -t filter -X ZTEPLUS_PAUSED 2>/dev/null || true`
 
 const liteSSHStartScript = `#!/bin/sh
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
@@ -651,10 +671,16 @@ func liteBinStartScriptFor(profile ztecfg.DeviceProfile) string {
 			"7f454c460201????????????????????????b700",
 			1,
 		)
-		return strings.Replace(
+		s = strings.Replace(
 			s,
 			"expected ELF32 LE ARM",
 			"expected ELF64 LE AArch64",
+			1,
+		)
+		return strings.Replace(
+			s,
+			"GOMEMLIMIT=20MiB",
+			"GOMEMLIMIT=28MiB",
 			1,
 		)
 	}
@@ -1380,30 +1406,29 @@ func flushLiteFirewallCmd() string {
 	return joinShellOneLine(liteFlushFirewallBody)
 }
 
-var requiredLiteResidueKeys = []string{"nat_dns", "nat_proxy", "filter_guard", "filter_proxy", "ip6_dns6", "bin_dir", "run_bin"}
+var requiredLiteResidueKeys = []string{"nat_dns", "nat_proxy", "filter_guard", "filter_proxy", "filter_paused", "ip6_dns6", "ip6_paused", "bin_dir", "run_bin"}
 
 func liteResidueCheckCommand() string {
 	return fmt.Sprintf(
-		`rc=0; `+
+		`rc=0; q(){ c=$(printf '%%s\n' "$1" | grep -Ec -- "$2([[:space:]]|\$)"); echo "$3=$c"; }; `+
 			`if n=$(iptables -t nat -S 2>/dev/null); then `+
-			`c=$(printf '%%s\n' "$n" | grep -Ec 'ZTEPLUS_DNS_REDIR([[:space:]]|$)'); echo "nat_dns=$c"; `+
-			`c=$(printf '%%s\n' "$n" | grep -Ec 'ZTEPLUS_PROXY_REDIR([[:space:]]|$)'); echo "nat_proxy=$c"; `+
+			`q "$n" ZTEPLUS_DNS_REDIR nat_dns; q "$n" ZTEPLUS_PROXY_REDIR nat_proxy; `+
 			`else echo "nat_dns=ERR"; echo "nat_proxy=ERR"; rc=1; fi; `+
 			`if f=$(iptables -t filter -S 2>/dev/null); then `+
-			`c=$(printf '%%s\n' "$f" | grep -Ec 'ZTEPLUS_LITE_GUARD([[:space:]]|$)'); echo "filter_guard=$c"; `+
-			`c=$(printf '%%s\n' "$f" | grep -Ec 'ZTEPLUS_PROXY_GUARD([[:space:]]|$)'); echo "filter_proxy=$c"; `+
-			`else echo "filter_guard=ERR"; echo "filter_proxy=ERR"; rc=1; fi; `+
+			`q "$f" ZTEPLUS_LITE_GUARD filter_guard; q "$f" ZTEPLUS_PROXY_GUARD filter_proxy; q "$f" ZTEPLUS_PAUSED filter_paused; `+
+			`else echo "filter_guard=ERR"; echo "filter_proxy=ERR"; echo "filter_paused=ERR"; rc=1; fi; `+
 			`if v6=$(ip6tables -t filter -S 2>/dev/null); then `+
-			`c=$(printf '%%s\n' "$v6" | grep -Ec 'ZTEPLUS_DNS6_GUARD([[:space:]]|$)'); echo "ip6_dns6=$c"; `+
-			`else echo "ip6_dns6=ERR"; rc=1; fi; `+
-			`if [ -e %s ]; then echo "bin_dir=1"; else echo "bin_dir=0"; fi; `+
-			`if [ -e %s ]; then echo "run_bin=1"; else echo "run_bin=0"; fi; `+
+			`q "$v6" ZTEPLUS_DNS6_GUARD ip6_dns6; q "$v6" ZTEPLUS_PAUSED ip6_paused; `+
+			`else echo "ip6_dns6=ERR"; echo "ip6_paused=ERR"; rc=1; fi; `+
+			`[ -e %s ] && echo "bin_dir=1" || echo "bin_dir=0"; `+
+			`[ -e %s ] && echo "run_bin=1" || echo "run_bin=0"; `+
 			`[ "$rc" -eq 0 ]`,
 		LiteBinDir, LiteRunDir+"/bin/zteplus-lite")
 }
 
-// checkLiteResidue verifies that all five ZTEPlus-Lite firewall chains and
-// both /status/zteplus-lite/bin and /tmp/zteplus-lite/bin/zteplus-lite are gone.
+// checkLiteResidue verifies that all seven ZTEPlus-Lite firewall chains (IPv4
+// nat/filter and IPv6 filter, including ZTEPLUS_PAUSED) and both
+// /status/zteplus-lite/bin and /tmp/zteplus-lite/bin/zteplus-lite are gone.
 // It fails closed on non-zero exit status, missing fields, or invalid values.
 func checkLiteResidue(ctx context.Context, tr Transport) ([]string, error) {
 	out, _, code, err := tr.Run(ctx, liteResidueCheckCommand())
@@ -2800,20 +2825,7 @@ func runLiteRestoreCore(
 	}
 	Emit(emit, StepPlugin, TotalSteps, "已卸载 ZTEPlus-Lite（SSH 保留）", LiteDir, LevelInfo, 55)
 
-	if opts.Tier == RestoreStandard {
-		if telnetBootstrapped {
-			if _, err := disableTelnetOverTelnetProfile(ctx, tr, profile, emit); err == nil {
-				release()
-				res.TelnetClosed = verifyTelnetPort(ctx, req.HostOrDefault(), false, deps)
-			} else {
-				res.Warnings = append(res.Warnings, "关闭临时 Telnet 失败："+safeErr(err))
-				res.Partial = true
-			}
-		}
-		return res, false, nil
-	}
-
-	// 2) Full cleanup: fail-closed residue gate BEFORE deleting SSH or closing Telnet.
+	// Fail-closed residue gate BEFORE completing RestoreStandard or deleting SSH / closing Telnet in RestoreFull.
 	residue, residueErr := checkLiteResidue(ctx, tr)
 	res.Residue = residue
 	if residueErr != nil {
@@ -2835,7 +2847,20 @@ func runLiteRestoreCore(
 		return res, true, nil
 	}
 
-	// Inspect ownership while the transport is still available. A factory hook
+	if opts.Tier == RestoreStandard {
+		if telnetBootstrapped {
+			if _, err := disableTelnetOverTelnetProfile(ctx, tr, profile, emit); err == nil {
+				release()
+				res.TelnetClosed = verifyTelnetPort(ctx, req.HostOrDefault(), false, deps)
+			} else {
+				res.Warnings = append(res.Warnings, "关闭临时 Telnet 失败："+safeErr(err))
+				res.Partial = true
+			}
+		}
+		return res, false, nil
+	}
+
+	// 2) Full cleanup: inspect ownership while the transport is still available. A factory hook
 	// must survive even when the user explicitly removes pre-existing SSH.
 	ownedHook := false
 	if !keepSSH {

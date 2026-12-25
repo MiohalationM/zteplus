@@ -214,7 +214,7 @@ func (s *liteFakeShell) Run(_ context.Context, cmd string) (string, string, int,
 		if s.residueOverride != "" {
 			return s.residueOverride, "", 0, nil
 		}
-		return "nat_dns=0\nnat_proxy=0\nfilter_guard=0\nfilter_proxy=0\nip6_dns6=0\nbin_dir=0\nrun_bin=0\n", "", 0, nil
+		return "nat_dns=0\nnat_proxy=0\nfilter_guard=0\nfilter_proxy=0\nfilter_paused=0\nip6_dns6=0\nip6_paused=0\nbin_dir=0\nrun_bin=0\n", "", 0, nil
 	case strings.Contains(cmd, "xzcat ") && strings.Contains(cmd, "hexdump -n 20"):
 		if s.elfHeaderOverride != "" {
 			return s.elfHeaderOverride + "\n", "", 0, nil
@@ -1294,11 +1294,17 @@ func TestLiteScriptsSafeAgainstSelfKillAndReextract(t *testing.T) {
 	} {
 		for _, want := range []string{
 			"ZTEPLUS_LITE_GUARD",
+			"ZTEPLUS_PAUSED",
 			"-E -- '-j ZTEPLUS_DNS_REDIR([[:space:]]|$)'",
 			"-E -- '-j ZTEPLUS_PROXY_REDIR([[:space:]]|$)'",
 			"-E -- '-j ZTEPLUS_PROXY_GUARD([[:space:]]|$)'",
 			"-E -- '-j ZTEPLUS_LITE_GUARD([[:space:]]|$)'",
 			"-E -- '-j ZTEPLUS_DNS6_GUARD([[:space:]]|$)'",
+			"-E -- '-j ZTEPLUS_PAUSED([[:space:]]|$)'",
+			"iptables -t filter -F ZTEPLUS_PAUSED",
+			"iptables -t filter -X ZTEPLUS_PAUSED",
+			"ip6tables -t filter -F ZTEPLUS_PAUSED",
+			"ip6tables -t filter -X ZTEPLUS_PAUSED",
 		} {
 			if !strings.Contains(fw, want) {
 				t.Fatalf("%s missing %q", name, want)
@@ -1768,7 +1774,7 @@ func TestRestoreStockLiteWithConfigOrderHostKeyAndResidue(t *testing.T) {
 		sh := newLiteFakeShell(6 * 1024)
 		sh.files[liteDropbearXZPath] = []byte("dropbear")
 		sh.files[LiteHookDir+"/start.sh"] = []byte("#!/bin/sh\n")
-		sh.residueOverride = "nat_dns=1\nnat_proxy=0\nfilter_guard=0\nfilter_proxy=0\nip6_dns6=0\nbin_dir=0\nrun_bin=0\n"
+		sh.residueOverride = "nat_dns=1\nnat_proxy=0\nfilter_guard=0\nfilter_proxy=0\nfilter_paused=0\nip6_dns6=0\nip6_paused=0\nbin_dir=0\nrun_bin=0\n"
 		web := &fakeWeb{
 			password:   "test-pw",
 			configBlob: cleanBlob,
@@ -2332,6 +2338,9 @@ func TestLiteScriptsValidPOSIXSyntax(t *testing.T) {
 	if n := len(liteStopRunCmd()); n >= 900 {
 		t.Fatalf("liteStopRunCmd length = %d, want < 900", n)
 	}
+	if n := len(liteResidueCheckCommand()); n >= 900 {
+		t.Fatalf("liteResidueCheckCommand length = %d, want < 900", n)
+	}
 }
 
 type unreadableMTDShell struct {
@@ -2597,4 +2606,348 @@ func TestLiteRuntimeCleanupPrevRollbackAndConfigReset(t *testing.T) {
 			t.Fatal("configMode=reset left proxy-nodes.json behind")
 		}
 	})
+}
+
+func TestLiteFlushFirewallPausedIPv4AndIPv6(t *testing.T) {
+	for name, script := range map[string]string{
+		"liteFlushFirewallBody": liteFlushFirewallBody,
+		"flushLiteFirewallCmd":  flushLiteFirewallCmd(),
+	} {
+		for _, want := range []string{
+			"iptables -t filter -S FORWARD",
+			"iptables -t filter -D FORWARD $args",
+			"iptables -t filter -F ZTEPLUS_PAUSED",
+			"iptables -t filter -X ZTEPLUS_PAUSED",
+			"ip6tables -t filter -S FORWARD",
+			"ip6tables -t filter -D FORWARD $args",
+			"ip6tables -t filter -F ZTEPLUS_PAUSED",
+			"ip6tables -t filter -X ZTEPLUS_PAUSED",
+			"-E -- '-j ZTEPLUS_PAUSED([[:space:]]|$)'",
+		} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("%s missing %q", name, want)
+			}
+		}
+		if runtime.GOOS != "windows" {
+			cmd := exec.Command("/bin/sh", "-n")
+			cmd.Stdin = strings.NewReader(script + "\n")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%s failed /bin/sh -n: %v\n%s", name, err, out)
+			}
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// Execute both multiline liteFlushFirewallBody and one-line flushLiteFirewallCmd()
+	// against stateful fake iptables/ip6tables stubs to prove IPv4 and IPv6
+	// FORWARD jumps to ZTEPLUS_PAUSED are deleted, flushed, and removed without
+	// touching unrelated chains/rules.
+	for name, script := range map[string]string{
+		"liteFlushFirewallBody": liteFlushFirewallBody,
+		"flushLiteFirewallCmd":  flushLiteFirewallCmd(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			v4State := filepath.Join(dir, "v4.rules")
+			v6State := filepath.Join(dir, "v6.rules")
+			logFile := filepath.Join(dir, "ops.log")
+			initialV4 := strings.Join([]string{
+				"-P FORWARD ACCEPT",
+				"-N ZTEPLUS_PAUSED",
+				"-A FORWARD -i br0 -j ZTEPLUS_PAUSED",
+				"-A FORWARD -j ZTEPLUS_PAUSED",
+				"-A FORWARD -j ZTEPLUS_PAUSED_OTHER",
+				"-A FORWARD -j ACCEPT",
+				"-A ZTEPLUS_PAUSED -m mac --mac-source AA:BB:CC:DD:EE:FF -j DROP",
+			}, "\n") + "\n"
+			initialV6 := strings.Join([]string{
+				"-P FORWARD ACCEPT",
+				"-N ZTEPLUS_PAUSED",
+				"-A FORWARD -i br0 -j ZTEPLUS_PAUSED",
+				"-A FORWARD -j ZTEPLUS_PAUSED",
+				"-A FORWARD -j ZTEPLUS_PAUSED_OTHER",
+				"-A FORWARD -j ACCEPT",
+				"-A ZTEPLUS_PAUSED -m mac --mac-source AA:BB:CC:DD:EE:FF -j DROP",
+			}, "\n") + "\n"
+			if err := os.WriteFile(v4State, []byte(initialV4), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(v6State, []byte(initialV6), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			harness := fmt.Sprintf(`
+V4=%s
+V6=%s
+LOG=%s
+fake_tbl() {
+    tool="$1"; state="$2"; shift 2
+    tbl="filter"
+    if [ "$1" = "-t" ]; then tbl="$2"; shift 2; fi
+    [ "$tbl" = "filter" ] || return 0
+    op="$1"; chain="$2"; shift 2
+    case "$op" in
+        -S)
+            if [ -n "$chain" ]; then
+                grep -E "^(-P $chain |-A $chain )" "$state" 2>/dev/null || true
+            else
+                cat "$state"
+            fi
+            ;;
+        -D)
+            target="-A $chain $*"
+            printf '%%s -t %%s -D %%s %%s\n' "$tool" "$tbl" "$chain" "$*" >>"$LOG"
+            grep -Fv -x -- "$target" "$state" >"$state.tmp" || true
+            mv -f "$state.tmp" "$state"
+            ;;
+        -F)
+            printf '%%s -t %%s -F %%s\n' "$tool" "$tbl" "$chain" >>"$LOG"
+            grep -Ev "^-A $chain " "$state" >"$state.tmp" || true
+            mv -f "$state.tmp" "$state"
+            ;;
+        -X)
+            printf '%%s -t %%s -X %%s\n' "$tool" "$tbl" "$chain" >>"$LOG"
+            grep -Fv -x -- "-N $chain" "$state" >"$state.tmp" || true
+            mv -f "$state.tmp" "$state"
+            ;;
+    esac
+}
+iptables() { fake_tbl iptables "$V4" "$@"; }
+ip6tables() { fake_tbl ip6tables "$V6" "$@"; }
+`, shellQuote(v4State), shellQuote(v6State), shellQuote(logFile))
+
+			cmd := exec.Command("/bin/sh", "-c", harness+"\n"+script+"\n")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("execute %s: %v\n%s", name, err, out)
+			}
+
+			opsBytes, err := os.ReadFile(logFile)
+			if err != nil {
+				t.Fatalf("read ops log: %v", err)
+			}
+			ops := string(opsBytes)
+			for _, wantOp := range []string{
+				"iptables -t filter -D FORWARD -i br0 -j ZTEPLUS_PAUSED",
+				"iptables -t filter -D FORWARD -j ZTEPLUS_PAUSED",
+				"iptables -t filter -F ZTEPLUS_PAUSED",
+				"iptables -t filter -X ZTEPLUS_PAUSED",
+				"ip6tables -t filter -D FORWARD -i br0 -j ZTEPLUS_PAUSED",
+				"ip6tables -t filter -D FORWARD -j ZTEPLUS_PAUSED",
+				"ip6tables -t filter -F ZTEPLUS_PAUSED",
+				"ip6tables -t filter -X ZTEPLUS_PAUSED",
+			} {
+				if !strings.Contains(ops, wantOp) {
+					t.Errorf("%s did not execute %q\nops:\n%s", name, wantOp, ops)
+				}
+			}
+
+			for label, p := range map[string]string{"ipv4": v4State, "ipv6": v6State} {
+				remBytes, err := os.ReadFile(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rem := string(remBytes)
+				if strings.Contains(rem, "-N ZTEPLUS_PAUSED") ||
+					strings.Contains(rem, "-j ZTEPLUS_PAUSED\n") ||
+					strings.Contains(rem, "-A ZTEPLUS_PAUSED ") {
+					t.Errorf("%s left %s ZTEPLUS_PAUSED residue:\n%s", name, label, rem)
+				}
+				if !strings.Contains(rem, "-A FORWARD -j ZTEPLUS_PAUSED_OTHER") ||
+					!strings.Contains(rem, "-A FORWARD -j ACCEPT") {
+					t.Errorf("%s clobbered unrelated %s rules:\n%s", name, label, rem)
+				}
+			}
+		})
+	}
+}
+
+type shEvalTransport struct {
+	prefix     string
+	pathPrefix string
+}
+
+func (s shEvalTransport) Run(_ context.Context, cmd string) (string, string, int, error) {
+	rewritten := cmd
+	if s.pathPrefix != "" {
+		rewritten = strings.ReplaceAll(rewritten, LiteBinDir, filepath.Join(s.pathPrefix, "bin"))
+		rewritten = strings.ReplaceAll(rewritten, LiteRunDir+"/bin/zteplus-lite", filepath.Join(s.pathPrefix, "run-lite"))
+	}
+	c := exec.Command("/bin/sh", "-c", s.prefix+"\n"+rewritten)
+	var stdout, stderr bytes.Buffer
+	c.Stdout = &stdout
+	c.Stderr = &stderr
+	err := c.Run()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return stdout.String(), stderr.String(), exitErr.ExitCode(), nil
+		}
+		return stdout.String(), stderr.String(), 1, err
+	}
+	return stdout.String(), stderr.String(), 0, nil
+}
+func (shEvalTransport) UploadBytes(context.Context, string, []byte, uint32) error { return nil }
+func (shEvalTransport) DownloadBytes(context.Context, string) ([]byte, error)     { return nil, nil }
+func (shEvalTransport) Close() error                                              { return nil }
+
+func TestLiteCheckResiduePausedIPv4AndIPv6(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		for _, tc := range []struct {
+			name        string
+			v4Filter    string
+			v6Filter    string
+			v4FilterErr bool
+			v6FilterErr bool
+			wantResidue []string
+			wantErr     bool
+		}{
+			{
+				name:     "clean_zero_residue_ignores_similar_names",
+				v4Filter: "-P FORWARD ACCEPT\n-A FORWARD -j ZTEPLUS_PAUSED_OTHER\n",
+				v6Filter: "-P FORWARD ACCEPT\n-A FORWARD -j ZTEPLUS_PAUSED_OTHER\n",
+			},
+			{
+				name:        "detects_ipv4_paused_jump",
+				v4Filter:    "-P FORWARD ACCEPT\n-A FORWARD -i br0 -j ZTEPLUS_PAUSED\n",
+				v6Filter:    "-P FORWARD ACCEPT\n",
+				wantResidue: []string{"filter_paused"},
+			},
+			{
+				name:        "detects_ipv4_paused_chain_only",
+				v4Filter:    "-P FORWARD ACCEPT\n-N ZTEPLUS_PAUSED\n",
+				v6Filter:    "-P FORWARD ACCEPT\n",
+				wantResidue: []string{"filter_paused"},
+			},
+			{
+				name:        "detects_ipv6_paused_jump",
+				v4Filter:    "-P FORWARD ACCEPT\n",
+				v6Filter:    "-P FORWARD ACCEPT\n-A FORWARD -j ZTEPLUS_PAUSED\n",
+				wantResidue: []string{"ip6_paused"},
+			},
+			{
+				name:        "detects_both_ipv4_and_ipv6_paused",
+				v4Filter:    "-N ZTEPLUS_PAUSED\n-A FORWARD -j ZTEPLUS_PAUSED\n",
+				v6Filter:    "-N ZTEPLUS_PAUSED\n-A FORWARD -j ZTEPLUS_PAUSED\n",
+				wantResidue: []string{"filter_paused", "ip6_paused"},
+			},
+			{
+				name:        "fails_closed_when_ipv4_filter_errors",
+				v4FilterErr: true,
+				v6Filter:    "-P FORWARD ACCEPT\n",
+				wantErr:     true,
+			},
+			{
+				name:        "fails_closed_when_ipv6_filter_errors",
+				v4Filter:    "-P FORWARD ACCEPT\n",
+				v6FilterErr: true,
+				wantErr:     true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				v4Body := fmt.Sprintf("printf '%%s' %s", shellQuote(tc.v4Filter))
+				if tc.v4FilterErr {
+					v4Body = "return 1"
+				}
+				v6Body := fmt.Sprintf("printf '%%s' %s", shellQuote(tc.v6Filter))
+				if tc.v6FilterErr {
+					v6Body = "return 1"
+				}
+				prefix := fmt.Sprintf(`
+iptables() {
+    if [ "$1" = "-t" ] && [ "$2" = "nat" ]; then
+        printf -- '-P PREROUTING ACCEPT\n'
+        return 0
+    fi
+    %s
+}
+ip6tables() {
+    %s
+}
+`, v4Body, v6Body)
+				tr := shEvalTransport{prefix: prefix, pathPrefix: t.TempDir()}
+				got, err := checkLiteResidue(context.Background(), tr)
+				if tc.wantErr {
+					if err == nil {
+						t.Fatalf("expected error, got residue=%v err=nil", got)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("checkLiteResidue unexpected err: %v", err)
+				}
+				if strings.Join(got, ",") != strings.Join(tc.wantResidue, ",") {
+					t.Fatalf("residue = %v, want %v", got, tc.wantResidue)
+				}
+			})
+		}
+	}
+
+	// Missing filter_paused or ip6_paused fields must fail closed.
+	for _, missing := range []string{"filter_paused", "ip6_paused"} {
+		t.Run("missing_"+missing+"_fails_closed", func(t *testing.T) {
+			sh := newLiteFakeShell(6 * 1024)
+			var lines []string
+			for _, k := range requiredLiteResidueKeys {
+				if k == missing {
+					continue
+				}
+				lines = append(lines, k+"=0")
+			}
+			sh.residueOverride = strings.Join(lines, "\n") + "\n"
+			if _, err := checkLiteResidue(context.Background(), sh); err == nil || !strings.Contains(err.Error(), missing) {
+				t.Fatalf("expected missing field error for %s, got %v", missing, err)
+			}
+		})
+	}
+
+	// RestoreStandard and RestoreFull must both fail closed when either filter_paused
+	// or ip6_paused lingers (preserving Lite SSH and reporting Residue + Partial=true).
+	for _, tier := range []RestoreTier{RestoreStandard, RestoreFull} {
+		for _, linger := range []string{"filter_paused", "ip6_paused"} {
+			t.Run(string(tier)+"_fails_closed_on_"+linger, func(t *testing.T) {
+				sh := newLiteFakeShell(6 * 1024)
+				sh.files[LiteBinaryXZ] = []byte("lite")
+				sh.files[liteDropbearXZPath] = []byte("dropbear")
+				sh.files[LiteHookDir+"/start.sh"] = []byte(liteHookStartScript)
+				meta, _ := json.Marshal(liteCompanionMeta{SchemaVersion: 1, PreExistingSSH: false})
+				sh.files[LiteMetaPath] = meta
+
+				var lines []string
+				for _, k := range requiredLiteResidueKeys {
+					v := "0"
+					if k == linger {
+						v = "1"
+					}
+					lines = append(lines, k+"="+v)
+				}
+				sh.residueOverride = strings.Join(lines, "\n") + "\n"
+
+				deps := Deps{
+					OpenSSH: func(context.Context, Request) (Transport, error) { return sh, nil },
+					Probe:   func(context.Context, string, int, time.Duration) bool { return false },
+					Sleep:   func(context.Context, time.Duration) error { return nil },
+				}
+				res, err := RestoreStock(context.Background(), Request{
+					Host:      "192.168.6.1",
+					WorkDir:   t.TempDir(),
+					ProfileID: "e2631",
+				}, deps, RestoreOptions{
+					Tier:        tier,
+					ConfirmFull: tier == RestoreFull,
+				}, nil)
+				if err != nil {
+					t.Fatalf("RestoreStock(%s): %v", tier, err)
+				}
+				if !res.Partial || !res.SSHKept || len(res.Residue) != 1 || res.Residue[0] != linger {
+					t.Fatalf("RestoreStock(%s) with lingering %s = %+v, want Partial=true SSHKept=true Residue=[%s]", tier, linger, res, linger)
+				}
+				if _, ok := sh.files[liteDropbearXZPath]; !ok {
+					t.Fatalf("RestoreStock(%s) deleted Lite SSH despite lingering %s", tier, linger)
+				}
+			})
+		}
+	}
 }

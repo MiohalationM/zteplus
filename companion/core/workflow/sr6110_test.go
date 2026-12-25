@@ -211,9 +211,21 @@ func TestSR6110BusyBoxMD5AndBase64FallbacksAndScripts(t *testing.T) {
 	if strings.Contains(arm64Start, "7f454c460101????????????????????????2800") {
 		t.Fatal("liteBinStartScript(sr6110) must not accept ELF32 LE ARM")
 	}
+	if !strings.Contains(arm64Start, "GOMEMLIMIT=28MiB GOGC=50") {
+		t.Fatal("liteBinStartScript(sr6110) missing GOMEMLIMIT=28MiB GOGC=50")
+	}
+	if strings.Contains(arm64Start, "GOMEMLIMIT=20MiB") {
+		t.Fatal("liteBinStartScript(sr6110) must raise GOMEMLIMIT from 20MiB to 28MiB")
+	}
 	if !strings.Contains(arm5Start, "7f454c460101????????????????????????2800") ||
 		!strings.Contains(arm5Start, "expected ELF32 LE ARM") {
 		t.Fatal("liteBinStartScript(e2631) lost ELF32 LE ARM header check")
+	}
+	if !strings.Contains(arm5Start, "GOMEMLIMIT=20MiB GOGC=50") || strings.Contains(arm5Start, "GOMEMLIMIT=28MiB") {
+		t.Fatal("liteBinStartScript(e2631) must preserve GOMEMLIMIT=20MiB GOGC=50")
+	}
+	if !strings.Contains(liteBinStartScript, "GOMEMLIMIT=20MiB GOGC=50") || strings.Contains(liteBinStartScript, "GOMEMLIMIT=28MiB") {
+		t.Fatal("liteBinStartScript constant must stay untouched at GOMEMLIMIT=20MiB")
 	}
 
 	// 2. Direct verifyRemoteMD5 fallback to /lxc/lxclower/bin/busybox md5sum.
@@ -447,8 +459,10 @@ func TestSR6110InstallZTEPlusLiteARM64AndELFGuard(t *testing.T) {
 		}
 		startSh := string(sh.files[liteBinStartPath])
 		if !strings.Contains(startSh, "7f454c460201????????????????????????b700") ||
-			!strings.Contains(startSh, BusyBox+" md5sum") {
-			t.Fatalf("uploaded start.sh missing ELF64 guard or ROM BusyBox md5sum:\n%s", startSh)
+			!strings.Contains(startSh, BusyBox+" md5sum") ||
+			!strings.Contains(startSh, "GOMEMLIMIT=28MiB GOGC=50") ||
+			strings.Contains(startSh, "GOMEMLIMIT=20MiB") {
+			t.Fatalf("uploaded start.sh missing ELF64 guard, ROM BusyBox md5sum, or GOMEMLIMIT=28MiB:\n%s", startSh)
 		}
 		var rec installRecord
 		if err := json.Unmarshal(sh.files[LiteRecordPath], &rec); err != nil {
