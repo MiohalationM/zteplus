@@ -113,11 +113,18 @@ func ProbeCapabilities(ctx context.Context, fs FS, cmd CmdRunner) Capabilities {
 	}
 
 	if caps.HasSendcmd && cmd != nil {
-		if out, _, err := cmd.Run(ctx, "sendcmd", "1", "wlan_mgr", "cardbase"); err == nil && strings.Contains(string(out), "CardBaseInfo") {
-			caps.HasWlanMgr = true
-			caps.WiFiApplyMode = "wlan_mgr_hot"
-		} else {
-			caps.WiFiApplyMode = "db_only"
+		// Wired-only routers (e.g. ZXSLC SR1010) can still respond to
+		// `wlan_mgr cardbase` for EasyMesh virtual cards while having no local
+		// Wi-Fi tools or wlan* interfaces; keep WiFiApplyMode "unsupported"
+		// unless a local radio stack is present.
+		hasLocalWiFi := caps.HasIW || caps.HasApstats || caps.HasWlanconfig || caps.ReadinessMode != "none"
+		if hasLocalWiFi {
+			if out, _, err := cmd.Run(ctx, "sendcmd", "1", "wlan_mgr", "cardbase"); err == nil && strings.Contains(string(out), "CardBaseInfo") {
+				caps.HasWlanMgr = true
+				caps.WiFiApplyMode = "wlan_mgr_hot"
+			} else {
+				caps.WiFiApplyMode = "db_only"
+			}
 		}
 		// Probe core tables lazily via single `sendcmd 1 DB all` to avoid 20 subprocesses.
 		// Handle diverse formats (single-column, multi-column, trailing row counts, or XML <Tbl name="...">).

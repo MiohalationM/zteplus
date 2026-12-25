@@ -409,6 +409,47 @@ func TestProbeSR7420ProPorts(t *testing.T) {
 	}
 }
 
+func TestProbeSR1010WiredStandardPorts(t *testing.T) {
+	fs := &fakeFS{
+		files: map[string]string{
+			"/proc/capability/boardtype": "type       : SR1010\nvid        : 23\ncpuname    : ZX279133\ncpuprocess : 2\ncpufrequen : 1000MHZ\ntotalram   : 512M\nflashsize  : 128M\n",
+			"/proc/meminfo":              "MemTotal: 456972 kB\n",
+			"/proc/capability/ethernetmac": "IfName   Speed    Duplex   AutoNeg PhyMnf Port PhyType  PhyRateMsk\n" +
+				"eth0     2500Mbps   full   1       ZTE     5       1    0\n" +
+				"eth1     2500Mbps   full   1       ZTE     58      1    0\n" +
+				"eth2     2500Mbps   full   1       ZTE     59      1    0\n" +
+				"eth3     2500Mbps   full   1       ZTE     60      1    0\n" +
+				"eth4     2500Mbps   full   1       ZTE     61      1    0\n" +
+				"wan_lport: 0\n",
+			"/proc/capability/portinfo": "wan : 16\nlan : 3\nusb : 1\nwifi : 2\n",
+			"/proc/zte/sys/ffe/ffeinfo": "version:3.6.6\nmax flow:40000\n",
+		},
+	}
+	p := Probe(context.Background(), fs, nil)
+	if p.BoardType != "SR1010" || p.Tier != TierStandard || p.WiFiVendor != "generic" || p.HasMLO || !p.USB.Present {
+		t.Fatalf("unexpected SR1010 hardware profile: %+v", p)
+	}
+	if len(p.Ports) != 5 {
+		t.Fatalf("SR1010 ports: %+v", p.Ports)
+	}
+	for i, port := range p.Ports {
+		if port.MaxSpeedMbps != 2500 {
+			t.Errorf("SR1010 port %d speed = %d, want 2500", i, port.MaxSpeedMbps)
+		}
+	}
+	if p.Ports[0].Role != "wan" || p.Ports[1].Role != "lan" {
+		t.Errorf("SR1010 port roles unexpected: %+v", p.Ports)
+	}
+	for _, wantCap := range []string{Cap25G, CapUSB} {
+		if !p.HasCapability(wantCap) {
+			t.Errorf("SR1010 missing capability %q (have %v)", wantCap, p.Capabilities)
+		}
+	}
+	if p.HasCapability(CapWiFiMediaTek) || p.HasCapability(CapWiFiQualcomm) {
+		t.Errorf("wired-only SR1010 should not expose Wi-Fi vendor caps: %v", p.Capabilities)
+	}
+}
+
 func TestClassifyTierFallbackWithoutBoardType(t *testing.T) {
 	if got := ClassifyTier(0, 413<<20); got != TierStandard {
 		t.Fatalf("413 MiB MemTotal = %q, want standard", got)

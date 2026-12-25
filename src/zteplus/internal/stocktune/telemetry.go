@@ -311,11 +311,16 @@ func (e *Engine) InspectWiFi(ctx context.Context, hw hwprofile.Profile) (WiFiSta
 	}
 
 	// 4. CSP WLANBase radio configuration (non-secret radio parameters only).
+	// Skip VirtualCard="1" entries (e.g. wired-only EasyMesh master routers
+	// like ZXSLC SR1010 that expose virtual controller rows without local RF).
 	baseByBand := map[string]CSPRow{}
 	if e.caps.HasSendcmd && e.cmd != nil {
 		if raw, _, err := e.cmd.Run(ctx, "sendcmd", "1", "DB", "p", "WLANBase"); err == nil {
 			rows, _ := ParseCSPRows(raw, true)
 			for _, r := range rows {
+				if strings.TrimSpace(r.Fields["VirtualCard"]) == "1" {
+					continue
+				}
 				if band, ok := resolveWLANBaseBand(r); ok {
 					baseByBand[band] = r
 				}

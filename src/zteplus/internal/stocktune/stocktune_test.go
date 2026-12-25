@@ -1830,3 +1830,41 @@ func TestSystemPrefsSyncsLedTimerCfgAndRollsBack(t *testing.T) {
 		t.Fatalf("after rollback: EnableLEDCfg=%q LedSchedule=%q, want 1/1", gotLED, gotSched)
 	}
 }
+
+func TestSR1010WiredOnlyVirtualCardGuard(t *testing.T) {
+	dir := t.TempDir()
+	fs := newMemFS()
+	fs.files["/bin/sendcmd"] = ""
+	csp := newFakeCSP()
+	csp.static["sendcmd 1 wlan_mgr cardbase"] = "CardBaseInfo [0]:\nbCardIn: 1\nbRadioEnabled: 1\niCardIndex: 0\n"
+	csp.tables["WLANBase"] = []map[string]string{
+		{"ViewName": "DEV.WIFI.RD1", "Band": "0", "RadioStatus": "1", "Channel": "1", "VirtualCard": "1"},
+		{"ViewName": "DEV.WIFI.RD2", "Band": "1", "RadioStatus": "1", "Channel": "36", "VirtualCard": "1"},
+	}
+
+	caps := ProbeCapabilities(context.Background(), fs, csp)
+	if caps.HasWlanMgr || caps.WiFiApplyMode != "unsupported" {
+		t.Fatalf("wired-only SR1010 should not enable wlan_mgr: %+v", caps)
+	}
+
+	eng := NewEngine(Options{
+		ConfigDir:    dir,
+		FS:           fs,
+		Cmd:          csp,
+		Capabilities: &caps,
+	})
+	defer eng.Close()
+
+	rep, err := eng.InspectWiFi(context.Background(), hwprofile.Profile{BoardType: "SR1010", WiFiVendor: "generic"})
+	if err != nil {
+		t.Fatalf("InspectWiFi: %v", err)
+	}
+	if len(rep.Radios) != 0 {
+		t.Fatalf("virtual EasyMesh WLANBase rows should not be reported as local radios: %+v", rep.Radios)
+	}
+
+	ch := 44
+	if _, err := eng.WiFiTune(context.Background(), WiFiTuneRequest{Band: "5G", Channel: &ch, DryRun: true}); err == nil || !strings.Contains(err.Error(), "unsupported_on_device") {
+		t.Fatalf("WiFiTune on virtual-only SR1010 should return unsupported_on_device, got: %v", err)
+	}
+}

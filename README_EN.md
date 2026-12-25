@@ -170,6 +170,7 @@ See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and [`docs/devices/README.m
 | Model | Board ID | Min Firmware | Toolbox (Backup / SSH) | Web Console |
 | :--- | :--- | :--- | :---: | :---: |
 | **[ZTE BE7200 Max](docs/devices/SR7420.md)** | `SR7420` | `V1.0.0.2B4.8000` | Backup and SSH tested | Full install and restart tested, uninstall pending |
+| **[ZTE Nebula MAX](docs/devices/SR1010.md)** | `SR1010` | `V1.0.0.2B7.8000` | Backup, SSH, and reboot tested | Full install, standard uninstall, and reboot tested; full restore pending |
 | **ZTE BE7200 Pro+** | `SR7410` | `V1.0.0.7B4.8000+` | ✅ Verified | ✅ Full |
 | **ZTE BE6800 Pro+** | `SR7310` | `V1.0.0.4B8.8000+` | ✅ Verified | ✅ Full |
 | **ZTE BE5100 Pro+** | `SR7110` | `V1.0.0.4B8.8000+` | ✅ Verified | ✅ Full |

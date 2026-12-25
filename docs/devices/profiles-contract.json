@@ -66,6 +66,16 @@
       "min_firmware": "V1.0.0.2B4.8000",
       "support_tier": "full",
       "autostart": "plugininfo"
+    },
+    {
+      "id": "sr1010",
+      "board": "SR1010",
+      "aliases": [
+        "星云MAX"
+      ],
+      "min_firmware": "V1.0.0.2B7.8000",
+      "support_tier": "full",
+      "autostart": "plugininfo"
     }
   ]
 }

@@ -21,7 +21,7 @@ ALLOWED_FIELDS = {
     "support_tier",
     "autostart",
 }
-VERIFIED_IDS = {"be5100", "sr7110", "sr7310", "sr7410", "e2631", "sr7011", "sr7420"}
+VERIFIED_IDS = {"be5100", "sr7110", "sr7310", "sr7410", "e2631", "sr7011", "sr7420", "sr1010"}
 REQUIRED_GO_STRUCT_FIELDS = {
     "ID",
     "BoardType",

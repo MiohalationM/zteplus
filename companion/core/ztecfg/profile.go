@@ -311,6 +311,18 @@ var defaultProfiles = []DeviceProfile{
 		ChunkSize:        64 * 1024,
 		FirmwareMin:      "V1.0.0.2B4.8000",
 	},
+	{
+		ID:          "sr1010",
+		DisplayName: "中兴星云全屋主路由MAX（ZXSLC SR1010）",
+		Model:       "星云全屋主路由MAX / ZXSLC SR1010",
+		BoardType:   "SR1010",
+		Aliases:     []string{"星云MAX"},
+		Keys: []KeyPair{
+			{Key: "SR1010Key05100001", IV: "SR1010Iv05100001"},
+		},
+		ChunkSize:   64 * 1024,
+		FirmwareMin: "V1.0.0.2B7.8000",
+	},
 }
 
 // DefaultProfiles returns the built-in profile registry. The first entry is the

@@ -178,6 +178,37 @@ class DeviceProfileRegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "profile conflict"):
             zte_cfg.roundtrip_report(blob, profile_id="sr7410")
 
+    def test_sr1010_profile_lookup_key_isolation_and_roundtrip(self):
+        for model in ("ZXSLC SR1010", "星云全屋主路由MAX", "中兴星云MAX"):
+            with self.subTest(model=model):
+                self.assertEqual(zte_cfg.profile_by_board_or_model(model)["id"], "sr1010")
+        self.assertEqual(zte_cfg.profile_by_board_or_model("", "SR1010")["id"], "sr1010")
+        self.assertIsNone(zte_cfg.profile_by_board_or_model("星云全屋主路由MAX / ZXSLC SR1010A"))
+        self.assertIsNone(zte_cfg.profile_by_board_or_model("星云MAX / ZXSLC SR1010A"))
+
+        profile = zte_cfg.profile_by_id("sr1010")
+        self.assertEqual(profile["board_type"], "SR1010")
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.0.2B7.8000", profile["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.2B6.8000", profile["firmware_min"]))
+        self.assertTrue(zte_cfg.profile_accepts_key(profile, "SR1010Key05100001"))
+        self.assertFalse(zte_cfg.profile_accepts_key(profile, "SR7110Key80718010"))
+        self.assertEqual(zte_cfg.profile_by_key("SR1010Key05100001")["id"], "sr1010")
+
+        xml = SYNTHETIC_STOCK_XML.replace(
+            b"</DB>",
+            b'<Tbl name="DevInfo"><Row No="0"><DM name="HostName" val="ZXSLC SR1010-test"/></Row></Tbl></DB>',
+        )
+        blob = zte_cfg.encode(xml, *profile["keys"][0], 65536)
+        for pin in ("auto", "sr1010"):
+            report, decoded = zte_cfg.roundtrip_report(blob, profile_id=pin)
+            self.assertEqual(report["profile_id"], "sr1010")
+            self.assertEqual(report["support_tier"], "full")
+            self.assertEqual(report["autostart_mode"], "plugininfo")
+            self.assertTrue(report["byte_identical"])
+            self.assertEqual(decoded, xml)
+        with self.assertRaisesRegex(ValueError, "no candidate key matched"):
+            zte_cfg.roundtrip_report(blob, profile_id="be5100")
+
     def test_firmware_supported_requires_two_valid_versions(self):
         for bad in ("Vunknown", "V9.9.9.invalid", "V1.0.0.4B8.1073741825", "V９.0.0.4B8.8000"):
             with self.subTest(bad=bad):

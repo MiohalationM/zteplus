@@ -426,7 +426,7 @@
     });
     autoOpt.textContent = autoModels.length
       ? "自动识别（推荐 · 支持 " + autoModels.join(" / ") + "）"
-      : "自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / AX3000）";
+      : "自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云全屋主路由MAX / AX3000）";
     sel.appendChild(autoOpt);
     (Array.isArray(profiles) ? profiles : []).forEach(function (p) {
       if (!p || !p.id) { return; }
@@ -1040,7 +1040,7 @@
     }
     if (rawSel) {
       if (rawSel === "e2631") { return defaultCapabilitiesForTier("lite_beta"); }
-      if (rawSel === "be5100" || rawSel === "sr7011" || rawSel === "sr7110" || rawSel === "sr7310" || rawSel === "sr7410" || rawSel === "sr7420") {
+      if (rawSel === "be5100" || rawSel === "sr7011" || rawSel === "sr7110" || rawSel === "sr7310" || rawSel === "sr7410" || rawSel === "sr7420" || rawSel === "sr1010") {
         return defaultCapabilitiesForTier("full");
       }
       // Unknown explicit profile ID fails closed conservatively.
