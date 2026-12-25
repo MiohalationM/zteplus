@@ -13,7 +13,7 @@
 | **为其他中兴路由器提交适配 PR（支持 AI 辅助）** | [`新机型适配与 PR 规范`](DEVICE-ADAPTATION.md) → [`BE7200 Pro+ 实战案例`](devices/CASE-STUDY-SR7410.md) → [`AI 适配技能`](../skills/zteplus-device-adapt/SKILL.md) & [`AGENTS.md`](../AGENTS.md) |
 | **让 AI 助手通过 MCP 运维路由器** | [`AI 运维技能手册`](../skills/zteplus-router/SKILL.md) · [`原厂底层联合调优设计`](design/MCP-STOCK-TUNING-DESIGN.md) · [`API 与 MCP 契约`](design/API-CONTRACT.md) |
 | **参与前后端或工具箱开发** | [`总体架构设计`](design/ARCHITECTURE-DESIGN.md) · [`四端工具箱架构`](design/COMPANION-ARCHITECTURE.md) · [`Web 控制台开发`](../web/README.md) · [`贡献指南`](../CONTRIBUTING.md) |
-| **查看 `v2.0.0` 正式版与插件 Beta 的实施计划** | [`P0 至 P6 路线图`](ROADMAP.md) · [`插件生态与长期兼容`](design/PLUGIN-ECOSYSTEM.md) · [`双端宿主与授权`](design/PLUGIN-DESIGN.md) · [`RPKG v1`](design/RPKG-V1.md) · [`通用面板、事件与 MCP`](design/CONSOLE-AND-TIMELINE.md) |
+| **查看架构原则、里程碑与中远期路线图** | [`演进路线图`](ROADMAP.md) · [`插件生态与长期兼容`](design/PLUGIN-ECOSYSTEM.md) · [`双端宿主与授权`](design/PLUGIN-DESIGN.md) · [`RPKG v1`](design/RPKG-V1.md) · [`通用面板、事件与 MCP`](design/CONSOLE-AND-TIMELINE.md) |
 | **安装和恢复插件** | [插件 Beta 操作手册](PLUGIN-BETA.md) · [权限预览、独立打开与面板内展示](design/PLUGIN-RISK-AND-UI.md) |
 | **复用固件差分、双核调度与压测记录** | [`固件、实机与性能回归`](design/DEVICE-VALIDATION.md) · [`历史实测档案`](devices/README.md) |
 | **核查版本变化、GPL 源码与许可证合规** | [`发行说明`](versions/README.md) · [`演进路线图`](ROADMAP.md) · [`可复现构建（SOURCE OFFER）`](../SOURCE-OFFER.md) · [`第三方软件声明`](../THIRD_PARTY_NOTICES.md) |
@@ -30,7 +30,7 @@ docs/
 ├── DEVICE-ADAPTATION.md               # 新机型分级适配规范与脱敏采集命令
 ├── PLUGIN-BETA.md                     # 插件 Beta 安装、配置、市场与救援手册
 ├── AUTOMATION.md                      # 健康中心与事件自动化规则说明
-├── ROADMAP.md                         # v2.0.0 基线与演进路线图
+├── ROADMAP.md                         # 长期架构原则与演进路线图（v2.3.0 / v2.4.x / 远期实验）
 │
 ├── devices/                           # 真机硬件档案与适配实战案例（按型号独立归档）
 │   ├── README.md                      # 真机硬件横评与架构分层速查表

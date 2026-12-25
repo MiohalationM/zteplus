@@ -1,154 +1,109 @@
-# ZTEPlus 路线图
+# ZTEPlus 架构原则与演进路线图
 
-完整版支持本地导入（未签名包亦可直接安装）与社区市场按本机架构及 `/Plugin` 余量自动分发、表单/模板/原始多文件配置、实时内存日志、静态页或 HTTP 后台反代（内置原生界面 SDK）、可选只读 MCP 与紧闪存原地升级回退。Lite 保留单槽常驻承载与独立救援。当前验证范围见[发布前记录](versions/v2.0.0-validation.md)。
+**ZTEPlus 是面向自有中兴零售路由器的零刷机本地管理与扩展平台。** 家庭用户在不替换原厂固件的前提下，完整保留原厂 Wi-Fi 驱动与 FFE/NPU 硬件加速，获得严格可逆的安装与恢复、全屋加密 DNS（DoT/DoH）与本地隐私/恶意/追踪域名过滤、设备管控、`.rpkg` 常驻插件生态与 AI MCP 运维能力。
 
-完整版提供可同时开启、支持重启自启恢复的[原生网络与 DNS 接入](design/RPKG-V1.md#network-hooks)：标准 UDP/TCP DNS 上游转发（异常毫秒级回落）与内核 `iptables -t nat` 专属 `ZTEPLUS_PLUG_<ID>` 链 `REDIRECT`（缺少 `ip6table_nat` 时自动优雅降级不影响 IPv4），并保留 `privileged: true` + `net_up`/`net_down` 进阶钩子（接口级转发保护原厂 FFE 硬件加速）。BE5100 已完成 5 款官方插件（`lan-speed`/`ddns`/`wireguard`/`tailscale` 精简版/`home-dns`）真机实测；SR7011/E2631 与 24h 长时冷启仍待补验。
-
-**ZTEPlus 是面向自有中兴零售路由器的本地管理与扩展平台。** 家庭用户保留原厂 Wi-Fi 和硬件加速，获得可逆安装、全屋 DNS、设备管理和故障恢复。开发者用同一套包和面板协议交付常驻服务。各项能力按机型、固件和可用资源标明验证范围。
-
-**`v2.0.0` 首发方案已定稿，尚未发布。主程序发布正式版，插件功能同版标注 Beta。** 用户可以只开通 SSH，也可以继续安装面板。已有工具箱、面板和 AI 工作流按既有验证范围提供。安装或升级主程序不会自动安装新插件，已安装插件仅按管理员的有效授权自启。
-
-插件 Beta 的目标是让用户从手机导入一个真实服务，关掉工具箱后仍能独立运行，冷启动后按授权恢复。故障时能查看原因、停用扩展、恢复原有网络。完整版支持多插件，**Lite 必须能独立承载一个常驻插件**。Lite 宿主沿用自己的版本和 Beta 标识。
+> **当前版本与机型基线**：线上公开发行基线为 **`v2.2.0`**（主程序正式版，插件生态与 USB 外置存储标注 Beta）；当前 `main` 分支已完成 **11 款**中兴零售机型登记（其中 **10 款**完成全链路真机闭环验收，含本轮新收官的 4 台真机）与 `ZTEPlus-Lite 0.2.0-beta` ARM64/ARMv5 双架构演进，正面向 **`v2.3.0`** 收口。
 
 | 阅读目的 | 入口 |
-|---|---|
-| 本机诊断、留样与事件规则 | [健康中心与自动化](AUTOMATION.md) |
-| 判断基础功能是否够用 | [同类产品对照与 2.0 取舍](design/V2-FEATURE-REVIEW.md) |
-| 确认当前已有能力 | [兼容性矩阵](COMPATIBILITY.md) · [总体架构](design/ARCHITECTURE-DESIGN.md) · [工具箱架构](design/COMPANION-ARCHITECTURE.md) |
-| 复用旧版实测并确定补验范围 | [固件、实机与性能回归](design/DEVICE-VALIDATION.md) · [六机型档案](devices/README.md) |
-| 确认首发目标与放行条件 | 本页第 3、4 节 · [发行记录](versions/README.md) |
-| 判断跨版本、跨作者和多渠道的兼容行为 | [插件生态与长期兼容](design/PLUGIN-ECOSYSTEM.md) |
-| 设计插件与宿主 | [运行、授权与恢复](design/PLUGIN-DESIGN.md) · [RPKG v1 包与工具链](design/RPKG-V1.md) |
-| 查看插件权限，设计自己的页面 | [可执行文件、申请权限、面板入口与独立页](design/PLUGIN-RISK-AND-UI.md) |
-| 设计控制台和 AI 运维 | [面板、事件时间线与 MCP](design/CONSOLE-AND-TIMELINE.md) |
-
-## 1. 当前控制面与工具箱基线
-
-已有 5 款 ARM64 `/Plugin` 机型和 1 款 `ZTEPlus-Lite Beta` 机型的历史真机记录。工具箱 Windows 与 macOS `arm64` 已有实机记录，macOS `amd64`、Linux、Android 已有自动化构建与核心测试。发布前核验本版产物。新增插件和 Android 纯 Wi-Fi 全流程的真机结果在发布后分别补充。
-
-### 1.1 路由器端控制面、数据面与 Web 控制台（`src/zteplus/` + `web/`）
-- **零刷机单文件 Go 控制面**：纯标准库零第三方依赖（CRC32 xz），内嵌离线 Preact + Vite 控制台（总 gzip `≤ 250 KiB`，最大单 JS `≤ 100 KiB`，零外链请求）；运行期解压至 `tmpfs`（或 `SR7011` `紧凑档 · 256M` Direct-ELF 直跑 `/Plugin`），日常零闪存磨损，强守 `/Plugin ≥ 2.5 MiB`（Lite `/status ≥ 2.50 MiB`）JFFS2 GC 底线。
-- **全屋加密 DNS（DoT/DoH）与本地隐私/恶意/追踪域名通用过滤（`dnsguard`）**：
-  - 独立加密解析与过滤入口 `:1054`（保留原厂 FFE/NPU 硬件直连与 `ip_forward=0`），搭配 IPv6 DNS 防逃逸护栏（`ZTEPLUS_DNS6_GUARD`）；
-  - 支持 **16 个规则槽位**、**17 套内置精选预设**与 **3 套一键组合包**（`minimal` / `balanced` / `strong`），采用反向标签前端编码零指针紧凑内存结构（`standard` 800k / `pro` 1.5M / `ultra` 2M，800k 域名约 `9.1 MiB` 堆内存、零 GC 指针、零中断原子重载）；
-  - 内置多组公共加密 DNS 上游测速优选、定时巡检迟滞自动切换（状态仅驻留 `tmpfs`）与内网自定义域名覆写（最多 `256` 条 `dns.hosts`）。
-- **按设备控制与家庭管家**：基于 `-m mac` 的设备策略（本地过滤直连 / 纯净直连与 UU 共存）、按设备限速与定时暂停上网、24h 实时流量与异常上传预警、防蹭网多渠道推送、Home Assistant 桥接、IPv6 动态前缀后缀放行墙、网络唤醒（WOL）、SideStore `10.7.0.1` 局域网回环反射器、安全护盾（`ZTEPLUS_SEC_GUARD`）与按需抓包 `netcap`。
-- **本机快照、可选口令便携备份与只读试用自升级**：
-  - 路由器内置分档配置快照（`compact` 3 / `standard` 5 / `pro` 10 / `ultra` 16 槽位，支持锁定 `baseline` 与热恢复）；
-  - 便携导出支持留空明文 `ZTEP0` 或任意长度口令加密 `ZTEP1`（`.zteplus`）；
-  - 自升级锚定 GitHub Releases，`zteplus.xz` 内嵌 **80 字节 `ZTEPSIG1` Ed25519 签名尾标**、**1× 零拷贝硬链接（`.prev`）** 与 **35 秒集中式只读试用期**（写操作返回 `HTTP 423 update_pending_readonly`，异常早退自动回退）。
-
-### 1.2 可独立使用的四端工具箱（`companion/` + `tools/`）
-- **`ZTEPlus-Tool`** 覆盖 **Windows (`amd64`) / macOS (`arm64`/`amd64` `.zip` 启动包) / Linux (`amd64`/`arm64`) / Android (`arm64` APK)**，不含 iOS；内嵌 3 套平台适配的 MIT **Dropbear 2026.94**（`arm64`/`arm5` 静态链接 MIT `musl libc`）离线 SSH 引导、应用内原厂冷备库管理（Android 支持 SAF 导出）与 `standard`/`full` 两档可逆复原。
-- 连接页和工作台提供[网络与插件救援](INSTALL-AND-RESTORE.md#35-安全模式与紧急恢复)。主程序可响应时按项停用、撤权、回退或删除。主程序失联时先恢复直连，再保留设置修复。自动发现的离线包要核对签名清单，自编译包仍可手选，冷备另核对同机身份。
-- [四阶段验收记录](versions/v2.0.0-validation.md#四阶段收尾验收)列出离线结果和实机待验项。Android ARM64 已有安装与还原实测记录，仍需补验跨设备后台保活。
-- 保留零 pip 依赖的 Python 3.10+ 离线核验与只读巡检脚本（`tools/`），包含 6 机型公开契约测试与静态 Dropbear 可复现构建脚本。
-
-### 1.3 AI 调试与运维生态（30 路由器工具）
-- 路由器原生 Streamable HTTP MCP 服务端（`/api/v1/mcp`，独立 Bearer 令牌、逐工具禁用与调用审计），提供 **30 个路由器工具**（18 只读含原厂 Wi-Fi/FFE/CSP 遥测 + 6 标准写 + 6 默认锁定的 Level-3 原厂底层调优工具）、3 个资源与运维提示词。
-- 完整版「一键网络体检」旁可按需读取网络概况和复制脱敏摘要，无需启用 MCP。一级工具支持 `stock_wifi_status(summary_only=true)` 与 `stock_hardware_perf(include_network=true)`。原厂调整和插件授权仍分开管理。
-- 工具箱内置 `zteplus-tool ctl` 命令行客户端与 `zteplus-tool mcp` Stdio 桥接（只转接路由器授权操作），配套 AI 运维技能手册 [`skills/zteplus-router/SKILL.md`](../skills/zteplus-router/SKILL.md)。
+| :--- | :--- |
+| 确认机型支持级别与最低固件 | [兼容性矩阵](COMPATIBILITY.md) · [11 机型真机档案](devices/README.md) |
+| 安装、卸载与紧急救援 | [安装与恢复指南](INSTALL-AND-RESTORE.md) · [ZTEPlus 工具箱](../companion/README.md) |
+| 了解控制面与工具箱设计 | [总体架构设计](design/ARCHITECTURE-DESIGN.md) · [四端工具箱架构](design/COMPANION-ARCHITECTURE.md) |
+| 查阅插件包格式、权限与救援 | [插件 Beta 操作手册](PLUGIN-BETA.md) · [RPKG v1/v1.1/v1.2](design/RPKG-V1.md) · [插件生态与长期兼容](design/PLUGIN-ECOSYSTEM.md) |
+| 查阅历史版本变更与验收记录 | [发行说明（v2.0.0–v2.2.0）](versions/README.md) · [机主复验回执](design/DEVICE-VALIDATION.md) |
+| 本机诊断、自动化与 AI 运维 | [健康中心与自动化](AUTOMATION.md) · [面板、事件时间线与 MCP](design/CONSOLE-AND-TIMELINE.md) |
 
 ---
 
-## 2. 已验证里程碑
+## 1. 长期架构硬约束（不动摇）
+
+以下两条作为 ZTEPlus 长期迭代的架构总纲，后续任何功能或机型适配均不得突破：
+
+1. **守住「零刷机、保原厂硬件加速、严格可逆」护城河**：
+   - 绝不替换原厂内核、不做 OpenWrt 移植、不修改 U-Boot 或 MTD 分区表、不强挖未分配闪存（规避 NAND 坏块表 BBT 变砖风险及原厂 OTA 覆盖风险）。
+   - 不删占原厂自带插件分区（如原厂有棒棒 / 网易 UU / 测速等专用分区），严格遵守闪存安全余量底线（`/Plugin` 与 Lite `/status` 均须保持 **`≥ 2.50 MiB`** 可用空间）。
+   - 路由器端 `src/zteplus/go.mod` 维持纯 Go 标准库零第三方依赖；Web 控制台零外链且总 gzip `≤ 250 KiB`、单 JS `≤ 100 KiB`；公开版本纯净合规，不预置第三方转发核心。
+2. **维持“三轴正交”机型适配模型，不再细分运行时档位**：
+   - **支持级别轴**：完整版（`full`）/ 轻量版（`lite_beta`）/ 仅工具箱冷备与还原（`tier1_config`）；
+   - **内存档位轴**：保持现有 4 档（`compact 256M` / `standard 512M` / `pro 1G` / `ultra 2G+`）不变，**不再拆出 `standard_plus` 等细碎档位**；
+   - **能力特征轴**：大闪存、纯有线（`VirtualCard=1`）、2.5G/10G、USB 外置存储、ARMv8 硬件 AES-CE 加速、不同自启方式（`plugininfo` / `qduu` / `owdpts` / `none`）等差异全部通过实时探测值与正交能力标签表达，防止组合爆炸。
+
+---
+
+## 2. 近期目标（`v2.3.0`：新机型矩阵收官 & 基线打磨）
+
+1. **完成本轮新购 4 台路由器的全链路真机闭环并发布 `v2.3.0`**：
+   - **中兴星云 MAX（`ZXSLC SR1010`）**：✅ 已完成 5×2.5G 纯有线 + USB 3.0 + `/Plugin 40 MiB` 完整版三机联合验收（维护者全 7 阶段闭环 + 社区 PR #14 / #15、双 WAN 流量统计等成果合并）、脱敏档案与出厂固件本地留档；
+   - **中兴巡天 AX3000 Pro+（`ZXSLC SR6110`）**：✅ 已完成 `ZTEPlus-Lite 0.2.0-beta` ARM64 增强（双核解锁、原生 DoH、纯 `/proc` 遥测、单设备 `ZTEPLUS_PAUSED` 断网暂停与 10 万条过滤规则分档）全链路真机闭环与固件本地留档；
+   - **中兴巡天青春版 AX1500（`ZXSLC SR6001_T`）**：✅ 已完成 128M RAM / 4M `/Plugin` / `uid=500` 受限 Telnet 的 `tier1_config` 避坑、离线深度逆向归档与纯净还原闭环；
+   - **中兴巡天 AX3000T（`ZXHN E2631_T`）**：✅ 已完成 128M RAM / 4M `/Plugin` / `mt7916` / `uid=0(root)` 免重启关 Telnet 的 `tier1_config` 避坑、离线深度逆向归档与纯净还原闭环；
+   - 对齐 `docs/ROADMAP.md`、[`docs/COMPATIBILITY.md`](COMPATIBILITY.md)、四端 `ZTEPlus-Tool` 与官网支持矩阵，随 `v2.3.0` 正式发版同步推出更新后的多平台安装包。
+2. **现有机型体验补强**：
+   - 补齐带 USB 机型（如星云 MAX、问天 BE7200 系列）的 USB 外置存储长稳实机验证（多日挂载、热插拔与冷重启恢复）；
+   - 持续观察 512M + 大闪存主路由（如星云 MAX）多插件并发场景，如有需要仅微调默认单插件/插件池配额上限，不改 4 档结构；
+   - 持续吸收社区机主复验回执（含 BE7200 Max 卸载复验、紧凑档 `SR7011` 与 Lite `E2631` 插件单槽长稳补测）。
+
+---
+
+## 3. 中期目标（`v2.4.x`：小闪存与紧内存机型的“正道”扩展）
+
+针对 `256 MiB` 内存 / `5 MiB` 可用闪存的无 USB 机型（如巡天 AX3000 Pro+ `ZXSLC SR6110`），在**绝不破坏零刷机红线与 `/status ≥ 2.50 MiB` 闪存底线**的前提下探索轻量化扩展：
+
+1. **微型单槽插件生态（纯 C / musl 静态 / 极简脚本）**：
+   - 绕开 Go 运行时动辄 `2–4 MB` 的体积瓶颈，探索 `20–200 KB` 级超轻量单槽实用插件，原生适配 Lite ARM64 单槽运行器（复用现行 `.rpkg` 清单与工具箱救援链路）。
+2. **可选的局域网无盘内存加载（面向有 NAS / 旁路由用户）**：
+   - 评估闪存仅保留极小引导配置、开机联网后从局域网可信源拉取校验通过的组件到 `tmpfs` 纯内存运行的无盘模式；
+   - 全程零闪存写入，并严格受物理内存余量门禁保护，不强行塞入重型全家桶。
+
+---
+
+## 4. 远期高阶实验路线（`v2.5` / `v3.0`，当前仅立项规划、暂不开工）
+
+> **阶段定位**：本节仅作立项论证与技术基线留档，**当前阶段不开工**，且始终独立于稳定主线，不改变零刷机产品定位。
+
+**方向：基于原厂内核的纯内存可逆「外挂内核模块（`.ko`）」加速实验**（仅内存 `insmod` 加载，断电重启自动恢复原厂，绝不刷写内核分区）。
+
+### 4.1 前期离线核查结论（已留档，未来直接沿用）
+
+- 已归档全系机型均未强制拦截未签名内核模块：
+  - **7 款主力机型**（巡天 BE5100、巡天 BE5100 Pro+、问天 BE6800 Pro+、问天 BE7200 Pro+、问天 BE7200 Max、星云 MAX、巡天 AX3000 Pro+）共用同一套 `5.4.196` 内核与完全一致的 `vermagic`（`5.4.196 SMP mod_unload aarch64`，未启用 `MODULE_SIG` 与 `MODVERSIONS`）；
+  - 巡天 BE3600 Pro（`6.1.33`）亦未开启 `MODULE_SIG_FORCE`。
+- 全系原厂内核均已裁剪 `CONFIG_SWAP`，因此**明确不规划 `zram` / swap 扩展**；同时**明确不规划利用 `.ko` 动态切分未分配 MTD 闪存**。
+
+### 4.2 未来正式启动时的 4 步硬门槛
+
+1. **离线逆向 ABI 结构体校准**：基于本地已归档的各机型原厂 `.ko`（`np.ko` / `xdpi.ko` / `switch.ko` 等），反汇编核对被中兴改写过的 `sk_buff`、`nf_conn`、`net_device` 精确字节偏移与大小，验证跨机型一致性后沉淀出 `5.4.196` 专属兼容头文件；
+2. **先做防“重启死循环”熔断护栏**：加载 `.ko` 前先写入试跑标记，仅当连续稳定运行超过 `60` 秒后才落盘确认；若期间触发 Kernel Panic 或看门狗重启，下次开机自动禁止加载并告警，保证 `100%` 不变砖；
+3. **首批高性价比袖珍 `.ko` 验证（先在主力机巡天 BE5100 单机压测）**：优先目标为 **`wireguard.ko`**（内核态 WireGuard，约 `80–120 KB`）、**`xt_TPROXY.ko` + `xt_socket.ko`**（原生透明代理免 TUN 拷贝，约 `15–30 KB`）、**`ip_set` / `xt_set`** 与 **`tcp_bbr.ko`**（`< 10 KB`），验证稳定后再按偏移一致性逐步覆盖同内核 7 款机型；
+4. **按需扩展 `6.1.33`**：视实际需求单独为巡天 BE3600 Pro 的 `6.1.33` 内核校准头文件；32 位老核 `4.1.25` 投入产出比低，不单独投入。
+
+---
+
+## 5. 当前控制面、工具箱与已发布里程碑
+
+### 5.1 已发布版本演进（`v2.0.0` → `v2.2.0`）
 
 | 里程碑 | 核心交付 | 状态 |
-|---|---|---|
-| **基础离线工具链与安全门禁** | Type-4 配置容器往返编解码（含 `plain_size % 16 == 0` 满块补零修复）、`/Plugin` 备份校验、静默升级闭锁与暴露面巡检 | ✅ 已完成 |
-| **三层多机型架构与 6 款真机验收** | `DeviceProfile` + `hwprofile`（`compact`/`standard`/`pro`/`ultra` + ARMv8 `aes_ce` 探测）+ `internal/wifi`（联发科 `iw` / 高通 `wlanconfig`+`apstats`）+ `internal/stocktune`（TR-181 `NatPtMapping` / `FWPM`），完成 `SR7100`、`SR7110`、`SR7011`（256M 紧凑档 + Direct-ELF + `QDCfg`）、`SR7310`、`SR7410`（`7B4`/`8B4`）与 `ZXHN E2631`（`ZTEPlus-Lite Beta`，`7B6`/`8B8`）全链路验收 | ✅ 已验证 |
-| **三级 AI MCP 与双端回滚** | 历史版本的 `30 + 6` 工具权限隔离（2.0 取消六项工具箱本机 AI 操作，当前保留 30 路由器工具）、同固件真实冷备门禁、双端免责确认、两阶段射频就绪自动回滚与 `:9099` 失联 SSH 救援回滚 | ✅ 已验证 |
-| **`v2.0.0–v2.0.5` 公开发行基线** | 完整版多插件与 Lite 单槽独立宿主、7 大市场分类、弱网断点续传、`dl.zteplus.org` 加速、宿主通知桥与 `redirect_cidrs` 按网段接管 | ✅ 已发布 |
-| **`v2.1.0` 插件运行时与生态更新** | RPKG v1.1（`runtime`/软复用/`xz_runtime`/定时 `task`/`reload`/`healthcheck`/`host_api` 权限桥/动态端口与 Unix Socket）、`zteplus-box` 共享运行时与 `zteplus-compact`、USB 外置存储（Beta）、`internal/platform` 多品牌适配接口、无密钥 `.zteplus` 备份插件配方、`rpkg init` / `rpkg dev` 零路由器开发流 | ✅ 已发布（USB 存储为 Beta） |
+| :--- | :--- | :---: |
+| **基础离线工具链与三层多机型架构** | Type-4 配置容器往返编解码（含满块补零修复）、`DeviceProfile` + `hwprofile` 四档内存分级、`internal/wifi`（MTK `iw` / QCA `wlanconfig`+`apstats`）与 `internal/stocktune`（TR-181 `NatPtMapping` / `FWPM`） | ✅ 已完成 |
+| **`v2.0.0`–`v2.0.5` 公开发行基线** | 零刷机控制面正式版、全屋加密 DNS（DoT/DoH）与 `dnsguard` 过滤、30 工具三级 AI MCP 与双端回滚、四端 `ZTEPlus-Tool`、RPKG v1 多插件热加载与 Lite 单槽、7 大市场分类、`dl.zteplus.org` 加速与插件通知桥 | ✅ 已发布 |
+| **`v2.1.0` 运行时与生态扩展** | RPKG v1.1（`runtime` 共享运行时、`requires_pkg` 软复用、`xz_runtime`、0 常驻定时 `task`、`reload`/`healthcheck`/`host_api` 能力桥）、`zteplus-box` / `zteplus-compact`、USB 外置存储（Beta）、`internal/platform` 跨品牌适配接口、无密钥 `.zteplus` 备份配方与 `rpkg init`/`dev` | ✅ 已发布 |
+| **`v2.2.0` 远程访问与组件联动** | 侧栏「远程访问」一级分类、网络/过滤/流量页插件快捷卡片、官方公共组件一键联动安装与原位空间清理、RPKG v1.2 `plugins:read`、`ssh-tunnel v1.1.0` 与 `ZTEPlus-Lite 0.1.1-beta` | ✅ 已发布 |
+| **`v2.3.0`（收口中）** | 新购 4 机全链路真机闭环（11 款机型矩阵，10 款全链路实测）、`ZTEPlus-Lite 0.2.0-beta`（ARM64/ARMv5 双架构、DoH、`/proc` 遥测、`ZTEPLUS_PAUSED`）、社区双 WAN 流量统计合并与本版路线图对齐 | 🚧 即将发布 |
 
-## 3. `v2.0.0` 首发范围与实施顺序
+### 5.2 当前能力基线摘要
 
-**正式版放行与插件转稳定分别判断。** 已有六款实机档案和五款设备的七份根文件系统归档可用于回归设计。发布前完成本版离线验收与发行预演，发布后邀请机主补测。无需重新集齐六款设备。现网 BE5100 保持原状。
+- **路由器控制面（`src/zteplus/` + `web/`）**：零第三方依赖单文件 Go 控制面 + 内嵌离线 Preact/Vite 控制台；`:1054` 全屋加密 DNS（DoT/DoH）与零指针紧凑内存 `dnsguard` 过滤（16 槽位 / 17 套预设 / `compact`–`ultra` 四档）；按设备限速/暂停、24h 流量与异常上传预警、防蹭网推送、HA 桥接、IPv6 动态放行墙、WOL、安全护盾与抓包 `netcap`；分档本机快照、便携备份（`ZTEP0`/`ZTEP1`）与 80 字节 `ZTEPSIG1` Ed25519 验签自升级（35s 只读试用 + 零拷贝 `.prev` 自动回退）。
+- **四端独立工具箱（`companion/` + `tools/`）**：覆盖 Windows (`amd64`)、macOS (`arm64`/`amd64`)、Linux (`amd64`/`arm64`) 与 Android (`arm64` APK)，内嵌 3 套 MIT Dropbear 2026.94（含静态 `musl libc` ARM64/ARMv5）；提供离线冷备库、同机身份校验、`standard`/`full` 两档零残留复原与主程序失联时的网络/插件独立救援；`tools/` 保留零 pip 依赖 Python 3.10+ 离线契约与只读巡检工具。
+- **AI 运维与插件生态（`plugins/` + `skills/`）**：原生 `/api/v1/mcp` 提供 30 个路由器工具（18 只读 + 6 标准写 + 6 默认锁定的 Level-3 原厂调优工具）与 `zteplus-tool ctl` / `mcp`；完整版支持 RPKG v1.2 多插件、原生 DNS/`REDIRECT` 钩子与社区市场按架构/空间自动分发，Lite 保留单槽运行与独立救援。
 
-### 3.1 相比现有版本，哪些地方继续打磨
+---
 
-| 已有基础 | 2.0 要补齐的用户体验 | 验收例子 |
-|---|---|---|
-| 机型识别、内存分档、双核调度与原厂性能遥测 | 分开展示在线核心、宿主和插件可用核心、资源限制及原因。按任务峰值判断能否运行 | 系统两核、子进程只允许一核时如实显示。紧凑档小任务与整表重载分别判断 |
-| 过滤来源查询、名单操作、导入增减统计与上版恢复 | 从设备详情追查一次解析的命中来源、当时策略和最近更新，预览影响并验证恢复 | 地址换租后不把旧记录归给新设备，自动更新失败仍能解释当前生效版本 |
-| DNS 自动优选、运行告警、快照和安全模式 | 说明跳过或切换原因、下次检查和可恢复版本。主程序、业务与恢复通道分开显示 | 上游不可用或插件失败时能查到原因，主程序读写保护和独立恢复仍可用 |
-| 工具箱冷备、两档恢复、原厂升级实测 | 重连后对照已完成步骤，确认设备和固件，继续未完成的动作，重验受影响的授权 | 手机中断后不重复写入。固件变化后先检查启动与维护通道，提示建立新冷备 |
+## 6. 发布门禁与验收标准
 
-### 3.2 实施顺序与完成条件
+每次正式版本（含 `v2.3.0` 及后续版本）放行均须满足以下离线与真机门禁（早期 `v2.0.0` 逐项验证归档见 [`versions/v2.0.0-validation.md`](versions/v2.0.0-validation.md)）：
 
-**P0 通过后，P1 与 P2 可并行。** P2 核算完整版主程序与工作程序的合计预算，另验 Lite 单槽容量。P3 至 P4 优先完成完整版自用项目的原有功能迁移。Lite 轻量服务只承担单槽兼容性验证。首个公开样例选 `lan-watch`。公开 CI 使用合成服务和公开样例独立验证，不需要取得自备包。P6 包括正式发布和发布后的机主补测。下列均为实施计划。
-
-| 阶段 | 交付内容 | 完成条件 |
-|---|---|---|
-| P0 | 固定现有能力和发行路径 | 建立只开通 SSH、继续安装面板、两档恢复、完整版 AI 与 Lite 独立安装的回归样本。覆盖六机型、两组跨固件变化和紧凑档压力。确认能按指定提交进行不发布的构建预演 |
-| P1 | 让插件故障与核心服务隔离 | 管理面、恢复通道和内建 DNS 先就绪，主程序通过试用确认后才允许已授权的插件自启。模拟注册表损坏、异常退出与升级中断，验证独立停用和主程序回退 |
-| P2 | 定义长期插件契约，验证 Lite 单槽 | 按[生态设计](design/PLUGIN-ECOSYSTEM.md)固定身份、版本、能力、权限、配置与退役规则。按 [RPKG v1](design/RPKG-V1.md)验证完整版双程序同包、Lite 单程序单槽、浏览器脚本与页面声明，核算两代共存和恢复预算，验证跨版本样本 |
-| P3 | 完整版迁移原有服务逻辑，双端验证公开样例 | 本地先接回服务控制、配置、数据、状态和恢复。自签包和 `lan-watch` 共用导入、预览、授权、试运行、自启、升级、回滚、撤权和卸载接口。列出程序、申请权限和授权差异。风险说明须有依据，仅有权限信息时只列权限。双端可在面板里或独立打开基础页 |
-| P4 | 完善面板、工具箱、AI 和开发工具 | 完成第 3.1 节的用户路径与[插件自定义页面](design/PLUGIN-RISK-AND-UI.md)。双端提供声明式视图，完整版验证隔离页面与脚本授权。提供只追加时间线、脱敏回放、离线打包、校验、表单预览、模拟宿主和适配指南。完整版 MCP 可解释和预览，不能替用户授权。Lite 不承载 MCP |
-| P5 | 完成正式发行预演 | 通过下方发布前检查。核对跨平台产物、签名、更新清单、官网、机型说明、插件 Beta 提示和离线救援入口。预演不改变线上发行 |
-| P6 | 正式发布并邀请机主补测 | 主程序发布正式版，插件功能同版标注 Beta。核验线上下载及更新路径，优先邀请 SR7011、E2631 机主按[复验回执](design/DEVICE-VALIDATION.md)补充记录，按功能与固件更新兼容性 |
-
-#### 当前开发进度
-
-- **P0** 已加入六机型、两组跨固件的[合成回归样本](../tools/test_v2_baseline.py)和指定提交的无发布预演入口。工作流经过本地检查，尚未运行远端预演。
-- **P1** [启动门禁](../src/zteplus/internal/app/plugin_host.go)等待维护通道、管理面、DNS 和主程序确认。工具箱支持在线停用及失联时通过已有 SSH 写入禁用标记。BE5100 已完成[隔离自检](design/DEVICE-VALIDATION.md#rpkg-probe)与[临时安装、重载、撤权和移除](design/DEVICE-VALIDATION.md#rpkg-manager)。持久安装、自启和失联救援待实机核对。
-- **P2** [打包工具](../src/zteplus/cmd/rpkg)与 Go/Python 离线互操作测试（[`test_rpkg_interop.py`](../tools/test_rpkg_interop.py)）已覆盖 ARM64 与 Lite ARMv5 两种架构。[插件适配技能](../skills/zteplus-plugin-adapt/SKILL.md)和签名前检查已接入。官方 5 款实用插件已拆分为独立 MIT 开源仓库并接入社区插件市场。
-- **P3–P4** 已接入[双端安装与运行](PLUGIN-BETA.md)、授权试用、冷启复核、升级回退、撤权和移除。完整版增加受限自定义页、GitHub 话题搜索、只追加时间线、[离线回放与检查点](design/CONSOLE-AND-TIMELINE.md#在电脑上回放与比对)、MCP 只读查询和本机文件输入。窄屏模拟面板已走通导入、授权、试用、确认、独立页、导出、撤权和卸载。开发工具支持[离线页面预览和六种模拟场景](../plugins/README.md)。真实设备上的完整业务、网络协作及移动端恢复仍需补验。
-- **故障恢复** 已用合成回归核对停服失败时保留实际运行版本的内存额、等待清理时阻止重复启动、损坏回退包重导和中断写入回收。工具箱实跑界面脚本，离线回放后台中断、断网、重复点击、冷备另存入口、取消撤销及本机帮助。Android 原生网络绑定、系统文件另存和后台切换仍待真机核验。
-- **现有功能回归** 已补核心亲和性、资源峰值和 DNS 自动优选说明。设备详情只显示查询前后归属一致的记录。多来源合并只说明已知版本和更新时间。批量更新中途替换失败会尝试恢复旧文件。工具箱图形界面增加[中断重连核对](../companion/README.md#手机或电脑中断后如何继续)，本机阻止未核对的重复写入。CLI、MCP 和其他电脑不共用此记录。
-- **P5** 从公开文件独立构建两种宿主、五个桌面目标、许可证包、两份样例和独立公钥，连同未签名预演清单共 12 项完成本地摘要核对。Android 完成 XML 检查和 ARM64 Go 核心编译。已用合成 APK 回放[预演附件检查](../tools/test_android_preview.py)，手动预演可选 `retain_debug_apk` 保存三天，默认关闭。本机缺少完整 Android 构建工具链，实际 APK、远端预演、正式签名及正式清单仍待验证。
-
-> **现状对齐说明**：以上 P2–P4 表格与进度项保留了早期架构设计与验证记录。当前 `v2.0.0` 实装宿主已简化为统一 `.rpkg` 热加载模型（免重启路由器/面板）：允许直装未签名本地包、提供在线脚本编辑、`defaults/` 初始种子、`stop` 清理钩子、`cpu_affinity` 双核绑核、零 `reflect` 轻量配置模板、同源 `SAMEORIGIN` `/api/v1/rpkg-ui/<id>/` 静态页/反代与可组合原生 DNS/`REDIRECT` 钩子；`bin/worker.xz` 双程序模式与 `sandbox` + `MessageChannel` 交互桥未在当前版本启用，详情以 [`RPKG-V1.md`](design/RPKG-V1.md) 和 [`PLUGIN-BETA.md`](PLUGIN-BETA.md) 为准。
-
-工具箱已将[备份文件校验和固件核对分开显示](../companion/README.md#恢复前如何看备份库)。[升级回放](../companion/core/workflow/install_upgrade_safety_test.go)核对保留旧程序时的空间、备份失败中止与缺配置时保留过滤规则。涉及真实闪存回收和设备断电的结果仍需实测。
-
-### 3.3 首版插件与长期兼容
-
-当前没有需要迁移的旧插件用户。`v2.0.0` 只接受 `.rpkg`，不提供 `.cpk` 导入、转换、并行运行或旧授权继承。既有面板、工具箱和 AI 接口保持兼容。**兼容性从第一份公开的 RPKG v1 包开始记录。** 插件功能处于 Beta 期间也要按契约处理升级和数据恢复。
-
-| 验收对象 | 发布前 | 发布后 |
-|---|---|---|
-| 首个本地插件 · 完整版自备常驻服务 | 本地逐项迁移原有服务、页面、配置和自动化能力，对照旧行为与测试。程序可启动只代表部分通过。公开 CI 用合成服务验证相同接口 | 仅在本地按功能逐项复验真实业务、资源竞争、隔离与恢复，独立记录缺项 |
-| 官方 5 款独立插件（MIT） | 独立仓库维护并上架插件市场（`lan-speed` / `ddns` / `wireguard` / `tailscale` / `home-dns`），主仓仅保留开发模板与 Go/Python 合成包互操作回归 | 在对应设备上确认冷启、连续运行与带载回退 |
-| 完整版实用示例 `ddns-go` / `iperf3` | 分别设计配置与密钥处理、限时会话与端口清理的测试 | 按实际验证范围分别标明外部副作用和设备限制 |
-| Lite 单槽兼容性验证 | 按[单槽验收与容量模型](design/PLUGIN-DESIGN.md)核算初装与双版本升级。用离线合成服务验证空槽导入、授权、配置切换、故障撤回和恢复 | 在 E2631 上验证轻量测试包的冷启、持续运行、带载更新与回退。只记录验证结果，不单列轻量服务产品 |
-
-公开仓库与 CI 只使用通用代码、模板和脱敏合成数据，独立完成构建。自备载荷只记录能力、资源和结论。公开包不携带第三方转发核心、私有配置或下载入口。
-
-## 4. 发布检查表
-
-[逐项验证记录](versions/v2.0.0-validation.md)列出 A1–A6、E1–E8 和 U1–U6 的可复查证据与缺项。
-
-### 4.1 P0 至 P5 · 正式版发布前
-
-- [ ] **回归与隔离**。按 [AGENTS.md](../AGENTS.md) 执行对应检查，单测全部离线。完成[宿主 A1–A6](design/PLUGIN-DESIGN.md)、[生态兼容 E1–E8](design/PLUGIN-ECOSYSTEM.md)、[权限与页面 U1–U6](design/PLUGIN-RISK-AND-UI.md)与 P3 样例。验证空槽、插件故障、撤权和恢复不会拖垮核心。
-- [ ] **体积与可恢复性**。控制面零第三方依赖，Web 无外链且 gzip 总量 ≤ 250 KiB、单 JS ≤ 100 KiB。Lite 保留 CI 依赖限制、ARMv5 软浮点和签名后 1,730,150 B 压缩上限。完整版安装插件后，`/Plugin` 默认至少剩余 `2.5 MiB`（`2,621,440 B`）。验证原地升级失败时能从内存备份恢复。原地升级成功后不保留回退槽（`rollback_available: false`）。双槽升级成功后，若旧包 ≥ 1 MiB 或扣除底线后可用空间不足 4 MiB，也会[自动回收回退槽](PLUGIN-BETA.md#4-升级回退与紧急救援)。
-- [ ] **手机交互**。离线回放安装中断、切后台、Wi-Fi 重连、重复点击、冷备另存、撤权和恢复。设备不可达时仍能访问本地恢复说明。
-- [ ] **本地与公开发行隔离**。从干净检出独立构建，逐项核对公开插件附件、更新清单、工具箱内嵌资源和索引。只接受明确列出的公开产物，本地自签包、原程序、配置与本地设计记录不进入发行流程。
-- [ ] **构建与签名**。先在 [Release dry run](../.github/workflows/release-dry-run.yml) 手动选择分支，填写该分支历史内的完整 40 位 `commit_sha`。预演调用全量 CI，构建桌面包与调试 APK，样例使用临时密钥。不会使用正式签名密钥、创建标签或发布。另行核验正式产物、主程序和 Lite 签名、Android 发行签名、更新清单与插件独立签名。[release.yml](../.github/workflows/release.yml) 的手动预览仍要求已有标签，推送新 `v*` 标签会进入正式发布流程，禁止用正式标签试跑。
-- [ ] **公开内容**。检查源码历史、模板、构建缓存、许可证和隐私。对照 [SOURCE-OFFER.md](../SOURCE-OFFER.md)、[第三方软件声明](../THIRD_PARTY_NOTICES.md)、[安装恢复](INSTALL-AND-RESTORE.md) 和[兼容矩阵](COMPATIBILITY.md)核实网站与发行说明。历史实测、本版离线通过、本版实机通过分别展示。
-
-**已知签名不合格、容量越线、插件拖垮核心、恢复失败及原厂功能回归必须先解决。** 缺少新增功能的机主回执可以标明待验。不能以 Beta 标签跳过已知问题。
-
-### 4.2 P6 · 正式发布与插件转稳定
-
-- [ ] **发行复核**。核对 GitHub Releases 的 `manifest.json`、签名、`SHA256SUMS.txt` 和工具箱下载。普通 OTA 只选择相应宿主，不自动下载、安装或授权样例包。
-- [ ] **机主补验**。在授权的隔离设备按[宿主 H1–H4](design/PLUGIN-DESIGN.md)验证安装、3 次冷启、至少 24 小时运行、带载更新、故障恢复、卸载与原厂功能。另记 Android 纯 Wi-Fi 全流程，不用桌面结果代替。
-- [ ] **按证据更新状态**。核对机型、固件、宿主、插件、场景和恢复证据，逐项决定能否转稳定。未覆盖的组合继续标 Beta 或待验。发现影响核心的回归时，优先提供停用、救援和修复办法。
-
-## 5. `v2.1` 已落地架构项与后续方向
-
-当前开发分支已完成下列 `v2.1` 核心架构实现并保持离线回归全绿（尚未发布 `v2.1.0` GitHub Release，待带 USB 机型等真机验收后发版）：
-
-- **RPKG v1.1 宿主增强**：新增 `kind: "runtime"` 共享运行时、1 层 `requires_pkg`（含 `optional: true` 软复用）、`entry_mode: "xz_runtime"`、`tmpfs` `.exec-cache`、0 常驻内存定时 `schedule` 任务、`reload` 热重载、`healthcheck` 探活自愈、`auto_port` / `unix_socket` 与最小权限 `host_api` 能力桥（详细契约见 [`RPKG-V1.md`](design/RPKG-V1.md)）。
-- **多调用共享运行时（`zteplus-box` / `zteplus-compact`）**：7 合 1 共享运行时将 Flash (`xz`) 占用降低 `-82.4%`、5 进程并发物理内存 `PSS` 降低 `-60.5%`，小闪存 `zteplus-compact` 内嵌 5 个纯 stdlib 插件仅增 `+213.5 KiB`（见 [`MULTICALL-PLUGIN-BOX-POC.md`](design/MULTICALL-PLUGIN-BOX-POC.md)）。
-- **USB 外部存储（Beta）**：只读发现 `/proc/mounts`、`.zteplus/volume-id` 隔离、不执行 `umount` 零干扰原厂共享、`128 MiB` / `256 MiB` / `64 MiB` 保护底线、非 POSIX 分区透明 `.exec-cache` 暂存与 `waiting_usb` / `usb_detached` / `EjectUSB` 生命周期。
-- **跨品牌适配接缝与无密钥备份配方**：抽出 `internal/platform` 厂商适配器注册接口（`zte` / `generic`）；`.zteplus` 便携备份支持导出/恢复不含密钥的插件配置配方（零自动联网下载、始终保留本机密钥）。
-- **零路由器开发体验**：新增 `rpkg init`（`script`/`go`/`page`/`runtime` 脚手架）与 `rpkg dev` 本地模拟宿主（含 CSP `script-src 'self'`、SDK 上下文与模拟能力桥）。
-
-### 后续规划
-
-- **更多升级与规则管理场景**。扩大经过验证的原厂跨版本组合，评估多来源定期变更摘要与跨设备策略管理。
-- **更多设备与实机验证**。按脱敏能力档案补充机型（含 BE7200 Pro+ / Max 等带 USB 机型外置存储真机验收），跟进新固件网络工具、IPv6 和双 WAN 共存，补齐更多桌面平台实机记录。
-- **生态与平台复用**。根据实际供需评估在线目录和社区分发。第二个真实宿主出现后，再决定是否独立发布通用面板、RPKG 运行时及测试工具。首发保留本地安装与自主发布能力。
-- **高级研究**。内核和容器实验保持独立，须有单独恢复条件和风险评估，不改变稳定产品的零刷机边界。
+- **全量离线 CI 零告警**：`src/zteplus`、`companion` 均须 `gofmt` 零差异、`go vet` 与 `go test -race` 全绿；`web/` 满足零外链且总 gzip `≤ 250 KiB`、单 JS `≤ 100 KiB`；`tools/`（含 `REQUIRE_RPKG_INTEROP=1` 与 11 机型公开契约校验）与 `site/` 全站链接/锚点校验全绿。
+- **体积、闪存与可逆性守卫**：`src/zteplus/go.mod` 零第三方依赖；Lite ARMv5 严守零 VFP/NEON 与签名后 `≤ 1,730,150 B` 压缩上限；完整版 `/Plugin` 与 Lite `/status` 安装及原地升级后严格保持 `≥ 2.50 MiB` 余量；恢复路径零残留且不破坏原厂固件、Wi-Fi 与 FFE。
+- **构建、签名与隐私合规**：先经 [release-dry-run.yml](../.github/workflows/release-dry-run.yml) 预演再打正式 `v*` tag；逐项核对 `manifest.json`、Ed25519 签名、`SHA256SUMS.txt`、[`SOURCE-OFFER.md`](../SOURCE-OFFER.md) 与 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)；严禁任何真实 `config.bin`、原始 XML、MAC/SN、密码或本地归档入库。
+- **证据分层披露**：严格区分离线回归通过、历史真机记录与本版实机验收，未覆盖的机型或长稳场景（如 USB 长稳、Lite 单槽带载、Android 多机型后台保活）继续如实标明 Beta 或待社区补验。
