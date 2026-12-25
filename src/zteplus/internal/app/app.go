@@ -1029,7 +1029,15 @@ func notifyDialerWithDeps(
 		if ip, err := netip.ParseAddr(host); err == nil {
 			ips = []netip.Addr{ip}
 		} else {
-			ips, err = primaryLookup(ctx, "ip", host)
+			pCtx := ctx
+			var pCancel context.CancelFunc
+			if realDNSPort > 0 && realDNSPort <= 65535 {
+				pCtx, pCancel = context.WithTimeout(ctx, primaryLookupBudget(ctx, feedPrimaryDNSTimeout))
+			}
+			ips, err = primaryLookup(pCtx, "ip", host)
+			if pCancel != nil {
+				pCancel()
+			}
 			if err != nil && ctx.Err() == nil && realDNSPort > 0 && realDNSPort <= 65535 {
 				fbCtx, fbCancel := context.WithTimeout(ctx, notifyFallbackDNSTimeout)
 				fbAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(realDNSPort))

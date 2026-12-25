@@ -213,6 +213,8 @@ func (a *App) waitForPluginWAN(ctx, boot context.Context) bool {
 				case <-boot.Done():
 					settle.Stop()
 					return false
+				case <-deadline.C:
+					settle.Stop()
 				case <-settle.C:
 				}
 			}

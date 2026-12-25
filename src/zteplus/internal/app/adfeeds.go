@@ -110,6 +110,7 @@ func publicFeedIP(ip netip.Addr) bool {
 
 const (
 	defaultFeedLocalDNSPort = 1054
+	feedPrimaryDNSTimeout   = 2 * time.Second
 	feedLoopbackDNSTimeout  = 3 * time.Second
 
 	feedBootPollInterval = 3 * time.Second
@@ -157,12 +158,39 @@ func lookupFeedIPs(ctx context.Context, network, host string) ([]netip.Addr, err
 	return lookupFeedIPsWith(ctx, network, host, primary, fallback)
 }
 
+func primaryLookupBudget(ctx context.Context, capTimeout time.Duration) time.Duration {
+	if capTimeout <= 0 {
+		capTimeout = feedPrimaryDNSTimeout
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return time.Millisecond
+		}
+		if half := rem / 2; half < capTimeout {
+			if half < 50*time.Millisecond {
+				return 50 * time.Millisecond
+			}
+			return half
+		}
+	}
+	return capTimeout
+}
+
 func lookupFeedIPsWith(
 	ctx context.Context,
 	network, host string,
 	primary, fallback func(context.Context, string, string) ([]netip.Addr, error),
 ) ([]netip.Addr, error) {
-	ips, err := primary(ctx, network, host)
+	pCtx := ctx
+	var cancel context.CancelFunc
+	if fallback != nil {
+		pCtx, cancel = context.WithTimeout(ctx, primaryLookupBudget(ctx, feedPrimaryDNSTimeout))
+	}
+	ips, err := primary(pCtx, network, host)
+	if cancel != nil {
+		cancel()
+	}
 	if err == nil {
 		return ips, nil
 	}

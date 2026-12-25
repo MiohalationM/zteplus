@@ -356,3 +356,33 @@ func TestCheckStartupBudgetAndForwardOnly(t *testing.T) {
 		t.Fatalf("backward SNTP answer applied: sets=%v res=%+v", sets, res)
 	}
 }
+
+func TestNeverJumpsBackwardAfterSlowSNTPQuery(t *testing.T) {
+	now := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
+	var sets []time.Time
+	g := &Guard{
+		Now: func() time.Time { return now },
+		Set: func(v time.Time) error {
+			sets = append(sets, v)
+			now = v
+			return nil
+		},
+		SNTP: func(context.Context) (time.Time, error) {
+			// Simulate 5s elapsing during DNS/SNTP timeout while the returned
+			// timestamp is 2s ahead of the pre-query clock (3s behind liveNow).
+			reply := now.Add(2 * time.Second)
+			now = now.Add(5 * time.Second)
+			return reply, nil
+		},
+	}
+	res := g.CheckStartup(context.Background())
+	if len(sets) != 0 {
+		t.Fatalf("slow SNTP query jumped live clock backward: sets=%v", sets)
+	}
+	if res.SNTPOK {
+		t.Fatalf("stale SNTP reply marked SNTPOK: %+v", res)
+	}
+	if !res.After.Equal(now) {
+		t.Fatalf("res.After = %v, want liveNow %v", res.After, now)
+	}
+}

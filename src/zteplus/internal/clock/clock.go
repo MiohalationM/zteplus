@@ -109,17 +109,25 @@ func (g *Guard) CheckStartup(ctx context.Context) StartupResult {
 			if res.Error == "" {
 				res.Error = "sntp: " + err.Error()
 			}
-		} else if t.After(cur) {
-			if err := g.Set(t); err != nil {
-				res.Error = "sntp set failed: " + err.Error()
+		} else {
+			// Re-read the live clock immediately after the network query so a
+			// slow DNS/SNTP timeout cannot cause a backward jump against wall
+			// time that elapsed during the query.
+			if liveNow := g.Now(); liveNow.After(cur) {
+				cur = liveNow
+			}
+			if t.After(cur) {
+				if err := g.Set(t); err != nil {
+					res.Error = "sntp set failed: " + err.Error()
+				} else {
+					cur = t
+					res.SNTPOK = true
+					res.SNTPTime = t
+				}
 			} else {
-				cur = t
-				res.SNTPOK = true
+				// A backward SNTP answer is recorded but never applied.
 				res.SNTPTime = t
 			}
-		} else {
-			// A backward SNTP answer is recorded but never applied.
-			res.SNTPTime = t
 		}
 	}
 	res.After = cur

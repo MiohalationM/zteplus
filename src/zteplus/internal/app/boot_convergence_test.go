@@ -649,3 +649,58 @@ func TestVendorOrchStewardDefaultsToReady(t *testing.T) {
 		t.Fatalf("vendor-orch state after scan = %q, want absent", vendorState)
 	}
 }
+
+func TestSyncClockPreservesClampedWarningAcrossFailedRetry(t *testing.T) {
+	a := newTestApp(t)
+	epoch := clock.BuildEpoch()
+	a.setClockResult(clock.StartupResult{
+		Before:  time.Unix(52, 0).UTC(),
+		After:   epoch,
+		Epoch:   epoch,
+		Clamped: true,
+		SNTPOK:  false,
+		Error:   "sntp: initial offline",
+	})
+	a.opts.ClockSync = func(context.Context) clock.StartupResult {
+		// Subsequent CheckStartup after clamp sees cur >= epoch, so Clamped=false.
+		now := epoch.Add(10 * time.Second)
+		return clock.StartupResult{
+			Before:  now,
+			After:   now,
+			Epoch:   epoch,
+			Clamped: false,
+			SNTPOK:  false,
+			Error:   "sntp: still offline",
+		}
+	}
+	st, err := a.SyncClock(context.Background())
+	if err != nil {
+		t.Fatalf("SyncClock: %v", err)
+	}
+	if !st.Clamped || st.SNTPOK {
+		t.Fatalf("failed retry erased Clamped warning: %+v", st)
+	}
+	if chk := a.checkClock(); chk.Status != "warn" {
+		t.Fatalf("checkClock status = %q, want warn when SNTP never succeeded", chk.Status)
+	}
+}
+
+func TestWaitForPluginWANSettleRespectsOverallDeadline(t *testing.T) {
+	a := newTestApp(t)
+	a.pluginHost.wanWaitMax = 80 * time.Millisecond
+	a.pluginHost.wanWaitPoll = 10 * time.Millisecond
+	a.pluginHost.wanSettleDelay = 2 * time.Second
+	var checks atomic.Int32
+	a.hostEvents.wanLinkProbe = func(string) bool {
+		return checks.Add(1) >= 4
+	}
+	start := time.Now()
+	ok := a.waitForPluginWAN(context.Background(), context.Background())
+	elapsed := time.Since(start)
+	if !ok {
+		t.Fatal("expected waitForPluginWAN to proceed after deadline during settle")
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("settle ignored overall deadline: elapsed=%v", elapsed)
+	}
+}

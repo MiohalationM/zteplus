@@ -489,7 +489,7 @@ func TestPluginScopedQuicRejectInFwdGuard(t *testing.T) {
 		if ruleHas(fg, "-d", "198.18.0.0/15", "-j", "RETURN") || ruleHas(fg, "-d", "198.18.0.0/16", "-j", "RETURN") {
 			t.Fatalf("198.18.0.0/15 must not be skipped before QUIC REJECT: %v", fg)
 		}
-		dcIdx := ruleIndex(fg, "-m mac --mac-source aa:bb:cc:dd:ee:03 -p udp --dport 443 -j RETURN")
+		dcIdx := ruleIndex(fg, "-p udp -m mac --mac-source aa:bb:cc:dd:ee:03 --dport 443 -j RETURN")
 		rejIdx := ruleIndex(fg, "-d 198.18.0.0/15 -p udp --dport 443 -j REJECT")
 		if dcIdx < 0 || rejIdx < 0 || dcIdx >= rejIdx {
 			t.Fatalf("expected direct_clean RETURN before 198.18.0.0/15 UDP 443 REJECT (dc=%d rej=%d): %v", dcIdx, rejIdx, fg)
@@ -509,11 +509,11 @@ func TestPluginScopedQuicRejectInFwdGuard(t *testing.T) {
 		if chk := m.Check(ctx); !chk.OK {
 			t.Fatalf("Check failed with active plugin QUIC guard: %+v", chk)
 		}
-		// Simulate iptables v1.4.13 formatting quirks (-m udp, --reject-with, 0x0, uppercase MAC):
+		// Simulate real iptables v1.4.13 -S output ordering (-d, -p, -m mac, -m udp, --dport, --reject-with, 0x0, uppercase MAC):
 		// Reconcile must stay silent and perform zero rule mutations.
 		k.mu.Lock()
 		k.tables["filter"][ChainFwdGuard][0] = []string{"-m", "mark", "!", "--mark", "0x0", "-j", "RETURN"}
-		k.tables["filter"][ChainFwdGuard][dcIdx] = []string{"-m", "mac", "--mac-source", "AA:BB:CC:DD:EE:03", "-p", "udp", "-m", "udp", "--dport", "443", "-j", "RETURN"}
+		k.tables["filter"][ChainFwdGuard][dcIdx] = []string{"-p", "udp", "-m", "mac", "--mac-source", "AA:BB:CC:DD:EE:03", "-m", "udp", "--dport", "443", "-j", "RETURN"}
 		k.tables["filter"][ChainFwdGuard][rejIdx] = []string{"-d", "198.18.0.0/15", "-p", "udp", "-m", "udp", "--dport", "443", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"}
 		before := len(k.calls)
 		k.mu.Unlock()
@@ -532,7 +532,7 @@ func TestPluginScopedQuicRejectInFwdGuard(t *testing.T) {
 			t.Fatal(err)
 		}
 		fg = k.chainRules("filter", ChainFwdGuard)
-		dc2Idx := ruleIndex(fg, "-m mac --mac-source 02:00:00:00:00:09 -p udp --dport 443 -j RETURN")
+		dc2Idx := ruleIndex(fg, "-p udp -m mac --mac-source 02:00:00:00:00:09 --dport 443 -j RETURN")
 		rejIdx = ruleIndex(fg, "-d 198.18.0.0/15 -p udp --dport 443 -j REJECT")
 		if dc2Idx < 0 || dc2Idx >= rejIdx {
 			t.Fatalf("updated direct_clean RETURN missing before REJECT: %v", fg)
@@ -576,11 +576,12 @@ func TestPluginScopedQuicRejectInFwdGuard(t *testing.T) {
 			t.Fatal(err)
 		}
 		fg := k.chainRules("filter", ChainFwdGuard)
-		aIdx := ruleIndex(fg, "-m mac --mac-source 02:00:00:00:00:dd -p udp --dport 443 -j REJECT")
-		z1Idx := ruleIndex(fg, "-m mac --mac-source 02:00:00:00:00:aa -d 203.0.113.0/24 -p udp --dport 443 -j REJECT")
-		z2Idx := ruleIndex(fg, "-m mac --mac-source 02:00:00:00:00:bb -d 203.0.113.0/24 -p udp --dport 443 -j REJECT")
-		if aIdx < 0 || z1Idx < 0 || z2Idx < 0 || !(aIdx < z1Idx && z1Idx < z2Idx) {
-			t.Fatalf("unexpected deterministic order (a=%d z1=%d z2=%d): %v", aIdx, z1Idx, z2Idx, fg)
+		cgnatIdx := ruleIndex(fg, "-d 100.64.0.0/10 -p udp --dport 443 -j RETURN")
+		aIdx := ruleIndex(fg, "-p udp -m mac --mac-source 02:00:00:00:00:dd --dport 443 -j REJECT")
+		z1Idx := ruleIndex(fg, "-d 203.0.113.0/24 -p udp -m mac --mac-source 02:00:00:00:00:aa --dport 443 -j REJECT")
+		z2Idx := ruleIndex(fg, "-d 203.0.113.0/24 -p udp -m mac --mac-source 02:00:00:00:00:bb --dport 443 -j REJECT")
+		if cgnatIdx < 0 || aIdx < 0 || z1Idx < 0 || z2Idx < 0 || !(cgnatIdx < aIdx && aIdx < z1Idx && z1Idx < z2Idx) {
+			t.Fatalf("unexpected deterministic order (cgnat=%d a=%d z1=%d z2=%d): %v", cgnatIdx, aIdx, z1Idx, z2Idx, fg)
 		}
 		if ruleHas(fg, "--mac-source", "02:00:00:00:00:cc") {
 			t.Fatalf("direct_clean MAC must be skipped in devices scope: %v", fg)

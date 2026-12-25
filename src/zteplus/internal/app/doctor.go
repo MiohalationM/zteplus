@@ -71,6 +71,10 @@ func (a *App) SyncClock(ctx context.Context) (model.ClockStatus, error) {
 	default:
 		res = clock.New(nil).CheckStartup(ctx)
 	}
+	prev := a.ClockResult()
+	if !res.SNTPOK && prev.Clamped && !prev.SNTPOK {
+		res.Clamped = true
+	}
 	a.setClockResult(res)
 	st := a.clockStatus()
 	a.condition("clock_unsynced", clockUnsyncedMessage, st.Suspect)

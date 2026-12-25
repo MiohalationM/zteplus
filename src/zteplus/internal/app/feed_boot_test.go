@@ -379,3 +379,26 @@ func TestWaitForWANBeforeFirstFeed(t *testing.T) {
 		}
 	})
 }
+
+func TestLookupFeedIPsBoundsSilentPrimaryTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	wantIP := netip.MustParseAddr("198.51.100.42")
+	primary := func(pCtx context.Context, _, _ string) ([]netip.Addr, error) {
+		<-pCtx.Done()
+		return nil, pCtx.Err()
+	}
+	fallback := func(fbCtx context.Context, _, _ string) ([]netip.Addr, error) {
+		if fbCtx.Err() != nil {
+			return nil, fbCtx.Err()
+		}
+		return []netip.Addr{wantIP}, nil
+	}
+	ips, err := lookupFeedIPsWith(ctx, "ip", "feeds.example.com", primary, fallback)
+	if err != nil {
+		t.Fatalf("expected fallback to succeed after bounded primary timeout, got err=%v", err)
+	}
+	if len(ips) != 1 || ips[0] != wantIP {
+		t.Fatalf("got ips=%v, want [%v]", ips, wantIP)
+	}
+}

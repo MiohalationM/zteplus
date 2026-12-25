@@ -395,7 +395,7 @@ try {
   assert(github >= 2)
   const beforeOffline = github
   await page.context().setOffline(true)
-  assert.equal((await api('/rpkg/market', { query: '' })).length, 7)
+  assert.equal((await api('/rpkg/market', { query: '' })).length, 9)
   assert((await api('/rpkg/market', { repo: tailRepo })).recommended_package_id)
   assert.equal(github, beforeOffline)
   await page.context().setOffline(false)

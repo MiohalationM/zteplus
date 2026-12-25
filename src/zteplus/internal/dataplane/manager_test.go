@@ -664,8 +664,8 @@ func TestCanonicalFwdGuardRuleAndPrivateCIDRs(t *testing.T) {
 	if got := canonicalFwdGuardRule(in); got != "-m mark ! --mark 0/0xffffffff -j RETURN" {
 		t.Fatalf("mark canon = %q", got)
 	}
-	rej := []string{"-m", "mac", "--mac-source", "AA:BB:CC:DD:EE:01", "-d", "198.18.0.0/15", "-p", "udp", "-m", "udp", "--dport", "443", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"}
-	want := "-m mac --mac-source aa:bb:cc:dd:ee:01 -d 198.18.0.0/15 -p udp --dport 443 -j REJECT"
+	rej := []string{"-d", "198.18.0.0/15", "-p", "udp", "-m", "mac", "--mac-source", "AA:BB:CC:DD:EE:01", "-m", "udp", "--dport", "443", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"}
+	want := "-d 198.18.0.0/15 -p udp -m mac --mac-source aa:bb:cc:dd:ee:01 --dport 443 -j REJECT"
 	if got := canonicalFwdGuardRule(rej); got != want {
 		t.Fatalf("reject canon = %q, want %q", got, want)
 	}

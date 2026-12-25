@@ -456,10 +456,30 @@ func buildStandaloneDNSRules(o Options, p Policy) [][]string {
 	return rules
 }
 
+// pluginQuicExtraExcludedV4 lists IPv4 CIDRs bypassed by plugin_net.go's
+// pluginExcludedV4 that are not already covered by PrivateCIDRs (notably CGNAT
+// 100.64.0.0/10 used by ISPs and Tailscale).
+var pluginQuicExtraExcludedV4 = func() []string {
+	priv := make(map[string]bool, len(PrivateCIDRs))
+	for _, c := range PrivateCIDRs {
+		priv[c] = true
+	}
+	var out []string
+	for _, c := range pluginExcludedV4 {
+		if !priv[c] {
+			out = append(out, c)
+		}
+	}
+	return out
+}()
+
 // pluginQuicRejectRules returns deterministic IPv4 filter rules rejecting UDP/443
 // only for active TCP-only plugin redirects (RedirectTCPPort > 0 && RedirectUDPPort == 0)
-// when QuicReject is enabled. It skips IPv6-only plugins and honors direct_clean
-// exemptions matching installPluginChainLocked.
+// when QuicReject is enabled. Rules are emitted in iptables 1.4.13 canonical
+// order (-d, -p, -m mac --mac-source, --dport, -j) to prevent spurious
+// Reconcile rebuilds, skip IPv6-only plugins, mirror pluginExcludedV4
+// exemptions (such as 100.64.0.0/10) for unscoped redirects, and honor
+// direct_clean exemptions matching installPluginChainLocked.
 func pluginQuicRejectRules(o Options, p Policy, plugins map[string]*pluginRedirectState) [][]string {
 	if !o.QuicReject || len(plugins) == 0 {
 		return nil
@@ -475,6 +495,7 @@ func pluginQuicRejectRules(o Options, p Policy, plugins map[string]*pluginRedire
 	ids := slices.Sorted(maps.Keys(plugins))
 	var rejectRules [][]string
 	hasLanRule := false
+	hasUnscopedRule := false
 	for _, id := range ids {
 		st := plugins[id]
 		if st == nil || st.failed || st.removing || st.spec.RedirectTCPPort <= 0 || st.spec.RedirectUDPPort != 0 {
@@ -484,19 +505,22 @@ func pluginQuicRejectRules(o Options, p Policy, plugins map[string]*pluginRedire
 		if len(st.spec.RedirectCIDRs) > 0 && len(v4CIDRs) == 0 {
 			continue
 		}
-		emitForBase := func(base []string) {
+		emitForMAC := func(mac string) {
 			if len(v4CIDRs) == 0 {
-				spec := make([]string, 0, len(base)+6)
-				spec = append(spec, base...)
-				spec = append(spec, "-p", "udp", "--dport", "443", "-j", "REJECT")
-				rejectRules = append(rejectRules, spec)
+				hasUnscopedRule = true
+				if mac != "" {
+					rejectRules = append(rejectRules, []string{"-p", "udp", "-m", "mac", "--mac-source", mac, "--dport", "443", "-j", "REJECT"})
+				} else {
+					rejectRules = append(rejectRules, []string{"-p", "udp", "--dport", "443", "-j", "REJECT"})
+				}
 				return
 			}
 			for _, cidr := range v4CIDRs {
-				spec := make([]string, 0, len(base)+8)
-				spec = append(spec, base...)
-				spec = append(spec, "-d", cidr, "-p", "udp", "--dport", "443", "-j", "REJECT")
-				rejectRules = append(rejectRules, spec)
+				if mac != "" {
+					rejectRules = append(rejectRules, []string{"-d", cidr, "-p", "udp", "-m", "mac", "--mac-source", mac, "--dport", "443", "-j", "REJECT"})
+				} else {
+					rejectRules = append(rejectRules, []string{"-d", cidr, "-p", "udp", "--dport", "443", "-j", "REJECT"})
+				}
 			}
 		}
 		switch st.spec.Scope {
@@ -510,20 +534,25 @@ func pluginQuicRejectRules(o Options, p Policy, plugins map[string]*pluginRedire
 					continue
 				}
 				seen[mac] = true
-				emitForBase([]string{"-m", "mac", "--mac-source", mac})
+				emitForMAC(mac)
 			}
 		case "lan":
 			hasLanRule = true
-			emitForBase(nil)
+			emitForMAC("")
 		}
 	}
 	if len(rejectRules) == 0 {
 		return nil
 	}
 	var out [][]string
+	if hasUnscopedRule {
+		for _, cidr := range pluginQuicExtraExcludedV4 {
+			out = append(out, []string{"-d", cidr, "-p", "udp", "--dport", "443", "-j", "RETURN"})
+		}
+	}
 	if hasLanRule && len(directClean) > 0 {
 		for _, mac := range slices.Sorted(maps.Keys(directClean)) {
-			out = append(out, []string{"-m", "mac", "--mac-source", mac, "-p", "udp", "--dport", "443", "-j", "RETURN"})
+			out = append(out, []string{"-p", "udp", "-m", "mac", "--mac-source", mac, "--dport", "443", "-j", "RETURN"})
 		}
 	}
 	return append(out, rejectRules...)
@@ -539,9 +568,9 @@ func buildStandaloneFwdGuardRules(o Options, p Policy, plugins map[string]*plugi
 	if o.AntiDOT {
 		for _, d := range p.Devices {
 			if standaloneDeviceExempt(d, p) {
-				rules = append(rules, []string{"-m", "mac", "--mac-source", d.MAC, "-p", "tcp", "--dport", "853", "-j", "RETURN"})
+				rules = append(rules, []string{"-p", "tcp", "-m", "mac", "--mac-source", d.MAC, "--dport", "853", "-j", "RETURN"})
 			} else if p.DefaultRole == model.RoleDirectClean {
-				rules = append(rules, []string{"-m", "mac", "--mac-source", d.MAC, "-p", "tcp", "--dport", "853", "-j", "REJECT"})
+				rules = append(rules, []string{"-p", "tcp", "-m", "mac", "--mac-source", d.MAC, "--dport", "853", "-j", "REJECT"})
 			}
 		}
 		// Never block TCP 853 globally when the default role is direct_clean:
