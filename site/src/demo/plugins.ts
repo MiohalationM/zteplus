@@ -172,7 +172,7 @@ function marketInstall(repo: string, version: string, bytes: number) {
   return install(manifest, bytes, { schema, repo, icon })
 }
 for (const item of official.filter((p) => ['lan-speed', 'ddns', 'home-dns'].includes(p.id)))
-  marketInstall(item.repo, '1.1.0', Math.round(item.sizes[0] * MiB))
+  marketInstall(item.repo, item.id === 'home-dns' ? '1.1.0' : '1.1.1', Math.round(item.sizes[0] * MiB))
 
 function configure(p: Installed, patch: ConfigPatch) {
   const item = p.item

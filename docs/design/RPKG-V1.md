@@ -275,27 +275,28 @@ python3 -I tools/verify_rpkg.py --in /tmp/ddns-go-v2.rpkg --pub /tmp/dev.pub --c
 
 ### 9.1 `plugins:read` 与单端口泛域名入口（Wildcard Ingress）
 
-- 网关型插件（如 [`zteplus-plugin-ssh-tunnel`](https://github.com/MiohalationM/zteplus-plugin-ssh-tunnel) `v1.1.0`）声明 `host_api: ["plugins:read"]`，通过 `GET $RPKG_HOST_API/v1/plugins` 读取已安装插件的脱敏只读拓扑（`id`、`name`、`kind`、`running`、`state`、`web_ui_path`、`direct_ui_url`、`active_admin_port`、`lan_ports`），绝不触碰配置、密钥或令牌。
+- 网关型插件（如 [`zteplus-plugin-ssh-tunnel`](https://github.com/MiohalationM/zteplus-plugin-ssh-tunnel) `v1.1.0`，需 `min_host_version: "2.2.0"`）声明 `host_api: ["plugins:read"]`，通过 `GET $RPKG_HOST_API/v1/plugins` 读取已安装插件的脱敏只读拓扑（`id`、`name`、`kind`、`running`、`state`、`web_ui_path`、`direct_ui_url`、`active_admin_port`、`lan_ports`），绝不触碰配置、密钥或令牌。
 - 机主显式勾选允许暴露的服务后，插件仅开启 **1 个** SSH 反向监听端口接收 `*.<base_domain>` 流量，并按严格 `Host` 规则分流：
   - 精确匹配已启用的 `<subdomain>.<base_domain>`，未知子域名一律返回 `404 Not Found`（绝不自动暴露未勾选插件）；
   - 校验并拦截 `/api/v1/mcp`、`/api/v1/ha`（含 `..` 路径穿越）及可选内置 TOTP 2FA 门禁，透传 HTTP / WebSocket / SSE。
 
 ### 9.2 回滚备份清理与 `Item.prev_bytes`
 
-- `rpkghost.Item` 新增 `prev_bytes`（`int64`，`omitempty`），统计 `pkg.prev`、`config.prev` 与 `values.json.prev` 的可回收字节数（USB 卷通过 `os.Root` 严格限制在隔离目录内）。
+- `rpkghost.Item` 新增 `prev_bytes`（`int64`，`omitempty`，统计插件所在卷的 `pkg.prev` 与相关回滚备份可回收字节数；USB 卷通过 `os.Root` 严格限制在隔离目录内）与 `internal_prev_bytes`（`int64`，`omitempty`，当插件位于 USB 卷时单独标出内置 `/Plugin` 上的 `config.prev` 与 `values.json.prev` 可回收字节数）。
 - 新增 `DELETE /api/v1/rpkg/{id}/rollback`（需写鉴权）：
   - 安全移除回滚备份文件并清空回滚元数据后持久化注册表；
   - 幂等设计（无回滚包时返回 `freed_bytes: 0`，插件不存在返回 `404`）；
   - 响应体：`{"ok": true, "id": "<id>", "freed_bytes": <int64>, "item": { ... }}`。
 - 控制台在安装空间不足时直接于报错下方展示原位清理面板，联动主程序旧版备份清理（`DELETE /api/v1/system/update/backup`）与插件回滚备份清理，完成后支持立即重试安装。
 
-### 9.3 结构化 `runtime_outdated` 409 与链式安装/升级
+### 9.3 结构化 `runtime_outdated` / `runtime_unavailable` 409 与链式安装/升级
 
-- 当 `requires_pkg` 缺失或已安装版本低于 `min_version` 时，`POST /api/v1/rpkg/install` 与 `POST /api/v1/rpkg/market`（`action: "install"`）返回 HTTP `409 Conflict` JSON：
+- 当 `requires_pkg` 缺失、版本低于 `min_version` 或所在卷暂不可用时，`POST /api/v1/rpkg/install` 与 `POST /api/v1/rpkg/market`（请求体 `{"repo": "<owner>/<repo>", "package": <asset_id>, "key": <key_id>, "install": true, "op_id": "<op_id>", "storage": "internal"|"usb"}`）返回 HTTP `409 Conflict` JSON；缺失或过旧返回 `"error": "runtime_outdated"`，USB 卷已拔出或插件被隔离则返回 `"error": "runtime_unavailable"`（切勿误引导用户升级公共组件）：
 
 ```json
 {
   "error": "runtime_outdated",
+  "reason": "outdated",
   "message": "需要官方公共组件 zteplus-box >= 2.3.0",
   "required_id": "zteplus-box",
   "required_min_version": "2.3.0",
@@ -304,7 +305,9 @@ python3 -I tools/verify_rpkg.py --in /tmp/ddns-go-v2.rpkg --pub /tmp/dev.pub --c
 }
 ```
 
-- 市场 Release 响应（`POST /api/v1/rpkg/market`，`action: "release"`）增量补充可选字段：`shared_runtime_repo`、`shared_package_id`、`standalone_package_id`、`installed_runtime_versions`（完全向后兼容 `recommended_package_id`）。控制台据此提供两步链式安装/升级（「先装/升官方公共组件 → 再装轻量版插件」），并在无依赖残留时提示可选清理孤立公共组件。
+  （`reason` 取值为 `"missing"` / `"outdated"` / `"usb_detached"` / `"quarantined"`。）
+
+- 市场 Release 查询（`POST /api/v1/rpkg/market`，请求体 `{"repo": "<owner>/<repo>", "include_repo": true}`，`refresh` 可选）增量补充可选字段：`shared_runtime_repo`、`shared_package_id`、`standalone_package_id`、`installed_runtime_versions`（完全向后兼容 `recommended_package_id`）。控制台仅在 `required_id == "zteplus-box"` 且 `required_repo == "MiohalationM/zteplus-plugin-box"` 的 `"runtime_outdated"` 场景提供两步链式安装/升级（「先装/升官方公共组件 → 再装轻量版插件」），并在无依赖残留时提示可选清理孤立公共组件。
 
 ### 9.4 备份配方与自动更新的公共组件优先排序
 

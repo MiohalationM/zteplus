@@ -26,7 +26,7 @@ description: 将已有静态二进制或自定义常驻服务、页面、官方�
 | 原生风格无框架界面模板 | [ui-starter](../../plugins/ui-starter/README.md) | `/api/v1/rpkg-sdk/theme.css` + `bridge.js`（亮暗主题同步、无缝画布、自动高度、`context()` / `toast()`） |
 | 现成静态二进制 + 原生配置文件 | [ddns-go](../../plugins/ddns-go/README.md) | `entry`, `ui-schema.json` + `templates/` 或 `config_files`, `web_ui.port`/`auto_port` |
 | 按需局域网诊断服务 | [iperf3](../../plugins/iperf3/README.md) | `restart: "never"`, `network.lan_ports` |
-| 网关穿透与单端口泛域名入口 | [zteplus-plugin-ssh-tunnel](https://github.com/MiohalationM/zteplus-plugin-ssh-tunnel) | `host_api: ["plugins:read", "events:sub"]`、`web_ui.unix_socket: true`、三步引导向导 + 单端口泛域名反代（`*.<base_domain>`，严格 `Host` 匹配 + 拦截 `/api/v1/mcp` 与 `/api/v1/ha`）、ED25519 优先主机密钥协商 |
+| 网关穿透与单端口泛域名入口 | [zteplus-plugin-ssh-tunnel](https://github.com/MiohalationM/zteplus-plugin-ssh-tunnel) | `min_host_version: "2.2.0"`、`host_api: ["plugins:read", "events:sub"]`、`web_ui.unix_socket: true`、三步引导向导 + 单端口泛域名反代（`*.<base_domain>`，严格 `Host` 匹配 + 拦截 `/api/v1/mcp` 与 `/api/v1/ha`）、ED25519 优先主机密钥协商 |
 | 原生 DNS 接管插件（`dns_port` / `auto_dns_port`） | [zteplus-plugin-home-dns](https://github.com/MiohalationM/zteplus-plugin-home-dns) | `network.dns_port` 或 `auto_dns_port`（UDP+TCP）、优先复用宿主 `RPKG_UPSTREAM_DNS`（`v2.0.1+`）防环路、分设备/全屋作用域与异常毫秒回落 |
 
 ---
@@ -34,7 +34,7 @@ description: 将已有静态二进制或自定义常驻服务、页面、官方�
 ## 2. RPKG v1.1 / v1.2 清单与运行时能力
 
 1. **版本门禁与共享运行时**：
-   - `min_host_version`：可选 `X.Y.Z`（如 `"2.1.0"`）；宿主版本低于要求时拒绝安装（`ErrIncompatibleHost`）。
+   - `min_host_version`：可选 `X.Y.Z`（如 `"2.1.0"`；凡声明 `host_api: ["plugins:read"]` 的插件须设 **`"2.2.0"`**，因旧版宿主校验器不识别该权限）；宿主版本低于要求时拒绝安装（`ErrIncompatibleHost`）。
    - `kind: "runtime"`：官方公共组件 / 共享二进制运行时包（如 `zteplus-box`），仅支持 1 级扁平依赖（禁止嵌套 `requires_pkg`，亦禁止 `privileged`、`network`、`web_ui`）。
    - `requires_pkg`：`{ "id": "zteplus-box", "min_version": "2.3.0", "repo": "MiohalationM/zteplus-plugin-box", "optional": false }`。
      - `optional: false`（默认）：严格轻量版依赖；运行时缺失、版本不满足、所在 USB 卷未挂载或被隔离时拒绝启动并报告 `missing_dependency`，安装/市场接口返回结构化 **`409 Conflict` JSON**（`error: "runtime_outdated"`，附 `required_id`、`required_min_version`、`installed_version`、`required_repo` 供控制台链式升级），且运行期间阻止卸载被引用的运行时（`depended_by` / `ErrDependencyInUse`）。
@@ -56,7 +56,7 @@ description: 将已有静态二进制或自定义常驻服务、页面、官方�
      - `network:read`：`GET $RPKG_HOST_API/v1/network` 获取网络状态快照。
      - `events:sub`：`GET $RPKG_HOST_API/v1/events` 订阅宿主 SSE 事件（30s 心跳）。**`wan_changed` 标准信封**为 `{"type":"wan_changed","time":"...","payload":{"iface":"ppp0","up":true}}`（消费端应同时兼容 `payload` 嵌套与扁平字段，收到 `up != false` 时触发防抖后的立即重连/同步，而非傻等轮询周期）。
      - `summary:write`：`POST $RPKG_HOST_API/v1/summary` 上报纯内存短状态文本（≤ `256` 字符）与最多 `6` 个键值对指标（供面板卡片与 MCP 展示；MCP 读取时强制经过 `rpkghost.SanitizeMCPSummary` 脱敏并屏蔽敏感键）。
-     - `plugins:read`（`v2.2 / RPKG v1.2` 新增）：`GET $RPKG_HOST_API/v1/plugins` 返回 `{"plugins": [...]}`，仅包含严格脱敏的只读拓扑字段（`id`、`name`、`kind`、`running`、`state`、`web_ui_path`、`direct_ui_url`、`active_admin_port`、`lan_ports`），**绝不含**配置、密钥、令牌或公网 IP；适合 `ssh-tunnel v1.1.0` 等网关插件按机主勾选提供单端口泛域名入口。在 `2.1.x` 旧宿主上遇到 `403`/`404` 应优雅降级为不支持自动发现而不报错中断。
+     - `plugins:read`（`v2.2 / RPKG v1.2` 新增，须设 `min_host_version: "2.2.0"`）：`GET $RPKG_HOST_API/v1/plugins` 返回 `{"plugins": [...]}`，仅包含严格脱敏的只读拓扑字段（`id`、`name`、`kind`、`running`、`state`、`web_ui_path`、`direct_ui_url`、`active_admin_port`、`lan_ports`），**绝不含**配置、密钥、令牌或公网 IP；适合 `ssh-tunnel v1.1.0` 等网关插件按机主勾选提供单端口泛域名入口（若直装到旧宿主遇到 `403`/`404` 应优雅降级为不支持自动发现而不报错中断）。
    - **冷启动回环 DNS 回退（`127.0.0.1:$RPKG_DNS_PORT`，默认 `1054`）**：中兴路由器冷启动初期 `/etc/resolv.conf` 可能短暂指向 `[::1]:53`（`connection refused`），而 ZTEPlus 本地加密 DNS `:1054` 已就绪。所有需要解析外部域名的插件（如 `ddns`、`ssh-tunnel`、`home-dns` 等），在纯 Go 标准库 `http.Transport.DialContext` 中应在系统解析失败后立即回退至限时 `net.Resolver{PreferGo: true}` 直连 `127.0.0.1:<RPKG_DNS_PORT|1054>`（无需任何第三方依赖，防止冷启动死等 DNS 超时）。
 5. **动态监听（零端口冲突）**：
    - 静态端口与动态分配互斥；动态端口范围 **`18000–19999`**，由宿主在启动前分配并注入环境变量（与静态端口自动避让）：

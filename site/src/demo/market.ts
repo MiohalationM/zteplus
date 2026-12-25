@@ -72,10 +72,18 @@ async function github<T>(path: string): Promise<T | undefined> {
 }
 function fallback(plugin: CatalogItem & { sizes: number[] }): MarketRelease {
   const isBox = plugin.id === 'box'
-  const ver = isBox ? '2.2.0' : plugin.id === 'ssh-tunnel' ? '1.1.0' : '1.1.0'
+  const releaseVersions: Record<string, string> = {
+    box: '2.3.0',
+    'ssh-tunnel': '1.1.0',
+    ddns: '1.1.1',
+    'lan-speed': '1.1.1',
+  }
+  const ver = releaseVersions[plugin.id] ?? '1.1.0'
   const exactStandalone: Record<string, number> = {
-    box: 2980352,
-    'ssh-tunnel': 2504192,
+    box: 3003384,
+    'lan-speed': 2176000,
+    ddns: 2219520,
+    'ssh-tunnel': 2528768,
   }
   const exactShared: Record<string, number> = {
     'lan-speed': 14848,
@@ -85,7 +93,7 @@ function fallback(plugin: CatalogItem & { sizes: number[] }): MarketRelease {
     'home-dns': 14848,
     'net-capture': 9216,
     'smart-qos': 11776,
-    'ssh-tunnel': 19968,
+    'ssh-tunnel': 20480,
   }
   const assets: MarketAsset[] = plugin.sizes.map((size, i) => ({
     id: i + 1,
