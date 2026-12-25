@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -701,11 +702,29 @@ var ErrSSHNotVerified = errors.New("workflow: SSH 验证失败")
 // verification fails. It distinguishes "Dropbear failed to start/listen" from
 // "Dropbear is listening on :22 but the client's SYN timed out (e.g. Android
 // 5G dual-channel / VPN / guest Wi-Fi)".
-const sshVerifyDiagCmd = `p=$(cat /var/run/dropbear.pid 2>/dev/null); d=no; [ -n "$p" ] && [ -d "/proc/$p" ] && d=yes; ` +
-	`l=$(netstat -ltn 2>/dev/null | awk '/:22[[:space:]]/{print $4}' | tr '\n' ','); ` +
-	`b=$(ifconfig br0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p; s/.*inet \([0-9.]*\).*/\1/p' | sed -n '1p'); ` +
-	`log=$(awk 'NF{a=b;b=c;c=$0}END{if(a)print a;if(b)print b;if(c)print c}' /var/log/ssh-boot.log 2>/dev/null | tr '\n' ';'); ` +
-	`echo "alive=$d pid=${p:-none} br0=${b:-?} listen=${l:-none} log=${log:-none}"`
+const sshVerifyDiagCmd = `(p=$(cat /var/run/dropbear.pid); d=no; [ -n "$p" ] && [ -d /proc/$p ] && d=yes; ` +
+	`l=$(netstat -ltn | awk '$4~/:22$/{printf "%s,",$4}'); ` +
+	`b=$(ifconfig br0 | awk '$1=="inet"{sub(/^addr:/,"",$2);print $2;exit}'); ` +
+	`echo "alive=$d pid=$p br0=$b listen=${l:-none} log=$(awk 'NF{a=b;b=c;c=$0}END{print a,b,c}' /var/log/ssh-boot.log)") 2>/dev/null`
+
+func sshListeningOnLAN(diag string) bool {
+	_, rest, ok := strings.Cut(diag, " listen=")
+	if !ok {
+		return false
+	}
+	listeners, _, _ := strings.Cut(rest, " ")
+	for _, addr := range strings.Split(listeners, ",") {
+		host, ok := strings.CutSuffix(addr, ":22")
+		if !ok {
+			continue
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if host == "*" || (ip != nil && !ip.IsLoopback()) {
+			return true
+		}
+	}
+	return false
+}
 
 func sanitizeDiagSnippet(raw string, maxRunes int) string {
 	var b strings.Builder
@@ -748,7 +767,7 @@ func diagnoseSSHVerifyFailure(ctx context.Context, write Transport, probeErr err
 	if !strings.Contains(diag, "alive=") {
 		return ""
 	}
-	listening22 := strings.Contains(diag, ":22") && !strings.Contains(diag, "listen=none")
+	listening22 := sshListeningOnLAN(diag)
 	isTimeout := probeErr != nil && strings.Contains(strings.ToLower(probeErr.Error()), "i/o timeout")
 	switch {
 	case listening22 && isTimeout:

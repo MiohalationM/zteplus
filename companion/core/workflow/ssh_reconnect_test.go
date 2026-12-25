@@ -104,8 +104,9 @@ func TestSetupSSHReconnectsTelnetOnStartScriptAbort(t *testing.T) {
 }
 
 func TestDiagnoseSSHVerifyFailure(t *testing.T) {
-	if len(sshVerifyDiagCmd) >= 500 {
-		t.Fatalf("sshVerifyDiagCmd too long (%d bytes >= 500)", len(sshVerifyDiagCmd))
+	// Include both 16-character token markers and the Telnet shell wrapper.
+	if n := len(sshVerifyDiagCmd) + 97; n > 480 {
+		t.Fatalf("framed sshVerifyDiagCmd too long (%d bytes > 480)", n)
 	}
 	if sh, err := exec.LookPath("sh"); err == nil {
 		if out, err := exec.Command(sh, "-n", "-c", sshVerifyDiagCmd).CombinedOutput(); err != nil {
@@ -129,6 +130,20 @@ func TestDiagnoseSSHVerifyFailure(t *testing.T) {
 			t.Fatalf("unexpected emitted events: %+v", events)
 		}
 	})
+
+	for _, listen := range []string{"127.0.0.1:22,", "[::1]:22,::1:22,", "192.168.5.1:2222,"} {
+		sh := newFakeShell()
+		sh.commands[sshVerifyDiagCmd] = fakeResult{stdout: "alive=yes listen=" + listen + " log=bind 0.0.0.0:22 failed"}
+		got := diagnoseSSHVerifyFailure(context.Background(), sh, errors.New("i/o timeout"), nil)
+		if !strings.Contains(got, "Dropbear 未监听 :22") {
+			t.Fatalf("misclassified %q: %s", listen, got)
+		}
+	}
+	for _, listen := range []string{"0.0.0.0:22", ":::22", "*:22", "127.0.0.1:22,192.168.5.1:22"} {
+		if !sshListeningOnLAN("alive=yes listen=" + listen + " log=none") {
+			t.Errorf("missed listener %q", listen)
+		}
+	}
 
 	t.Run("not_listening_reports_dropbear_down", func(t *testing.T) {
 		sh := newFakeShell()

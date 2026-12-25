@@ -2387,7 +2387,7 @@
           var d = res.data;
           var telOpen = !!(d.telnet && d.telnet.enabled);
           var sshOpen = !!(d.ssh && d.ssh.open);
-          var consoleOk = !!(d.zteplus && d.zteplus.console_ok);
+          var consoleOk = !!(d.zteplus && d.zteplus.console_open);
           appendLog(
             "后台核对当前状态：Web=" + (!!d.web_ok) +
             " Telnet=" + telOpen +
@@ -2963,13 +2963,10 @@
           appendLog(rbParts.join(" · "));
         }
         setPercent(100);
-        if (kind === "restore-full" && res.data && res.data.ssh_kept) {
-          setRunBadge("恢复完成（已保留原有 SSH）", "warn");
-          if (Array.isArray(res.data.warnings) && res.data.warnings.length) {
-            res.data.warnings.forEach(function (w) { appendLog("提示: " + w); });
+        if (res.data && res.data.partial) {
+          if (kind === "restore-full" && res.data.ssh_kept) {
+            appendLog("已保留原有 SSH");
           }
-          appendLog("恢复完成（已保留原有 SSH）");
-        } else if (res.data && res.data.partial) {
           var hasResidue = Array.isArray(res.data.residue) && res.data.residue.length > 0;
           setRunBadge(hasResidue ? "部分完成（存在残留）" : "部分完成（存在告警）", "warn");
           appendLog(hasResidue ? "提示: 操作部分完成，检测到以下残留项：" : "提示: 操作部分完成，请检查以下告警项：");
@@ -2979,6 +2976,12 @@
           if (Array.isArray(res.data.warnings) && res.data.warnings.length) {
             res.data.warnings.forEach(function (w) { appendLog("提示: " + w); });
           }
+        } else if (kind === "restore-full" && res.data && res.data.ssh_kept) {
+          setRunBadge("恢复完成（已保留原有 SSH）", "warn");
+          if (Array.isArray(res.data.warnings) && res.data.warnings.length) {
+            res.data.warnings.forEach(function (w) { appendLog("提示: " + w); });
+          }
+          appendLog("恢复完成（已保留原有 SSH）");
         } else {
           setRunBadge("已完成", "ok");
           if (res.data && Array.isArray(res.data.warnings) && res.data.warnings.length) {

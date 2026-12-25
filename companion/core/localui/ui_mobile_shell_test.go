@@ -430,6 +430,14 @@ document.addEventListener("keydown", e => {
   assert.match(el("run-badge").className, /warn/);
   assert.equal(el("restoreConfig").value, "");
   assert.equal(el("restore-config-details").open, false);
+  restoreResponder = async () => ({ ok: true, json: async () => ({
+    ok: true, data: { partial: true, ssh_kept: true, residue: ["test-item"] }
+  }) });
+  el("log").textContent = "";
+  await ui.runAction("restore-full");
+  assert.equal(el("run-badge").textContent, "部分完成（存在残留）");
+  assert.match(el("log").textContent, /已保留原有 SSH/);
+  assert.match(el("log").textContent, /test-item/);
   el("confirm-dialog").showModal = origConfirm;
   ui.stopAutoRecheck();
 

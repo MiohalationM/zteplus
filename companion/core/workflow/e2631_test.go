@@ -2287,6 +2287,26 @@ func TestStageLiteArtifactsPrefersEntryAndLiteVersion(t *testing.T) {
 	}
 }
 
+func TestLiteStopRunCmdPreservesTelnetShell(t *testing.T) {
+	cmd := liteStopRunCmd()
+	if !strings.HasPrefix(cmd, "( ") || !strings.HasSuffix(cmd, " )") {
+		t.Fatalf("expected subshell: %s", cmd)
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+	script := filepath.Join(t.TempDir(), "stop.sh")
+	if err := os.WriteFile(script, []byte("exit 7\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd = strings.ReplaceAll(cmd, liteStopScriptPath, `"$1"`)
+	out, err := exec.Command(sh, "-c", "{ "+cmd+`; }; printf 'rc=%d' "$?"`, "sh", script).CombinedOutput()
+	if err != nil || string(out) != "rc=7" {
+		t.Fatalf("sentinel = %q, err = %v", out, err)
+	}
+}
+
 func TestLiteScriptsValidPOSIXSyntax(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX /bin/sh syntax check skipped on Windows")

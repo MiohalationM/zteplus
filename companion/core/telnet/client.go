@@ -335,9 +335,9 @@ func (c *Client) UploadBytes(ctx context.Context, remotePath string, data []byte
 		decodeTimeout = 30 * time.Second
 	}
 	decodeCmd := fmt.Sprintf(
-		"(/lxc/lxclower/bin/busybox base64 -d %s 2>/dev/null || base64 -d %s) > %s && rm -f %s && mv %s %s",
+		"(/lxc/lxclower/bin/busybox base64 -d %s 2>/dev/null || base64 -d %s) > %s && rm -f %s",
 		shellQuote(tmpB64), shellQuote(tmpB64), shellQuote(tmpBin),
-		shellQuote(tmpB64), shellQuote(tmpBin), shellQuote(remotePath),
+		shellQuote(tmpB64),
 	)
 	if _, _, code, err := c.runWithTimeout(ctx, decodeCmd, decodeTimeout); err != nil {
 		_, _, _, _ = c.Run(ctx, "rm -f "+shellQuote(tmpB64)+" "+shellQuote(tmpBin))
@@ -346,14 +346,28 @@ func (c *Client) UploadBytes(ctx context.Context, remotePath string, data []byte
 		_, _, _, _ = c.Run(ctx, "rm -f "+shellQuote(tmpB64)+" "+shellQuote(tmpBin))
 		return fmt.Errorf("telnet: base64 decode failed for %s (rc=%d)", remotePath, code)
 	}
+	cleanup := func() { _, _, _, _ = c.Run(ctx, "rm -f "+shellQuote(tmpBin)) }
+	if err := c.VerifySHA256(ctx, tmpBin, data); err != nil {
+		cleanup()
+		return err
+	}
 	if perm != 0 {
-		if _, _, code, err := c.Run(ctx, fmt.Sprintf("chmod %04o %s", perm, shellQuote(remotePath))); err != nil {
+		if _, _, code, err := c.Run(ctx, fmt.Sprintf("chmod %04o %s", perm, shellQuote(tmpBin))); err != nil {
+			cleanup()
 			return err
 		} else if code != 0 {
+			cleanup()
 			return fmt.Errorf("telnet: chmod failed for %s (rc=%d)", remotePath, code)
 		}
 	}
-	return c.VerifySHA256(ctx, remotePath, data)
+	if _, _, code, err := c.Run(ctx, "mv "+shellQuote(tmpBin)+" "+shellQuote(remotePath)); err != nil {
+		cleanup()
+		return err
+	} else if code != 0 {
+		cleanup()
+		return fmt.Errorf("telnet: rename failed for %s (rc=%d)", remotePath, code)
+	}
+	return nil
 }
 
 // VerifySHA256 checks the remote file against the local digest.

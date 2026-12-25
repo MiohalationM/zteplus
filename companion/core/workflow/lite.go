@@ -1351,7 +1351,7 @@ const liteStopScriptPath = "/tmp/zteplus-lite-stop.sh"
 // legacy pre-fix /status/zteplus-lite/bin/stop.sh (whose pgrep -f matched its
 // own grandparent `sh -c`) from sending SIGTERM (rc=143) to the SSH shell.
 func liteStopRunCmd() string {
-	return "/bin/sh " + liteStopScriptPath + "; rc=$?; rm -f " + liteStopScriptPath + "; exit $rc"
+	return "( /bin/sh " + liteStopScriptPath + "; rc=$?; rm -f " + liteStopScriptPath + "; exit $rc )"
 }
 
 func stopLiteDaemonCmd() string {

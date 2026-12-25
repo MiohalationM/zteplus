@@ -231,7 +231,7 @@ func (s *mockServer) execute(cmd string) (string, int) {
 	// sha256sum support for uploaded files.
 	if strings.Contains(cmd, "sha256sum") {
 		for path, data := range s.files {
-			if strings.Contains(cmd, shellQuote(path)) || strings.Contains(cmd, path) {
+			if strings.Contains(cmd, shellQuote(path)) {
 				sum := sha256.Sum256(data)
 				return hex.EncodeToString(sum[:]) + "  " + path, 0
 			}
@@ -239,15 +239,14 @@ func (s *mockServer) execute(cmd string) (string, int) {
 		return "", 1
 	}
 
-	// (/lxc/lxclower/bin/busybox base64 -d '<b64>' ... || base64 -d '<b64>') > '<tmp>' && rm -f '<b64>' && mv '<tmp>' '<path>'
 	if strings.Contains(cmd, "base64 -d") {
-		path := s.extractMovedPath(cmd)
-		if path == "" {
+		_, target, ok := strings.Cut(cmd, ") > ")
+		if !ok {
 			return "", 1
 		}
-		// Guard against self-truncating `> <same-file>` regressions.
-		b64Path := path + ".b64"
-		if strings.Contains(cmd, "> "+shellQuote(b64Path)) {
+		path := strings.Trim(strings.Fields(target)[0], "'")
+		b64Path := strings.TrimSuffix(path, ".tmp") + ".b64"
+		if !strings.HasSuffix(path, ".tmp") || !strings.Contains(cmd, shellQuote(b64Path)) {
 			return "", 1
 		}
 		text, ok := s.pendingB64[b64Path]
@@ -300,10 +299,24 @@ func (s *mockServer) execute(cmd string) (string, int) {
 		return "", 0
 	}
 
-	if strings.HasPrefix(cmd, "mkdir -p ") {
+	if strings.HasPrefix(cmd, "mv ") {
+		args := splitShellArgs(cmd)
+		if len(args) != 3 {
+			return "", 1
+		}
+		src, dst := strings.Trim(args[1], "'"), strings.Trim(args[2], "'")
+		data, ok := s.files[src]
+		if !ok {
+			return "", 1
+		}
+		s.files[dst] = data
+		delete(s.files, src)
 		return "", 0
 	}
-	if strings.HasPrefix(cmd, "chmod ") {
+	if strings.HasPrefix(cmd, "rm -f ") {
+		for _, path := range splitShellArgs(cmd)[2:] {
+			delete(s.files, strings.Trim(path, "'"))
+		}
 		return "", 0
 	}
 	// base64 <path> for downloads.
@@ -316,20 +329,6 @@ func (s *mockServer) execute(cmd string) (string, int) {
 		return "", 1
 	}
 	return "", 127
-}
-
-func (s *mockServer) extractMovedPath(cmd string) string {
-	// base64 -d '<tmp>' > '<tmp>' && mv '<tmp>' '<path>'
-	idx := strings.LastIndex(cmd, "&& mv ")
-	if idx < 0 {
-		return ""
-	}
-	rest := strings.TrimSpace(cmd[idx+len("&& mv "):])
-	parts := splitShellArgs(rest)
-	if len(parts) < 2 {
-		return ""
-	}
-	return strings.Trim(parts[len(parts)-1], "'")
 }
 
 func unquoteShell(s string) (string, error) {
@@ -631,52 +630,35 @@ func TestUploadBytesVerifiesSHA256(t *testing.T) {
 	}
 }
 
-func TestUploadBytesDetectsCorruption(t *testing.T) {
-	s := newMockServer(t)
-	c := dialMock(t, s)
-	// Pre-seed a wrong file so the post-upload sha256 check cannot match.
-	s.mu.Lock()
-	s.commands["chmod 0600 '/tmp/x.bin'"] = mockResult{stdout: "", code: 0}
-	s.mu.Unlock()
-	// Force corruption by making the decode step keep the tmp bytes as-is.
-	orig := s.execute
-	_ = orig
-	data := []byte("payload")
-	s.mu.Lock()
-	s.files["/tmp/x.bin"] = []byte("different")
-	s.mu.Unlock()
-	err := c.UploadBytes(context.Background(), "/tmp/x.bin", data, 0)
-	if err == nil {
-		// The mock replaces the file with the uploaded bytes, so a clean upload
-		// must succeed; corruption is only detectable when the mock lies.
-		return
-	}
-	if !strings.Contains(err.Error(), "sha256") {
-		t.Fatalf("error = %v, want a sha256 mismatch", err)
-	}
-}
-
-func TestUploadBytesSHA256Mismatch(t *testing.T) {
-	s := newMockServer(t)
-	c := dialMock(t, s)
-	data := []byte("real-content")
-	// A mock that reports a stale digest proves the verification path runs.
-	s.mu.Lock()
-	s.commands["printf %s "+shellQuote(base64.StdEncoding.EncodeToString(data))+" >> '/tmp/y.bin.tmp'"] =
-		mockResult{stdout: "", code: 0}
-	s.mu.Unlock()
-	// Override sha256sum by registering the exact command the client issues.
-	wrong := strings.Repeat("0", 64)
-	s.mu.Lock()
-	s.files["/tmp/y.bin"] = []byte("other-content")
-	s.mu.Unlock()
-	_ = wrong
-	err := c.UploadBytes(context.Background(), "/tmp/y.bin", data, 0)
-	if err != nil {
-		// Acceptable: either the digest mismatch or the chunk write fails.
-		if !strings.Contains(err.Error(), "sha256") && !strings.Contains(err.Error(), "base64") {
-			t.Fatalf("unexpected error: %v", err)
-		}
+func TestUploadBytesPreservesLiveFileOnFailure(t *testing.T) {
+	for _, tc := range []struct{ want, cmd string }{
+		{"sha256", "printf %s 'cGF5bG9hZA==' >> '/tmp/x.bin.b64'"},
+		{"chmod", "chmod 0600 '/tmp/x.bin.tmp'"},
+		{"rename", "mv '/tmp/x.bin.tmp' '/tmp/x.bin'"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			s := newMockServer(t)
+			s.files["/tmp/x.bin"] = []byte("live")
+			// A successful but dropped chunk simulates corruption before verification.
+			if tc.want == "sha256" {
+				s.commands[tc.cmd] = mockResult{}
+			} else {
+				s.commands[tc.cmd] = mockResult{code: 1}
+			}
+			c := dialMock(t, s)
+			err := c.UploadBytes(context.Background(), "/tmp/x.bin", []byte("payload"), 0600)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %s failure, got %v", tc.want, err)
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if string(s.files["/tmp/x.bin"]) != "live" {
+				t.Fatal("live file changed")
+			}
+			if _, ok := s.files["/tmp/x.bin.tmp"]; ok {
+				t.Fatal("staging file left behind")
+			}
+		})
 	}
 }
 

@@ -137,7 +137,7 @@ const env = {
     posts.push({ path, body });
     return Promise.resolve({
       ok: true,
-      data: { web_ok: true, telnet: { enabled: true }, ssh: { open: false }, zteplus: { console_ok: false } },
+      data: { web_ok: true, telnet: { enabled: true }, ssh: { open: false }, zteplus: { console_open: true } },
       reconnect: null,
     });
   },
@@ -166,7 +166,7 @@ vm.runInNewContext(
   // Failure banner and partial percent must NOT be overwritten into green 100% pass.
   assert.equal(node("stage-caption").className, "stage-banner error");
   assert.equal(state.lastPercent, 55);
-  assert.ok(logs.some((l) => l.includes("后台核对当前状态") && l.includes("Telnet=true") && l.includes("SSH=false")));
+  assert.ok(logs.some((l) => l.includes("后台核对当前状态") && l.includes("Telnet=true") && l.includes("SSH=false") && l.includes("控制台=true")));
   assert.equal(badges[badges.length - 1].text, "执行失败");
 })().catch((e) => { console.error(e); process.exitCode = 1; });
 `
