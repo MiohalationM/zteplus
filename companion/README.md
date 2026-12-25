@@ -7,6 +7,7 @@
 >
 > **现行实测机型**：**中兴巡天 BE5100（ZXSLC SR7100，固件 `V1.0.0.4B8.8000+`）**、**中兴巡天 BE5100 Pro+（ZXSLC SR7110，固件 `V1.0.0.4B8.8000+`）**、**中兴巡天 BE3600 Pro（ZXSLC SR7011，固件 `V1.0.0.2B4.8000+`，`Tier 2 紧凑档 · 256M`）**、**中兴问天 BE6800 Pro+（ZXSLC SR7310，固件 `V1.0.0.4B8.8000+`）**、**中兴问天 BE7200 Pro+（ZXSLC SR7410，固件 `V1.0.0.7B4.8000+`）**，以及 **中兴巡天 AX3000（ZXHN E2631，固件 `V1.0.0.7B6.8000` / `V1.0.0.8B8.8000`，`ZTEPlus-Lite (Beta)`）**（默认自动识别机型）。
 > **问天 BE7200 Max**（[`ZXSLC SR7420`](../docs/devices/SR7420.md)，实测固件 `V1.0.0.2B4.8000`）请使用包含 `sr7420` 档案的工具箱。若旧版冷备显示为 BE7200 Pro+，请先重新识别并导出冷备。
+> **星云 MAX**（`ZXSLC SR1010`，实测固件 `V1.0.0.2B7.8000`）请选择自动识别或 `sr1010`。
 > **其他中兴机型**：通过 `companion/core/ztecfg/profile.go` 的 `DeviceProfile` 扩展，无需改动工作流与 UI，欢迎按 [`docs/DEVICE-ADAPTATION.md`](../docs/DEVICE-ADAPTATION.md) 提交适配 PR。
 > **不支持 iOS**：工具面向局域网原厂 Telnet / SSH 引导与离线文件刷写，桌面三端与 Android 侧载 APK 即可完整覆盖，不做 iOS 构建或 App Store 适配。
 

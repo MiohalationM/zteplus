@@ -226,6 +226,10 @@ func TestDisplayModelNameMultiDevice(t *testing.T) {
 		{"SR7420", "", "BE7200 Max / ZXSLC SR7420"},
 		{"SR7420", "Custom Model Label", "Custom Model Label"},
 		{"SR7420A", "", "SR7420A"},
+		{"SR1010", "BE5100 / ZXSLC SR7100", "星云 MAX / ZXSLC SR1010"},
+		{"SR1010", "", "星云 MAX / ZXSLC SR1010"},
+		{"SR1010", "Custom Model Label", "Custom Model Label"},
+		{"SR1010A", "", "SR1010A"},
 		{"SR7011", "BE5100 / ZXSLC SR7100", "BE3600 Pro / ZXSLC SR7011"},
 		{"SR7011", "", "BE3600 Pro / ZXSLC SR7011"},
 		{"SR7010", "BE5100 / ZXSLC SR7100", "BE3600 / ZXSLC SR7010"},
@@ -261,6 +265,29 @@ func TestSR7420DiagnosticFirmwareBaseline(t *testing.T) {
 	}
 	if doc.Meta.Model != "BE7200 Max / ZXSLC SR7420" || doc.Meta.Baseline != "V1.0.0.2B4.8000" {
 		t.Fatalf("unexpected SR7420 diagnostics: %+v", doc.Meta)
+	}
+}
+
+func TestSR1010DiagnosticFirmwareBaseline(t *testing.T) {
+	a := newTestApp(t)
+	a.hwMu.Lock()
+	a.hw.BoardType = "SR1010"
+	a.hwMu.Unlock()
+	bundle, err := a.ExportDiagnostics(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Meta struct {
+			Model    string `json:"model"`
+			Baseline string `json:"firmware_baseline"`
+		} `json:"meta"`
+	}
+	if err := json.Unmarshal([]byte(bundle.Content), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Meta.Model != "星云 MAX / ZXSLC SR1010" || doc.Meta.Baseline != "V1.0.0.2B7.8000" {
+		t.Fatalf("unexpected SR1010 diagnostics: %+v", doc.Meta)
 	}
 }
 

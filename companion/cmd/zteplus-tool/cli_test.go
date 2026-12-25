@@ -94,13 +94,16 @@ func TestCLIProfiles(t *testing.T) {
 	for _, p := range env.Data {
 		byID[p.ID] = profileSnap{p.Model, p.BoardType, p.NoPluginPlatform, p.LitePlatform, p.SupportTier, p.Capabilities}
 	}
-	for _, id := range []string{"be5100", "sr7410", "sr7310", "sr7110", "e2631", "sr7420"} {
+	for _, id := range []string{"be5100", "sr7410", "sr7310", "sr7110", "e2631", "sr7420", "sr1010"} {
 		if _, ok := byID[id]; !ok {
 			t.Fatalf("missing profile %q in %s", id, out.String())
 		}
 	}
 	if got := byID["sr7420"]; got.BoardType != "SR7420" || got.Model != "BE7200 Max / ZXSLC SR7420" || got.Capabilities.InstallProduct != "zteplus" {
 		t.Fatalf("unexpected BE7200 Max profile: %+v", got)
+	}
+	if got := byID["sr1010"]; got.BoardType != "SR1010" || got.Model != "星云 MAX / ZXSLC SR1010" || got.Capabilities.InstallProduct != "zteplus" {
+		t.Fatalf("unexpected SR1010 profile: %+v", got)
 	}
 	if got := byID["e2631"]; got.BoardType != "E1630" || !got.NoPluginPlatform || !got.LitePlatform || got.SupportTier != "lite_beta" || got.Model == "" {
 		t.Fatalf("e2631 profile = %+v, want board_type=E1630 no_plugin_platform=true lite_platform=true support_tier=lite_beta", got)
