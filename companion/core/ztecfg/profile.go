@@ -368,6 +368,21 @@ var defaultProfiles = []DeviceProfile{
 		AutostartMode:       "owdpts",
 		StaticDropbearARM64: true,
 	},
+	{
+		ID:          "sr6001t",
+		DisplayName: "中兴巡天青春版 AX1500（ZXSLC SR6001_T）",
+		Model:       "巡天青春版 AX1500 / ZXSLC SR6001_T",
+		BoardType:   "SR6001T",
+		Aliases:     []string{"SR6001_T", "巡天青春版AX1500", "AX1500"},
+		Keys: []KeyPair{
+			{Key: "SR6001Key80608001", IV: "SR6001Iv80608001"},
+		},
+		ChunkSize:        64 * 1024,
+		FirmwareMin:      "V1.0.0.4B3.8000",
+		NoPluginPlatform: true,
+		LitePlatform:     false,
+		AutostartMode:    "none",
+	},
 }
 
 // DefaultProfiles returns the built-in profile registry. The first entry is the
@@ -389,10 +404,10 @@ func ProfileByID(id string) (DeviceProfile, bool) {
 	return DeviceProfile{}, false
 }
 
-var explicitBoardCodeRE = regexp.MustCompile(`\b(?:SR|E)\d{4}[A-Z0-9]*\b`)
+var explicitBoardCodeRE = regexp.MustCompile(`\b(?:SR|E)\d{4}(?:[A-Z0-9]|_[A-Z0-9])*\b`)
 
 func isTokenBoundaryChar(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 // containsTokenBounded reports whether tok appears inside haystack as a

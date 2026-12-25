@@ -21,7 +21,7 @@ ALLOWED_FIELDS = {
     "support_tier",
     "autostart",
 }
-VERIFIED_IDS = {"be5100", "sr7110", "sr7310", "sr7410", "e2631", "sr7011", "sr7420", "sr1010", "sr6110"}
+VERIFIED_IDS = {"be5100", "sr7110", "sr7310", "sr7410", "e2631", "sr7011", "sr7420", "sr1010", "sr6110", "sr6001t"}
 REQUIRED_GO_STRUCT_FIELDS = {
     "ID",
     "BoardType",
@@ -163,6 +163,10 @@ class ProfileContractTests(unittest.TestCase):
         self.assertEqual(by_id["sr6110"]["min_firmware"], "V1.0.0.5B7.8000")
         self.assertEqual(by_id["sr6110"]["autostart"], "owdpts")
         self.assertEqual(by_id["sr6110"]["support_tier"], "lite_beta")
+        self.assertEqual(by_id["sr6001t"]["board"], "SR6001T")
+        self.assertEqual(by_id["sr6001t"]["min_firmware"], "V1.0.0.4B3.8000")
+        self.assertEqual(by_id["sr6001t"]["support_tier"], "tier1_config")
+        self.assertEqual(by_id["sr6001t"]["autostart"], "none")
         self.assertEqual(by_id["sr7011"]["autostart"], "qduu")
         self.assertEqual(by_id["sr7011"]["support_tier"], "full")
 

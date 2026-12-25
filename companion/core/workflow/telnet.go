@@ -85,36 +85,60 @@ func setTelnet(ctx context.Context, req Request, deps Deps, enable bool, preBack
 	if !enable {
 		if tr, ok := tryReuseOpenTelnet(ctx, req, deps, preBackup, emit); ok {
 			if isAutoProfileID(req.ProfileID) {
-				if btOut, _, btCode, btErr := tr.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null"); btErr == nil && btCode == 0 {
+				btOut, btErrOut, btCode, btErr := tr.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null")
+				if btErr == nil && btCode != 0 && strings.Contains(btOut+btErrOut, "/dev/null") {
+					btOut, _, btCode, btErr = tr.Run(ctx, "cat /proc/capability/boardtype")
+				}
+				if btErr == nil && btCode == 0 {
 					if matched, ok := ztecfg.ProfileByBoardOrModel("", strings.TrimSpace(btOut)); ok {
 						profile = matched
 					}
 				}
 			}
-			changes, cmdErr := disableTelnetOverTelnetProfile(ctx, tr, profile, emit)
-			if cmdErr == nil {
-				// Give the detached setsid subshell a brief window to enter its
-				// own session before closing the Telnet socket (avoids SIGHUP
-				// racing with fork/exec on BusyBox ash).
-				_ = deps.sleep(ctx, 300*time.Millisecond)
-			}
-			_ = tr.Close()
-			if cmdErr == nil {
-				_ = deps.sleep(ctx, 1500*time.Millisecond)
-				res.Path = "telnet"
-				res.Changes = changes
-				res.Rebooted = false
-				res.Verified = verifyTelnetPort(ctx, host, false, deps)
-				if res.Verified {
-					Emit(emit, StepDone, TotalSteps, "Telnet 已切换",
-						"Telnet 已关闭（直连现有 Telnet 即时生效，免重启）", LevelDone, 100)
-				} else {
-					Emit(emit, StepDone, TotalSteps, "Telnet 配置已关闭（需重启关闭内存进程）",
-						"已保存 TelnetCfg=0 到闪存，但 :23 端口仍在监听，重启路由器后将彻底关闭", LevelWarn, 100)
+			isTier1Config := !profile.SupportsPluginPlatform() && !profile.SupportsLitePlatform()
+			nonRootFallback := false
+			if isTier1Config && req.WebPassword != "" {
+				if uid, uidOK := detectShellUID(ctx, tr); uidOK && uid != "0" {
+					nonRootFallback = true
 				}
-				return res, nil
 			}
-			Emit(emit, StepTelnet, TotalSteps, "通过现有 Telnet 关闭失败，改用原厂 Web 路径", safeErr(cmdErr), LevelWarn, 35)
+			if nonRootFallback {
+				_ = tr.Close()
+				Emit(emit, StepTelnet, TotalSteps, "现有 Telnet 为受限权限（非 root），改用原厂 Web 路径",
+					"现有 Telnet 为受限权限（非 root），无法直接结束 telnetd，改用原厂 Web 导入关闭配置并重启", LevelWarn, 35)
+			} else {
+				changes, cmdErr := disableTelnetOverTelnetProfile(ctx, tr, profile, emit)
+				if cmdErr == nil {
+					// Give the detached setsid subshell a brief window to enter its
+					// own session before closing the Telnet socket (avoids SIGHUP
+					// racing with fork/exec on BusyBox ash).
+					_ = deps.sleep(ctx, 300*time.Millisecond)
+				}
+				_ = tr.Close()
+				if cmdErr == nil {
+					_ = deps.sleep(ctx, 1500*time.Millisecond)
+					verified := verifyTelnetPort(ctx, host, false, deps)
+					if !verified && isTier1Config && req.WebPassword != "" {
+						Emit(emit, StepTelnet, TotalSteps, "现有 Telnet 未能关闭内存进程，改用原厂 Web 路径",
+							"已保存 TelnetCfg=0 到闪存，但 :23 端口仍在监听，改用原厂 Web 导入关闭配置并重启", LevelWarn, 35)
+					} else {
+						res.Path = "telnet"
+						res.Changes = changes
+						res.Rebooted = false
+						res.Verified = verified
+						if res.Verified {
+							Emit(emit, StepDone, TotalSteps, "Telnet 已切换",
+								"Telnet 已关闭（直连现有 Telnet 即时生效，免重启）", LevelDone, 100)
+						} else {
+							Emit(emit, StepDone, TotalSteps, "Telnet 配置已关闭（需重启关闭内存进程）",
+								"已保存 TelnetCfg=0 到闪存，但 :23 端口仍在监听，重启路由器后将彻底关闭", LevelWarn, 100)
+						}
+						return res, nil
+					}
+				} else {
+					Emit(emit, StepTelnet, TotalSteps, "通过现有 Telnet 关闭失败，改用原厂 Web 路径", safeErr(cmdErr), LevelWarn, 35)
+				}
+			}
 		}
 	}
 
@@ -394,10 +418,55 @@ func findPortControlTelnetRow(ctx context.Context, tr Transport) (int, bool) {
 	return findPortControlTelnetRowProfile(ctx, tr, ztecfg.DefaultProfiles()[0])
 }
 
+func parseUIDFromIDOutput(out string) (string, bool) {
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return "", false
+	}
+	isDigits := true
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			isDigits = false
+			break
+		}
+	}
+	if isDigits {
+		return trimmed, true
+	}
+	if idx := strings.Index(trimmed, "uid="); idx >= 0 {
+		rest := trimmed[idx+len("uid="):]
+		end := 0
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end++
+		}
+		if end > 0 {
+			return rest[:end], true
+		}
+	}
+	return "", false
+}
+
+func detectShellUID(ctx context.Context, tr Transport) (string, bool) {
+	if out, _, code, err := tr.Run(ctx, "id -u"); err == nil && code == 0 {
+		if uid, ok := parseUIDFromIDOutput(out); ok {
+			return uid, true
+		}
+	}
+	if out, _, code, err := tr.Run(ctx, "id"); err == nil && code == 0 {
+		if uid, ok := parseUIDFromIDOutput(out); ok {
+			return uid, true
+		}
+	}
+	return "", false
+}
+
 func findPortControlTelnetRowProfile(ctx context.Context, tr Transport, profile ztecfg.DeviceProfile) (int, bool) {
 	pcTbl := profile.PortControlTableName()
 	wantSrv := `val="` + profile.TelnetServerName() + `"`
-	out, _, code, err := tr.Run(ctx, "sendcmd 1 DB p "+pcTbl+" 2>/dev/null")
+	out, errOut, code, err := tr.Run(ctx, "sendcmd 1 DB p "+pcTbl+" 2>/dev/null")
+	if err == nil && code != 0 && (strings.Contains(out+errOut, "/dev/null") || strings.TrimSpace(out+errOut) == "") {
+		out, _, code, err = tr.Run(ctx, "sendcmd 1 DB p "+pcTbl)
+	}
 	if err != nil || code != 0 || out == "" {
 		return -1, false
 	}

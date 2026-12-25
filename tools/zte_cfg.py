@@ -176,9 +176,25 @@ DEVICE_PROFILES = [
         "lite_platform": True,
         "autostart_mode": "owdpts",
     },
+    {
+        "id": "sr6001t",
+        "display_name": "中兴巡天青春版 AX1500（ZXSLC SR6001_T）",
+        "model": "巡天青春版 AX1500 / ZXSLC SR6001_T",
+        "board_type": "SR6001T",
+        "aliases": ["SR6001_T", "巡天青春版AX1500", "AX1500"],
+        "keys": [("SR6001Key80608001", "SR6001Iv80608001")],
+        "chunk_size": 65536,
+        "firmware_min": "V1.0.0.4B3.8000",
+        "telnet_table": "TelnetCfg",
+        "port_control_table": "PortControl",
+        "port_control_server": "TELNET",
+        "no_plugin_platform": True,
+        "lite_platform": False,
+        "autostart_mode": "none",
+    },
 ]
 
-_EXPLICIT_BOARD_RE = re.compile(r"\b(?:SR|E)\d{4}[A-Z0-9]*\b", re.ASCII)
+_EXPLICIT_BOARD_RE = re.compile(r"\b(?:SR|E)\d{4}(?:[A-Z0-9]|_[A-Z0-9])*\b", re.ASCII)
 _FIRMWARE_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)\.(\d+)([A-Za-z]*)(\d*)\.(\d+)$", re.ASCII)
 _DEVINFO_TBL_RE = re.compile(r'<Tbl\b[^>]*\bname="DevInfo"[^>]*>.*?</Tbl>', re.DOTALL)
 _DM_TAG_RE = re.compile(r"""<DM\b(?:[^>"']|"[^"]*"|'[^']*')*>""")
@@ -229,7 +245,7 @@ def profile_by_board_or_model(model="", board_type=""):
                 if has_board_code and not _EXPLICIT_BOARD_RE.search(tok):
                     continue
                 if tok and len(tok) > best_len and re.search(
-                    rf"(?<![A-Z0-9]){re.escape(tok)}(?![A-Z0-9])", haystack
+                    rf"(?<![A-Z0-9_]){re.escape(tok)}(?![A-Z0-9_])", haystack
                 ):
                     best = p
                     best_len = len(tok)

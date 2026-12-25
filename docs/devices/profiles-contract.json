@@ -89,6 +89,18 @@
       "min_firmware": "V1.0.0.5B7.8000",
       "support_tier": "lite_beta",
       "autostart": "owdpts"
+    },
+    {
+      "id": "sr6001t",
+      "board": "SR6001T",
+      "aliases": [
+        "SR6001_T",
+        "巡天青春版AX1500",
+        "AX1500"
+      ],
+      "min_firmware": "V1.0.0.4B3.8000",
+      "support_tier": "tier1_config",
+      "autostart": "none"
     }
   ]
 }

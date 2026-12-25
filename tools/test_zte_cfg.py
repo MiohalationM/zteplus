@@ -776,5 +776,121 @@ class SR6110ContainerRoundTripTests(unittest.TestCase):
         )
 
 
+class SR6001TContainerRoundTripTests(unittest.TestCase):
+    def test_sr6001t_profile_lookup_and_key_isolation(self):
+        sr6001t = zte_cfg.profile_by_id("sr6001t")
+        self.assertIsNotNone(sr6001t)
+        self.assertEqual(sr6001t["board_type"], "SR6001T")
+        self.assertEqual(sr6001t["aliases"], ["SR6001_T", "巡天青春版AX1500", "AX1500"])
+        self.assertEqual(sr6001t["firmware_min"], "V1.0.0.4B3.8000")
+        self.assertEqual(sr6001t["chunk_size"], 65536)
+        self.assertEqual(
+            sr6001t["keys"],
+            [("SR6001Key80608001", "SR6001Iv80608001")],
+        )
+        self.assertEqual(zte_cfg._support_tier(sr6001t), "tier1_config")
+        self.assertEqual(zte_cfg._autostart_mode(sr6001t), "none")
+        self.assertTrue(sr6001t.get("no_plugin_platform"))
+        self.assertFalse(sr6001t.get("lite_platform"))
+        self.assertFalse(sr6001t.get("qd_boot_platform"))
+
+        be5100 = zte_cfg.profile_by_id("be5100")
+        e2631 = zte_cfg.profile_by_id("e2631")
+        sr6110 = zte_cfg.profile_by_id("sr6110")
+        self.assertNotIn(("SR6001Key80608001", "SR6001Iv80608001"), be5100["keys"])
+        self.assertIn(("SR6001Key80608001", "SR6001Iv80608001"), zte_cfg.keys_for_profile(None))
+
+        for model, board in [
+            ("", "SR6001T"),
+            ("", "SR6001_T"),
+            ("ZXSLC SR6001_T", ""),
+            ("ZXSLC SR6001_T-test", ""),
+            ("SR6001T", ""),
+            ("巡天青春版AX1500", ""),
+            ("巡天青春版 AX1500", ""),
+            ("中兴巡天青春版 AX1500", ""),
+            ("AX1500", ""),
+            ("巡天青春版 AX1500 / ZXSLC SR6001_T", ""),
+        ]:
+            hit = zte_cfg.profile_by_board_or_model(model, board)
+            self.assertIsNotNone(hit, (model, board))
+            self.assertEqual(hit["id"], "sr6001t", (model, board))
+
+        for model, board in [
+            ("ZXSLC SR6001_X", ""),
+            ("SR6001", ""),
+            ("SR6001A", ""),
+            ("SR6001_TA", ""),
+            ("SR6001_T_X", ""),
+            ("", "SR6001"),
+            ("", "SR6001_X"),
+            ("", "SR6001_T_X"),
+            ("AX1500 / ZXSLC SR6001_X", ""),
+        ]:
+            self.assertIsNone(zte_cfg.profile_by_board_or_model(model, board), (model, board))
+
+        self.assertEqual(
+            zte_cfg.profile_by_board_or_model("AX1500 / ZXSLC SR7410", "")["id"],
+            "sr7410",
+        )
+
+        self.assertEqual(zte_cfg.profile_by_key("SR6001Key80608001")["id"], "sr6001t")
+        self.assertTrue(zte_cfg.profile_accepts_key(sr6001t, "SR6001Key80608001"))
+        self.assertFalse(zte_cfg.profile_accepts_key(be5100, "SR6001Key80608001"))
+        self.assertFalse(zte_cfg.profile_accepts_key(e2631, "SR6001Key80608001"))
+        self.assertFalse(zte_cfg.profile_accepts_key(sr6110, "SR6001Key80608001"))
+        self.assertFalse(zte_cfg.profile_accepts_key(sr6001t, "SR7110Key80718010"))
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.0.4B3.8000", sr6001t["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.4B2.8000", sr6001t["firmware_min"]))
+
+    def test_sr6001t_auto_discover_and_roundtrip_report(self):
+        sr6001t = zte_cfg.profile_by_id("sr6001t")
+        key_str, iv_str = sr6001t["keys"][0]
+        xml = SYNTHETIC_STOCK_XML.replace(
+            b"</DB>",
+            b'<Tbl name="DevInfo"><Row No="0"><DM name="ModelName" val="ZXSLC SR6001_T"/></Row></Tbl></DB>',
+        )
+        blob = zte_cfg.encode(xml, key_str, iv_str, sr6001t["chunk_size"])
+
+        self.assertEqual(zte_cfg.discover_key(blob), (key_str, iv_str))
+        self.assertEqual(zte_cfg.discover_key(blob, profile_id="sr6001t"), (key_str, iv_str))
+
+        report, decoded_xml = zte_cfg.roundtrip_report(blob)
+        self.assertTrue(report["byte_identical"])
+        self.assertEqual(report["profile_id"], "sr6001t")
+        self.assertEqual(report["support_tier"], "tier1_config")
+        self.assertEqual(report["autostart_mode"], "none")
+        self.assertTrue(report["no_plugin_platform"])
+        self.assertFalse(report["lite_platform"])
+        self.assertFalse(report["qd_boot_platform"])
+        self.assertEqual(report["key"], "SR6001Key80608001")
+        self.assertEqual(report["iv"], "SR6001Iv80608001")
+        self.assertEqual(report["chunk_size"], 65536)
+        self.assertEqual(decoded_xml, xml)
+
+        pinned_report, _ = zte_cfg.roundtrip_report(blob, profile_id="sr6001t")
+        self.assertTrue(pinned_report["byte_identical"])
+        self.assertEqual(pinned_report["profile_id"], "sr6001t")
+
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(blob, profile_id="be5100")
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(blob, profile_id="sr6110")
+
+        be_key, be_iv = zte_cfg.profile_by_id("be5100")["keys"][0]
+        be_blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, be_key, be_iv, 65536)
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(be_blob, profile_id="sr6001t")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = zte_cfg.main(["--list-profiles"])
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            "sr6001t\tSR6001T\tV1.0.0.4B3.8000\t巡天青春版 AX1500 / ZXSLC SR6001_T\ttier1_config",
+            buf.getvalue(),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

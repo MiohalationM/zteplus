@@ -94,10 +94,16 @@ func TestCLIProfiles(t *testing.T) {
 	for _, p := range env.Data {
 		byID[p.ID] = profileSnap{p.Model, p.BoardType, p.NoPluginPlatform, p.LitePlatform, p.SupportTier, p.Capabilities}
 	}
-	for _, id := range []string{"be5100", "sr7410", "sr7310", "sr7110", "e2631", "sr7011", "sr7420", "sr1010", "sr6110"} {
+	for _, id := range []string{"be5100", "sr7410", "sr7310", "sr7110", "e2631", "sr7011", "sr7420", "sr1010", "sr6110", "sr6001t"} {
 		if _, ok := byID[id]; !ok {
 			t.Fatalf("missing profile %q in %s", id, out.String())
 		}
+	}
+	if got := byID["sr6001t"]; got.BoardType != "SR6001T" || !got.NoPluginPlatform || got.LitePlatform || got.SupportTier != "tier1_config" || got.Model != "巡天青春版 AX1500 / ZXSLC SR6001_T" {
+		t.Fatalf("sr6001t profile = %+v, want board_type=SR6001T no_plugin_platform=true lite_platform=false support_tier=tier1_config", got)
+	}
+	if caps := byID["sr6001t"].Capabilities; caps.Tier != "tier1_config" || caps.CanSSH || caps.CanManageSSHKeys || caps.CanInstall || caps.InstallProduct != "" || caps.CanLockUpgrade || caps.CanRestoreStandard || caps.CanStockTuning || caps.CanResetPanelPassword || caps.SSHAuthorizedKeysPath != "" {
+		t.Fatalf("sr6001t capabilities = %+v", caps)
 	}
 	if got := byID["sr7420"]; got.BoardType != "SR7420" || got.Model != "BE7200 Max / ZXSLC SR7420" || got.Capabilities.InstallProduct != "zteplus" {
 		t.Fatalf("unexpected BE7200 Max profile: %+v", got)
@@ -424,7 +430,7 @@ func TestCLIFlagsAfterSubcommandHelpAndExplicitHostGuard(t *testing.T) {
 	if err := run([]string{"--cli", "profiles", "--json"}, &out, &errOut); err != nil {
 		t.Fatalf("--cli profiles --json: %v", err)
 	}
-	if !strings.Contains(out.String(), `"ok": true`) || !strings.Contains(out.String(), "sr7310") || !strings.Contains(out.String(), "sr7110") || !strings.Contains(out.String(), "e2631") || !strings.Contains(out.String(), "sr1010") || !strings.Contains(out.String(), "sr6110") {
+	if !strings.Contains(out.String(), `"ok": true`) || !strings.Contains(out.String(), "sr7310") || !strings.Contains(out.String(), "sr7110") || !strings.Contains(out.String(), "e2631") || !strings.Contains(out.String(), "sr1010") || !strings.Contains(out.String(), "sr6110") || !strings.Contains(out.String(), "sr6001t") {
 		t.Fatalf("unexpected --cli profiles --json output: %s", out.String())
 	}
 	var profEnv struct {
