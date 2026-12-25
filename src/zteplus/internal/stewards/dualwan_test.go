@@ -38,13 +38,55 @@ func TestParseDualWANMetaModes(t *testing.T) {
 	})
 
 	t.Run("load_balance", func(t *testing.T) {
-		dualXML := `<Tbl name="dualWan" RowCount="1"><Row No="0"><DM name="Enable" val="1"/></Row></Tbl>`
+		dualXML := `<Tbl name="dualWan" RowCount="1"><Row No="0"><DM name="Enable" val="1"/><DM name="BindEnable" val="1"/><DM name="BindIpAddress" val="192.168.5.249"/></Row></Tbl>`
 		lbXML := `<Tbl name="loadbalance" RowCount="1"><Row No="0"><DM name="Enable" val="1"/><DM name="FirWanLoadRatio" val="2"/><DM name="SecWanLoadRatio" val="1"/></Row></Tbl>`
 		meta := ParseDualWANMeta(dualXML, lbXML, "", "", "")
 		if !meta.Enabled || meta.Mode != "load_balance" || meta.Ratio != "2:1" {
 			t.Fatalf("unexpected lb meta: %+v", meta)
 		}
+		if len(meta.BoundIPs) != 0 {
+			t.Fatalf("stale BoundIPs leaked in load_balance mode: %v", meta.BoundIPs)
+		}
 	})
+
+	t.Run("failover_ignores_stale_bind_ips", func(t *testing.T) {
+		dualXML := `<Tbl name="dualWan" RowCount="1"><Row No="0"><DM name="Enable" val="1"/><DM name="BindEnable" val="0"/><DM name="BindIpAddress" val="192.168.5.249,192.168.5.247"/></Row></Tbl>`
+		lbXML := `<Tbl name="loadbalance" RowCount="1"><Row No="0"><DM name="Enable" val="0"/></Row></Tbl>`
+		meta := ParseDualWANMeta(dualXML, lbXML, "", "", "")
+		if !meta.Enabled || meta.Mode != "failover" || len(meta.BoundIPs) != 0 {
+			t.Fatalf("unexpected failover meta: %+v", meta)
+		}
+	})
+}
+
+func TestDualWANProviderDisabledBackoffTTL(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	proc := &fakeDualProc{
+		files: map[string]string{
+			"/proc/net/route": "Iface\tDestination\tGateway\nppp0\t00000000\t01010101\n",
+			"/proc/net/dev":   "Inter-| Receive | Transmit\n  ppp0: 1000 0 0 0 0 0 0 0 500 0 0 0 0 0 0 0\n",
+		},
+	}
+	calls := 0
+	mon := NewMonitor(proc, "", func() time.Time { return now }, nil)
+	mon.SetDualWANProvider(func(context.Context) DualWANMeta {
+		calls++
+		return DualWANMeta{Enabled: false}
+	})
+	mon.Tick()
+	if calls != 1 {
+		t.Fatalf("initial calls = %d, want 1", calls)
+	}
+	now = now.Add(30 * time.Second)
+	mon.Tick()
+	if calls != 1 {
+		t.Fatalf("calls after 30s while disabled = %d, want 1 (60s backoff)", calls)
+	}
+	now = now.Add(35 * time.Second)
+	mon.Tick()
+	if calls != 2 {
+		t.Fatalf("calls after 65s while disabled = %d, want 2", calls)
+	}
 }
 
 func TestMonitorDualWANNoDoubleCountingAndPerWANRates(t *testing.T) {

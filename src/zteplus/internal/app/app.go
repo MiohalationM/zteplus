@@ -468,8 +468,10 @@ func New(opts Options) (*App, error) {
 		a.notifyEvent(e)
 		a.raiseAlert(model.Alert{ID: "pcdn", Level: "warn", Code: "pcdn_ratio", Message: e.Message})
 	})
-	a.mon.SetIfaceIPChecker(stewards.DefaultIfaceHasIP)
-	a.mon.SetDualWANProvider(stewards.NewZTEStockDualWANProvider())
+	if opts.Plane == nil {
+		a.mon.SetIfaceIPChecker(stewards.DefaultIfaceHasIP)
+		a.mon.SetDualWANProvider(stewards.NewZTEStockDualWANProvider())
+	}
 	a.mon.SetPCDN(stewards.PCDNConfig{
 		Enabled: cfg.PCDN.Enabled, RatioThreshold: cfg.PCDN.RatioThreshold,
 		MinUploadMiB: cfg.PCDN.MinUploadMiB, WindowMinutes: cfg.PCDN.WindowMinutes,

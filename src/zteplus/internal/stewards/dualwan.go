@@ -42,10 +42,11 @@ type wanSlot struct {
 }
 
 var (
-	dualWanDMRe    = regexp.MustCompile(`<DM\s+name="([^"]+)"\s+val="([^"]*)"`)
-	dualWanRowRe   = regexp.MustCompile(`(?s)<Row\b[^>]*>(.*?)</Row>`)
-	dualWanIPv4Re  = regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`)
-	dualWanCacheTT = 20 * time.Second
+	dualWanDMRe       = regexp.MustCompile(`<DM\s+name="([^"]+)"\s+val="([^"]*)"`)
+	dualWanRowRe      = regexp.MustCompile(`(?s)<Row\b[^>]*>(.*?)</Row>`)
+	dualWanIPv4Re     = regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`)
+	dualWanCacheTT    = 20 * time.Second
+	dualWanDisabledTT = 60 * time.Second
 )
 
 // DefaultIfaceHasIP inspects live kernel addresses via Go's net package.
@@ -80,11 +81,15 @@ func DefaultIfaceHasIP(iface string) bool {
 // NewZTEStockDualWANProvider builds a read-only provider backed by stock ZTE
 // `sendcmd 1 DB p` tables (dualWan, loadbalance, DualWanPrority, WANCIP, WANCPPP).
 func NewZTEStockDualWANProvider() DualWANMetaProvider {
+	sendcmdPath, err := exec.LookPath("sendcmd")
+	if err != nil {
+		return func(context.Context) DualWANMeta { return DualWANMeta{} }
+	}
 	return func(ctx context.Context) DualWANMeta {
 		readTbl := func(name string) string {
 			cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 			defer cancel()
-			out, err := exec.CommandContext(cctx, "sendcmd", "1", "DB", "p", name).Output()
+			out, err := exec.CommandContext(cctx, sendcmdPath, "1", "DB", "p", name).Output()
 			if err != nil {
 				return ""
 			}
@@ -94,10 +99,19 @@ func NewZTEStockDualWANProvider() DualWANMetaProvider {
 		if dualXML == "" || !strings.Contains(dualXML, "<Tbl") {
 			return DualWANMeta{}
 		}
+		dual := parseFirstRowFields(dualXML)
+		if dual["Enable"] == "0" {
+			return DualWANMeta{}
+		}
+		lbXML := readTbl("loadbalance")
+		prioXML := readTbl("DualWanPrority")
+		if dual["Enable"] != "1" && parseFirstRowFields(lbXML)["Enable"] != "1" && parseFirstRowFields(prioXML)["Enable"] != "1" {
+			return DualWANMeta{}
+		}
 		return ParseDualWANMeta(
 			dualXML,
-			readTbl("loadbalance"),
-			readTbl("DualWanPrority"),
+			lbXML,
+			prioXML,
 			readTbl("WANCPPP"),
 			readTbl("WANCIP"),
 		)
@@ -158,14 +172,17 @@ func ParseDualWANMeta(dualXML, lbXML, prioXML, pppXML, ipXML string) DualWANMeta
 	var meta DualWANMeta
 	meta.Enabled = dual["Enable"] == "1" || lb["Enable"] == "1" || prio["Enable"] == "1"
 
-	if rawIPs := strings.TrimSpace(dual["BindIpAddress"]); rawIPs != "" {
-		seen := map[string]struct{}{}
-		for _, part := range strings.Split(rawIPs, ",") {
-			ip := strings.TrimSpace(part)
-			if dualWanIPv4Re.MatchString(ip) && net.ParseIP(ip) != nil {
-				if _, ok := seen[ip]; !ok {
-					seen[ip] = struct{}{}
-					meta.BoundIPs = append(meta.BoundIPs, ip)
+	var boundIPs []string
+	if dual["BindEnable"] == "1" {
+		if rawIPs := strings.TrimSpace(dual["BindIpAddress"]); rawIPs != "" {
+			seen := map[string]struct{}{}
+			for _, part := range strings.Split(rawIPs, ",") {
+				ip := strings.TrimSpace(part)
+				if dualWanIPv4Re.MatchString(ip) && net.ParseIP(ip) != nil {
+					if _, ok := seen[ip]; !ok {
+						seen[ip] = struct{}{}
+						boundIPs = append(boundIPs, ip)
+					}
 				}
 			}
 		}
@@ -182,8 +199,9 @@ func ParseDualWANMeta(dualXML, lbXML, prioXML, pppXML, ipXML string) DualWANMeta
 	switch {
 	case lb["Enable"] == "1":
 		meta.Mode = "load_balance"
-	case dual["BindEnable"] == "1" && len(meta.BoundIPs) > 0:
+	case dual["BindEnable"] == "1" && len(boundIPs) > 0:
 		meta.Mode = "policy_bind"
+		meta.BoundIPs = boundIPs
 	case prio["Enable"] == "1":
 		meta.Mode = "failover"
 	case meta.Enabled:
@@ -217,7 +235,11 @@ func (m *Monitor) refreshDualWANMetaLocked(now time.Time) DualWANMeta {
 	if m.dualWANProvider == nil {
 		return m.dualWANMeta
 	}
-	if !m.dualWANCheckedAt.IsZero() && now.Sub(m.dualWANCheckedAt) < dualWanCacheTT {
+	ttl := dualWanCacheTT
+	if !m.dualWANMeta.Enabled {
+		ttl = dualWanDisabledTT
+	}
+	if !m.dualWANCheckedAt.IsZero() && now.Sub(m.dualWANCheckedAt) < ttl {
 		return m.dualWANMeta
 	}
 	provider := m.dualWANProvider
@@ -226,7 +248,7 @@ func (m *Monitor) refreshDualWANMetaLocked(now time.Time) DualWANMeta {
 	meta := provider(context.Background())
 	m.mu.Lock()
 	m.dualWANMeta = meta
-	m.dualWANCheckedAt = now
+	m.dualWANCheckedAt = m.now()
 	return meta
 }
 
