@@ -1775,3 +1775,42 @@ func TestProbedIWPathUsedForReadinessAndTelemetry(t *testing.T) {
 		t.Fatal(cmd.calls)
 	}
 }
+
+func TestSystemPrefsSyncsLedTimerCfgAndRollsBack(t *testing.T) {
+	csp := newFakeCSP()
+	csp.tables["LedTimerCfg"] = []map[string]string{{"LedSchedule": "1", "LedOpenTime": "0", "LedCloseTime": "0"}}
+	eng := NewEngine(Options{
+		ConfigDir: t.TempDir(),
+		FS:        newMemFS(),
+		Cmd:       csp,
+		Capabilities: &Capabilities{
+			HasSendcmd: true,
+			CSPTables:  map[string]bool{"LEDCfg": true, "LedTimerCfg": true},
+		},
+	})
+	defer eng.Close()
+
+	ledOff := false
+	res, err := eng.SystemPrefs(context.Background(), SystemPrefsRequest{LEDEnabled: &ledOff})
+	if err != nil || !res.Applied {
+		t.Fatalf("SystemPrefs LED off failed: err=%v res=%+v", err, res)
+	}
+	csp.mu.Lock()
+	gotLED := csp.tables["LEDCfg"][0]["EnableLEDCfg"]
+	gotSched := csp.tables["LedTimerCfg"][0]["LedSchedule"]
+	csp.mu.Unlock()
+	if gotLED != "0" || gotSched != "0" {
+		t.Fatalf("after LED off: EnableLEDCfg=%q LedSchedule=%q, want 0/0", gotLED, gotSched)
+	}
+
+	if _, err := eng.Cancel(context.Background(), res.TransactionID); err != nil {
+		t.Fatalf("Cancel SystemPrefs: %v", err)
+	}
+	csp.mu.Lock()
+	gotLED = csp.tables["LEDCfg"][0]["EnableLEDCfg"]
+	gotSched = csp.tables["LedTimerCfg"][0]["LedSchedule"]
+	csp.mu.Unlock()
+	if gotLED != "1" || gotSched != "1" {
+		t.Fatalf("after rollback: EnableLEDCfg=%q LedSchedule=%q, want 1/1", gotLED, gotSched)
+	}
+}

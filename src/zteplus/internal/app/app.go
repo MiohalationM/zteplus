@@ -548,12 +548,44 @@ func (a *App) dpBlocked() bool {
 	return a.dpEngineBlockedErr() != nil
 }
 
+func (a *App) healStockDevAndLegacySSH(ctx context.Context, cfg config.Config) {
+	// Never touch host /dev or /Plugin/ssh32/start.sh in offline tests (mock Plane)
+	// or on non-ZTE platforms (Generic / OpenWrt / MiWiFi).
+	if a.opts.Plane != nil {
+		return
+	}
+	if a.plat != nil && !a.plat.SupportsStockTuning() {
+		return
+	}
+	if !(platform.ZTEAdapter{}).Detect(ctx, nil) {
+		return
+	}
+	res, err := platform.HealShadowedDev(cfg.RuntimeDir)
+	if err != nil {
+		a.log.Printf("devheal: restore shadowed /dev failed: %v", err)
+	} else if !res.Skipped && (res.RestoredNodes > 0 || res.RestoredDirs > 0 || res.RestoredLinks > 0) {
+		a.log.Printf("devheal: restored missing factory /dev entries (nodes=%d dirs=%d links=%d errors=%d)",
+			res.RestoredNodes, res.RestoredDirs, res.RestoredLinks, res.Errors)
+	}
+	patched, err := platform.PatchLegacySSHDevtmpfsScript(
+		"/Plugin/ssh32/start.sh",
+		cfg.Plugins.FlashFloorBytes,
+		a.flashFree,
+	)
+	if err != nil {
+		a.log.Printf("devheal: patch /Plugin/ssh32/start.sh skipped: %v", err)
+	} else if patched {
+		a.log.Printf("devheal: patched legacy /Plugin/ssh32/start.sh to preserve factory /dev nodes on reboot")
+	}
+}
+
 // Start brings the daemon up in the mandated order.
 func (a *App) Start(ctx context.Context) (outcomeErr error) {
 	defer func() { a.recordOutcome("system.start", outcomeErr) }()
 	a.live.Store(true)
 	cfg := a.store.Get()
 	a.sweepStaleUpdateStagingFiles(cfg.RuntimeDir)
+	a.healStockDevAndLegacySSH(ctx, cfg)
 	// 1. Clock guard first: never start TLS-dependent work on a 1970 clock.
 	a.setClockResult(a.clockStartup(ctx))
 	// 2. Verify the iptables generation before touching anything.

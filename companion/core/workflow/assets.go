@@ -187,17 +187,59 @@ running() {
     return 1
 }
 
+sync_dev_nodes() (
+    src_dir="$1"
+    dst_dir="$2"
+    for s in "$src_dir"/*; do
+        [ -e "$s" ] || [ -L "$s" ] || continue
+        name=${s##*/}
+        [ "$name" = "pts" ] && continue
+        d="$dst_dir/$name"
+        if [ -d "$s" ] && [ ! -L "$s" ]; then
+            [ -L "$d" ] && continue
+            if [ ! -e "$d" ]; then
+                cp -a "$s" "$d" 2>/dev/null
+            elif [ -d "$d" ]; then
+                sync_dev_nodes "$s" "$d"
+            fi
+        elif [ ! -e "$d" ] && [ ! -L "$d" ]; then
+            cp -a "$s" "$d" 2>/dev/null
+        fi
+    done
+)
+
 {
     echo "[$(date)] ssh-boot: begin"
 
-    # The factory /dev lives on the read-only rootfs, so there is no /dev/pts and
-    # dropbear cannot allocate a PTY. devtmpfs gives a writable /dev; devpts then
-    # provides ptmx/pts for interactive sessions.
+    # The factory /dev lives on the read-only rootfs and contains static ZTE
+    # kernel device nodes (e.g. /dev/boardcfg for LED ioctls, /dev/switch_dev
+    # for WAN/LAN link status) that devtmpfs does not auto-create. Pre-populate
+    # the singleton devtmpfs superblock before mounting it onto /dev so stock
+    # daemons never see missing device nodes.
     if [ ! -d /dev/pts ]; then
-        mount -t devtmpfs devtmpfs /dev 2>/dev/null
+        DEVTMP="/var/run/.zteplus-devtmp-$$"
+        mkdir -p "$DEVTMP" 2>/dev/null
+        if mount -t devtmpfs devtmpfs "$DEVTMP" 2>/dev/null; then
+            sync_dev_nodes /dev "$DEVTMP"
+            [ -d "$DEVTMP/pts" ] || mkdir -p "$DEVTMP/pts" 2>/dev/null
+            mount -t devtmpfs devtmpfs /dev 2>/dev/null
+            umount "$DEVTMP" 2>/dev/null
+        else
+            mount -t devtmpfs devtmpfs /dev 2>/dev/null
+        fi
+        rmdir "$DEVTMP" 2>/dev/null
         [ -d /dev/pts ] || mkdir -p /dev/pts 2>/dev/null
         mount -t devpts devpts /dev/pts 2>/dev/null
         echo "devpts: ptmx=$(ls /dev/pts 2>/dev/null | wc -l) entries"
+    fi
+    if grep ' /dev devtmpfs ' /proc/mounts >/dev/null 2>&1 && { [ ! -e /dev/boardcfg ] || [ ! -e /dev/switch_dev ]; }; then
+        ORIGROOT="/var/run/.zteplus-origroot-$$"
+        mkdir -p "$ORIGROOT" 2>/dev/null
+        if mount -o bind / "$ORIGROOT" 2>/dev/null; then
+            [ -d "$ORIGROOT/dev" ] && sync_dev_nodes "$ORIGROOT/dev" /dev
+            umount "$ORIGROOT" 2>/dev/null
+        fi
+        rmdir "$ORIGROOT" 2>/dev/null
     fi
 
     chmod 700 "$BASE/dbd" 2>/dev/null

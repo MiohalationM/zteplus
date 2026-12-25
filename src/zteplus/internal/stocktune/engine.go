@@ -2234,6 +2234,19 @@ func (e *Engine) SystemPrefs(ctx context.Context, req SystemPrefsRequest) (Actio
 				Before: rows[0].Fields["EnableLEDCfg"], After: after,
 			})
 		}
+		// Keep LedTimerCfg.0.LedSchedule in sync when present on models such as
+		// BE5100 (4B8) and BE7200 Pro+ (8B4), matching stock Web UI behavior.
+		if rawTimer, _, timerErr := e.cmd.Run(ctx, "sendcmd", "1", "DB", "p", "LedTimerCfg"); timerErr == nil {
+			if tRows, _ := ParseCSPRows(rawTimer, false); len(tRows) > 0 {
+				if prevSched, hasField := tRows[0].Fields["LedSchedule"]; hasField && prevSched != after {
+					changes = append(changes, ChangeItem{
+						Kind: "csp_set", Key: "csp:LedTimerCfg:0:LedSchedule",
+						Table: "LedTimerCfg", Row: 0, Field: "LedSchedule",
+						Before: prevSched, After: after,
+					})
+				}
+			}
+		}
 	}
 
 	if req.DynQoSEnabled != nil || req.DynQoSUpMbps != nil || req.DynQoSDownMbps != nil {
