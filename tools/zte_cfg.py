@@ -147,6 +147,19 @@ DEVICE_PROFILES = [
         "port_control_table": "PortControl",
         "port_control_server": "TELNET",
     },
+    {
+        "id": "sr1010",
+        "display_name": "中兴星云 MAX（ZXSLC SR1010）",
+        "model": "星云 MAX / ZXSLC SR1010",
+        "board_type": "SR1010",
+        "aliases": ["星云MAX", "NebulaMax"],
+        "keys": [("SR1010Key05100001", "SR1010Iv05100001")],
+        "chunk_size": 65536,
+        "firmware_min": "V1.0.0.2B7.8000",
+        "telnet_table": "TelnetCfg",
+        "port_control_table": "PortControl",
+        "port_control_server": "TELNET",
+    },
 ]
 
 _EXPLICIT_BOARD_RE = re.compile(r"\b(?:SR|E)\d{4}[A-Z0-9]*\b", re.ASCII)

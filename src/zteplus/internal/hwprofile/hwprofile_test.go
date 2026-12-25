@@ -409,6 +409,34 @@ func TestProbeSR7420ProPorts(t *testing.T) {
 	}
 }
 
+func TestProbeSR1010WiredStandardPorts(t *testing.T) {
+	fs := &fakeFS{
+		files: map[string]string{
+			"/proc/capability/boardtype": "type: SR1010\ncpuname: ZX279133\ncpuprocess: 2\ntotalram: 512M\nflashsize: 128M\n",
+			"/proc/meminfo":              "MemTotal: 456972 kB\n",
+			"/proc/capability/ethernetmac": "IfName Speed Duplex\n" +
+				"eth0 2500Mbps full\neth1 2500Mbps full\neth2 2500Mbps full\neth3 2500Mbps full\neth4 2500Mbps full\nwan_lport: 0\n",
+			"/proc/capability/portinfo":   "wan : 16\nlan : 3\nusb : 1\n",
+			"/sys/class/net/eth0/carrier": "1\n",
+		},
+	}
+	p := Probe(context.Background(), fs, nil)
+	if p.BoardType != "SR1010" || p.Tier != TierStandard || p.WiFiVendor != "generic" || p.HasMLO || !p.USB.Present {
+		t.Fatalf("unexpected SR1010 hardware profile: %+v", p)
+	}
+	if len(p.Ports) != 5 {
+		t.Fatalf("SR1010 ports: %+v", p.Ports)
+	}
+	for i := range p.Ports {
+		if p.Ports[i].MaxSpeedMbps != 2500 {
+			t.Errorf("SR1010 port %d: got %d Mbps, want 2500", i, p.Ports[i].MaxSpeedMbps)
+		}
+	}
+	if !p.HasCapability(Cap25G) || !p.HasCapability(CapUSB) {
+		t.Fatalf("SR1010 missing expected capabilities: %+v", p.Capabilities)
+	}
+}
+
 func TestClassifyTierFallbackWithoutBoardType(t *testing.T) {
 	if got := ClassifyTier(0, 413<<20); got != TierStandard {
 		t.Fatalf("413 MiB MemTotal = %q, want standard", got)

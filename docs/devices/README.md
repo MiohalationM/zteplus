@@ -13,6 +13,7 @@
 | 型号（后台代号） | 支持级别 / 运行档位 | SoC & 架构 | 内核 | 内存 / 扩展分区 | 无线方案 | 开机自启机制 | 验证固件 | 详细档案 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **中兴问天 BE7200 Max**<br />`ZXSLC SR7420` | Tier 2 完整版<br />`增强档 · 1G` | 中兴 `ZX279133` 双核 `aarch64` | `Linux 5.4` | `1 GiB` / `/Plugin` `64 MiB`（装后余 `57.36 MiB`） | 高通 Wi-Fi 7（`wlanconfig`/`apstats`） | `PluginInfo` | `V1.0.0.2B4.8000` | [`SR7420.md`](SR7420.md) |
+| **中兴星云 MAX**<br />`ZXSLC SR1010` | Tier 2 完整版<br />`标准档 · 512M` | 中兴 `ZX279133` 双核 A53 `aarch64` @ 1 GHz（无 AES-CE） | `Linux 5.4` | `512 MiB` / `/Plugin` `40 MiB`（装后余 `27.61 MiB`） | 纯有线全 2.5G（无内置 Wi-Fi） | `PluginInfo` | `V1.0.0.2B7.8000` | [`SR1010.md`](SR1010.md) |
 | **中兴问天 BE7200 Pro+**<br />`ZXSLC SR7410` | Tier 2 完整版<br />`增强档 · 1G` | 中兴 `ZX279133` 双核 A53 `aarch64` @ 1 GHz（无 AES-CE） | `Linux 5.4` | `1 GiB` / `/Plugin` `42 MiB`（装后余 `30.6–31.4 MiB`） | 双高通 `QCN6224` Wi-Fi 7（`wlanconfig`/`apstats`） | `PluginInfo` | `V1.0.0.7B4.8000+`（实测 `7B4`/`8B4`） | [`SR7410.md`](SR7410.md) |
 | **中兴问天 BE6800 Pro+**<br />`ZXSLC SR7310` | Tier 2 完整版<br />`标准档 · 512M` | `ZX279133` 双核 A53 `aarch64` @ 1 GHz（无 AES-CE） | `Linux 5.4` | `512 MiB` / `/Plugin` `30 MiB`（装后余 `17.0 MiB`） | 联发科 `MT7992` Wi-Fi 7 | `PluginInfo` | `V1.0.0.4B8.8000+` | [`SR7310.md`](SR7310.md) |
 | **中兴巡天 BE5100 Pro+**<br />`ZXSLC SR7110`（`E3710P`） | Tier 2 完整版<br />`标准档 · 512M` | `ZX279133` 双核 A53 `aarch64` @ 1 GHz（无 AES-CE） | `Linux 5.4` | `512 MiB` / `/Plugin` `30 MiB`（装后余 `20.1 MiB`） | 联发科 `MT7992` Wi-Fi 7 | `PluginInfo` | `V1.0.0.4B8.8000+` | [`SR7110.md`](SR7110.md) |

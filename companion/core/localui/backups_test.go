@@ -694,7 +694,11 @@ func TestUIContainsSR7310FallbackProfileOptions(t *testing.T) {
 	if got := strings.Count(html, wantOpt7420); got != 1 {
 		t.Fatalf("expected 1 sr7420 fallback option in index.html, got %d", got)
 	}
-	const wantAuto = `<option value="auto">自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / AX3000）</option>`
+	const wantOpt1010 = `<option value="sr1010">中兴星云 MAX（ZXSLC SR1010）</option>`
+	if got := strings.Count(html, wantOpt1010); got != 1 {
+		t.Fatalf("expected 1 sr1010 fallback option in index.html, got %d", got)
+	}
+	const wantAuto = `<option value="auto">自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000）</option>`
 	if got := strings.Count(html, wantAuto); got != 1 {
 		t.Fatalf("expected 1 updated auto option in index.html, got %d", got)
 	}
@@ -707,6 +711,9 @@ func TestUIContainsSR7310FallbackProfileOptions(t *testing.T) {
 	}
 	if !strings.Contains(string(jsBytes), "BE7200 Max") {
 		t.Fatal("app.js auto option fallback missing BE7200 Max")
+	}
+	if !strings.Contains(string(jsBytes), "星云 MAX") {
+		t.Fatal("app.js auto option fallback missing 星云 MAX")
 	}
 }
 

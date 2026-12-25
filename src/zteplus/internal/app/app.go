@@ -2049,6 +2049,8 @@ func (a *App) displayModelName(cfg config.Config) string {
 				return "BE7200 Pro+ / ZXSLC SR7410"
 			case upBoard == "SR7420":
 				return "BE7200 Max / ZXSLC SR7420"
+			case upBoard == "SR1010":
+				return "星云 MAX / ZXSLC SR1010"
 			case strings.Contains(upBoard, "SR7310"):
 				return "BE6800 Pro+ / ZXSLC SR7310"
 			case strings.Contains(upBoard, "E3710P") || strings.Contains(upBoard, "SR7110"):

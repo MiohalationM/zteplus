@@ -1,6 +1,6 @@
 # 兼容性矩阵
 
-当前公开发行版本为 **`v2.1.0`**（主程序正式版，插件生态与 USB 扩展存储标注 Beta），已登记 **7 款**中兴原厂路由器（其中 6 款完成实机验收，问天 BE7200 Max 已完成装机/运行/重启实测、卸载待补验）。下表的实机标记适用于档案中记录的固件与功能。
+当前公开发行版本为 **`v2.1.0`**（主程序正式版，插件生态与 USB 扩展存储标注 Beta），已登记 **8 款**中兴原厂路由器（其中 6 款完成实机验收，问天 BE7200 Max 与星云 MAX 已完成装机与运行实测、部分验收项待补验）。下表的实机标记适用于档案中记录的固件与功能。
 
 | 新增功能 | 首发目标 | 当前证据与后续验证 |
 |---|---|---|
@@ -19,6 +19,7 @@
 | 机型 | 后台型号 | 固件 | Tier 1 (`ZTEPlus-Tool`) | Tier 2 (`ZTEPlus`) | 说明 |
 | --- | --- | --- | :---: | :---: | --- |
 | **问天 BE7200 Max** | **ZXSLC SR7420** | **V1.0.0.2B4.8000** | 🟡 冷备与公钥 SSH 已实测 | 🟡 完整版安装、重启自启已实测 | 与 SR7410 共用容器格式，需结合原厂 Web 和 `DevInfo` 识别。1 GiB RAM、4×2.5G 与 1×10G，`/Plugin` 64 MiB。卸载和彻底还原待验，详见 [SR7420 真机档案](devices/SR7420.md) |
+| **星云 MAX** | **ZXSLC SR1010** | **V1.0.0.2B7.8000** | 🟡 冷备与公钥 SSH 已实测 | 🟡 完整版安装与运行已实测 | 纯有线全 2.5G 主路由（`ZX279133` + 512 MiB DDR + 128 MiB NAND + 5×2.5G + USB 3.0 + `/proc/tempsensor`，`/Plugin` 40 MiB，装后余 `27.61 MiB`）；Type-4 密钥 `SR1010Key05100001` 往返一致，`PluginInfo` 独立行注册与 `health_check` 均通过。重启自启与卸载还原待验，详见 [SR1010 真机档案](devices/SR1010.md) |
 | **问天 BE7200 Pro+** | **ZXSLC SR7410** | **V1.0.0.7B4.8000+**（实测 `7B4` / `8B4`） | ✅ **真机验证** | ✅ **真机验证** | 已完成 `7B4` 与 `8B4` 全链路真机验收：Type-4 冷备往返校验、纯原厂 Web 开 Telnet、独立 `PluginInfo` 永久 SSH 与 `:9099` 双冷启自启、`7B4 → 8B4` 官方直连跨槽升级自启、高通 Wi-Fi 7 `wlanconfig`/`apstats` 识别、`96 MiB` tmpfs 及 `standard` / `full` 零残留还原原厂（安装后 `/Plugin` 仍余 `30.6–31.4 MiB`），详见 [`docs/devices/SR7410.md`](devices/SR7410.md) 与 [`docs/devices/CASE-STUDY-SR7410.md`](devices/CASE-STUDY-SR7410.md) |
 | **问天 BE6800 Pro+** | **ZXSLC SR7310** | **V1.0.0.4B8.8000+** | ✅ **真机验证** | ✅ **真机验证** | 与 BE5100 同属 4B8 固件族（`ZX279133` + 512 MiB DDR + 128 MiB NAND + MT7992 Wi-Fi 7 + 双 2.5G/三 1G + `/proc/tempsensor`）；已完成 Type-4 冷备往返校验（`SR7110Key80718010`）、纯原厂 Web 开 Telnet、独立 `PluginInfo` 永久 SSH 与 `:9099` / `ZTEPLUS_DNS6_GUARD` 双冷启自启、标准卸载零残留与复装验收（安装后 `/Plugin` 仍余 `17.0 MiB`），详见 [`docs/devices/SR7310.md`](devices/SR7310.md) |
 | **巡天 BE5100 Pro+** | **ZXSLC SR7110**（主板 `E3710P`） | **V1.0.0.4B8.8000+** | ✅ **真机验证** | ✅ **真机验证** | 与 BE5100 / SR7310 同属 4B8 固件族（`ZX279133` + 512 MiB DDR + 128 MiB NAND + MT7992 Wi-Fi 7 + 双 2.5G/双 1G + `/proc/tempsensor`）；已完成 Type-4 纯净冷备往返校验（实机发现并修复 `plain_size % 16 == 0` 满块补零边界）、纯原厂 Web 开 Telnet、独立 `PluginInfo` 永久 SSH 与 `:9099` / `ZTEPLUS_DNS6_GUARD` 双冷启自启、Level-3 微创写/回滚与 `standard`/`full` 零残留彻底还原原厂（安装后 `/Plugin` 仍余 `20.1 MiB`），详见 [`docs/devices/SR7110.md`](devices/SR7110.md) |

@@ -26,6 +26,9 @@ func FirmwareBaselineFor(board, name, current string) string {
 	if board == "SR7420" || (board == "" && (name == "ZXSLC SR7420" || name == "BE7200 MAX / ZXSLC SR7420")) {
 		return "V1.0.0.2B4.8000"
 	}
+	if board == "SR1010" || (board == "" && (name == "ZXSLC SR1010" || name == "星云 MAX / ZXSLC SR1010")) {
+		return "V1.0.0.2B7.8000"
+	}
 	ident := board + " " + name
 	isBE5100 := strings.Contains(ident, "SR7100") || (strings.Contains(ident, "BE5100") &&
 		!strings.Contains(ident, "BE5100 PRO") && !strings.Contains(ident, "SR7110") && !strings.Contains(ident, "E3710P"))
