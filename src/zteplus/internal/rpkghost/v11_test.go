@@ -1113,3 +1113,85 @@ func TestV11ClearRollbackInternalAndUSB(t *testing.T) {
 		}
 	})
 }
+
+func TestV11RuntimeUpgradePrunesSupersededExecCacheOnConsumerStop(t *testing.T) {
+	if _, err := exec.LookPath("xz"); err != nil {
+		t.Skip("xz binary not available")
+	}
+	root := t.TempDir()
+	run := t.TempDir()
+	m, err := New(Options{
+		Root:          root,
+		Runtime:       run,
+		LANIP:         netip.MustParseAddr("127.0.0.1"),
+		Free:          func(string) (int64, error) { return 64 << 20, nil },
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.StopAll(context.Background()); _ = m.Close() }()
+
+	packBox := func(ver string) []byte {
+		var xzBuf bytes.Buffer
+		cmd := exec.Command("xz", "-z", "-c")
+		cmd.Stdin = strings.NewReader("#!/bin/sh\n# box " + ver + "\necho " + ver + "\n")
+		cmd.Stdout = &xzBuf
+		if err := cmd.Run(); err != nil {
+			t.Fatal(err)
+		}
+		return packTestPlugin(t, rpkg.Manifest{
+			Format: 1, ID: "zteplus-box", Name: "Box", Version: ver,
+			Arch: rpkg.ArchAny, Kind: rpkg.KindRuntime, Entry: "bin/box", EntryMode: rpkg.EntryModeXZRuntime,
+		}, map[string]string{"bin/box.xz": xzBuf.String()}, false)
+	}
+
+	v1 := packBox("2.2.0")
+	if _, err := m.Install(context.Background(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	consumer := packTestPlugin(t, rpkg.Manifest{
+		Format: 1, ID: "box-app", Name: "Box App", Version: "1.0.0",
+		Arch: rpkg.ArchAny, Kind: rpkg.KindService, Entry: "bin/run.sh",
+		RequiresPkg: &rpkg.PackageDependency{ID: "zteplus-box", MinVersion: "2.2.0"},
+	}, map[string]string{"bin/run.sh": "#!/bin/sh\nsleep 30\n"}, false)
+	if _, err := m.Install(context.Background(), bytes.NewReader(consumer), int64(len(consumer)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(context.Background(), "box-app"); err != nil {
+		t.Fatal(err)
+	}
+	cacheEntries := func() []string {
+		es, _ := os.ReadDir(filepath.Join(run, ".exec-cache"))
+		var out []string
+		for _, e := range es {
+			if e.IsDir() {
+				out = append(out, e.Name())
+			}
+		}
+		return out
+	}
+	before := cacheEntries()
+	if len(before) != 1 {
+		t.Fatalf("expected 1 exec-cache entry for box 2.2.0, got %v", before)
+	}
+	oldDigest := before[0]
+
+	// Upgrade box while box-app is running: old digest stays pinned until box-app stops/restarts.
+	v2 := packBox("2.3.0")
+	if _, err := m.Install(context.Background(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(run, ".exec-cache", oldDigest)); err != nil {
+		t.Fatalf("expected old digest kept while running consumer uses it: %v", err)
+	}
+
+	// Restart consumer onto box 2.3.0: stopLocked clears depBin and prunes superseded 2.2.0 cache immediately!
+	if _, err := m.Restart(context.Background(), "box-app"); err != nil {
+		t.Fatal(err)
+	}
+	after := cacheEntries()
+	if len(after) != 1 || after[0] == oldDigest {
+		t.Fatalf("expected superseded exec-cache digest %s pruned on consumer restart, got %v", oldDigest, after)
+	}
+}

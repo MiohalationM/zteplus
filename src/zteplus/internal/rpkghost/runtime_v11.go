@@ -317,9 +317,9 @@ func (m *Manager) referencedExecCacheDigestsLocked() map[string]bool {
 		if p.rec.EntrySHA256 != "" {
 			refs[p.rec.EntrySHA256] = true
 		}
-		if p.rec.PrevEntrySHA256 != "" {
-			refs[p.rec.PrevEntrySHA256] = true
-		}
+		// Inactive rollback slots stay compressed on flash and re-decompress on
+		// demand; live processes using a superseded runtime stay pinned via
+		// p.depBin and activeCacheDigests until they stop or restart.
 		if p.depBin != "" && (p.proc != nil || p.startDone != nil) {
 			if dig := m.execCacheDigestFromPath(p.depBin); dig != "" {
 				refs[dig] = true

@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -758,5 +760,138 @@ func TestRPKGPublicInstallDependencyGatesAndReasons(t *testing.T) {
 	_ = json.Unmarshal(raw2, &m2)
 	if res2.StatusCode != http.StatusConflict || m2["error"] != "runtime_unavailable" || m2["reason"] != "quarantined" {
 		t.Fatalf("quarantined runtime install = %d %s", res2.StatusCode, raw2)
+	}
+}
+
+type cancelObservingRPKGBackend struct {
+	*devmock.SignedRouter
+	mu            sync.Mutex
+	installCtxErr error
+	actionCtxErr  error
+	installDone   chan struct{}
+	actionDone    chan struct{}
+	cancelClient  func()
+}
+
+func (b *cancelObservingRPKGBackend) RPKGInstall(ctx context.Context, r io.ReaderAt, size int64, pub ed25519.PublicKey, repo string, assetID int64) (rpkghost.Item, error) {
+	defer close(b.installDone)
+	if b.cancelClient != nil {
+		b.cancelClient()
+		time.Sleep(30 * time.Millisecond)
+	}
+	b.mu.Lock()
+	b.installCtxErr = ctx.Err()
+	b.mu.Unlock()
+	if ctx.Err() != nil {
+		return rpkghost.Item{}, ctx.Err()
+	}
+	return rpkghost.Item{ID: "self-tunnel", Manifest: rpkg.Manifest{ID: "self-tunnel", Version: "1.1.0"}}, nil
+}
+
+func (b *cancelObservingRPKGBackend) RPKGRestart(ctx context.Context, id string) (rpkghost.Item, error) {
+	defer close(b.actionDone)
+	if b.cancelClient != nil {
+		b.cancelClient()
+		time.Sleep(30 * time.Millisecond)
+	}
+	b.mu.Lock()
+	b.actionCtxErr = ctx.Err()
+	b.mu.Unlock()
+	if ctx.Err() != nil {
+		return rpkghost.Item{}, ctx.Err()
+	}
+	return rpkghost.Item{ID: id, Running: true}, nil
+}
+
+func TestRPKGInstallAndActionSurviveClientDisconnect(t *testing.T) {
+	be, err := devmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(be.Close)
+	hash, _ := auth.HashPassword("test-password-123")
+	_ = be.SetPasswordHash(hash)
+	host, err := rpkghost.New(rpkghost.Options{
+		Root:          filepath.Join(t.TempDir(), "rpkg"),
+		Runtime:       filepath.Join(t.TempDir(), "run"),
+		Floor:         1024,
+		Free:          func(string) (int64, error) { return 50 << 20, nil },
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host.StopAll(context.Background()) })
+
+	obs := &cancelObservingRPKGBackend{
+		SignedRouter: &devmock.SignedRouter{Backend: be, Host: host},
+		installDone:  make(chan struct{}),
+		actionDone:   make(chan struct{}),
+	}
+	srv := server.New(obs, server.Config{SessionTTL: 0, DevMock: true})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	c := newClient(t, ts)
+	c.login()
+
+	// 1. Install commit continues even if the uploading client disconnects mid-install (e.g. upgrading ssh-tunnel over itself).
+	src := t.TempDir()
+	mb, _ := json.Marshal(rpkg.Manifest{
+		Format: 1, ID: "self-tunnel", Name: "Self Tunnel", Version: "1.1.0",
+		Arch: rpkg.ArchAny, Kind: rpkg.KindService, Entry: "bin/run.sh",
+	})
+	_ = os.MkdirAll(filepath.Join(src, "bin"), 0o755)
+	_ = os.WriteFile(filepath.Join(src, "manifest.json"), mb, 0o644)
+	_ = os.WriteFile(filepath.Join(src, "bin", "run.sh"), []byte("#!/bin/sh\nsleep 1\n"), 0o755)
+	var pkgBuf bytes.Buffer
+	if _, err := rpkg.Pack(context.Background(), src, &pkgBuf, rpkg.PackOptions{Format: "tar.gz"}); err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, _ := mw.CreateFormFile("package", "self-tunnel.rpkg")
+	_, _ = fw.Write(pkgBuf.Bytes())
+	_ = mw.Close()
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	obs.cancelClient = cancelReq
+	req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, ts.URL+"/api/v1/rpkg/install", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set(auth.CSRFHeader, c.csrf)
+	for _, ck := range c.jar {
+		req.AddCookie(ck)
+	}
+	_, _ = c.hc.Do(req)
+	select {
+	case <-obs.installDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("install handler did not complete")
+	}
+	obs.mu.Lock()
+	installErr := obs.installCtxErr
+	obs.mu.Unlock()
+	if installErr != nil {
+		t.Fatalf("install ctx was canceled on client disconnect: %v", installErr)
+	}
+
+	// 2. Restart action continues even if client disconnects mid-restart.
+	actCtx, cancelAct := context.WithCancel(context.Background())
+	obs.cancelClient = cancelAct
+	actReq, _ := http.NewRequestWithContext(actCtx, http.MethodPost, ts.URL+"/api/v1/rpkg/self-tunnel/restart", nil)
+	actReq.Header.Set(auth.CSRFHeader, c.csrf)
+	for _, ck := range c.jar {
+		actReq.AddCookie(ck)
+	}
+	_, _ = c.hc.Do(actReq)
+	select {
+	case <-obs.actionDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("action handler did not complete")
+	}
+	obs.mu.Lock()
+	actErr := obs.actionCtxErr
+	obs.mu.Unlock()
+	if actErr != nil {
+		t.Fatalf("action ctx was canceled on client disconnect: %v", actErr)
 	}
 }

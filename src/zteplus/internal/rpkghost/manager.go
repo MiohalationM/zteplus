@@ -3158,6 +3158,9 @@ func (m *Manager) stopLocked(ctx context.Context, p *managedPlugin) error {
 	p.ports = activePorts{}
 	p.depDir = ""
 	p.depBin = ""
+	if depBin != "" {
+		m.pruneExecCacheLocked()
+	}
 	p.healthFails, p.healthState, p.healthProbing = 0, "", false
 	p.runtimeSummary = nil
 	dir := m.runtimeDir(id)

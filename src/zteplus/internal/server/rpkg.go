@@ -552,6 +552,8 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 		}
 	}
 
+	installCtx, installCancel := context.WithTimeout(context.WithoutCancel(r.Context()), marketInstallTimeout)
+	defer installCancel()
 	var (
 		item rpkghost.Item
 		ierr error
@@ -559,18 +561,18 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 	switch storageTarget {
 	case rpkghost.StorageUSB:
 		if optBe, ok := s.be.(rpkgInstallOptsBackend); ok {
-			item, ierr = optBe.RPKGInstallWithOptions(r.Context(), tmp, pkgSize, pubKey, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB, CheckDeps: true})
+			item, ierr = optBe.RPKGInstallWithOptions(installCtx, tmp, pkgSize, pubKey, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageUSB, CheckDeps: true})
 		} else {
 			ierr = rpkghost.ErrUSBUnavailable
 		}
 	case rpkghost.StorageInternal:
 		if optBe, ok := s.be.(rpkgInstallOptsBackend); ok {
-			item, ierr = optBe.RPKGInstallWithOptions(r.Context(), tmp, pkgSize, pubKey, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageInternal, CheckDeps: true})
+			item, ierr = optBe.RPKGInstallWithOptions(installCtx, tmp, pkgSize, pubKey, "", 0, rpkghost.InstallOptions{Storage: rpkghost.StorageInternal, CheckDeps: true})
 		} else {
-			item, ierr = b.RPKGInstall(r.Context(), tmp, pkgSize, pubKey, "", 0)
+			item, ierr = b.RPKGInstall(installCtx, tmp, pkgSize, pubKey, "", 0)
 		}
 	default:
-		item, ierr = b.RPKGInstall(r.Context(), tmp, pkgSize, pubKey, "", 0)
+		item, ierr = b.RPKGInstall(installCtx, tmp, pkgSize, pubKey, "", 0)
 	}
 	if ierr != nil {
 		if writeMissingDependencyError(w, ierr) {
@@ -688,21 +690,23 @@ func (s *Server) handleRPKGAction(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	op := r.PathValue("action")
+	actionCtx, actionCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+	defer actionCancel()
 	var (
 		item rpkghost.Item
 		err  error
 	)
 	switch op {
 	case "start":
-		item, err = b.RPKGStart(r.Context(), id)
+		item, err = b.RPKGStart(actionCtx, id)
 	case "stop":
-		item, err = b.RPKGStop(r.Context(), id)
+		item, err = b.RPKGStop(actionCtx, id)
 	case "restart":
-		item, err = b.RPKGRestart(r.Context(), id)
+		item, err = b.RPKGRestart(actionCtx, id)
 	case "rollback":
-		item, err = b.RPKGRollback(r.Context(), id)
+		item, err = b.RPKGRollback(actionCtx, id)
 	case "remove":
-		err = b.RPKGRemove(r.Context(), id)
+		err = b.RPKGRemove(actionCtx, id)
 		if err == nil {
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
