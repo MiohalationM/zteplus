@@ -830,14 +830,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--show-key-hints", action="store_true", help="Show unmasked local Type-4 key-family strings (local developer use only)")
     p_pull.set_defaults(func=cmd_pull)
 
-    p_audit = sub.add_parser("audit", help="Run 100% offline reverse-engineering audit on a local archived firmware directory")
+    p_audit = sub.add_parser("audit", help="Run 100%% offline reverse-engineering audit on a local archived firmware directory")
     p_audit.add_argument("archive_dir", help="Local firmware archive directory (e.g. work/sr7310/fw-4B8)")
     p_audit.add_argument("--json", action="store_true", help="Emit JSON output")
     p_audit.add_argument("--write", action="store_true", help="Write reverse-summary.md & reverse-summary.json into archive_dir")
     p_audit.add_argument("--show-key-hints", action="store_true", help="Show unmasked local Type-4 key-family strings (local developer use only)")
     p_audit.set_defaults(func=cmd_audit)
 
-    p_diff = sub.add_parser("diff", help="Run 100% offline cross-firmware diff between two local archive directories")
+    p_diff = sub.add_parser("diff", help="Run 100%% offline cross-firmware diff between two local archive directories")
     p_diff.add_argument("old_dir", help="Baseline archive directory (e.g. work/sr7410/fw-7B4)")
     p_diff.add_argument("new_dir", help="Upgraded archive directory (e.g. work/sr7410/fw-8B4)")
     p_diff.add_argument("--json", action="store_true", help="Emit JSON output")
