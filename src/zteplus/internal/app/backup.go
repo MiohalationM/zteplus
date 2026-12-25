@@ -321,6 +321,18 @@ func (a *App) checkBackup(_ context.Context, p *portableSettings, client string)
 	return info, nil
 }
 
+func (a *App) captureExportSettings() (portableSettings, error) {
+	// Capture plugin recipes before taking feedMu so lock order stays clean
+	// and callers never invoke m.List() under modeMu.
+	recipes := a.capturePluginRecipes()
+	a.feedMu.Lock()
+	defer a.feedMu.Unlock()
+	if a.restorePending {
+		return portableSettings{}, errors.New("正在恢复配置")
+	}
+	return a.captureSettingsWithRecipes(a.store.Get(), recipes)
+}
+
 func (a *App) Backup(ctx context.Context, req server.BackupRequest) (server.BackupResult, error) {
 	var p portableSettings
 	var info server.BackupResult
@@ -328,15 +340,7 @@ func (a *App) Backup(ctx context.Context, req server.BackupRequest) (server.Back
 		return info, errors.New("未知备份操作")
 	}
 	if req.Action == "export" {
-		// Capture plugin recipes before taking feedMu so lock order stays clean
-		// and callers never invoke m.List() under modeMu.
-		recipes := a.capturePluginRecipes()
-		a.feedMu.Lock()
-		defer a.feedMu.Unlock()
-		if a.restorePending {
-			return info, errors.New("正在恢复配置")
-		}
-		p, err := a.captureSettingsWithRecipes(a.store.Get(), recipes)
+		p, err := a.captureExportSettings()
 		if err != nil {
 			return info, err
 		}

@@ -278,6 +278,19 @@ details[open] summary { margin-bottom: 14px; }
 .snapshot-btn svg.lucide { width: 13px; height: 13px; }
 .snapshot-btn.red { color: var(--red); }
 .snapshot-btn.red:not(:disabled):hover { background: var(--red-soft); color: var(--red); }
+.usb-backup-section { border: 1px solid var(--line); }
+.usb-backup-item { background: var(--panel); padding: 9px 12px; }
+.usb-share-box { border: 1px solid var(--line); }
+.usb-share-addrs { align-items: center; }
+.usb-share-pill {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--text);
+}
 .snapshot-diff { border: 1px solid var(--line); }
 .snapshot-changes {
   margin: 0;

@@ -167,7 +167,7 @@ type App struct {
 	deviceReads     chan struct{}
 
 	// modeMu serialises every operation that changes capture/DNS state.
-	// Lock hierarchy: snapMu -> feedMu -> pluginHost.mu -> m.mu -> modeMu -> dnsSyncMu -> leaf locks.
+	// Lock hierarchy: usbBackupMu / snapMu -> feedMu -> pluginHost.mu -> m.mu -> modeMu -> dnsSyncMu -> leaf locks.
 	// Code holding dnsSyncMu must never acquire modeMu. Code holding modeMu
 	// must never acquire pluginHost.mu or m.mu.
 	modeMu       sync.Mutex
@@ -194,6 +194,7 @@ type App struct {
 	restorePending              bool
 	restorePendingFlag          atomic.Bool
 	pendingRecipesGen           uint64     // protected by pendingRecipesMu in backup_recipes.go
+	usbBackupMu                 sync.Mutex // serialize USB backup writes, pruning, and deletes
 	snapMu                      sync.Mutex // serialize snapshot index/file writes and restores
 	lastSnapTime                time.Time
 	feedMu                      sync.Mutex // serialize validation, aggregate limits and publication

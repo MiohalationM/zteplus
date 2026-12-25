@@ -14,7 +14,7 @@ import {
   mergeMarketProgress, mergeReleaseStats, newMarketOpId,
   OFFICIAL_RUNTIME_ID, OFFICIAL_RUNTIME_REPO,
   parseMarketRepoInput, parseRuntimeOutdatedError, pickRecommendedPackage, recommendedStorageTarget,
-  reconcileAmbiguousInstallError, resolveSmartInstallPlan,
+  reconcileAmbiguousInstallError, resolveSmartInstallPlan, resolveUSBShareInfo,
   sigLabel, sortMarketRepos,
   validateIconFile, validateUploadFile, visibleMarketTopics,
 } from '../src/rpkg.ts'
@@ -1953,6 +1953,7 @@ async function loadPluginsHarness() {
           export const Button = comp('Button')
           export const Card = comp('Card')
           export const Confirm = comp('Confirm')
+          export const CopyButton = comp('CopyButton')
           export const Failure = comp('Failure')
           export const Loader = comp('Loader')
           export const Modal = comp('Modal')
@@ -3490,7 +3491,7 @@ test('H7: ImportModal preserves install_only choice when retrying after space cl
           build.onLoad({ filter: /^\.\/ui$/, namespace: 'stub' }, () => ({
             contents: `
               const comp = (name) => (props) => ({ type: name, props })
-              export const Badge = comp('Badge'), Button = comp('Button'), Card = comp('Card'), Confirm = comp('Confirm'), Failure = comp('Failure'), Loader = comp('Loader'), Modal = comp('Modal'), Password = comp('Password'), Select = comp('Select'), Selection = comp('Selection'), Toggle = comp('Toggle')
+              export const Badge = comp('Badge'), Button = comp('Button'), Card = comp('Card'), Confirm = comp('Confirm'), CopyButton = comp('CopyButton'), Failure = comp('Failure'), Loader = comp('Loader'), Modal = comp('Modal'), Password = comp('Password'), Select = comp('Select'), Selection = comp('Selection'), Toggle = comp('Toggle')
               export const bytes = (v) => String(v ?? 0) + ' B'
               export const useAction = () => ({
                 busy: false,
@@ -3579,5 +3580,118 @@ test('H7: ImportModal preserves install_only choice when retrying after space cl
     delete globalThis.__h7Api
     globalThis.__pmHarness = origHarness
     globalThis.window = origWindow
+  }
+})
+
+test('resolveUSBShareInfo formats stock Samba status and dynamic router IP without hardcoding', () => {
+  assert.equal(resolveUSBShareInfo(undefined, '192.168.31.1'), null)
+  assert.equal(resolveUSBShareInfo({ present: false, samba_enabled: true }, '192.168.31.1'), null)
+
+  assert.deepEqual(
+    resolveUSBShareInfo(
+      { present: true, samba_enabled: true, netbios_name: ' ZTE-NAS ' },
+      '192.168.31.1',
+    ),
+    {
+      sambaEnabled: true,
+      statusLabel: '已开启',
+      netbiosName: 'ZTE-NAS',
+      host: '192.168.31.1',
+      uncPath: '\\\\192.168.31.1',
+      smbUrl: 'smb://192.168.31.1',
+    },
+  )
+
+  assert.deepEqual(
+    resolveUSBShareInfo(
+      { present: true, samba_enabled: false },
+      '10.0.0.1',
+    ),
+    {
+      sambaEnabled: false,
+      statusLabel: '未开启',
+      netbiosName: undefined,
+      host: '10.0.0.1',
+      uncPath: '\\\\10.0.0.1',
+      smbUrl: 'smb://10.0.0.1',
+    },
+  )
+
+  assert.deepEqual(
+    resolveUSBShareInfo(
+      { present: true, samba_enabled: true },
+      '[fd00::1]',
+    ),
+    {
+      sambaEnabled: true,
+      statusLabel: '已开启',
+      netbiosName: undefined,
+      host: 'fd00::1',
+      uncPath: undefined,
+      smbUrl: 'smb://[fd00::1]',
+    },
+  )
+})
+
+test('USBStorageModal shows read-only Samba status & dynamic LAN share hint only when hardware.usb.present is true', async () => {
+  const { USBStorageModal } = await loadPluginsHarness()
+  const origHarness = globalThis.__pmHarness
+  const origLocation = globalThis.location
+  globalThis.__pluginsApi = { notify: () => {} }
+  globalThis.location = { hostname: '192.168.88.1' }
+  try {
+    // Hidden when usbInfo.present is false or omitted.
+    const hiddenRunner = createHookRunner(USBStorageModal)
+    hiddenRunner.render({
+      close: () => {},
+      usb: { volumes: [], beta: true },
+      usbInfo: { present: false, connected_devices: 0, samba_enabled: true },
+      reload: async () => {},
+    })
+    assert.equal(flattenText(hiddenRunner.getTree()).includes('原厂局域网共享'), false)
+    hiddenRunner.unmount()
+
+    // Shown with dynamic host, NetBIOS name, and CopyButton values when present=true & samba_enabled=true.
+    const onRunner = createHookRunner(USBStorageModal)
+    onRunner.render({
+      close: () => {},
+      usb: { volumes: [], beta: true },
+      usbInfo: { present: true, connected_devices: 1, samba_enabled: true, netbios_name: 'SR1010-USB' },
+      reload: async () => {},
+    })
+    const onText = flattenText(onRunner.getTree())
+    assert.equal(onText.includes('原厂局域网共享（Samba）'), true)
+    assert.equal(onText.includes('已开启'), true)
+    assert.equal(onText.includes('SR1010-USB'), true)
+    assert.equal(onText.includes('\\\\192.168.88.1'), true)
+    assert.equal(onText.includes('smb://192.168.88.1'), true)
+    assert.equal(onText.includes('192.168.5.1'), false)
+    const copyBtns = collectNodes(
+      onRunner.getTree(),
+      (n) => typeof n.type === 'function' && n.type(n.props)?.type === 'CopyButton',
+    )
+    assert.deepEqual(
+      copyBtns.map((b) => b.props.value),
+      ['\\\\192.168.88.1', 'smb://192.168.88.1'],
+    )
+    onRunner.unmount()
+
+    // Shows 未开启 + read-only hint when samba_enabled=false.
+    const offRunner = createHookRunner(USBStorageModal)
+    offRunner.render({
+      close: () => {},
+      usb: { volumes: [], beta: true },
+      usbInfo: { present: true, connected_devices: 1, samba_enabled: false },
+      reload: async () => {},
+    })
+    const offText = flattenText(offRunner.getTree())
+    assert.equal(offText.includes('未开启'), true)
+    assert.equal(offText.includes('可在原厂管理页开启文件共享'), true)
+    offRunner.unmount()
+  } finally {
+    delete globalThis.__pluginsApi
+    globalThis.__pmHarness = origHarness
+    if (origLocation === undefined) delete globalThis.location
+    else globalThis.location = origLocation
   }
 })

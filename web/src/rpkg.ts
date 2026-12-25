@@ -359,6 +359,38 @@ export type USBStorageStatus = {
   beta: boolean
 }
 
+export type USBShareInfo = {
+  sambaEnabled: boolean
+  statusLabel: '已开启' | '未开启'
+  netbiosName?: string
+  host?: string
+  uncPath?: string
+  smbUrl?: string
+}
+
+export function resolveUSBShareInfo(
+  usb?: { present?: boolean; samba_enabled?: boolean; netbios_name?: string } | null,
+  hostname?: string,
+): USBShareInfo | null {
+  if (!usb?.present) return null
+  const sambaEnabled = Boolean(usb.samba_enabled)
+  const netbiosName = (usb.netbios_name || '').trim() || undefined
+  const rawHost = (hostname ?? (typeof location !== 'undefined' ? location.hostname : '')).trim()
+  const cleanHost = rawHost.replace(/^\[|\]$/g, '')
+  const isIPv6 = cleanHost.includes(':')
+  const host = cleanHost || undefined
+  const uncPath = host && !isIPv6 ? `\\\\${host}` : undefined
+  const smbUrl = host ? (isIPv6 ? `smb://[${host}]` : `smb://${host}`) : undefined
+  return {
+    sambaEnabled,
+    statusLabel: sambaEnabled ? '已开启' : '未开启',
+    netbiosName,
+    host,
+    uncPath,
+    smbUrl,
+  }
+}
+
 export type BackupPluginRecipe = {
   id: string
   name: string

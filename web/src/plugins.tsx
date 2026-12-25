@@ -4,12 +4,12 @@ import {
   Settings, Square, Store, Terminal, Trash2, Unplug, Zap,
 } from 'lucide-preact'
 import { api, useRemote } from './api'
-import type { Device, HardwareProfile } from './model'
+import type { Device, HardwareProfile, USBInfo } from './model'
 import { Marketplace, ReleaseModal } from './plugin-market'
 import {
   allSchemaFields, canSwitchToLightVariant, describeUploadProgress, formatCpuAffinity, formatDynamicPorts,
   hasNetworkHook, isSpaceShortageError, mergeReleaseStats, OFFICIAL_RUNTIME_ID, parseRuntimeOutdatedError,
-  recommendedStorageTarget, sigLabel,
+  recommendedStorageTarget, resolveUSBShareInfo, sigLabel,
   type ActionResult, type BackupPluginRecipe, type MarketRelease, type MarketReleaseStat, type NetworkScope,
   type PluginInventory, type PluginItem, type RpkgReport, type RuntimeOutdatedInfo, type StorageTarget,
   type UIField, type USBStorageStatus,
@@ -20,7 +20,7 @@ import {
   pluginControl, runCustomAction, unbindUSBVolume, uploadPluginIcon, type UploadProgress,
 } from './rpkg-api'
 import { SpaceCleanupPanel } from './space-cleanup'
-import { Badge, Button, bytes, Card, Confirm, Failure, Loader, Modal, Password, Select, Selection, Toggle, useAction, useConsole, useModalClose, type Close } from './ui'
+import { Badge, Button, bytes, Card, Confirm, CopyButton, Failure, Loader, Modal, Password, Select, Selection, Toggle, useAction, useConsole, useModalClose, type Close } from './ui'
 
 const dnsScopeOptions = [
   { value: 'off', label: '关闭' },
@@ -1512,16 +1512,18 @@ export function PluginCard({
   )
 }
 
-function USBStorageModal({
+export function USBStorageModal({
   close,
   usb,
+  usbInfo,
   reload,
-}: Close & { usb?: USBStorageStatus; reload: () => Promise<void> }) {
+}: Close & { usb?: USBStorageStatus; usbInfo?: USBInfo; reload: () => Promise<void> }) {
   const action = useAction()
   const [busyOp, setBusyOp] = useState('')
   const [confirmUnbind, setConfirmUnbind] = useState(false)
   const volumes = usb?.volumes ?? []
   const active = usb?.active_volume
+  const shareInfo = resolveUSBShareInfo(usbInfo)
 
   function runUSB(op: string, task: () => Promise<unknown>, message?: string) {
     setBusyOp(op)
@@ -1541,6 +1543,34 @@ function USBStorageModal({
         <div class="hint">
           <small>仅管理挂载卷内 .zteplus/ 隔离目录，不格式化 U 盘、不卸载原厂 Samba/FTP 共享。</small>
         </div>
+        {shareInfo && (
+          <div class="inset stack tight usb-share-box">
+            <div class="row wrap between rpkg-gap-xs">
+              <div class="row wrap rpkg-gap-xs">
+                <b>原厂局域网共享（Samba）</b>
+                <Badge tone={shareInfo.sambaEnabled ? 'green' : 'muted'}>{shareInfo.statusLabel}</Badge>
+                {shareInfo.netbiosName && <code class="usb-share-pill selectable">{shareInfo.netbiosName}</code>}
+              </div>
+              {!shareInfo.sambaEnabled && <small class="muted">可在原厂管理页开启文件共享</small>}
+            </div>
+            {(shareInfo.uncPath || shareInfo.smbUrl) && (
+              <div class="row wrap rpkg-gap-sm usb-share-addrs">
+                {shareInfo.uncPath && (
+                  <span class="copy-wrap">
+                    <code class="usb-share-pill selectable">{shareInfo.uncPath}</code>
+                    <CopyButton value={shareInfo.uncPath} label="复制 Windows 共享地址" />
+                  </span>
+                )}
+                {shareInfo.smbUrl && (
+                  <span class="copy-wrap">
+                    <code class="usb-share-pill selectable">{shareInfo.smbUrl}</code>
+                    <CopyButton value={shareInfo.smbUrl} label="复制 SMB 共享地址" />
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         <div class="row wrap between rpkg-gap-sm">
           <small class="muted">{active ? '当前已绑定可用的 USB 扩展卷' : usb?.bound_volume_id ? '已绑定卷暂未接入' : '尚未绑定 USB 扩展卷'}</small>
           <Button
@@ -1754,9 +1784,11 @@ export default function PluginsPage() {
     }
   }
   const usbStatus = usbSource.data
+  const usbInfo = status.hardware?.usb?.present
+    ? status.hardware.usb
+    : (sysInfo.data?.hardware?.usb ?? status.hardware?.usb)
   const showUSBButton = Boolean(
-    status.hardware?.usb?.present ||
-    sysInfo.data?.hardware?.usb?.present ||
+    usbInfo?.present ||
     usbStatus?.bound_volume_id ||
     (usbStatus?.volumes?.length ?? 0) > 0,
   )
@@ -2114,7 +2146,7 @@ export default function PluginsPage() {
       {dialog?.kind === 'config' && <ConfigModal item={dialog.item} close={() => setDialog(undefined)} reload={refreshAll} />}
       {dialog?.kind === 'logs' && <LogsModal item={dialog.item} close={() => setDialog(undefined)} />}
       {dialog?.kind === 'usb' && (
-        <USBStorageModal close={() => setDialog(undefined)} usb={usbStatus} reload={refreshAll} />
+        <USBStorageModal close={() => setDialog(undefined)} usb={usbStatus} usbInfo={usbInfo} reload={refreshAll} />
       )}
       {dialog?.kind === 'market-release' && (
         <ReleaseModal

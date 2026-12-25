@@ -186,6 +186,22 @@ type SnapshotListResponse = {
   total_bytes: number
   max_bytes: number
 }
+export type USBBackupEntry = {
+  name: string
+  size_bytes: number
+  mod_time: string
+}
+export type USBBackupListResponse = {
+  available: boolean
+  mount_point?: string
+  items: USBBackupEntry[] | null
+}
+export function usbBackupPath(name: string): string {
+  return `/system/backup/usb/${encodeURIComponent(name)}`
+}
+export function usbBackupDownloadURL(name: string): string {
+  return `/api/v1${usbBackupPath(name)}`
+}
 type SnapshotPreview = {
   snapshot: ConfigSnapshot
   summary?: RestorePlan
@@ -611,17 +627,36 @@ function RestoreSnapshotModal({
   )
 }
 
-function BackupCard() {
+export function BackupCard() {
   const { status } = useConsole()
   const [dialog, show] = useState<'export' | 'restore'>()
   const [createOpen, setCreateOpen] = useState(false)
   const [restoreTarget, setRestoreTarget] = useState<ConfigSnapshot>()
   const [deleteTarget, setDeleteTarget] = useState<ConfigSnapshot>()
+  const [usbDeleteTarget, setUsbDeleteTarget] = useState<USBBackupEntry>()
   const [busyId, setBusyId] = useState('')
+  const [usbBusy, setUsbBusy] = useState('')
   const isMock = status.build === 'dev-mock'
   const snapshots = useRemote<SnapshotListResponse>(isMock ? null : '/system/snapshots')
+  const usbBackups = useRemote<USBBackupListResponse>(isMock ? null : '/system/backup/usb')
   const snapAction = useAction()
+  const usbAction = useAction()
   const list = snapshots.data?.snapshots ?? []
+  const usbItems = usbBackups.data?.items ?? []
+
+  function syncUSBBackup() {
+    setUsbBusy('sync')
+    void usbAction.run(async () => {
+      try {
+        await api<{ item: USBBackupEntry; items: USBBackupEntry[] }>('/system/backup/usb', 'POST', {
+          include_secrets: false,
+        })
+        await usbBackups.reload()
+      } finally {
+        setUsbBusy('')
+      }
+    }, '已同步当前配置到 USB 扩展卷')
+  }
 
   function togglePin(snap: ConfigSnapshot) {
     const key = `pin:${snap.id}`
@@ -763,6 +798,68 @@ function BackupCard() {
           )}
         </div>
       )}
+      {!isMock && usbBackups.data?.available && (
+        <div class="inset stack tight usb-backup-section">
+          <div class="snapshot-head">
+            <div class="row wrap">
+              <h3>USB 扩展卷备份（<code>.zteplus/backups/</code>）</h3>
+              <Badge tone="teal">{usbItems.length}/10</Badge>
+              {usbBackups.data.mount_point && <small class="muted">{usbBackups.data.mount_point}</small>}
+            </div>
+            <Button
+              kind="primary"
+              icon={<HardDrive />}
+              busy={usbBusy === 'sync'}
+              disabled={usbAction.busy}
+              onClick={syncUSBBackup}
+            >
+              立即同步到 USB
+            </Button>
+          </div>
+          <small class="muted">
+            仅保存在已绑定 USB 卷的 <code>.zteplus/backups/</code> 目录（与面板导出一致，不含登录密码与访问令牌），自动保留最新 10 份。
+          </small>
+          <Failure error={usbBackups.error} retry={usbBackups.reload} />
+          <Failure error={usbAction.error} />
+          {usbItems.length === 0 ? (
+            <div class="hint">尚未同步 USB 配置备份。点击「立即同步到 USB」可将当前脱敏配置保存至外接 U 盘。</div>
+          ) : (
+            <div class="snapshot-list">
+              {usbItems.map((entry) => (
+                <div class="snapshot-item usb-backup-item" key={entry.name}>
+                  <div class="snapshot-main">
+                    <div class="row wrap snapshot-title-row">
+                      <b class="selectable">{entry.name}</b>
+                      <small class="muted">
+                        {time(entry.mod_time)} · {bytes(entry.size_bytes)}
+                      </small>
+                    </div>
+                  </div>
+                  <div class="snapshot-actions">
+                    <a
+                      class="btn ghost inline-btn snapshot-btn"
+                      href={usbBackupDownloadURL(entry.name)}
+                      download={entry.name}
+                    >
+                      <Download />
+                      下载
+                    </a>
+                    <Button
+                      kind="ghost"
+                      class="inline-btn red snapshot-btn"
+                      icon={<Trash2 />}
+                      disabled={usbAction.busy}
+                      onClick={() => setUsbDeleteTarget(entry)}
+                    >
+                      删除
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       {dialog && <BackupDialog restore={dialog === 'restore'} close={() => show(undefined)} />}
       {createOpen && (
         <CreateSnapshotModal close={() => setCreateOpen(false)} onCreated={snapshots.reload} />
@@ -789,6 +886,20 @@ function BackupCard() {
           {deleteTarget.pinned
             ? `「${deleteTarget.name || deleteTarget.id}」已锁定为打底快照，删除后将无法一键回滚到此状态，确认强制删除？`
             : `确认删除配置快照「${deleteTarget.name || deleteTarget.id}」？删除后不可恢复。`}
+        </Confirm>
+      )}
+      {usbDeleteTarget && (
+        <Confirm
+          title="删除 USB 配置备份"
+          danger
+          close={() => setUsbDeleteTarget(undefined)}
+          success="USB 备份已删除"
+          task={async () => {
+            await api(usbBackupPath(usbDeleteTarget.name), 'DELETE')
+            await usbBackups.reload()
+          }}
+        >
+          {`确认从 USB 扩展卷删除备份文件「${usbDeleteTarget.name}」？删除后不可恢复。`}
         </Confirm>
       )}
     </Card>

@@ -148,6 +148,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/telemetry/live", s.authRead(s.handleLive))
 
 	mux.HandleFunc("POST /api/v1/system/backup", s.authMutate(s.handleBackup))
+	mux.HandleFunc("GET /api/v1/system/backup/usb", s.authRead(s.handleUSBBackupList))
+	mux.HandleFunc("POST /api/v1/system/backup/usb", s.authMutate(s.handleUSBBackupSync))
+	mux.HandleFunc("GET /api/v1/system/backup/usb/{name}", s.authRead(s.handleUSBBackupDownload))
+	mux.HandleFunc("DELETE /api/v1/system/backup/usb/{name}", s.authMutate(s.handleUSBBackupDelete))
 	mux.HandleFunc("GET /api/v1/system/backup/plugin-recipes", s.authRead(s.handleBackupPluginRecipesGet))
 	mux.HandleFunc("POST /api/v1/system/backup/plugin-recipes/{id}/apply", s.authMutate(s.handleBackupPluginRecipeApply))
 	mux.HandleFunc("DELETE /api/v1/system/backup/plugin-recipes", s.authMutate(s.handleBackupPluginRecipesClear))

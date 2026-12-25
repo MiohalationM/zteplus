@@ -263,3 +263,209 @@ test('conditional random_upgrade switch row and About copy remain intact', async
   assert.equal(src.includes('巡天 BE3600 Pro / BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+'), true)
   assert.equal(src.includes('伴侣'), false)
 })
+
+test('USB backup helpers build distinct API path vs download URL and BackupCard renders cleanly', async () => {
+  const { usbBackupPath, usbBackupDownloadURL } = await systemModPromise
+  const sampleName = 'zteplus-backup-20261225-213000.json'
+  assert.equal(usbBackupPath(sampleName), `/system/backup/usb/${sampleName}`)
+  assert.equal(usbBackupDownloadURL(sampleName), `/api/v1/system/backup/usb/${sampleName}`)
+
+  const entry = fileURLToPath(new URL('../src/system.tsx', import.meta.url))
+  const stubPlugin = {
+    name: 'stub-system-usb-backup',
+    setup(build) {
+      build.onResolve(
+        { filter: /^(preact|preact\/.*|lucide-preact|\.\/api|\.\/ui|\.\/maintenance|\.\/notifications|\.\/health-center)$/ },
+        (args) => ({ path: args.path, namespace: 'stub' }),
+      )
+      build.onLoad({ filter: /^preact\/hooks$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const useState = (init) => {
+            const h = globalThis.__sysHarness
+            const i = h.idx++
+            if (!(i in h.states)) h.states[i] = typeof init === 'function' ? init() : init
+            return [h.states[i], (v) => { h.states[i] = typeof v === 'function' ? v(h.states[i]) : v }]
+          }
+          export const useCallback = (fn) => fn
+          export const useEffect = () => {}
+          export const useRef = (v) => ({ current: v })
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^preact\/jsx-runtime$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const Fragment = Symbol.for('preact.fragment')
+          export const jsx = (type, props) => ({ type, props: props ?? {} })
+          export const jsxs = jsx
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^preact\/compat$/, namespace: 'stub' }, () => ({
+        contents: `export const lazy = () => () => null, Suspense = () => null`,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^lucide-preact$/, namespace: 'stub' }, () => ({
+        contents: `
+          const icon = (name) => () => ({ type: name, props: {} })
+          export const Activity = icon('Activity'), Archive = icon('Archive'), ArrowUpRight = icon('ArrowUpRight'),
+            BookOpen = icon('BookOpen'), ChevronRight = icon('ChevronRight'), Clock = icon('Clock'),
+            Cpu = icon('Cpu'), Download = icon('Download'), HardDrive = icon('HardDrive'),
+            HeartPulse = icon('HeartPulse'), Info = icon('Info'), Network = icon('Network'),
+            Pin = icon('Pin'), Plus = icon('Plus'), RotateCcw = icon('RotateCcw'),
+            ShieldCheck = icon('ShieldCheck'), Trash2 = icon('Trash2'), Upload = icon('Upload')
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/api$/, namespace: 'stub' }, () => ({
+        contents: `
+          export const api = (...args) => globalThis.__sysApi.api(...args)
+          export const useRemote = (path) => globalThis.__sysApi.useRemote(path)
+          export const waitAndReload = () => {}
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /^\.\/ui$/, namespace: 'stub' }, () => ({
+        contents: `
+          const comp = (name) => (props) => ({ type: name, props })
+          export const Badge = comp('Badge'), Button = comp('Button'), Card = comp('Card'),
+            Confirm = comp('Confirm'), Failure = comp('Failure'), Facts = comp('Facts'),
+            Loader = comp('Loader'), Meter = comp('Meter'), Modal = comp('Modal'),
+            Password = comp('Password'), Selection = comp('Selection'), Select = comp('Select')
+          export const bytes = (n) => String(n ?? 0) + ' B'
+          export const time = (v) => v ? 'T(' + v + ')' : '—'
+          export const uptime = (s) => String(s)
+          export const useAction = () => ({
+            busy: false,
+            error: '',
+            clear: () => {},
+            run: async (fn) => { await fn() },
+          })
+          export const useConsole = () => ({
+            status: { build: '2.2.0' },
+            notify: () => {},
+            reload: async () => {},
+          })
+        `,
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+        contents: `export default () => null; export const DiagnosticsCard = () => null, UpdateCard = () => null, HealthCenter = () => null`,
+        loader: 'js',
+      }))
+    },
+  }
+  const built = await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    jsx: 'automatic',
+    jsxImportSource: 'preact',
+    plugins: [stubPlugin],
+  })
+  const { BackupCard } = await import(
+    `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, 'utf8').toString('base64')}`
+  )
+
+  const flattenText = (node) => {
+    if (node == null || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(flattenText).join('')
+    if (typeof node === 'object') {
+      if (typeof node.type === 'function') return flattenText(node.type(node.props ?? {}))
+      return flattenText(node.props?.children)
+    }
+    return ''
+  }
+  const collectNodes = (node, pred, out = []) => {
+    if (node == null || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const child of node) collectNodes(child, pred, out)
+      return out
+    }
+    if (pred(node)) out.push(node)
+    if (typeof node.type === 'function') {
+      collectNodes(node.type(node.props ?? {}), pred, out)
+    } else if (node.props?.children !== undefined) {
+      collectNodes(node.props.children, pred, out)
+    }
+    return out
+  }
+
+  const apiCalls = []
+  let usbResponse = { available: false, items: [] }
+  globalThis.__sysApi = {
+    api: async (...args) => {
+      apiCalls.push(args)
+      return { ok: true, items: [] }
+    },
+    useRemote: (path) => {
+      if (path === '/system/backup/usb') {
+        return { data: usbResponse, error: '', reload: async () => {} }
+      }
+      return {
+        data: { snapshots: [], count: 0, max_count: 5, total_bytes: 0, max_bytes: 524288 },
+        error: '',
+        reload: async () => {},
+      }
+    },
+  }
+
+  try {
+    // 1. Non-USB router (available: false) renders ZERO USB backup UI.
+    globalThis.__sysHarness = { idx: 0, states: [] }
+    const hiddenTree = BackupCard()
+    assert.equal(flattenText(hiddenTree).includes('USB 扩展卷备份'), false)
+
+    // 2. Bound USB router (available: true) renders compact USB backup section, sync, download, and delete.
+    usbResponse = {
+      available: true,
+      mount_point: '/mnt/usb1_1',
+      items: [{ name: sampleName, size_bytes: 2048, mod_time: '2026-12-25T13:30:00Z' }],
+    }
+    globalThis.__sysHarness = { idx: 0, states: [] }
+    const visibleTree = BackupCard()
+    const visibleText = flattenText(visibleTree)
+    assert.equal(visibleText.includes('USB 扩展卷备份'), true)
+    assert.equal(visibleText.includes('.zteplus/backups/'), true)
+    assert.equal(visibleText.includes('1/10'), true)
+    assert.equal(visibleText.includes('/mnt/usb1_1'), true)
+    assert.equal(visibleText.includes(sampleName), true)
+    assert.equal(visibleText.includes('自动保留最新 10 份'), true)
+
+    // Download link points to /api/v1/system/backup/usb/<name>.
+    const links = collectNodes(visibleTree, (n) => n.type === 'a' && n.props?.download === sampleName)
+    assert.equal(links.length, 1)
+    assert.equal(links[0].props.href, `/api/v1/system/backup/usb/${sampleName}`)
+
+    // Clicking "立即同步到 USB" posts { include_secrets: false } to /system/backup/usb.
+    const syncBtn = collectNodes(
+      visibleTree,
+      (n) => typeof n.type === 'function' && flattenText(n.props?.children) === '立即同步到 USB',
+    )[0]
+    assert.ok(syncBtn, 'expected 立即同步到 USB button')
+    syncBtn.props.onClick()
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(apiCalls[0], ['/system/backup/usb', 'POST', { include_secrets: false }])
+
+    // Clicking Delete opens Confirm whose task calls DELETE /system/backup/usb/<name>.
+    const delBtn = collectNodes(
+      visibleTree,
+      (n) => typeof n.type === 'function' && flattenText(n.props?.children) === '删除',
+    )[0]
+    assert.ok(delBtn, 'expected 删除 button')
+    delBtn.props.onClick()
+    globalThis.__sysHarness.idx = 0
+    const confirmTree = BackupCard()
+    const confirmModal = collectNodes(
+      confirmTree,
+      (n) => typeof n.type === 'function' && n.props?.title === '删除 USB 配置备份',
+    )[0]
+    assert.ok(confirmModal, 'expected USB backup delete Confirm modal')
+    await confirmModal.props.task()
+    assert.deepEqual(apiCalls[1], [`/system/backup/usb/${sampleName}`, 'DELETE'])
+  } finally {
+    delete globalThis.__sysApi
+    delete globalThis.__sysHarness
+  }
+})
