@@ -643,7 +643,7 @@ func probeQDUUHookStatus(ctx context.Context, tr Transport) (qduuHookStatus, err
 	st.stockConfExists = stockConf != "absent"
 
 	if conf == "exists" && (st.pluginState == "zteplus" || st.stockBinExists || st.stockConfExists) {
-		data, dlErr := downloadFileLite(ctx, tr, QDUUConfPath)
+		data, dlErr := downloadFileQDUU(ctx, tr, QDUUConfPath)
 		if dlErr == nil && string(data) == QDUUConfContent {
 			st.confContentIsOurs = true
 			if st.pluginState == "zteplus" || st.stockBinExists {
@@ -882,7 +882,7 @@ func inspectQDUUHookPlan(ctx context.Context, tr Transport, chainStockUU bool) (
 	}
 	if st.confState != "absent" && !st.confIsOurs {
 		if st.confState == "exists" {
-			data, dlErr := downloadFileLite(ctx, tr, QDUUConfPath)
+			data, dlErr := downloadFileQDUU(ctx, tr, QDUUConfPath)
 			if dlErr != nil {
 				return st, fmt.Errorf("workflow: 读取 %s 失败，拒绝覆盖或备份: %w", QDUUConfPath, dlErr)
 			}
@@ -926,7 +926,7 @@ func (q *qduuChanges) rollback(ctx context.Context, tr Transport) {
 			shellQuote(QDUUConfStockBackupPath), shellQuote(QDUUConfStockBackupPath), shellQuote(QDUUConfPath))
 		_, _, _, _ = tr.Run(ctx, cmd)
 	} else if q.createdConf {
-		if data, err := downloadFileLite(ctx, tr, QDUUConfPath); err == nil && string(data) == QDUUConfContent {
+		if data, err := downloadFileQDUU(ctx, tr, QDUUConfPath); err == nil && string(data) == QDUUConfContent {
 			_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(QDUUConfPath)+" && sync")
 		}
 	}
@@ -962,12 +962,12 @@ func (q *qduuChanges) deployWithOptions(ctx context.Context, tr Transport, host 
 			return fmt.Errorf("workflow: 备份原厂 %s 失败（rc=%d）: %s", QDUUConfPath, code, truncate(strings.TrimSpace(errOut), 160))
 		}
 		q.backedUpStockConf = true
-		if err := uploadFileLite(ctx, tr, host, QDUUConfPath, []byte(QDUUConfContent), 0o644); err != nil {
+		if err := uploadFileQDUU(ctx, tr, host, QDUUConfPath, []byte(QDUUConfContent), 0o644); err != nil {
 			return fmt.Errorf("workflow: 写入 %s 失败: %w", QDUUConfPath, err)
 		}
 	} else if st.confState == "absent" {
 		q.createdConf = true
-		if err := uploadFileLite(ctx, tr, host, QDUUConfPath, []byte(QDUUConfContent), 0o644); err != nil {
+		if err := uploadFileQDUU(ctx, tr, host, QDUUConfPath, []byte(QDUUConfContent), 0o644); err != nil {
 			return fmt.Errorf("workflow: 写入 %s 失败: %w", QDUUConfPath, err)
 		}
 	}
@@ -981,7 +981,7 @@ func (q *qduuChanges) deployWithOptions(ctx context.Context, tr Transport, host 
 			return fmt.Errorf("workflow: 备份原厂 %s 失败（rc=%d）: %s", QDUUPluginPath, code, truncate(strings.TrimSpace(errOut), 160))
 		}
 		q.backedUpStockBin = true
-		if err := uploadFileLite(ctx, tr, host, QDUUPluginPath, []byte(qduuChainHookScript), 0o755); err != nil {
+		if err := uploadFileQDUU(ctx, tr, host, QDUUPluginPath, []byte(qduuChainHookScript), 0o755); err != nil {
 			return fmt.Errorf("workflow: 写入 %s 失败: %w", QDUUPluginPath, err)
 		}
 	} else if st.pluginState == "absent" {
@@ -993,12 +993,12 @@ func (q *qduuChanges) deployWithOptions(ctx context.Context, tr Transport, host 
 			// upload completed.
 			hookContent = qduuChainHookScript
 		}
-		if err := uploadFileLite(ctx, tr, host, QDUUPluginPath, []byte(hookContent), 0o755); err != nil {
+		if err := uploadFileQDUU(ctx, tr, host, QDUUPluginPath, []byte(hookContent), 0o755); err != nil {
 			return fmt.Errorf("workflow: 写入 %s 失败: %w", QDUUPluginPath, err)
 		}
 	} else if st.pluginState == "zteplus" && st.stockBinExists && !st.hookIsChain {
 		// Self-heal a V1 hook found alongside an existing stock UU backup.
-		if err := uploadFileLite(ctx, tr, host, QDUUPluginPath, []byte(qduuChainHookScript), 0o755); err != nil {
+		if err := uploadFileQDUU(ctx, tr, host, QDUUPluginPath, []byte(qduuChainHookScript), 0o755); err != nil {
 			return fmt.Errorf("workflow: 升级链式自启钩子 %s 失败: %w", QDUUPluginPath, err)
 		}
 	}
@@ -1128,8 +1128,20 @@ func readDropbearHostKeyFingerprintForProfile(ctx context.Context, tr Transport,
 	return "", fmt.Errorf("no parseable host public key in dropbearkey output")
 }
 
+func uploadFileQDUU(ctx context.Context, tr Transport, host, remotePath string, data []byte, perm uint32) error {
+	return uploadFileLiteWithBusyBox(ctx, tr, host, remotePath, data, perm, "")
+}
+
+func downloadFileQDUU(ctx context.Context, tr Transport, remotePath string) ([]byte, error) {
+	return downloadFileLiteWithBusyBox(ctx, tr, remotePath, "")
+}
+
+func verifyRemotePayloadQDUU(ctx context.Context, tr Transport, remotePath string, data []byte) error {
+	return verifyRemotePayloadWithBusyBox(ctx, tr, remotePath, data, "")
+}
+
 func readRemoteInstallRecordLite(ctx context.Context, tr Transport) (*installRecord, error) {
-	raw, err := downloadFileLite(ctx, tr, RemoteRecordPath)
+	raw, err := downloadFileQDUU(ctx, tr, RemoteRecordPath)
 	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
 		return nil, err
 	}
@@ -1137,7 +1149,7 @@ func readRemoteInstallRecordLite(ctx context.Context, tr Transport) (*installRec
 }
 
 func readSSHCompanionMetaLite(ctx context.Context, tr Transport) (*sshCompanionMeta, error) {
-	raw, err := downloadFileLite(ctx, tr, SSHMetaPath)
+	raw, err := downloadFileQDUU(ctx, tr, SSHMetaPath)
 	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
 		return nil, err
 	}
@@ -1149,7 +1161,7 @@ func writeSSHCompanionMetaLite(ctx context.Context, tr Transport, host string, m
 	if err != nil {
 		return err
 	}
-	return uploadFileLite(ctx, tr, host, SSHMetaPath, append(data, '\n'), 0o600)
+	return uploadFileQDUU(ctx, tr, host, SSHMetaPath, append(data, '\n'), 0o600)
 }
 
 func readRemoteAuthorizedKeysQDUU(ctx context.Context, tr Transport, authPath string) ([]byte, bool, error) {
@@ -1166,7 +1178,7 @@ func readRemoteAuthorizedKeysQDUU(ctx context.Context, tr Transport, authPath st
 	}
 	switch strings.TrimSpace(lastNonEmptyLineLite(chkOut)) {
 	case "yes":
-		existing, dlErr := downloadFileLite(ctx, tr, authPath)
+		existing, dlErr := downloadFileQDUU(ctx, tr, authPath)
 		if dlErr != nil {
 			return nil, false, &authKeysReadError{
 				err: fmt.Errorf("workflow: 读取远端 authorized_keys 失败，已中止以防覆盖已有设备公钥: %w", dlErr),
@@ -1195,7 +1207,7 @@ func tryQDUUSSHFastPath(ctx context.Context, write Transport, deps Deps, host st
 	} else if code != 0 {
 		return nil, fmt.Errorf("workflow: 无法创建 %s/dbd（rc=%d）", SSH32Dir, code)
 	}
-	if upErr := uploadFileLite(ctx, write, host, authPath, merged, 0o600); upErr != nil {
+	if upErr := uploadFileQDUU(ctx, write, host, authPath, merged, 0o600); upErr != nil {
 		return nil, fmt.Errorf("workflow: 写入 authorized_keys 失败: %w", upErr)
 	}
 	failWithRollback := func(origErr error) (Transport, error) {
@@ -1469,7 +1481,7 @@ func setupStaticARM64SSH(
 		}
 		stageDropbearXZ := QDUUStageDir + "/dropbear-arm64.xz"
 		defer func() { _, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(stageDropbearXZ)) }()
-		if err := uploadFileLite(ctx, write, host, stageDropbearXZ, dropbearXZ, 0o644); err != nil {
+		if err := uploadFileQDUU(ctx, write, host, stageDropbearXZ, dropbearXZ, 0o644); err != nil {
 			return nil, fmt.Errorf("workflow: 上传 %s 失败: %w", stageDropbearXZ, err)
 		}
 		targetBin := SSH32Dir + "/dropbear"
@@ -1487,10 +1499,10 @@ func setupStaticARM64SSH(
 			_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
 			return nil, fmt.Errorf("workflow: 安装 ARM64 dropbear 二进制失败")
 		}
-		if err := uploadFileLite(ctx, write, host, SSH32Dir+"/start.sh", []byte(ssh32StartScriptARM64), 0o755); err != nil {
+		if err := uploadFileQDUU(ctx, write, host, SSH32Dir+"/start.sh", []byte(ssh32StartScriptARM64), 0o755); err != nil {
 			return nil, fmt.Errorf("workflow: 上传 %s/start.sh 失败: %w", SSH32Dir, err)
 		}
-		if err := uploadFileLite(ctx, write, host, SSH32Dir+"/stop.sh", []byte(ssh32StopScriptARM64), 0o755); err != nil {
+		if err := uploadFileQDUU(ctx, write, host, SSH32Dir+"/stop.sh", []byte(ssh32StopScriptARM64), 0o755); err != nil {
 			return nil, fmt.Errorf("workflow: 上传 %s/stop.sh 失败: %w", SSH32Dir, err)
 		}
 		authPath := SSH32Dir + "/dbd/authorized_keys"
@@ -1504,7 +1516,7 @@ func setupStaticARM64SSH(
 			}
 			authData = mergeAuthorizedKeys(existing, authorizedLine)
 		}
-		if err := uploadFileLite(ctx, write, host, authPath, authData, 0o600); err != nil {
+		if err := uploadFileQDUU(ctx, write, host, authPath, authData, 0o600); err != nil {
 			return nil, fmt.Errorf("workflow: 写入 authorized_keys 失败: %w", err)
 		}
 		if _, _, code, err := write.Run(ctx, fmt.Sprintf(
@@ -1805,7 +1817,7 @@ func backupDirectELFPair(ctx context.Context, tr Transport, targetPath, txID str
 }
 
 func verifyStagedXZDigest(ctx context.Context, tr Transport, stagedPath string, data []byte) error {
-	if err := verifyRemotePayload(ctx, tr, stagedPath, data); err != nil {
+	if err := verifyRemotePayloadQDUU(ctx, tr, stagedPath, data); err != nil {
 		return err
 	}
 	if _, _, probeCode, probeErr := tr.Run(ctx, "command -v sha256sum >/dev/null 2>&1"); probeErr == nil && probeCode == 0 {

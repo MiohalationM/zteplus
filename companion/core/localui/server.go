@@ -575,14 +575,23 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/api/install", s.handleInstall)
 	mux.HandleFunc("/api/install/preview", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Path string `json:"path"`
-			Lite bool   `json:"lite"`
+			Path    string `json:"path"`
+			Lite    bool   `json:"lite"`
+			Product string `json:"product"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		info, err := workflow.PreviewLocalPackage(body.Path, body.Lite)
+		var (
+			info workflow.LocalPackageInfo
+			err  error
+		)
+		if prod := strings.TrimSpace(body.Product); prod != "" {
+			info, err = workflow.PreviewLocalPackageForProduct(body.Path, prod)
+		} else {
+			info, err = workflow.PreviewLocalPackage(body.Path, body.Lite)
+		}
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
@@ -2497,6 +2506,9 @@ func (s *server) handlePick(w http.ResponseWriter, r *http.Request) {
 		filters = [][2]string{{"XZ 压缩包 (*.xz)", "*.xz"}, {"所有文件 (*.*)", "*.*"}}
 	case "zteplus_lite_xz":
 		title = "选择本地 zteplus-lite-arm5.xz 安装包"
+		filters = [][2]string{{"XZ 压缩包 (*.xz)", "*.xz"}, {"所有文件 (*.*)", "*.*"}}
+	case "zteplus_lite_arm64_xz":
+		title = "选择本地 zteplus-lite-arm64.xz 安装包"
 		filters = [][2]string{{"XZ 压缩包 (*.xz)", "*.xz"}, {"所有文件 (*.*)", "*.*"}}
 	case "config_bin":
 		title = "选择原厂冷备 config.bin 文件"

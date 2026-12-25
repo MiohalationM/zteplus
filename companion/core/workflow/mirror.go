@@ -646,7 +646,7 @@ func CheckUpdates(ctx context.Context, deps Deps, opts UpdateCheckOptions) (*Upd
 	}
 	routerEntry, hasRouterEntry := m.pick(routerProduct)
 	var targetRouterVer string
-	if routerProduct == "zteplus-lite" {
+	if routerProduct == "zteplus-lite" || routerProduct == "zteplus-lite-arm64" {
 		targetRouterVer = strings.TrimSpace(firstNonEmpty(routerEntry.Version, m.LiteVersion, m.Version))
 	} else {
 		targetRouterVer = strings.TrimSpace(m.Version)

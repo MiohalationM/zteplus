@@ -232,14 +232,15 @@ func ResolveContainerProfile(manifestProfileID string, c *ztecfg.Container) (pro
 // ProfileOption is the unified device profile descriptor exposed to desktop,
 // CLI, mobile, and MCP front ends.
 type ProfileOption struct {
-	ID             string                     `json:"id"`
-	DisplayName    string                     `json:"display_name"`
-	BoardType      string                     `json:"board_type,omitempty"`
-	FirmwareMin    string                     `json:"firmware_min,omitempty"`
-	SupportTier    string                     `json:"support_tier"`
-	AutostartMode  string                     `json:"autostart_mode,omitempty"`
-	DirectFlashELF bool                       `json:"direct_flash_elf,omitempty"`
-	Capabilities   ztecfg.ProfileCapabilities `json:"capabilities"`
+	ID               string                     `json:"id"`
+	DisplayName      string                     `json:"display_name"`
+	BoardType        string                     `json:"board_type,omitempty"`
+	FirmwareMin      string                     `json:"firmware_min,omitempty"`
+	SupportTier      string                     `json:"support_tier"`
+	AutostartMode    string                     `json:"autostart_mode,omitempty"`
+	DirectFlashELF   bool                       `json:"direct_flash_elf,omitempty"`
+	LiteArtifactName string                     `json:"lite_artifact_name,omitempty"`
+	Capabilities     ztecfg.ProfileCapabilities `json:"capabilities"`
 }
 
 // ProfileOptions returns every registered device profile along with its
@@ -250,14 +251,15 @@ func ProfileOptions() []ProfileOption {
 	for _, p := range profiles {
 		caps := p.Capabilities()
 		out = append(out, ProfileOption{
-			ID:             p.ID,
-			DisplayName:    p.DisplayName,
-			BoardType:      p.BoardType,
-			FirmwareMin:    p.FirmwareMin,
-			SupportTier:    caps.Tier,
-			AutostartMode:  p.EffectiveAutostartMode(),
-			DirectFlashELF: p.DirectFlashELF,
-			Capabilities:   caps,
+			ID:               p.ID,
+			DisplayName:      p.DisplayName,
+			BoardType:        p.BoardType,
+			FirmwareMin:      p.FirmwareMin,
+			SupportTier:      caps.Tier,
+			AutostartMode:    p.EffectiveAutostartMode(),
+			DirectFlashELF:   p.DirectFlashELF,
+			LiteArtifactName: p.LiteArtifactName(),
+			Capabilities:     caps,
 		})
 	}
 	return out

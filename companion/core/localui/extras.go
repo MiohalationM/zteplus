@@ -361,16 +361,16 @@ func (s *server) handleRestorePlan(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) activeRouterProduct(last *workflow.InspectResult) string {
 	if last != nil {
-		if strings.EqualFold(strings.TrimSpace(last.SupportTier), "lite_beta") {
-			return "zteplus-lite"
-		}
 		if id := strings.TrimSpace(last.ProfileID); id != "" {
 			if prof, ok := ztecfg.ProfileByID(id); ok {
-				if prof.Capabilities().Tier == "lite_beta" {
-					return "zteplus-lite"
+				if kind := prof.LiteArtifactKind(); kind != "" {
+					return kind
 				}
 				return "zteplus"
 			}
+		}
+		if strings.EqualFold(strings.TrimSpace(last.SupportTier), "lite_beta") {
+			return "zteplus-lite"
 		}
 		if strings.TrimSpace(last.SupportTier) != "" {
 			return "zteplus"
@@ -378,8 +378,10 @@ func (s *server) activeRouterProduct(last *workflow.InspectResult) string {
 	}
 	cfg := s.config()
 	if id := strings.TrimSpace(cfg.ProfileID); id != "" && !strings.EqualFold(id, "auto") {
-		if prof, ok := ztecfg.ProfileByID(id); ok && prof.Capabilities().Tier == "lite_beta" {
-			return "zteplus-lite"
+		if prof, ok := ztecfg.ProfileByID(id); ok {
+			if kind := prof.LiteArtifactKind(); kind != "" {
+				return kind
+			}
 		}
 	}
 	return "zteplus"

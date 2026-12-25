@@ -176,7 +176,7 @@ rotate_log() {
 rotate_log "$LOG"
 
 md5_of() {
-    line=$(md5sum "$1" 2>/dev/null) || return 1
+    line=$(md5sum "$1" 2>/dev/null || /lxc/lxclower/bin/busybox md5sum "$1" 2>/dev/null) || return 1
     set -- $line
     [ -n "$1" ] && printf '%s' "$1"
 }
@@ -373,7 +373,7 @@ first_word() {
 }
 
 md5_of() {
-    line=$(md5sum "$1" 2>/dev/null) || return 1
+    line=$(md5sum "$1" 2>/dev/null || /lxc/lxclower/bin/busybox md5sum "$1" 2>/dev/null) || return 1
     first_word "$line"
 }
 
@@ -631,7 +631,29 @@ func validateLiteXZ(data []byte, source string) error {
 	return nil
 }
 
+func liteBinStartScriptFor(profile ztecfg.DeviceProfile) string {
+	if profile.StaticDropbearARM64 {
+		s := strings.Replace(
+			liteBinStartScript,
+			"7f454c460101????????????????????????2800",
+			"7f454c460201????????????????????????b700",
+			1,
+		)
+		return strings.Replace(
+			s,
+			"expected ELF32 LE ARM",
+			"expected ELF64 LE AArch64",
+			1,
+		)
+	}
+	return liteBinStartScript
+}
+
 func verifyRemoteLiteARM5ELF(ctx context.Context, tr Transport, xzPath string) error {
+	return verifyRemoteLiteELF(ctx, tr, ztecfg.DeviceProfile{LitePlatform: true}, xzPath)
+}
+
+func verifyRemoteLiteELF(ctx context.Context, tr Transport, profile ztecfg.DeviceProfile, xzPath string) error {
 	cmd := fmt.Sprintf("xzcat %s 2>/dev/null | hexdump -n 20 -e '20/1 \"%%02x\"'", shellQuote(xzPath))
 	out, _, code, err := tr.Run(ctx, cmd)
 	if err != nil {
@@ -641,6 +663,12 @@ func verifyRemoteLiteARM5ELF(ctx context.Context, tr Transport, xzPath string) e
 		return fmt.Errorf("workflow: 解压校验 Lite 二进制 ELF 头失败（rc=%d）", code)
 	}
 	hdr := strings.ToLower(strings.Join(strings.Fields(out), ""))
+	if profile.StaticDropbearARM64 {
+		if len(hdr) < 40 || !strings.HasPrefix(hdr, "7f454c460201") || hdr[36:40] != "b700" {
+			return fmt.Errorf("workflow: ZTEPlus-Lite 产物不是有效的 ELF64 LE AArch64 二进制（ELF 头 %q，可能误传了 ARMv5 版本），已中止并回滚", truncate(hdr, 24))
+		}
+		return nil
+	}
 	if len(hdr) < 40 || !strings.HasPrefix(hdr, "7f454c460101") || hdr[36:40] != "2800" {
 		return fmt.Errorf("workflow: ZTEPlus-Lite 产物不是有效的 ELF32 LE ARM 二进制（ELF 头 %q，可能误传了 ARM64 版本），已中止并回滚", truncate(hdr, 24))
 	}
@@ -780,12 +808,23 @@ func formatLitePrintfChunks(data []byte) []string {
 var errRemoteMD5Unavailable = errors.New("remote md5sum unavailable")
 
 func verifyRemoteMD5(ctx context.Context, tr Transport, remotePath, wantMD5 string) error {
-	out, _, code, err := tr.Run(ctx, "md5sum "+shellQuote(remotePath)+" 2>/dev/null")
+	return verifyRemoteMD5WithBusyBox(ctx, tr, remotePath, wantMD5, BusyBox)
+}
+
+func verifyRemoteMD5WithBusyBox(ctx context.Context, tr Transport, remotePath, wantMD5, fallbackBusyBox string) error {
+	q := shellQuote(remotePath)
+	out, _, code, err := tr.Run(ctx, "md5sum "+q+" 2>/dev/null")
 	if err != nil {
 		return err
 	}
-	if code == 127 {
-		return fmt.Errorf("workflow: md5sum %s 不可用（rc=127）: %w", remotePath, errRemoteMD5Unavailable)
+	if code == 127 && fallbackBusyBox != "" {
+		out, _, code, err = tr.Run(ctx, fallbackBusyBox+" md5sum "+q+" 2>/dev/null")
+		if err != nil {
+			return err
+		}
+	}
+	if code == 127 || code == 126 {
+		return fmt.Errorf("workflow: md5sum %s 不可用（rc=%d）: %w", remotePath, code, errRemoteMD5Unavailable)
 	}
 	if code != 0 {
 		return fmt.Errorf("workflow: md5sum %s 失败（rc=%d）", remotePath, code)
@@ -802,14 +841,19 @@ func verifyRemoteMD5(ctx context.Context, tr Transport, remotePath, wantMD5 stri
 }
 
 // verifyRemotePayload verifies an uploaded remote file using `md5sum` when
-// available (E2631/standard BusyBox), and when `md5sum` is absent (rc=127,
-// e.g. SR7011 BusyBox v1.17.2) falls back without downgrading integrity:
+// available (E2631/standard BusyBox or ROM BusyBox fallback on SR6110), and
+// when `md5sum` is absent (rc=127, e.g. SR7011 BusyBox v1.17.2) falls back
+// without downgrading integrity:
 //  1. exact byte length via `wc -c < path`;
 //  2. full byte-for-byte `hexdump` readback for files <= 32 KiB;
 //  3. full XZ CRC32 stream verification (`xzcat > /dev/null`) + 64-byte header
 //     `hexdump` match for `.xz` archives.
 func verifyRemotePayload(ctx context.Context, tr Transport, remotePath string, data []byte) error {
-	err := verifyRemoteMD5(ctx, tr, remotePath, liteMD5Hex(data))
+	return verifyRemotePayloadWithBusyBox(ctx, tr, remotePath, data, BusyBox)
+}
+
+func verifyRemotePayloadWithBusyBox(ctx context.Context, tr Transport, remotePath string, data []byte, fallbackBusyBox string) error {
+	err := verifyRemoteMD5WithBusyBox(ctx, tr, remotePath, liteMD5Hex(data), fallbackBusyBox)
 	if err == nil || !errors.Is(err, errRemoteMD5Unavailable) {
 		return err
 	}
@@ -872,13 +916,39 @@ func lastNonEmptyLineLite(s string) string {
 	return ""
 }
 
-// uploadFileLite uploads data to remotePath safely on legacy E2631 firmware
-// (BusyBox v1.17.2 has no base64 and no sha256sum):
+func hasROMBusyBoxBase64(ctx context.Context, tr Transport, fallbackBusyBox string, needSHA256 bool) bool {
+	if fallbackBusyBox == "" {
+		return false
+	}
+	var cmd string
+	if needSHA256 {
+		cmd = fmt.Sprintf(
+			"[ -x %s ] && %s base64 </dev/null >/dev/null 2>&1 && %s sha256sum </dev/null >/dev/null 2>&1 && %s awk 'BEGIN{exit 0}' </dev/null >/dev/null 2>&1 && echo yes || echo no",
+			fallbackBusyBox, fallbackBusyBox, fallbackBusyBox, fallbackBusyBox,
+		)
+	} else {
+		cmd = fmt.Sprintf(
+			"[ -x %s ] && %s base64 </dev/null >/dev/null 2>&1 && echo yes || echo no",
+			fallbackBusyBox, fallbackBusyBox,
+		)
+	}
+	out, _, code, err := tr.Run(ctx, cmd)
+	return err == nil && code == 0 && lastNonEmptyLineLite(out) == "yes"
+}
+
+// uploadFileLite uploads data to remotePath safely on Lite firmware (E2631
+// BusyBox v1.17.2 without base64/sha256sum, or SR6110 with ROM BusyBox v1.35.0
+// under /lxc/lxclower/bin/busybox):
 //  1. raw SSH stdin upload via tr.UploadBytes when tr is *sshclient.Client;
-//  2. tr.UploadBytes when non-Telnet transport confirms `base64` exists;
-//  3. fast ephemeral local HTTP pull (`curl`) verified with `md5sum`;
-//  4. firewall-proof POSIX octal-escaped `printf` chunk streaming verified with `md5sum`.
+//  2. tr.UploadBytes when non-Telnet transport confirms host `base64` exists;
+//  3. fast ephemeral local HTTP pull (`curl`) verified with `md5sum` (or ROM BusyBox `md5sum`);
+//  4. ROM BusyBox `base64` + `sha256sum` via tr.UploadBytes when available (e.g. SR6110 Telnet);
+//  5. firewall-proof POSIX octal-escaped `printf` chunk streaming verified with `md5sum`.
 func uploadFileLite(ctx context.Context, tr Transport, host, remotePath string, data []byte, perm uint32) error {
+	return uploadFileLiteWithBusyBox(ctx, tr, host, remotePath, data, perm, BusyBox)
+}
+
+func uploadFileLiteWithBusyBox(ctx context.Context, tr Transport, host, remotePath string, data []byte, perm uint32, fallbackBusyBox string) error {
 	if strings.HasPrefix(remotePath, LiteRoot+"/") {
 		if err := liteCheckUploadSpace(ctx, tr, len(data)); err != nil {
 			return err
@@ -911,7 +981,7 @@ func uploadFileLite(ctx context.Context, tr Transport, host, remotePath string, 
 				closeFn()
 			}
 			if curlErr == nil && curlCode == 0 {
-				if vErr := verifyRemotePayload(ctx, tr, tmp, data); vErr == nil {
+				if vErr := verifyRemotePayloadWithBusyBox(ctx, tr, tmp, data, fallbackBusyBox); vErr == nil {
 					uploaded = true
 				} else {
 					_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
@@ -920,6 +990,13 @@ func uploadFileLite(ctx context.Context, tr Transport, host, remotePath string, 
 				_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
 			}
 		}
+	}
+
+	// Secondary fast path: when ROM BusyBox provides base64 + sha256sum (e.g.
+	// SR6110 /lxc/lxclower/bin/busybox), delegate directly to tr.UploadBytes
+	// instead of slow octal-escaped printf chunk streaming.
+	if !uploaded && hasROMBusyBoxBase64(ctx, tr, fallbackBusyBox, true) {
+		return tr.UploadBytes(ctx, remotePath, data, perm)
 	}
 
 	// Firewall-proof fallback: POSIX octal-escaped printf chunk streaming.
@@ -939,7 +1016,7 @@ func uploadFileLite(ctx context.Context, tr Transport, host, remotePath string, 
 				return fmt.Errorf("workflow: printf 写入 %s 失败（rc=%d）", tmp, code)
 			}
 		}
-		if err := verifyRemotePayload(ctx, tr, tmp, data); err != nil {
+		if err := verifyRemotePayloadWithBusyBox(ctx, tr, tmp, data, fallbackBusyBox); err != nil {
 			_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
 			return err
 		}
@@ -964,7 +1041,25 @@ func uploadFileLite(ctx context.Context, tr Transport, host, remotePath string, 
 	return nil
 }
 
-func resolveDropbearARM5XZ(opts SetupSSHOptions, emit ProgressFunc) ([]byte, string, error) {
+func resolveLiteDropbearXZ(profile ztecfg.DeviceProfile, opts SetupSSHOptions, emit ProgressFunc) ([]byte, string, error) {
+	if profile.StaticDropbearARM64 {
+		if p := strings.TrimSpace(opts.DropbearPath); p != "" {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return nil, "", fmt.Errorf("workflow: 无法读取指定的 ARM64 dropbear XZ 文件 %s: %w", p, err)
+			}
+			if !isValidXZ(raw) {
+				return nil, "", fmt.Errorf("workflow: 指定的 %s 不是有效的 XZ 文件（Lite ARM64 模式需要静态 ARM64 dropbear.xz）", p)
+			}
+			return raw, "local:" + p, nil
+		}
+		raw, err := EmbeddedDropbearARM64XZ()
+		if err != nil {
+			return nil, "", err
+		}
+		Emit(emit, StepSSH, TotalSteps, "使用内置静态 ARM64 Dropbear 2026.94", "dropbear-arm64.xz", LevelInfo, 40)
+		return raw, "embedded:dropbear-arm64-2026.94", nil
+	}
 	if p := strings.TrimSpace(opts.DropbearPath); p != "" {
 		raw, err := os.ReadFile(p)
 		if err != nil {
@@ -983,12 +1078,17 @@ func resolveDropbearARM5XZ(opts SetupSSHOptions, emit ProgressFunc) ([]byte, str
 	return raw, "embedded:dropbear-arm5-2026.94", nil
 }
 
-// downloadFileLite reads remotePath reliably on legacy E2631 firmware whose
+// downloadFileLite reads remotePath reliably on Lite firmware whose host
 // BusyBox v1.17.2 lacks `base64`:
-//  1. SSH client or non-Telnet transport with `base64` delegates to tr.DownloadBytes;
-//  2. Telnet / no-`base64` transports stream `hexdump -v -e '1/1 "%02x"'` and
-//     verify exact integrity with `md5sum`, returning os.ErrNotExist if missing.
+//  1. SSH client or non-Telnet transport with host `base64` delegates to tr.DownloadBytes;
+//  2. checks existence/readability first (returning os.ErrNotExist if missing);
+//  3. uses ROM BusyBox `base64` via tr.DownloadBytes when available (e.g. SR6110 Telnet);
+//  4. falls back to `hexdump -v -e '1/1 "%02x"'` verified with `md5sum` (or ROM BusyBox `md5sum`).
 func downloadFileLite(ctx context.Context, tr Transport, remotePath string) ([]byte, error) {
+	return downloadFileLiteWithBusyBox(ctx, tr, remotePath, BusyBox)
+}
+
+func downloadFileLiteWithBusyBox(ctx context.Context, tr Transport, remotePath, fallbackBusyBox string) ([]byte, error) {
 	if _, isSSH := tr.(*sshclient.Client); isSSH {
 		return tr.DownloadBytes(ctx, remotePath)
 	}
@@ -1017,6 +1117,10 @@ func downloadFileLite(ctx context.Context, tr Transport, remotePath string) ([]b
 		return nil, fmt.Errorf("workflow: 无法确认远端文件 %s 状态（%q）", remotePath, truncate(strings.TrimSpace(chkOut), 80))
 	}
 
+	if hasROMBusyBoxBase64(ctx, tr, fallbackBusyBox, false) {
+		return tr.DownloadBytes(ctx, remotePath)
+	}
+
 	out, _, code, err := tr.Run(ctx, "hexdump -v -e '1/1 \"%02x\"' "+q)
 	if err != nil {
 		return nil, err
@@ -1038,7 +1142,7 @@ func downloadFileLite(ctx context.Context, tr Transport, remotePath string) ([]b
 	if err != nil {
 		return nil, fmt.Errorf("workflow: 解码 %s 十六进制流失败: %w", remotePath, err)
 	}
-	if err := verifyRemoteMD5(ctx, tr, remotePath, liteMD5Hex(decoded)); err != nil {
+	if err := verifyRemoteMD5WithBusyBox(ctx, tr, remotePath, liteMD5Hex(decoded), fallbackBusyBox); err != nil {
 		if !errors.Is(err, errRemoteMD5Unavailable) {
 			return nil, err
 		}
@@ -1422,7 +1526,7 @@ func setupSSHLiteCore(
 				ErrFlashFloor, humanBytes(fastAuthPeak), LiteRoot, humanBytes(free), humanBytes(free-fastAuthPeak), humanBytes(FlashFloorBytes))
 		}
 	} else {
-		dropbearXZ, source, err = resolveDropbearARM5XZ(opts, emit)
+		dropbearXZ, source, err = resolveLiteDropbearXZ(profile, opts, emit)
 		if err != nil {
 			return nil, err
 		}
@@ -1523,7 +1627,7 @@ func setupSSHLiteCore(
 			fastPathReady = false
 			verify = nil
 			probeErr = nil
-			dropbearXZ, source, err = resolveDropbearARM5XZ(opts, emit)
+			dropbearXZ, source, err = resolveLiteDropbearXZ(profile, opts, emit)
 			if err != nil {
 				return nil, err
 			}
@@ -1579,7 +1683,11 @@ func setupSSHLiteCore(
 			_, _, _, _ = write.Run(rbCtx, rmCmd)
 		}
 
-		Emit(emit, StepUpload, TotalSteps, "正在部署静态 ARMv5 Dropbear SSH（Lite Beta）", LiteSSHDir, LevelInfo, 45)
+		archLabel := "ARMv5"
+		if profile.StaticDropbearARM64 {
+			archLabel = "ARM64"
+		}
+		Emit(emit, StepUpload, TotalSteps, fmt.Sprintf("正在部署静态 %s Dropbear SSH（Lite Beta）", archLabel), LiteSSHDir, LevelInfo, 45)
 		if err := uploadLiteSSHTree(ctx, write, host, dropbearXZ, authorizedLine, opts.ReplaceAllKeys); err != nil {
 			cleanupFailedDeploy()
 			return nil, err
@@ -1833,6 +1941,13 @@ type stagedLiteArtifacts struct {
 }
 
 func stageLiteArtifacts(ctx context.Context, deps Deps, opts InstallOptions, emit ProgressFunc) (*stagedLiteArtifacts, error) {
+	return stageLiteArtifactsForProfile(ctx, deps, opts, ztecfg.DeviceProfile{LitePlatform: true}, emit)
+}
+
+func stageLiteArtifactsForProfile(ctx context.Context, deps Deps, opts InstallOptions, profile ztecfg.DeviceProfile, emit ProgressFunc) (*stagedLiteArtifacts, error) {
+	kind := firstNonEmpty(profile.LiteArtifactKind(), "zteplus-lite")
+	wantName := firstNonEmpty(profile.LiteArtifactName(), "zteplus-lite-arm5.xz")
+
 	caGZ, err := gzipBytes(CACertBundle())
 	if err != nil {
 		return nil, fmt.Errorf("workflow: 压缩 CA 证书失败: %w", err)
@@ -1846,7 +1961,7 @@ func stageLiteArtifacts(ctx context.Context, deps Deps, opts InstallOptions, emi
 		adsGZ: adsGZ,
 	}
 	if strings.TrimSpace(opts.ZteplusXZPath) != "" {
-		raw, readErr := readInstallPackage(opts, true)
+		raw, readErr := readInstallPackageForProduct(opts, kind)
 		if readErr != nil {
 			return nil, fmt.Errorf("workflow: 无法读取 %s: %w", opts.ZteplusXZPath, readErr)
 		}
@@ -1861,12 +1976,12 @@ func stageLiteArtifacts(ctx context.Context, deps Deps, opts InstallOptions, emi
 		if fetchErr != nil {
 			return nil, fetchErr
 		}
-		entry, ok := m.pick("zteplus-lite")
+		entry, ok := m.pick(kind)
 		if !ok {
-			return nil, fmt.Errorf("workflow: 发布清单中没有 zteplus-lite 产物（请升级发布清单或选择本地 zteplus-lite-arm5.xz）")
+			return nil, fmt.Errorf("workflow: 发布清单中没有 %s 产物（请升级发布清单或选择本地 %s）", kind, wantName)
 		}
 		if !isValidSHA256Hex(entry.SHA256) {
-			return nil, fmt.Errorf("workflow: 发布清单中 zteplus-lite 缺少有效的 64 位 SHA-256 校验值")
+			return nil, fmt.Errorf("workflow: 发布清单中 %s 缺少有效的 64 位 SHA-256 校验值", kind)
 		}
 		entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
 		Emit(emit, StepUpload, TotalSteps, "下载 ZTEPlus-Lite 发布产物", entry.Name, LevelInfo, 18)
@@ -1883,7 +1998,7 @@ func stageLiteArtifacts(ctx context.Context, deps Deps, opts InstallOptions, emi
 		}
 		return out, nil
 	}
-	return nil, fmt.Errorf("workflow: 缺少 zteplus-lite 产物。请选择本地 zteplus-lite-arm5.xz，或配置 GitHub Releases 清单地址。")
+	return nil, fmt.Errorf("workflow: 缺少 %s 产物。请选择本地 %s，或配置 GitHub Releases 清单地址。", kind, wantName)
 }
 
 type litePreflightState struct {
@@ -2095,7 +2210,7 @@ func installZTEPlusLite(
 		BackupDir:     backup.Dir,
 	}
 
-	staged, err := stageLiteArtifacts(ctx, deps, opts, emit)
+	staged, err := stageLiteArtifactsForProfile(ctx, deps, opts, profile, emit)
 	if err != nil {
 		return nil, err
 	}
@@ -2114,7 +2229,11 @@ func installZTEPlusLite(
 		if !opts.SetupSSHIfNeeded {
 			return nil, fmt.Errorf("workflow: 安装 ZTEPlus-Lite 需要可用的 SSH（勾选“自动固化 SSH”即可一键完成）: %v", sshErr)
 		}
-		Emit(emit, StepSSH, TotalSteps, "SSH 尚不可用，先自动固化静态 ARMv5 Dropbear（Beta）", "", LevelInfo, 20)
+		archLabel := "ARMv5"
+		if profile.StaticDropbearARM64 {
+			archLabel = "ARM64"
+		}
+		Emit(emit, StepSSH, TotalSteps, fmt.Sprintf("SSH 尚不可用，先自动固化静态 %s Dropbear（Beta）", archLabel), "", LevelInfo, 20)
 		var preflightErr error
 		sshRes, setupErr := setupSSHLiteCore(ctx, req, deps, opts.SSHOptions, profile, backup, func(ctx context.Context, write Transport, _, sshSteady int64) error {
 			var err error
@@ -2274,7 +2393,7 @@ func installZTEPlusLite(
 	if err := stageAndInstallLiteBinary(ctx, tr, staged.daemonXZ); err != nil {
 		return nil, err
 	}
-	if err := verifyRemoteLiteARM5ELF(ctx, tr, LiteBinaryXZ); err != nil {
+	if err := verifyRemoteLiteELF(ctx, tr, profile, LiteBinaryXZ); err != nil {
 		return nil, err
 	}
 	res.Uploaded = append(res.Uploaded, LiteBinaryXZ)
@@ -2305,7 +2424,7 @@ func installZTEPlusLite(
 		uploads = append(uploads, uploadItem{LiteAdsGZPath, staged.adsGZ, 0o644})
 	}
 	uploads = append(uploads,
-		uploadItem{liteBinStartPath, []byte(liteBinStartScript), 0o755},
+		uploadItem{liteBinStartPath, []byte(liteBinStartScriptFor(profile)), 0o755},
 		uploadItem{liteBinStopPath, []byte(liteBinStopScript), 0o755},
 
 		uploadItem{liteMasterStopPath, []byte(liteMasterStopScript), 0o755},
@@ -2366,7 +2485,7 @@ func installZTEPlusLite(
 	// space drops below the 2.50 MiB floor (or df fails).
 	rec := installRecord{
 		SchemaVersion:         1,
-		Product:               "zteplus-lite",
+		Product:               firstNonEmpty(profile.LiteArtifactKind(), "zteplus-lite"),
 		Version:               version,
 		CreatedAt:             timestamp(),
 		Host:                  host,

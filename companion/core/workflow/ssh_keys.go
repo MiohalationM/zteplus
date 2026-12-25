@@ -91,9 +91,13 @@ func restoreAuthorizedKeysWithDetachedCtx(parentCtx context.Context, write Trans
 	defer cancel()
 
 	if existed {
+		fallbackBB := ""
+		if authPath == liteAuthorizedKeysPath {
+			fallbackBB = BusyBox
+		}
 		var upErr error
 		if useLiteTransfer {
-			upErr = uploadFileLite(rbCtx, write, host, authPath, existing, 0o600)
+			upErr = uploadFileLiteWithBusyBox(rbCtx, write, host, authPath, existing, 0o600, fallbackBB)
 		} else {
 			upErr = write.UploadBytes(rbCtx, authPath, existing, 0o600)
 		}
@@ -105,7 +109,7 @@ func restoreAuthorizedKeysWithDetachedCtx(parentCtx context.Context, write Trans
 			dlErr    error
 		)
 		if useLiteTransfer {
-			readBack, dlErr = downloadFileLite(rbCtx, write, authPath)
+			readBack, dlErr = downloadFileLiteWithBusyBox(rbCtx, write, authPath, fallbackBB)
 		} else {
 			readBack, dlErr = write.DownloadBytes(rbCtx, authPath)
 		}

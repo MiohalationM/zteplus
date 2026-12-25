@@ -20,22 +20,23 @@ type discoveredItem struct {
 // discoveryReport summarizes automatically detected local resources so users
 // never have to type file paths manually.
 type discoveryReport struct {
-	Platform       string           `json:"platform"`
-	StorageMode    string           `json:"storage_mode"`
-	WorkDir        string           `json:"work_dir"`
-	ProfileDir     string           `json:"profile_dir"`
-	LegacyWorkDir  string           `json:"legacy_work_dir,omitempty"`
-	BackupsDir     string           `json:"backups_dir"`
-	KeysDir        string           `json:"keys_dir"`
-	SSHKeys        []discoveredItem `json:"ssh_keys"`
-	Dropbear       []discoveredItem `json:"dropbear"`
-	ZteplusXZ      []discoveredItem `json:"zteplus_xz"`
-	ZteplusLiteXZs []discoveredItem `json:"zteplus_lite_xzs"`
-	ConfigBins     []discoveredItem `json:"config_bins"`
-	DefaultKey     string           `json:"default_key,omitempty"`
-	DefaultZte     string           `json:"default_zteplus_xz,omitempty"`
-	DefaultZteLite string           `json:"default_zteplus_lite_xz,omitempty"`
-	DefaultDrop    string           `json:"default_dropbear,omitempty"`
+	Platform            string           `json:"platform"`
+	StorageMode         string           `json:"storage_mode"`
+	WorkDir             string           `json:"work_dir"`
+	ProfileDir          string           `json:"profile_dir"`
+	LegacyWorkDir       string           `json:"legacy_work_dir,omitempty"`
+	BackupsDir          string           `json:"backups_dir"`
+	KeysDir             string           `json:"keys_dir"`
+	SSHKeys             []discoveredItem `json:"ssh_keys"`
+	Dropbear            []discoveredItem `json:"dropbear"`
+	ZteplusXZ           []discoveredItem `json:"zteplus_xz"`
+	ZteplusLiteXZs      []discoveredItem `json:"zteplus_lite_xzs"`
+	ConfigBins          []discoveredItem `json:"config_bins"`
+	DefaultKey          string           `json:"default_key,omitempty"`
+	DefaultZte          string           `json:"default_zteplus_xz,omitempty"`
+	DefaultZteLite      string           `json:"default_zteplus_lite_xz,omitempty"`
+	DefaultZteLiteARM64 string           `json:"default_zteplus_lite_arm64_xz,omitempty"`
+	DefaultDrop         string           `json:"default_dropbear,omitempty"`
 }
 
 func searchRoots(workDir, platform string) []string {
@@ -276,19 +277,34 @@ func discoverLocalResources(baseWorkDir, workDirOverride, profileDir, legacyDir,
 		}
 	}
 	// A filename alone is not consent or evidence of origin.
-	for _, group := range []struct {
-		items []discoveredItem
-		lite  bool
-		def   *string
-	}{{rep.ZteplusXZ, false, &rep.DefaultZte}, {rep.ZteplusLiteXZs, true, &rep.DefaultZteLite}} {
-		for i, item := range group.items {
-			if _, err := os.Lstat(filepath.Join(filepath.Dir(item.Path), "manifest.json")); err != nil {
-				continue
+	for i, item := range rep.ZteplusXZ {
+		if _, err := os.Lstat(filepath.Join(filepath.Dir(item.Path), "manifest.json")); err != nil {
+			continue
+		}
+		if info, err := workflow.PreviewLocalPackageForProduct(item.Path, "zteplus"); err == nil && info.Official {
+			rep.ZteplusXZ[i].Label += " · 官方签名已验证"
+			if rep.DefaultZte == "" {
+				rep.DefaultZte = item.Path
 			}
-			if info, err := workflow.PreviewLocalPackage(item.Path, group.lite); err == nil && info.Official {
-				group.items[i].Label += " · 官方签名已验证"
-				*group.def = item.Path
-				break
+			break
+		}
+	}
+	for i, item := range rep.ZteplusLiteXZs {
+		if _, err := os.Lstat(filepath.Join(filepath.Dir(item.Path), "manifest.json")); err != nil {
+			continue
+		}
+		product := "zteplus-lite"
+		if strings.EqualFold(filepath.Base(item.Path), "zteplus-lite-arm64.xz") {
+			product = "zteplus-lite-arm64"
+		}
+		if info, err := workflow.PreviewLocalPackageForProduct(item.Path, product); err == nil && info.Official {
+			rep.ZteplusLiteXZs[i].Label += " · 官方签名已验证"
+			if product == "zteplus-lite-arm64" {
+				if rep.DefaultZteLiteARM64 == "" {
+					rep.DefaultZteLiteARM64 = item.Path
+				}
+			} else if rep.DefaultZteLite == "" {
+				rep.DefaultZteLite = item.Path
 			}
 		}
 	}

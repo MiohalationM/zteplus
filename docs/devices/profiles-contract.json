@@ -77,6 +77,18 @@
       "min_firmware": "V1.0.0.2B7.8000",
       "support_tier": "full",
       "autostart": "plugininfo"
+    },
+    {
+      "id": "sr6110",
+      "board": "SR6110",
+      "aliases": [
+        "AX3000Pro+",
+        "AX3000 Pro+",
+        "巡天AX3000Pro+"
+      ],
+      "min_firmware": "V1.0.0.5B7.8000",
+      "support_tier": "lite_beta",
+      "autostart": "owdpts"
     }
   ]
 }

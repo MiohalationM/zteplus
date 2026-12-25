@@ -131,7 +131,7 @@ cat >"${BUNDLE_DIR}/${README_NAME}" <<EOF
 ZTEPlus 工具箱 ${CLEAN_VERSION}（macOS — ${ARCH_LABEL}）
 ============================================================
 系统要求：macOS 12 (Monterey) 及以上（含 macOS 13–15 / 26 / 27）
-适用路由器：中兴巡天 BE5100（ZXSLC SR7100，固件 V1.0.0.4B8.8000+）、巡天 BE5100 Pro+（ZXSLC SR7110，固件 V1.0.0.4B8.8000+）、问天 BE6800 Pro+（ZXSLC SR7310，固件 V1.0.0.4B8.8000+）、问天 BE7200 Pro+（ZXSLC SR7410，固件 V1.0.0.7B4.8000+）、中兴星云 MAX（ZXSLC SR1010，固件 V1.0.0.2B7.8000+）、巡天 AX3000（ZXHN E2631，固件 V1.0.0.7B6.8000 / V1.0.0.8B8.8000，ZTEPlus-Lite (Beta)），以及适配中的巡天 BE3600 Pro（ZXSLC SR7011，固件 V1.0.0.2B4.8000，Tier 2 紧凑档 · 256M）等
+适用路由器：中兴巡天 BE5100（ZXSLC SR7100，固件 V1.0.0.4B8.8000+）、巡天 BE5100 Pro+（ZXSLC SR7110，固件 V1.0.0.4B8.8000+）、问天 BE6800 Pro+（ZXSLC SR7310，固件 V1.0.0.4B8.8000+）、问天 BE7200 Pro+（ZXSLC SR7410，固件 V1.0.0.7B4.8000+）、中兴星云 MAX（ZXSLC SR1010，固件 V1.0.0.2B7.8000+）、巡天 AX3000（ZXHN E2631，固件 V1.0.0.7B6.8000 / V1.0.0.8B8.8000，ZTEPlus-Lite (Beta)）、巡天 AX3000 Pro+（ZXSLC SR6110，固件 V1.0.0.5B7.8000+，ZTEPlus-Lite ARM64 Beta），以及巡天 BE3600 Pro（ZXSLC SR7011，固件 V1.0.0.2B4.8000+，Tier 2 紧凑档 · 256M）等
 问天 BE7200 Max（ZXSLC SR7420，实测固件 V1.0.0.2B4.8000）请选择自动识别或 sr7420，勿选 BE7200 Pro+。
 项目主页：https://github.com/MiohalationM/zteplus
 
@@ -167,7 +167,7 @@ ZTEPlus 工具箱 ${CLEAN_VERSION}（macOS — ${ARCH_LABEL}）
    原厂管理密码即可自动完成体检与原厂 config.bin 冷备，再按需选择：
    • 仅开启永久公钥 SSH + 关闭 4 项原厂静默升级（不装 ZTEPlus 面板）；
    • 一键安装完整 ZTEPlus Web 控制台（支持在线加速获取并强制 Ed25519 验签，
-     也支持选择本地 zteplus.xz 离线安装；E2631 等 lite_beta 机型自动部署 ZTEPlus-Lite 轻量面板）；
+     也支持选择本地 zteplus.xz 离线安装；E2631 / SR6110 等 lite_beta 机型自动部署 ZTEPlus-Lite 轻量面板）；
    • 两档还原原厂（标准卸载保留 SSH / 彻底恢复原厂，操作前自动预检步骤）。
 4. 使用完成后，直接关闭弹出的终端窗口（或按 Ctrl+C）即可停止本机服务，
    不会在后台残留进程。

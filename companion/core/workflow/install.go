@@ -357,7 +357,7 @@ func runInstallPreflight(
 	readRemoteCfg := tr.DownloadBytes
 	if pf.profile.UsesQDUUAutostart() {
 		readRemoteCfg = func(ctx context.Context, remotePath string) ([]byte, error) {
-			return downloadFileLite(ctx, tr, remotePath)
+			return downloadFileLiteWithBusyBox(ctx, tr, remotePath, "")
 		}
 	}
 	cfgState, cfgProbeErr := probeRemoteFileState(ctx, tr, ConfigPath)
@@ -1676,6 +1676,10 @@ func (m releaseManifest) pick(kind string) (releaseEntry, bool) {
 			}
 		case "zteplus-lite":
 			if strings.HasSuffix(e.Name, "zteplus-lite-arm5.xz") || strings.HasSuffix(e.Name, "zteplus-lite.xz") {
+				return e, true
+			}
+		case "zteplus-lite-arm64":
+			if strings.HasSuffix(e.Name, "zteplus-lite-arm64.xz") {
 				return e, true
 			}
 		}

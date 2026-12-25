@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -143,16 +144,28 @@ func TestStatusExposesWorkflowProfileOptionsWithCapabilities(t *testing.T) {
 	}
 	var (
 		foundLite   bool
+		foundSR6110 bool
 		foundSR7011 bool
 	)
 	for _, p := range resp.Profiles {
 		if p.ID == "e2631" {
 			foundLite = true
 			c := p.Capabilities
-			if c.Tier != "lite_beta" || c.InstallProduct != "zteplus-lite" ||
+			if c.Tier != "lite_beta" || c.InstallProduct != "zteplus-lite" || c.LiteArtifactName != "zteplus-lite-arm5.xz" ||
 				!c.CanSSH || !c.CanManageSSHKeys || !c.CanInstall || !c.CanLockUpgrade || !c.CanRestoreStandard ||
 				c.CanResetPanelPassword || c.CanStockTuning {
 				t.Fatalf("unexpected e2631 capabilities: %+v", p)
+			}
+		}
+		if p.ID == "sr6110" {
+			foundSR6110 = true
+			c := p.Capabilities
+			if c.Tier != "lite_beta" || c.InstallProduct != "zteplus-lite-arm64" || c.LiteArtifactName != "zteplus-lite-arm64.xz" ||
+				p.LiteArtifactName != "zteplus-lite-arm64.xz" ||
+				!c.CanSSH || !c.CanManageSSHKeys || !c.CanInstall || !c.CanLockUpgrade || !c.CanRestoreStandard ||
+				c.CanResetPanelPassword || c.CanStockTuning ||
+				c.SSHAuthorizedKeysPath != "/status/zteplus-lite/ssh/authorized_keys" {
+				t.Fatalf("unexpected sr6110 capabilities: %+v", p)
 			}
 		}
 		if p.ID == "sr7011" {
@@ -168,6 +181,9 @@ func TestStatusExposesWorkflowProfileOptionsWithCapabilities(t *testing.T) {
 	}
 	if !foundLite {
 		t.Fatalf("e2631 missing from /api/status profiles: %+v", resp.Profiles)
+	}
+	if !foundSR6110 {
+		t.Fatalf("sr6110 missing from /api/status profiles: %+v", resp.Profiles)
 	}
 	if !foundSR7011 {
 		t.Fatalf("sr7011 missing from /api/status profiles: %+v", resp.Profiles)
@@ -266,9 +282,24 @@ func TestUpdatesCheckPassesRouterProductForLiteAndFull(t *testing.T) {
 		t.Fatalf("lite_beta without lite manifest asset = %+v, want tool=true router=false", res)
 	}
 
-	// 2. lite_beta via pinned profile_id with nil lastInspect -> must still resolve "zteplus-lite".
+	// 2. lite_beta via pinned profile_id with nil lastInspect -> resolves model-specific artifact kind.
 	if got := (&server{cfg: serverConfig{ProfileID: "e2631", ProfilePinned: true}}).activeRouterProduct(nil); got != "zteplus-lite" {
 		t.Fatalf("activeRouterProduct(nil, cfg=e2631) = %q, want zteplus-lite", got)
+	}
+	if got := (&server{cfg: serverConfig{ProfileID: "sr6110", ProfilePinned: true}}).activeRouterProduct(nil); got != "zteplus-lite-arm64" {
+		t.Fatalf("activeRouterProduct(nil, cfg=sr6110) = %q, want zteplus-lite-arm64", got)
+	}
+	if got := (&server{}).activeRouterProduct(&workflow.InspectResult{ProfileID: "sr6110", SupportTier: "lite_beta"}); got != "zteplus-lite-arm64" {
+		t.Fatalf("activeRouterProduct(last=sr6110) = %q, want zteplus-lite-arm64", got)
+	}
+	// sr6110 with arm5-only manifest must NOT falsely report a router update.
+	res = check(bumpedLiteManifest, &workflow.InspectResult{
+		ProfileID:   "sr6110",
+		SupportTier: "lite_beta",
+		ZTEPlus:     workflow.PluginFact{Installed: true, Version: "0.1.0-beta"},
+	}, "sr6110", true)
+	if res.RouterUpdateAvailable {
+		t.Fatalf("sr6110 with arm5-only manifest = %+v, want router_update_available=false", res)
 	}
 
 	// 3. lite_beta with Lite asset present (legacy manifest) -> reports router_update_available=true.
@@ -378,13 +409,15 @@ func TestUnsupportedPlatformEndpointsReturnHTTP400(t *testing.T) {
 		}
 	}
 
-	// Lite (e2631) also maps panel-password to HTTP 400.
-	srv.mu.Lock()
-	srv.cfg.ProfileID = "e2631"
-	srv.mu.Unlock()
-	rec := do(t, h, http.MethodPost, "/api/panel-password", strings.NewReader(`{"new_password":"Password123!"}`), hdrs)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /api/panel-password on e2631 = %d (%s), want 400", rec.Code, rec.Body.String())
+	// Lite (e2631 and sr6110) also maps panel-password to HTTP 400.
+	for _, liteID := range []string{"e2631", "sr6110"} {
+		srv.mu.Lock()
+		srv.cfg.ProfileID = liteID
+		srv.mu.Unlock()
+		rec := do(t, h, http.MethodPost, "/api/panel-password", strings.NewReader(`{"new_password":"Password123!"}`), hdrs)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /api/panel-password on %s = %d (%s), want 400", liteID, rec.Code, rec.Body.String())
+		}
 	}
 }
 
@@ -417,6 +450,7 @@ func TestAppJSCapabilityDrivenAndCrossArchGuards(t *testing.T) {
 		`id="zteplusXz"`,
 		`id="btn-wizard-pick-pkg"`,
 		`value="sr7011"`,
+		`value="sr6110"`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("index.html missing %s", want)
@@ -445,9 +479,12 @@ func TestAppJSCapabilityDrivenAndCrossArchGuards(t *testing.T) {
 		"function isLitePackagePath(p)",
 		"function buildInstallPayload(cfgMode, forceOnline)",
 		"default_zteplus_lite_xz",
+		"default_zteplus_lite_arm64_xz",
 		"zteplus_lite_xz",
+		"zteplus_lite_arm64_xz",
 		"/status/zteplus-lite",
 		"zteplus-lite-arm5.xz",
+		"zteplus-lite-arm64.xz",
 		"can_manage_ssh_keys",
 		"can_reset_panel_password",
 		"can_stock_tuning",
@@ -462,6 +499,25 @@ func TestAppJSCapabilityDrivenAndCrossArchGuards(t *testing.T) {
 	} {
 		if !strings.Contains(js, want) {
 			t.Fatalf("app.js missing %q", want)
+		}
+	}
+
+	if nodeBin, lookErr := exec.LookPath("node"); lookErr == nil {
+		// Verify shortModelLabel renders "AX3000 Pro+" cleanly for SR6110.
+		startIdx := strings.Index(js, "function shortModelLabel(p)")
+		endIdx := strings.Index(js, "function populateProfileSelect(")
+		if startIdx < 0 || endIdx <= startIdx {
+			t.Fatal("cannot locate shortModelLabel in app.js")
+		}
+		script := js[startIdx:endIdx] + `
+const got = shortModelLabel({ id: "sr6110", display_name: "中兴巡天 AX3000 Pro+（ZXSLC SR6110）", board_type: "SR6110" });
+if (got !== "AX3000 Pro+") { console.error("got:", got); process.exit(1); }
+const gotE = shortModelLabel({ id: "e2631", display_name: "中兴巡天 AX3000（ZXHN E2631）", board_type: "E1630" });
+if (gotE !== "AX3000") { console.error("gotE:", gotE); process.exit(1); }
+`
+		cmd := exec.Command(nodeBin, "-e", script)
+		if out, runErr := cmd.CombinedOutput(); runErr != nil {
+			t.Fatalf("node shortModelLabel check failed: %v (%s)", runErr, string(out))
 		}
 	}
 }

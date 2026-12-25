@@ -160,6 +160,22 @@ DEVICE_PROFILES = [
         "port_control_table": "PortControl",
         "port_control_server": "TELNET",
     },
+    {
+        "id": "sr6110",
+        "display_name": "中兴巡天 AX3000 Pro+（ZXSLC SR6110）",
+        "model": "AX3000 Pro+ / ZXSLC SR6110",
+        "board_type": "SR6110",
+        "aliases": ["AX3000Pro+", "AX3000 Pro+", "巡天AX3000Pro+"],
+        "keys": [("SR6110Key80618010", "SR6110Iv80618010")],
+        "chunk_size": 65536,
+        "firmware_min": "V1.0.0.5B7.8000",
+        "telnet_table": "TelnetCfg",
+        "port_control_table": "PortControl",
+        "port_control_server": "TELNET",
+        "no_plugin_platform": True,
+        "lite_platform": True,
+        "autostart_mode": "owdpts",
+    },
 ]
 
 _EXPLICIT_BOARD_RE = re.compile(r"\b(?:SR|E)\d{4}[A-Z0-9]*\b", re.ASCII)

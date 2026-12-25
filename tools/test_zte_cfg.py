@@ -669,5 +669,112 @@ class SR1010ContainerRoundTripTests(unittest.TestCase):
         self.assertIn("sr1010\tSR1010\tV1.0.0.2B7.8000\t星云 MAX / ZXSLC SR1010\tfull", buf.getvalue())
 
 
+class SR6110ContainerRoundTripTests(unittest.TestCase):
+    def test_sr6110_profile_lookup_and_key_isolation(self):
+        sr6110 = zte_cfg.profile_by_id("sr6110")
+        self.assertIsNotNone(sr6110)
+        self.assertEqual(sr6110["board_type"], "SR6110")
+        self.assertEqual(sr6110["aliases"], ["AX3000Pro+", "AX3000 Pro+", "巡天AX3000Pro+"])
+        self.assertEqual(sr6110["firmware_min"], "V1.0.0.5B7.8000")
+        self.assertEqual(sr6110["chunk_size"], 65536)
+        self.assertEqual(
+            sr6110["keys"],
+            [("SR6110Key80618010", "SR6110Iv80618010")],
+        )
+        self.assertEqual(zte_cfg._support_tier(sr6110), "lite_beta")
+        self.assertEqual(zte_cfg._autostart_mode(sr6110), "owdpts")
+        self.assertTrue(sr6110.get("no_plugin_platform"))
+        self.assertTrue(sr6110.get("lite_platform"))
+        self.assertFalse(sr6110.get("qd_boot_platform"))
+
+        be5100 = zte_cfg.profile_by_id("be5100")
+        e2631 = zte_cfg.profile_by_id("e2631")
+        self.assertNotIn(("SR6110Key80618010", "SR6110Iv80618010"), be5100["keys"])
+        self.assertIn(("SR6110Key80618010", "SR6110Iv80618010"), zte_cfg.keys_for_profile(None))
+
+        for model, board in [
+            ("", "SR6110"),
+            ("ZXSLC SR6110", ""),
+            ("ZXSLC SR6110-test", ""),
+            ("AX3000 Pro+", ""),
+            ("中兴巡天 AX3000 Pro+", ""),
+            ("AX3000Pro+", ""),
+            ("巡天AX3000Pro+", ""),
+            ("中兴巡天AX3000Pro+", ""),
+        ]:
+            hit = zte_cfg.profile_by_board_or_model(model, board)
+            self.assertIsNotNone(hit, (model, board))
+            self.assertEqual(hit["id"], "sr6110", (model, board))
+
+        for model, board in [
+            ("SR6110A", ""),
+            ("", "SR6110A"),
+            ("AX3000 Pro+ / ZXSLC SR6110A", ""),
+            ("AX3000Pro+ / ZXSLC SR6110A", ""),
+        ]:
+            self.assertIsNone(zte_cfg.profile_by_board_or_model(model, board), (model, board))
+
+        # Plain AX3000 stays mapped to e2631 (must never collide with sr6110).
+        self.assertEqual(zte_cfg.profile_by_board_or_model("AX3000", "")["id"], "e2631")
+        self.assertEqual(zte_cfg.profile_by_board_or_model("ZXHN E2631", "")["id"], "e2631")
+        self.assertEqual(
+            zte_cfg.profile_by_board_or_model("AX3000Pro+ / ZXSLC SR7410", "")["id"],
+            "sr7410",
+        )
+
+        self.assertEqual(zte_cfg.profile_by_key("SR6110Key80618010")["id"], "sr6110")
+        self.assertTrue(zte_cfg.profile_accepts_key(sr6110, "SR6110Key80618010"))
+        self.assertFalse(zte_cfg.profile_accepts_key(be5100, "SR6110Key80618010"))
+        self.assertFalse(zte_cfg.profile_accepts_key(e2631, "SR6110Key80618010"))
+        self.assertFalse(zte_cfg.profile_accepts_key(sr6110, "E2631Key13515211"))
+        self.assertFalse(zte_cfg.profile_accepts_key(sr6110, "SR7110Key80718010"))
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.0.5B7.8000", sr6110["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.5B6.8000", sr6110["firmware_min"]))
+
+    def test_sr6110_auto_discover_and_roundtrip_report(self):
+        sr6110 = zte_cfg.profile_by_id("sr6110")
+        key_str, iv_str = sr6110["keys"][0]
+        blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, key_str, iv_str, sr6110["chunk_size"])
+
+        self.assertEqual(zte_cfg.discover_key(blob), (key_str, iv_str))
+        self.assertEqual(zte_cfg.discover_key(blob, profile_id="sr6110"), (key_str, iv_str))
+
+        report, decoded_xml = zte_cfg.roundtrip_report(blob)
+        self.assertTrue(report["byte_identical"])
+        self.assertEqual(report["profile_id"], "sr6110")
+        self.assertEqual(report["support_tier"], "lite_beta")
+        self.assertEqual(report["autostart_mode"], "owdpts")
+        self.assertTrue(report["no_plugin_platform"])
+        self.assertTrue(report["lite_platform"])
+        self.assertFalse(report["qd_boot_platform"])
+        self.assertEqual(report["key"], "SR6110Key80618010")
+        self.assertEqual(report["iv"], "SR6110Iv80618010")
+        self.assertEqual(report["chunk_size"], 65536)
+        self.assertEqual(decoded_xml, SYNTHETIC_STOCK_XML)
+
+        pinned_report, _ = zte_cfg.roundtrip_report(blob, profile_id="sr6110")
+        self.assertTrue(pinned_report["byte_identical"])
+        self.assertEqual(pinned_report["profile_id"], "sr6110")
+
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(blob, profile_id="be5100")
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(blob, profile_id="e2631")
+
+        e26_key, e26_iv = zte_cfg.profile_by_id("e2631")["keys"][0]
+        e26_blob = zte_cfg.encode(SYNTHETIC_STOCK_XML, e26_key, e26_iv, 65536)
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(e26_blob, profile_id="sr6110")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = zte_cfg.main(["--list-profiles"])
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            "sr6110\tSR6110\tV1.0.0.5B7.8000\tAX3000 Pro+ / ZXSLC SR6110\tlite_beta",
+            buf.getvalue(),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

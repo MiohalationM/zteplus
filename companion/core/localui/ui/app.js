@@ -430,7 +430,7 @@
     });
     autoOpt.textContent = autoModels.length
       ? "自动识别（推荐 · 支持 " + autoModels.join(" / ") + "）"
-      : "自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000）";
+      : "自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000 / AX3000 Pro+）";
     sel.appendChild(autoOpt);
     (Array.isArray(profiles) ? profiles : []).forEach(function (p) {
       if (!p || !p.id) { return; }
@@ -829,16 +829,17 @@
   function updatePresetHints(capsOverride) {
     var d = state.discovered;
     var caps = capsOverride || resolveEffectiveCapabilities(state.lastInspect);
-    var isLite = caps.install_product === "zteplus-lite";
+    var isLite = isLiteProduct(caps);
     var pkgNote = $("preset-pkg-note");
     if (pkgNote) {
       if (!caps.can_install) {
         pkgNote.textContent = TIER1_BLOCKED_REASON;
       } else if (isLite) {
-        var hasLite = !!(($("zteplusXz") && $("zteplusXz").value.trim()) || (d && d.default_zteplus_lite_xz));
+        var liteName = liteArtifactNameForCaps(caps);
+        var hasLite = !!(($("zteplusXz") && $("zteplusXz").value.trim()) || defaultLitePackageForCaps(d, caps));
         pkgNote.textContent = hasLite
-          ? "已检测到本地轻量安装包 zteplus-lite-arm5.xz（离线快速安装）"
-          : "未发现本地 zteplus-lite-arm5.xz，将在线获取并验签（超时自动切国内加速源）";
+          ? ("已检测到本地轻量安装包 " + liteName + "（离线快速安装）")
+          : ("未发现本地 " + liteName + "，将在线获取并验签（超时自动切国内加速源）");
       } else {
         var hasZte = !!(($("zteplusXz") && $("zteplusXz").value.trim()) || (d && d.default_zteplus_xz));
         pkgNote.textContent = hasZte
@@ -919,8 +920,37 @@
     { sel: '[data-action="restore-standard"]', cap: "can_restore_standard" },
   ];
 
-  function defaultCapabilitiesForTier(tier) {
+  function isLiteProduct(caps) {
+    return !!(caps && (caps.install_product === "zteplus-lite" || caps.install_product === "zteplus-lite-arm64"));
+  }
+
+  function isLiteARM64Product(caps) {
+    return !!(caps && caps.install_product === "zteplus-lite-arm64");
+  }
+
+  function liteArtifactNameForCaps(caps) {
+    if (caps && caps.lite_artifact_name) {
+      return String(caps.lite_artifact_name);
+    }
+    return isLiteARM64Product(caps) ? "zteplus-lite-arm64.xz" : "zteplus-lite-arm5.xz";
+  }
+
+  function litePickPurposeForCaps(caps) {
+    if (isLiteARM64Product(caps)) { return "zteplus_lite_arm64_xz"; }
+    if (isLiteProduct(caps)) { return "zteplus_lite_xz"; }
+    return "zteplus_xz";
+  }
+
+  function defaultLitePackageForCaps(d, caps) {
+    if (!d) { return ""; }
+    return isLiteARM64Product(caps)
+      ? (d.default_zteplus_lite_arm64_xz || "")
+      : (d.default_zteplus_lite_xz || "");
+  }
+
+  function defaultCapabilitiesForTier(tier, profileId) {
     if (tier === "lite_beta") {
+      var isArm64Lite = String(profileId || "").toLowerCase() === "sr6110";
       return {
         tier: "lite_beta",
         can_plugin_rescue: true,
@@ -928,7 +958,8 @@
         can_manage_ssh_keys: true,
         ssh_authorized_keys_path: "/status/zteplus-lite/ssh/authorized_keys",
         can_install: true,
-        install_product: "zteplus-lite",
+        install_product: isArm64Lite ? "zteplus-lite-arm64" : "zteplus-lite",
+        lite_artifact_name: isArm64Lite ? "zteplus-lite-arm64.xz" : "zteplus-lite-arm5.xz",
         can_reset_panel_password: false,
         can_stock_tuning: false,
         can_lock_upgrade: true,
@@ -944,6 +975,7 @@
         ssh_authorized_keys_path: "/Plugin/ssh32/dbd/authorized_keys",
         can_install: true,
         install_product: "zteplus",
+        lite_artifact_name: "",
         can_reset_panel_password: true,
         can_stock_tuning: true,
         can_lock_upgrade: true,
@@ -958,6 +990,7 @@
       ssh_authorized_keys_path: "",
       can_install: false,
       install_product: "",
+      lite_artifact_name: "",
       can_reset_panel_password: false,
       can_stock_tuning: false,
       can_lock_upgrade: false,
@@ -970,6 +1003,11 @@
       return defaultCapabilitiesForTier("tier1_config");
     }
     var tier = String(raw.tier || "tier1_config");
+    var installProduct = String(raw.install_product || "");
+    var liteName = String(raw.lite_artifact_name || "");
+    if (!liteName && (installProduct === "zteplus-lite" || installProduct === "zteplus-lite-arm64")) {
+      liteName = installProduct === "zteplus-lite-arm64" ? "zteplus-lite-arm64.xz" : "zteplus-lite-arm5.xz";
+    }
     return {
       tier: tier,
       can_plugin_rescue: (tier === "full" || tier === "lite_beta") && !!raw.can_ssh,
@@ -977,7 +1015,8 @@
       can_manage_ssh_keys: !!raw.can_manage_ssh_keys,
       ssh_authorized_keys_path: String(raw.ssh_authorized_keys_path || ""),
       can_install: !!raw.can_install,
-      install_product: String(raw.install_product || ""),
+      install_product: installProduct,
+      lite_artifact_name: liteName,
       can_reset_panel_password: !!raw.can_reset_panel_password,
       can_stock_tuning: !!raw.can_stock_tuning,
       can_lock_upgrade: !!raw.can_lock_upgrade,
@@ -993,6 +1032,15 @@
     if (!p) { return false; }
     var base = String(p).replace(/^.*[\\/]/, "").toLowerCase();
     return base.indexOf("zteplus-lite") !== -1 || base.indexOf("zteplus_lite") !== -1;
+  }
+
+  function isLitePackageCompatibleWithCaps(p, caps) {
+    if (!isLitePackagePath(p)) { return false; }
+    var base = String(p).replace(/^.*[\\/]/, "").toLowerCase();
+    if (isLiteARM64Product(caps)) {
+      return base.indexOf("arm5") === -1;
+    }
+    return base.indexOf("arm64") === -1;
   }
 
   function selectedDropdownProfileID() {
@@ -1028,7 +1076,7 @@
         }
       }
       if (data.support_tier) {
-        return defaultCapabilitiesForTier(String(data.support_tier));
+        return defaultCapabilitiesForTier(String(data.support_tier), data.profile_id);
       }
     }
     var selMeta = resolveEffectiveProfileMeta(null);
@@ -1036,16 +1084,18 @@
       return normalizeCapabilities(selMeta.capabilities);
     }
     if (selMeta && selMeta.support_tier) {
-      return defaultCapabilitiesForTier(selMeta.support_tier);
+      return defaultCapabilitiesForTier(selMeta.support_tier, selMeta.id);
     }
     var rawSel = selectedDropdownProfileID();
     if (!rawSel && state.profile && state.profile.active_profile_id) {
       rawSel = state.profile.active_profile_id;
     }
     if (rawSel) {
-      if (rawSel === "e2631") { return defaultCapabilitiesForTier("lite_beta"); }
+      if (rawSel === "e2631" || rawSel === "sr6110") {
+        return defaultCapabilitiesForTier("lite_beta", rawSel);
+      }
       if (rawSel === "be5100" || rawSel === "sr7011" || rawSel === "sr7110" || rawSel === "sr7310" || rawSel === "sr7410" || rawSel === "sr7420" || rawSel === "sr1010") {
-        return defaultCapabilitiesForTier("full");
+        return defaultCapabilitiesForTier("full", rawSel);
       }
       // Unknown explicit profile ID fails closed conservatively.
       return defaultCapabilitiesForTier("tier1_config");
@@ -1069,7 +1119,6 @@
     var clearBtn = $("btn-wizard-clear-pkg");
     var pickBtn = $("btn-wizard-pick-pkg");
     var caps = resolveEffectiveCapabilities(state.lastInspect);
-    var isLite = caps.install_product === "zteplus-lite";
     if (nameEl) {
       if (val) {
         var base = val.replace(/^.*[\\/]/, "");
@@ -1084,13 +1133,13 @@
       clearBtn.hidden = !val;
     }
     if (pickBtn) {
-      pickBtn.setAttribute("data-purpose", isLite ? "zteplus_lite_xz" : "zteplus_xz");
+      pickBtn.setAttribute("data-purpose", litePickPurposeForCaps(caps));
     }
   }
 
   function syncPackageInputsForCapabilities(caps, forceAutoFill) {
     var product = (caps && caps.can_install && caps.install_product) ? caps.install_product : "";
-    var isLite = product === "zteplus-lite";
+    var isLite = isLiteProduct(caps);
     var switchedProduct = state.lastPackageProduct !== product;
     state.lastPackageProduct = product;
 
@@ -1105,7 +1154,9 @@
     var zteInput = $("zteplusXz");
     if (zteInput) {
       zteInput.placeholder = isLite
-        ? "留空则在线获取 zteplus-lite-arm5.xz（勿选 ARM64 的 zteplus.xz）"
+        ? (isLiteARM64Product(caps)
+          ? "留空则在线获取 zteplus-lite-arm64.xz（勿选完整版 zteplus.xz 或 ARMv5 版）"
+          : "留空则在线获取 zteplus-lite-arm5.xz（勿选 ARM64 的 zteplus.xz）")
         : "留空则在线获取";
     }
 
@@ -1119,12 +1170,13 @@
 
     var clearedMismatch = false;
     if (isLite) {
-      if (zteInput && zteInput.value.trim() && !isLitePackagePath(zteInput.value.trim())) {
+      if (zteInput && zteInput.value.trim() && !isLitePackageCompatibleWithCaps(zteInput.value.trim(), caps)) {
         zteInput.value = "";
         clearedMismatch = true;
       }
-      if (zteInput && !zteInput.value.trim() && d && d.default_zteplus_lite_xz && (forceAutoFill || switchedProduct || clearedMismatch)) {
-        zteInput.value = d.default_zteplus_lite_xz;
+      var defaultLite = defaultLitePackageForCaps(d, caps);
+      if (zteInput && !zteInput.value.trim() && defaultLite && (forceAutoFill || switchedProduct || clearedMismatch)) {
+        zteInput.value = defaultLite;
       }
     } else {
       if (zteInput && zteInput.value.trim() && isLitePackagePath(zteInput.value.trim())) {
@@ -1400,13 +1452,16 @@
     }
 
     if (liteBeta) {
+      var liteCaps = resolveEffectiveCapabilities(data);
       box.hidden = false;
       box.className = "guide info";
       pill.textContent = "Beta · 轻量增强";
       title.textContent = zteRunning
         ? "ZTEPlus-Lite（Beta）运行中，SSH 已就绪"
         : (sshAuthed ? "Lite SSH 已就绪（可选安装轻量面板）" : "支持 ZTEPlus-Lite（Beta）轻量增强");
-      text.textContent = "已适配 E2631 轻量版：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存限制，不含 AI 原厂调优。";
+      text.textContent = isLiteARM64Product(liteCaps)
+        ? "已适配 SR6110 轻量版（ARM64 Beta）：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存与 /status 空间限制，不含 AI 原厂调优。"
+        : "已适配 E2631 轻量版：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存限制，不含 AI 原厂调优。";
       if (!zteRunning) {
         $("preset-full").classList.add("recommended");
       }
@@ -2044,8 +2099,8 @@
         if (hint) {
           var found = [];
           if (d.default_key) { found.push("已有私钥"); }
-          if (effCaps.install_product === "zteplus-lite") {
-            if (d.default_zteplus_lite_xz) { found.push("本地轻量安装包就绪"); }
+          if (isLiteProduct(effCaps)) {
+            if (defaultLitePackageForCaps(d, effCaps)) { found.push("本地轻量安装包就绪"); }
           } else if (effCaps.can_install && d.default_zteplus_xz) {
             found.push("本地安装包就绪");
           }
@@ -2580,7 +2635,7 @@
         });
       }
       // Preview local package first so reboot + package verification share ONE modal.
-      return post("/api/install/preview", { path: payload.zteplus_xz, lite: effCaps.install_product === "zteplus-lite" }).then(function (r) {
+      return post("/api/install/preview", { path: payload.zteplus_xz, lite: isLiteProduct(effCaps), product: effCaps.install_product }).then(function (r) {
         if (!r || !r.ok || !r.data) {
           var pfRes = (r && typeof r === "object") ? r : { ok: false, error: "无法校验本地安装包" };
           pfRes._preflight = true;
@@ -2633,14 +2688,17 @@
     }
 
     function buildInstallPayload(cfgMode, forceOnline) {
-      var isLiteInst = effCaps.install_product === "zteplus-lite";
+      var isLiteInst = isLiteProduct(effCaps);
       var ztePath = forceOnline ? "" : ($("zteplusXz") ? $("zteplusXz").value.trim() : "");
       if (!forceOnline && ztePath) {
-        if (isLiteInst && !isLitePackagePath(ztePath)) {
+        if (isLiteInst && !isLitePackageCompatibleWithCaps(ztePath, effCaps)) {
+          if (isLiteARM64Product(effCaps)) {
+            return { error: "当前机型为 ZTEPlus-Lite（ARM64），不能使用非 zteplus-lite-arm64 安装包，请清空路径或选择 zteplus-lite-arm64.xz。" };
+          }
           return { error: "当前机型为 ZTEPlus-Lite（ARMv5），不能使用非 zteplus-lite 安装包，请清空路径或选择 zteplus-lite-arm5.xz。" };
         }
         if (!isLiteInst && isLitePackagePath(ztePath)) {
-          return { error: "当前机型为完整套件（ARM64），不能使用 ZTEPlus-Lite（ARMv5）安装包，请清空路径或选择 zteplus.xz。" };
+          return { error: "当前机型为完整套件（ARM64），不能使用 ZTEPlus-Lite 安装包，请清空路径或选择 zteplus.xz。" };
         }
       }
       return {
@@ -2970,9 +3028,9 @@
           var fbBanner = $("cloud-fallback-banner");
           var fbMsg = $("cloud-fallback-msg");
           if (fbMsg) {
-            var isLiteFb = effCaps.install_product === "zteplus-lite";
+            var isLiteFb = isLiteProduct(effCaps);
             fbMsg.textContent = "未能从在线发布源拉取安装包（" + errMsg + "）。可点击下方选择已下载的 " +
-              (isLiteFb ? "zteplus-lite-arm5.xz" : "zteplus.xz") + " 进行离线安装。";
+              (isLiteFb ? liteArtifactNameForCaps(effCaps) : "zteplus.xz") + " 进行离线安装。";
           }
           if (fbBanner) { fbBanner.hidden = false; }
           showToast("云端拉取失败，可点此选择本地安装包离线安装", "warn");
@@ -3850,7 +3908,7 @@
 
     var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
     var effCaps = resolveEffectiveCapabilities(state.lastInspect);
-    var routerName = effCaps.install_product === "zteplus-lite" ? "ZTEPlus-Lite" : "ZTEPlus";
+    var routerName = isLiteProduct(effCaps) ? "ZTEPlus-Lite" : "ZTEPlus";
     var selfLabel = isAndroid ? "一键下载并更新 APK" : "一键更新工具箱";
     if (selfBtn) { selfBtn.textContent = selfLabel; }
 
@@ -3932,7 +3990,7 @@
     var bannerVer = info.tool_update_available ? latest : latestRouter;
     var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
     var effCaps = resolveEffectiveCapabilities(state.lastInspect);
-    var routerName = effCaps.install_product === "zteplus-lite" ? "ZTEPlus-Lite" : "ZTEPlus";
+    var routerName = isLiteProduct(effCaps) ? "ZTEPlus-Lite" : "ZTEPlus";
     var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && (!isAndroid || state.capabilities.can_install_apk));
 
     if (pill) {
@@ -4679,7 +4737,7 @@
     if ($("btn-wizard-pick-pkg")) {
       $("btn-wizard-pick-pkg").addEventListener("click", function () {
         var effCaps = resolveEffectiveCapabilities(state.lastInspect);
-        triggerPick("file", effCaps.install_product === "zteplus-lite" ? "zteplus_lite_xz" : "zteplus_xz", "zteplusXz");
+        triggerPick("file", litePickPurposeForCaps(effCaps), "zteplusXz");
       });
     }
     if ($("btn-wizard-clear-pkg")) {
@@ -4695,7 +4753,7 @@
     if ($("btn-cloud-fallback-pick")) {
       $("btn-cloud-fallback-pick").addEventListener("click", function () {
         var effCaps = resolveEffectiveCapabilities(state.lastInspect);
-        triggerPick("file", effCaps.install_product === "zteplus-lite" ? "zteplus_lite_xz" : "zteplus_xz", "zteplusXz");
+        triggerPick("file", litePickPurposeForCaps(effCaps), "zteplusXz");
       });
     }
     if ($("btn-cloud-fallback-close")) {

@@ -45,10 +45,11 @@ type DeviceProfile struct {
 	// never enter the ARM64 /Plugin + PluginInfo workflows; models that also
 	// set LitePlatform use the isolated /status/zteplus-lite Beta lifecycle.
 	NoPluginPlatform bool
-	// LitePlatform marks legacy models without /Plugin that support the
-	// isolated ZTEPlus-Lite (Beta) stack: persistent static ARMv5 Dropbear SSH
-	// and a lightweight :9099 DNS/Adblock/Hosts/WOL daemon stored under
-	// /status/zteplus-lite with an /owdptsplugin/bin/owdpts autostart hook.
+	// LitePlatform marks models without /Plugin that support the isolated
+	// ZTEPlus-Lite (Beta) stack: persistent static Dropbear SSH (ARMv5 or
+	// ARM64 when StaticDropbearARM64 is set) and a lightweight :9099
+	// DNS/Adblock/Hosts/WOL daemon stored under /status/zteplus-lite with
+	// an /owdptsplugin/bin/owdpts autostart hook.
 	LitePlatform bool
 	// AutostartMode selects the router-side persistence hook ("plugininfo" by
 	// default when empty, "qduu" for QDCfg.QdUUplugindEnable + /Plugin/uuplugin,
@@ -109,6 +110,32 @@ func (p DeviceProfile) SupportsLitePlatform() bool {
 	return p.LitePlatform
 }
 
+// LiteArtifactKind returns the release manifest artifact kind for LitePlatform
+// profiles ("zteplus-lite-arm64" on 64-bit ARM64 Lite models such as SR6110,
+// "zteplus-lite" on 32-bit ARMv5 Lite models such as E2631, and "" otherwise).
+func (p DeviceProfile) LiteArtifactKind() string {
+	if !p.LitePlatform {
+		return ""
+	}
+	if p.StaticDropbearARM64 {
+		return "zteplus-lite-arm64"
+	}
+	return "zteplus-lite"
+}
+
+// LiteArtifactName returns the release artifact filename for LitePlatform
+// profiles ("zteplus-lite-arm64.xz" on 64-bit ARM64 Lite models such as SR6110,
+// "zteplus-lite-arm5.xz" on 32-bit ARMv5 Lite models such as E2631, and "" otherwise).
+func (p DeviceProfile) LiteArtifactName() string {
+	if !p.LitePlatform {
+		return ""
+	}
+	if p.StaticDropbearARM64 {
+		return "zteplus-lite-arm64.xz"
+	}
+	return "zteplus-lite-arm5.xz"
+}
+
 // ProfileCapabilities describes the concrete runtime feature contract derived
 // from a DeviceProfile so all front ends and workflows share one truth source.
 type ProfileCapabilities struct {
@@ -118,6 +145,7 @@ type ProfileCapabilities struct {
 	SSHAuthorizedKeysPath string `json:"ssh_authorized_keys_path,omitempty"`
 	CanInstall            bool   `json:"can_install"`
 	InstallProduct        string `json:"install_product,omitempty"`
+	LiteArtifactName      string `json:"lite_artifact_name,omitempty"`
 	CanResetPanelPassword bool   `json:"can_reset_panel_password"`
 	CanStockTuning        bool   `json:"can_stock_tuning"`
 	CanLockUpgrade        bool   `json:"can_lock_upgrade"`
@@ -133,7 +161,8 @@ func (p DeviceProfile) Capabilities() ProfileCapabilities {
 			CanManageSSHKeys:      true,
 			SSHAuthorizedKeysPath: "/status/zteplus-lite/ssh/authorized_keys",
 			CanInstall:            true,
-			InstallProduct:        "zteplus-lite",
+			InstallProduct:        p.LiteArtifactKind(),
+			LiteArtifactName:      p.LiteArtifactName(),
 			CanResetPanelPassword: false,
 			CanStockTuning:        false,
 			CanLockUpgrade:        true,
@@ -322,6 +351,22 @@ var defaultProfiles = []DeviceProfile{
 		},
 		ChunkSize:   64 * 1024,
 		FirmwareMin: "V1.0.0.2B7.8000",
+	},
+	{
+		ID:          "sr6110",
+		DisplayName: "中兴巡天 AX3000 Pro+（ZXSLC SR6110）",
+		Model:       "AX3000 Pro+ / ZXSLC SR6110",
+		BoardType:   "SR6110",
+		Aliases:     []string{"AX3000Pro+", "AX3000 Pro+", "巡天AX3000Pro+"},
+		Keys: []KeyPair{
+			{Key: "SR6110Key80618010", IV: "SR6110Iv80618010"},
+		},
+		ChunkSize:           64 * 1024,
+		FirmwareMin:         "V1.0.0.5B7.8000",
+		NoPluginPlatform:    true,
+		LitePlatform:        true,
+		AutostartMode:       "owdpts",
+		StaticDropbearARM64: true,
 	},
 }
 
