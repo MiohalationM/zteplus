@@ -77,6 +77,11 @@ type Options struct {
 	UpdateCheckInterval     time.Duration
 	FreeSpace               func(string) (int64, error)
 	RuntimeFreeSpace        func(string) (int64, error)
+	// RuntimeTmpfsGrow/MemAvailable let tests fake the temporary tmpfs cap
+	// raise used by self-update. Production uses util.GrowTmpfs only when
+	// RuntimeFreeSpace is also the real probe.
+	RuntimeTmpfsGrow func(path string, extra int64) (int64, error)
+	MemAvailable     func() (int64, error)
 
 	// NoClockWrite disables the startup clock guard entirely.  Production
 	// leaves it false; the live tmpfs smoke test sets it so no experiment can

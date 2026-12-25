@@ -1,0 +1,92 @@
+//go:build linux
+
+package util
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+const tmpfsMagic = 0x01021994
+
+// MemAvailable returns MemAvailable from /proc/meminfo in bytes.
+func MemAvailable() (int64, error) {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) >= 2 && fields[0] == "MemAvailable:" {
+			kb, err := strconv.ParseInt(fields[1], 10, 64)
+			if err != nil || kb < 0 {
+				return 0, errors.New("util: invalid MemAvailable")
+			}
+			return kb << 10, nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return 0, errors.New("util: MemAvailable not found")
+}
+
+// GrowTmpfs raises the size cap of the tmpfs mounted exactly at path by extra
+// bytes via MS_REMOUNT. It refuses anything that is not a dedicated tmpfs
+// mount point and never shrinks the mount. A tmpfs size is only a cap, so this
+// reserves no memory; the larger cap lasts until the next reboot.
+func GrowTmpfs(path string, extra int64) (int64, error) {
+	if extra <= 0 {
+		return 0, errors.New("util: tmpfs growth must be positive")
+	}
+	clean, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return 0, err
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(clean, &st); err != nil {
+		return 0, err
+	}
+	if uint32(st.Type) != tmpfsMagic {
+		return 0, errors.New("util: path is not on tmpfs")
+	}
+	if !isTmpfsMountPoint(clean) {
+		return 0, errors.New("util: path is not a tmpfs mount point")
+	}
+	total := int64(st.Blocks) * int64(st.Bsize)
+	if total <= 0 {
+		return 0, errors.New("util: unknown tmpfs size")
+	}
+	next := total + extra
+	sizeKiB := (next + 1023) >> 10
+	if err := syscall.Mount("tmpfs", clean, "tmpfs", syscall.MS_REMOUNT, fmt.Sprintf("size=%dk", sizeKiB)); err != nil {
+		return 0, err
+	}
+	return sizeKiB << 10, nil
+}
+
+func isTmpfsMountPoint(path string) bool {
+	data, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 3 && f[2] == "tmpfs" && unescapeMountPath(f[1]) == path {
+			return true
+		}
+	}
+	return false
+}
+
+func unescapeMountPath(s string) string {
+	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(s)
+}

@@ -51,8 +51,14 @@ const (
 	defaultUpdateCheckPeriod = 24 * time.Hour
 	maxUpdateRedirects       = 3
 	updateTmpfsHeadroomBytes = 4 << 20 // 4 MiB tmpfs headroom
-	updateSpeedWindow        = 3 * time.Second
-	updateSpeedSampleCap     = 64
+	// The runtime tmpfs cap (32/64/96 MiB) is self-imposed by init.sh. When an
+	// update needs more and RAM is plentiful, raise the cap temporarily instead
+	// of asking the user to stop plugins. Capped growth, RAM floor kept intact.
+	updateTmpfsGrowMaxBytes = 32 << 20
+	updateTmpfsGrowSlack    = 2 << 20
+	updateTmpfsGrowMemFloor = 96 << 20
+	updateSpeedWindow       = 3 * time.Second
+	updateSpeedSampleCap    = 64
 )
 
 type updatePending struct {
@@ -265,6 +271,14 @@ func (a *App) checkUpdateTmpfsSpace(runtimeDir string, need int64) error {
 		}
 	}
 	if free < totalNeed {
+		if grown, ok := a.growRuntimeTmpfs(runtimeDir, totalNeed-free); ok {
+			if refreshed, rerr := a.runtimeFree(runtimeDir); rerr == nil {
+				free = refreshed
+			}
+			a.log.Printf("update: raised runtime tmpfs cap to %.2f MiB for this update (free now %.2f MiB)", bytesToMiB(grown), bytesToMiB(free))
+		}
+	}
+	if free < totalNeed {
 		hint := ""
 		if m := a.pluginHost.signed.Load(); m != nil && m.Summary().Running > 0 {
 			hint = "；当前仍有运行中插件占用内存，可先暂时停止 1–2 个插件后重试升级"
@@ -273,6 +287,38 @@ func (a *App) checkUpdateTmpfsSpace(runtimeDir string, need int64) error {
 			bytesToMiB(free), bytesToMiB(totalNeed), bytesToMiB(updateTmpfsHeadroomBytes), hint)
 	}
 	return nil
+}
+
+// growRuntimeTmpfs raises the runtime tmpfs cap by the shortfall (plus slack)
+// when MemAvailable stays above updateTmpfsGrowMemFloor afterwards. Compact
+// 256M routers never qualify. Returns the new cap on success.
+func (a *App) growRuntimeTmpfs(runtimeDir string, shortfall int64) (int64, bool) {
+	grow := a.opts.RuntimeTmpfsGrow
+	if grow == nil {
+		if a.opts.RuntimeFreeSpace != nil {
+			return 0, false // faked free space in tests: never touch real mounts
+		}
+		grow = util.GrowTmpfs
+	}
+	memAvail := a.opts.MemAvailable
+	if memAvail == nil {
+		memAvail = util.MemAvailable
+	}
+	extra := shortfall + updateTmpfsGrowSlack
+	extra = (extra + (1<<20 - 1)) &^ (1<<20 - 1)
+	if shortfall <= 0 || extra > updateTmpfsGrowMaxBytes {
+		return 0, false
+	}
+	avail, err := memAvail()
+	if err != nil || avail-extra < updateTmpfsGrowMemFloor {
+		return 0, false
+	}
+	newSize, err := grow(runtimeDir, extra)
+	if err != nil {
+		a.log.Printf("update: raise runtime tmpfs cap skipped: %v", err)
+		return 0, false
+	}
+	return newSize, true
 }
 
 // moveOrCopyUpdateBinary prefers a zero-copy chmod + os.Rename when src and dst

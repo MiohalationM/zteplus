@@ -1783,6 +1783,40 @@ func TestSelfUpdateZeroCopyNextRenameTmpfsPrecheckAndRollbackAtomicity(t *testin
 		if err == nil || !strings.Contains(err.Error(), "运行中插件") {
 			t.Fatalf("expected actionable running-plugin hint in tmpfs error, got: %v", err)
 		}
+
+		// With ample RAM, the self-imposed runtime tmpfs cap is raised by the
+		// shortfall instead of asking the user to stop plugins.
+		var free atomic.Int64
+		free.Store(3 << 20)
+		var grownBy int64
+		a.opts.RuntimeFreeSpace = func(string) (int64, error) { return free.Load(), nil }
+		a.opts.MemAvailable = func() (int64, error) { return 230 << 20, nil }
+		a.opts.RuntimeTmpfsGrow = func(_ string, extra int64) (int64, error) {
+			grownBy = extra
+			free.Add(extra)
+			return (64 << 20) + extra, nil
+		}
+		if err := a.checkUpdateTmpfsSpace(rtDir, 8<<20); err != nil {
+			t.Fatalf("expected tmpfs cap raise to satisfy update, got: %v", err)
+		}
+		// shortfall = 8+4-3 = 9 MiB, +2 MiB slack = 11 MiB.
+		if grownBy != 11<<20 {
+			t.Fatalf("grew by %d, want %d", grownBy, 11<<20)
+		}
+
+		// Low RAM (compact routers) must never raise the cap.
+		free.Store(3 << 20)
+		grownBy = 0
+		a.opts.MemAvailable = func() (int64, error) { return 40 << 20, nil }
+		if err := a.checkUpdateTmpfsSpace(rtDir, 8<<20); err == nil || grownBy != 0 {
+			t.Fatalf("low RAM must refuse growth: err=%v grownBy=%d", err, grownBy)
+		}
+
+		// Oversized shortfall beyond the growth cap is refused.
+		a.opts.MemAvailable = func() (int64, error) { return 1 << 30, nil }
+		if err := a.checkUpdateTmpfsSpace(rtDir, 40<<20); err == nil || grownBy != 0 {
+			t.Fatalf("oversized shortfall must refuse growth: err=%v grownBy=%d", err, grownBy)
+		}
 	})
 
 	// 3. RollbackUpdate stages .next BEFORE mutating flash, and removes .next + restores flash if flash write fails!
