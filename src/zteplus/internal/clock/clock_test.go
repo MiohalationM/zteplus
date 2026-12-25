@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -154,5 +156,203 @@ func TestFillNTPRoundTrip(t *testing.T) {
 	}
 	if d := got.Nanosecond() - want.Nanosecond(); d < -2 || d > 2 {
 		t.Fatalf("fraction drift %v", d)
+	}
+}
+
+func startFakeSNTPServer(t *testing.T, want time.Time) (string, <-chan struct{}) {
+	t.Helper()
+	ln, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 64)
+		n, addr, err := ln.ReadFrom(buf)
+		if err != nil || n < 48 {
+			return
+		}
+		resp := make([]byte, 48)
+		resp[0] = 0x24 // mode 4
+		resp[1] = 2    // stratum
+		fillNTP(resp[40:48], want)
+		_, _ = ln.WriteTo(resp, addr)
+	}()
+	return ln.LocalAddr().String(), done
+}
+
+func TestDefaultSNTPServersIncludeDirectIPs(t *testing.T) {
+	want := []string{
+		"ntp.aliyun.com:123",
+		"time.cloudflare.com:123",
+		"pool.ntp.org:123",
+		"203.107.6.88:123",
+		"162.159.200.1:123",
+	}
+	if !reflect.DeepEqual(defaultSNTPServers, want) {
+		t.Fatalf("defaultSNTPServers = %v, want %v", defaultSNTPServers, want)
+	}
+}
+
+func TestSNTPQueryFallsBackToDirectIPOnDNSError(t *testing.T) {
+	wantTime := time.Date(2026, 12, 25, 6, 30, 0, 0, time.UTC)
+	srvAddr, done := startFakeSNTPServer(t, wantTime)
+
+	var mu sync.Mutex
+	var dialed []string
+	c := &SNTPClient{
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			mu.Lock()
+			dialed = append(dialed, address)
+			mu.Unlock()
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			if net.ParseIP(host) == nil {
+				return nil, &net.DNSError{Err: "connection refused", Name: host, Server: "[::1]:53"}
+			}
+			if address == "203.107.6.88:123" {
+				return (&net.Dialer{}).DialContext(ctx, network, srvAddr)
+			}
+			return nil, errors.New("unexpected server: " + address)
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckStartupSNTPTimeout)
+	defer cancel()
+
+	start := time.Now()
+	got, err := c.Query(ctx)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Query failed: %v", err)
+	}
+	if got.Unix() != wantTime.Unix() {
+		t.Fatalf("got %v want %v", got, wantTime)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("fallback took too long: %v", elapsed)
+	}
+	wantDialed := []string{
+		"ntp.aliyun.com:123",
+		"time.cloudflare.com:123",
+		"pool.ntp.org:123",
+		"203.107.6.88:123",
+	}
+	if !reflect.DeepEqual(dialed, wantDialed) {
+		t.Fatalf("dialed = %v, want %v", dialed, wantDialed)
+	}
+	if len(c.Servers) != 0 {
+		t.Fatalf("Query mutated c.Servers to %v", c.Servers)
+	}
+	<-done
+}
+
+func TestSNTPQueryFallsBackToSecondDirectIPWithinBudget(t *testing.T) {
+	wantTime := time.Date(2026, 12, 25, 7, 0, 0, 0, time.UTC)
+	srvAddr, done := startFakeSNTPServer(t, wantTime)
+
+	var dialed []string
+	c := &SNTPClient{
+		Timeout: 150 * time.Millisecond,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			dialed = append(dialed, address)
+			if address == "162.159.200.1:123" {
+				return (&net.Dialer{}).DialContext(ctx, network, srvAddr)
+			}
+			// Simulate hanging DNS lookups and an unreachable first direct IP.
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	got, err := c.Query(ctx)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Query failed to reach second direct-IP fallback: %v (dialed=%v)", err, dialed)
+	}
+	if got.Unix() != wantTime.Unix() {
+		t.Fatalf("got %v want %v", got, wantTime)
+	}
+	if elapsed > 750*time.Millisecond {
+		t.Fatalf("Query exceeded budget: %v", elapsed)
+	}
+	if !reflect.DeepEqual(dialed, defaultSNTPServers) {
+		t.Fatalf("dialed = %v, want %v", dialed, defaultSNTPServers)
+	}
+	<-done
+}
+
+func TestSNTPClientRespectsExplicitTimeout(t *testing.T) {
+	wantTimeout := 120 * time.Millisecond
+	var gotRemaining time.Duration
+	c := &SNTPClient{
+		Servers: []string{"192.0.2.1:123"},
+		Timeout: wantTimeout,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			d, ok := ctx.Deadline()
+			if !ok {
+				return nil, errors.New("missing deadline")
+			}
+			gotRemaining = time.Until(d)
+			return nil, errors.New("stop")
+		},
+	}
+	if _, err := c.Query(context.Background()); err == nil {
+		t.Fatal("expected dial error")
+	}
+	if gotRemaining < 60*time.Millisecond || gotRemaining > 200*time.Millisecond {
+		t.Fatalf("explicit timeout not respected: got %v want ~%v", gotRemaining, wantTimeout)
+	}
+}
+
+func TestSNTPQueryStopsOnCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls := 0
+	c := &SNTPClient{
+		Dial: func(context.Context, string, string) (net.Conn, error) {
+			calls++
+			return nil, errors.New("should not dial")
+		},
+	}
+	if _, err := c.Query(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if calls != 0 {
+		t.Fatalf("dialed %d times on canceled context", calls)
+	}
+}
+
+func TestCheckStartupBudgetAndForwardOnly(t *testing.T) {
+	g := New(nil)
+	now := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
+	var gotBudget time.Duration
+	var sets []time.Time
+	g.Now = func() time.Time { return now }
+	g.Set = func(v time.Time) error {
+		sets = append(sets, v)
+		now = v
+		return nil
+	}
+	g.SNTP = func(ctx context.Context) (time.Time, error) {
+		d, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("CheckStartup SNTP context missing deadline")
+		}
+		gotBudget = time.Until(d)
+		return now.Add(-30 * time.Minute), nil
+	}
+	res := g.CheckStartup(context.Background())
+	if gotBudget < 5500*time.Millisecond || gotBudget > 6200*time.Millisecond {
+		t.Fatalf("CheckStartup SNTP budget = %v, want ~6s", gotBudget)
+	}
+	if len(sets) != 0 || res.SNTPOK {
+		t.Fatalf("backward SNTP answer applied: sets=%v res=%+v", sets, res)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -107,8 +108,99 @@ func publicFeedIP(ip netip.Addr) bool {
 	return ip.Is4() || feedGlobalUnicastPrefix.Contains(ip)
 }
 
+const (
+	defaultFeedLocalDNSPort = 1054
+	feedLoopbackDNSTimeout  = 3 * time.Second
+
+	feedBootPollInterval = 3 * time.Second
+	feedBootWaitMax      = 60 * time.Second
+	feedBootSettleDelay  = 5 * time.Second
+)
+
+var (
+	feedLocalDNSPort  atomic.Int32
+	feedLookupMu      sync.RWMutex
+	feedPrimaryLookup = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		return net.DefaultResolver.LookupNetIP(ctx, network, host)
+	}
+	feedFallbackLookup = lookupFeedIPsLoopback
+	feedDialFunc       = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
+	}
+)
+
+func init() {
+	feedLocalDNSPort.Store(defaultFeedLocalDNSPort)
+}
+
+func setFeedLocalDNSPort(port int) {
+	if port <= 0 || port > 65535 {
+		feedLocalDNSPort.Store(defaultFeedLocalDNSPort)
+		return
+	}
+	feedLocalDNSPort.Store(int32(port))
+}
+
+func getFeedLocalDNSPort() int {
+	p := int(feedLocalDNSPort.Load())
+	if p <= 0 || p > 65535 {
+		return defaultFeedLocalDNSPort
+	}
+	return p
+}
+
+func lookupFeedIPs(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	feedLookupMu.RLock()
+	primary := feedPrimaryLookup
+	fallback := feedFallbackLookup
+	feedLookupMu.RUnlock()
+	return lookupFeedIPsWith(ctx, network, host, primary, fallback)
+}
+
+func lookupFeedIPsWith(
+	ctx context.Context,
+	network, host string,
+	primary, fallback func(context.Context, string, string) ([]netip.Addr, error),
+) ([]netip.Addr, error) {
+	ips, err := primary(ctx, network, host)
+	if err == nil {
+		return ips, nil
+	}
+	if ctx.Err() != nil || fallback == nil {
+		return nil, err
+	}
+	fbIPs, fbErr := fallback(ctx, network, host)
+	if fbErr == nil {
+		return fbIPs, nil
+	}
+	return nil, errors.Join(err, fmt.Errorf("local dns fallback: %w", fbErr))
+}
+
+func lookupFeedIPsLoopback(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	return lookupFeedIPsAtPort(ctx, network, host, getFeedLocalDNSPort())
+}
+
+func lookupFeedIPsAtPort(ctx context.Context, network, host string, port int) ([]netip.Addr, error) {
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(dialCtx context.Context, proto, _ string) (net.Conn, error) {
+			if strings.HasPrefix(proto, "tcp") {
+				proto = "tcp4"
+			} else {
+				proto = "udp4"
+			}
+			d := net.Dialer{Timeout: feedLoopbackDNSTimeout}
+			return d.DialContext(dialCtx, proto, addr)
+		},
+	}
+	fbCtx, cancel := context.WithTimeout(ctx, feedLoopbackDNSTimeout)
+	defer cancel()
+	return resolver.LookupNetIP(fbCtx, network, host)
+}
+
 func dialFeed(ctx context.Context, network, addr string) (net.Conn, error) {
-	return dialFeedWithLookup(ctx, network, addr, net.DefaultResolver.LookupNetIP)
+	return dialFeedWithLookup(ctx, network, addr, lookupFeedIPs)
 }
 
 func dialFeedWithLookup(ctx context.Context, network, addr string, lookup func(context.Context, string, string) ([]netip.Addr, error)) (net.Conn, error) {
@@ -120,7 +212,12 @@ func dialFeedWithLookup(ctx context.Context, network, addr string, lookup func(c
 	if err != nil {
 		return nil, err
 	}
-	d := net.Dialer{Timeout: 5 * time.Second}
+	feedLookupMu.RLock()
+	dialFn := feedDialFunc
+	feedLookupMu.RUnlock()
+	if dialFn == nil {
+		dialFn = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	}
 	var publicCount int
 	var lastErr error
 	for _, ip := range ips {
@@ -128,7 +225,7 @@ func dialFeedWithLookup(ctx context.Context, network, addr string, lookup func(c
 			continue
 		}
 		publicCount++
-		conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		conn, err := dialFn(ctx, network, net.JoinHostPort(ip.String(), port))
 		if err == nil {
 			return conn, nil
 		}
@@ -1220,7 +1317,64 @@ func (a *App) feedTick(ctx context.Context) bool {
 	return true
 }
 
+func (a *App) wanReadyForFeeds() bool {
+	if a.mon == nil {
+		return false
+	}
+	return a.wanLinkUp(a.mon.WAN())
+}
+
+func (a *App) waitForFeedBootWAN(ctx context.Context) {
+	if a.opts.Plane != nil {
+		return
+	}
+	waitForWANBeforeFirstFeed(ctx, a.wanReadyForFeeds, feedBootPollInterval, feedBootWaitMax, feedBootSettleDelay)
+}
+
+// waitForWANBeforeFirstFeed defers the initial cold-boot feed refresh until
+// WAN is up (plus a brief settle delay) or waitMax elapses. It returns
+// immediately when WAN is already up or ctx is canceled.
+func waitForWANBeforeFirstFeed(ctx context.Context, wanUp func() bool, pollInterval, waitMax, settleDelay time.Duration) {
+	if wanUp == nil || wanUp() {
+		return
+	}
+	if pollInterval <= 0 {
+		pollInterval = feedBootPollInterval
+	}
+	if waitMax <= 0 {
+		waitMax = feedBootWaitMax
+	}
+	deadline := time.NewTimer(waitMax)
+	defer deadline.Stop()
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			return
+		case <-ticker.C:
+			if wanUp() {
+				if settleDelay > 0 {
+					settle := time.NewTimer(settleDelay)
+					select {
+					case <-ctx.Done():
+					case <-settle.C:
+					}
+					settle.Stop()
+				}
+				return
+			}
+		}
+	}
+}
+
 func (a *App) feedLoop(ctx context.Context) {
+	a.waitForFeedBootWAN(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {

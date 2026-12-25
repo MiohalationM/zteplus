@@ -56,12 +56,25 @@ type Guard struct {
 	Logf func(format string, args ...any)
 }
 
+const (
+	defaultCheckStartupSNTPTimeout = 6 * time.Second
+	defaultPerServerSNTPTimeout    = 1500 * time.Millisecond
+)
+
+var defaultSNTPServers = []string{
+	"ntp.aliyun.com:123",
+	"time.cloudflare.com:123",
+	"pool.ntp.org:123",
+	"203.107.6.88:123",  // Aliyun NTP direct-IP fallback (no DNS needed)
+	"162.159.200.1:123", // Cloudflare NTP direct-IP fallback (no DNS needed)
+}
+
 // New returns a production guard.  The caller may replace any field in tests.
 func New(servers []string) *Guard {
 	return &Guard{
 		Now:  time.Now,
 		Set:  SetSystemTime,
-		SNTP: (&SNTPClient{Servers: servers, Timeout: 3 * time.Second}).Query,
+		SNTP: (&SNTPClient{Servers: servers, Timeout: defaultPerServerSNTPTimeout}).Query,
 		Logf: log.Printf,
 	}
 }
@@ -89,7 +102,7 @@ func (g *Guard) CheckStartup(ctx context.Context) StartupResult {
 		}
 	}
 	if g.SNTP != nil {
-		sntpCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		sntpCtx, cancel := context.WithTimeout(ctx, defaultCheckStartupSNTPTimeout)
 		t, err := g.SNTP(sntpCtx)
 		cancel()
 		if err != nil {
@@ -129,20 +142,46 @@ const ntpEpochOffset = 2_208_988_800 // seconds between 1900 and 1970
 
 // Query tries each server once and returns the first valid transmit time.
 func (c *SNTPClient) Query(ctx context.Context) (time.Time, error) {
-	if len(c.Servers) == 0 {
-		c.Servers = []string{"ntp.aliyun.com:123", "time.cloudflare.com:123", "pool.ntp.org:123"}
+	servers := c.Servers
+	if len(servers) == 0 {
+		servers = defaultSNTPServers
 	}
 	timeout := c.Timeout
 	if timeout <= 0 {
-		timeout = 3 * time.Second
+		timeout = defaultPerServerSNTPTimeout
 	}
 	dial := c.Dial
 	if dial == nil {
 		dial = (&net.Dialer{}).DialContext
 	}
 	var lastErr error
-	for _, srv := range c.Servers {
-		t, err := c.queryOne(ctx, dial, srv, timeout)
+	for i, srv := range servers {
+		if err := ctx.Err(); err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
+			break
+		}
+		srvTimeout := timeout
+		if deadline, ok := ctx.Deadline(); ok {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				if lastErr == nil {
+					lastErr = context.DeadlineExceeded
+				}
+				break
+			}
+			// Fair-share remaining context budget so hanging hostname lookups
+			// cannot starve the trailing direct-IP fallbacks.
+			if fair := rem / time.Duration(len(servers)-i); fair < srvTimeout {
+				if fair > 0 {
+					srvTimeout = fair
+				} else {
+					srvTimeout = rem
+				}
+			}
+		}
+		t, err := c.queryOne(ctx, dial, srv, srvTimeout)
 		if err == nil {
 			return t, nil
 		}
@@ -162,7 +201,11 @@ func (c *SNTPClient) queryOne(ctx context.Context, dial func(context.Context, st
 		return time.Time{}, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	rwDeadline := time.Now().Add(timeout)
+	if d, ok := deadlineCtx.Deadline(); ok && d.Before(rwDeadline) {
+		rwDeadline = d
+	}
+	_ = conn.SetDeadline(rwDeadline)
 	req := make([]byte, 48)
 	req[0] = 0x23 // LI=0, VN=4, Mode=3 (client)
 	// Transmit timestamp: best effort using the (possibly clamped) local clock.
