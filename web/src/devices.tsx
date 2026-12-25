@@ -572,6 +572,9 @@ export function DeviceList({ view = 'full' }: { view?: 'full' | 'mini' | 'rank' 
                   </div>
                   <div class="role row wrap">
                     <span class="truncate">{t.roles[device.role] || device.role}</span>
+                    {!!device.ip && (status.wan.dual_wan?.bound_ips?.includes(device.ip) ?? false) && (
+                      <Badge tone="ok" title="已按原厂策略绑定走第二 WAN">WAN2</Badge>
+                    )}
                     {pHooks.length > 0 && (
                       <Badge
                         tone="violet"

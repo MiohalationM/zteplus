@@ -146,43 +146,87 @@ type Device struct {
 	TxBytesEst    uint64    `json:"tx_bytes_est"`
 }
 
+// WANLinkSample is one per-WAN live 2 s rate sample embedded in TrafficSample
+// when multi-WAN is active.
+type WANLinkSample struct {
+	ID    string `json:"id"`
+	Iface string `json:"iface"`
+	Up    bool   `json:"up"`
+	RxBps int64  `json:"rx_bps"`
+	TxBps int64  `json:"tx_bps"`
+}
+
+// WANBucketBytes stores per-WAN byte totals inside a 1-minute TrafficBucket.
+type WANBucketBytes struct {
+	RxBytes uint64 `json:"rx_bytes"`
+	TxBytes uint64 `json:"tx_bytes"`
+}
+
+// WANInterfaceStatus holds per-WAN real-time and daily traffic metrics.
+type WANInterfaceStatus struct {
+	ID           string `json:"id"`
+	Label        string `json:"label"`
+	Iface        string `json:"iface"`
+	Proto        string `json:"proto,omitempty"`
+	Role         string `json:"role,omitempty"`
+	Up           bool   `json:"up"`
+	RxBps        int64  `json:"rx_bps"`
+	TxBps        int64  `json:"tx_bps"`
+	RxBytesTotal uint64 `json:"rx_bytes_total"`
+	TxBytesTotal uint64 `json:"tx_bytes_total"`
+	DailyRxBytes uint64 `json:"daily_rx_bytes"`
+	DailyTxBytes uint64 `json:"daily_tx_bytes"`
+}
+
+// DualWANInfo describes stock dual-WAN mode and policy metadata when detected.
+type DualWANInfo struct {
+	Enabled  bool     `json:"enabled"`
+	Mode     string   `json:"mode"` // "load_balance" | "policy_bind" | "failover" | "multi_wan"
+	Ratio    string   `json:"ratio,omitempty"`
+	BoundIPs []string `json:"bound_ips,omitempty"`
+}
+
 // TrafficSample is a live point (2 s cadence).
 type TrafficSample struct {
-	Time         time.Time `json:"time"`
-	RxBps        int64     `json:"rx_bps"`
-	TxBps        int64     `json:"tx_bps"`
-	RxTotal      uint64    `json:"rx_bytes_total"`
-	TxTotal      uint64    `json:"tx_bytes_total"`
-	MemTotal     uint64    `json:"mem_total_bytes"`
-	MemAvailable uint64    `json:"mem_available_bytes"`
-	CPUPercent   float64   `json:"cpu_percent"`
-	Conntrack    int       `json:"conntrack_entries"`
+	Time         time.Time       `json:"time"`
+	RxBps        int64           `json:"rx_bps"`
+	TxBps        int64           `json:"tx_bps"`
+	RxTotal      uint64          `json:"rx_bytes_total"`
+	TxTotal      uint64          `json:"tx_bytes_total"`
+	MemTotal     uint64          `json:"mem_total_bytes"`
+	MemAvailable uint64          `json:"mem_available_bytes"`
+	CPUPercent   float64         `json:"cpu_percent"`
+	Conntrack    int             `json:"conntrack_entries"`
+	WANs         []WANLinkSample `json:"wans,omitempty"`
 }
 
 // TrafficBucket is one minute of WAN traffic kept for the 24 h history.
 type TrafficBucket struct {
-	SampledSeconds float64   `json:"sampled_seconds,omitempty"`
-	Time           time.Time `json:"time"`
-	RxBytes        uint64    `json:"rx_bytes"`
-	TxBytes        uint64    `json:"tx_bytes"`
+	SampledSeconds float64                   `json:"sampled_seconds,omitempty"`
+	Time           time.Time                 `json:"time"`
+	RxBytes        uint64                    `json:"rx_bytes"`
+	TxBytes        uint64                    `json:"tx_bytes"`
+	WANs           map[string]WANBucketBytes `json:"wans,omitempty"`
 }
 
 // WANStatus is the derived WAN / PCDN state.
 type WANStatus struct {
-	Iface          string    `json:"iface"`
-	RxBps          int64     `json:"rx_bps"`
-	TxBps          int64     `json:"tx_bps"`
-	RxBytesTotal   uint64    `json:"rx_bytes_total"`
-	TxBytesTotal   uint64    `json:"tx_bytes_total"`
-	DailyRxBytes   uint64    `json:"daily_rx_bytes"`
-	DailyTxBytes   uint64    `json:"daily_tx_bytes"`
-	Ratio          float64   `json:"upload_download_ratio"`
-	PCDNAlert      bool      `json:"pcdn_alert"`
-	PCDNWindowMin  int       `json:"pcdn_window_minutes"`
-	PCDNThreshold  float64   `json:"pcdn_ratio_threshold"`
-	PCDNMinUploadM uint64    `json:"pcdn_min_upload_mib"`
-	Conntrack      int       `json:"conntrack_entries"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	Iface          string               `json:"iface"`
+	RxBps          int64                `json:"rx_bps"`
+	TxBps          int64                `json:"tx_bps"`
+	RxBytesTotal   uint64               `json:"rx_bytes_total"`
+	TxBytesTotal   uint64               `json:"tx_bytes_total"`
+	DailyRxBytes   uint64               `json:"daily_rx_bytes"`
+	DailyTxBytes   uint64               `json:"daily_tx_bytes"`
+	Ratio          float64              `json:"upload_download_ratio"`
+	PCDNAlert      bool                 `json:"pcdn_alert"`
+	PCDNWindowMin  int                  `json:"pcdn_window_minutes"`
+	PCDNThreshold  float64              `json:"pcdn_ratio_threshold"`
+	PCDNMinUploadM uint64               `json:"pcdn_min_upload_mib"`
+	Conntrack      int                  `json:"conntrack_entries"`
+	UpdatedAt      time.Time            `json:"updated_at"`
+	Interfaces     []WANInterfaceStatus `json:"interfaces,omitempty"`
+	DualWAN        *DualWANInfo         `json:"dual_wan,omitempty"`
 }
 
 // AdblockStatus is the aggregate adblock state.

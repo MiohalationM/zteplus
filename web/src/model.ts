@@ -14,10 +14,38 @@ export type Auth = {
   expires_at?: string
 }
 
+export interface WANLinkSample {
+  id: string
+  iface: string
+  up: boolean
+  rx_bps: number
+  tx_bps: number
+}
+export interface WANInterface {
+  id: string
+  label: string
+  iface: string
+  proto?: string
+  role?: string
+  up: boolean
+  rx_bps: number
+  tx_bps: number
+  rx_bytes_total: number
+  tx_bytes_total: number
+  daily_rx_bytes: number
+  daily_tx_bytes: number
+}
+export interface DualWANInfo {
+  enabled: boolean
+  mode: string
+  ratio?: string
+  bound_ips?: string[]
+}
 export interface Rate {
   time: string
   rx_bps: number
   tx_bps: number
+  wans?: WANLinkSample[]
 }
 export interface Sample extends Rate {
   mem_total_bytes: number
@@ -39,6 +67,8 @@ export interface WAN {
   pcdn_ratio_threshold: number
   pcdn_min_upload_mib: number
   conntrack_entries: number
+  interfaces?: WANInterface[]
+  dual_wan?: DualWANInfo
 }
 export interface Device {
   mac: string
