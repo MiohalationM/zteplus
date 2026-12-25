@@ -243,12 +243,18 @@ jobs:
       - name: Verify zteplus-lite forbidden package gate
         run: |
           set -euo pipefail
-          DEPS="$(go list -f '{{join .Deps "\n"}}' ./cmd/zteplus-lite)"
-          if echo "${DEPS}" | grep -xE 'net/http|encoding/json|regexp|os/exec|compress/gzip|html/template'; then
-            echo "ERROR: zteplus-lite must not import forbidden heavy stdlib packages"
-            exit 1
-          fi
-          echo "zteplus-lite dependency gate OK"
+          for target in host arm5 arm64; do
+            case "${target}" in
+              host)  DEPS="$(go list -f '{{join .Deps "\n"}}' ./cmd/zteplus-lite)" ;;
+              arm5)  DEPS="$(CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 go list -f '{{join .Deps "\n"}}' ./cmd/zteplus-lite)" ;;
+              arm64) DEPS="$(CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go list -f '{{join .Deps "\n"}}' ./cmd/zteplus-lite)" ;;
+            esac
+            if echo "${DEPS}" | grep -xE 'net/http|encoding/json|regexp|os/exec|compress/gzip|html/template'; then
+              echo "ERROR: zteplus-lite (${target}) must not import forbidden heavy stdlib packages"
+              exit 1
+            fi
+          done
+          echo "zteplus-lite dependency gate OK (host, arm5, arm64)"
       - name: Syntax-check zteplus-lite UI script
         run: node --check cmd/zteplus-lite/app.js
       - name: Cross-compile and verify static ARMv5 soft-float zteplus-lite-arm5.xz
@@ -312,6 +318,60 @@ jobs:
           if len(hdr) < 8 or hdr[:6] != b"\xfd7zXZ\x00" or hdr[6] != 0x00 or hdr[7] != 0x01:
               raise SystemExit(f"ERROR: zteplus-lite-arm5.xz is not a CRC32 XZ stream (header={hdr[:8].hex()})")
           print(f"Verified zteplus-lite-arm5.xz: {size} bytes (<= 1730070 B; 80 B reserved for ZTEPSIG1), XZ CRC32 header ok (byte[7]=0x{hdr[7]:02x})")
+          PY
+      - name: Cross-compile and verify static ARM64 zteplus-lite-arm64.xz
+        run: |
+          set -euo pipefail
+          LITE_VERSION="$(python3 - <<'PY'
+          import re
+          raw = open("cmd/zteplus-lite/VERSION", "r", encoding="utf-8").read()
+          lines = raw.splitlines()
+          if len(lines) != 1 or not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", lines[0]):
+              raise SystemExit(f"ERROR: invalid ZTEPlus-Lite VERSION content: {raw!r}")
+          print(lines[0])
+          PY
+          )"
+          echo "Building zteplus-lite-arm64 with VERSION=${LITE_VERSION}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+            -ldflags="-s -w -X main.Version=${LITE_VERSION}" \
+            -o /tmp/zteplus-lite-arm64 ./cmd/zteplus-lite
+          BUILD_META="$(go version -m /tmp/zteplus-lite-arm64)"
+          echo "${BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+CGO_ENABLED=0$'
+          echo "${BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+GOOS=linux$'
+          echo "${BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+GOARCH=arm64$'
+          python3 - <<'PY'
+          import struct
+          raw = open("/tmp/zteplus-lite-arm64", "rb").read()
+          if len(raw) < 64 or raw[:4] != b"\x7fELF":
+              raise SystemExit("ERROR: missing ELF64 header")
+          ei_class, ei_data = raw[4], raw[5]
+          e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+          (e_phoff,) = struct.unpack_from("<Q", raw, 32)
+          e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 54)
+          if ei_class != 2 or ei_data != 1 or e_type != 2 or e_machine != 0xb7:
+              raise SystemExit(f"ERROR: unexpected ELF64 header class={ei_class} data={ei_data} type={e_type} machine={hex(e_machine)}")
+          if e_phentsize < 4 or e_phoff + e_phnum * e_phentsize > len(raw):
+              raise SystemExit(f"ERROR: truncated ELF64 phdr table phoff={e_phoff} phentsize={e_phentsize} phnum={e_phnum} len={len(raw)}")
+          for i in range(e_phnum):
+              p_type = struct.unpack_from("<I", raw, e_phoff + i * e_phentsize)[0]
+              if p_type == 3:
+                  raise SystemExit("ERROR: zteplus-lite-arm64 carries PT_INTERP (not static)")
+          print(f"Verified ELF64 AArch64 static binary: raw={len(raw)} B, e_machine=0x{e_machine:x}")
+          PY
+          xz -9 --lzma2=dict=2MiB --check=crc32 -c /tmp/zteplus-lite-arm64 > /tmp/zteplus-lite-arm64.xz
+          xz -t /tmp/zteplus-lite-arm64.xz
+          python3 - <<'PY'
+          import os
+          path = "/tmp/zteplus-lite-arm64.xz"
+          size = os.path.getsize(path)
+          # Reserve 80 bytes for the ZTEPSIG1 Ed25519 signature trailer appended in release.yml (1730150 - 80).
+          if size <= 0 or size > 1730070:
+              raise SystemExit(f"ERROR: zteplus-lite-arm64.xz size {size} bytes exceeds 1730070 B ceiling (1730150 - 80 B reserved for ZTEPSIG1 trailer)")
+          with open(path, "rb") as f:
+              hdr = f.read(12)
+          if len(hdr) < 8 or hdr[:6] != b"\xfd7zXZ\x00" or hdr[6] != 0x00 or hdr[7] != 0x01:
+              raise SystemExit(f"ERROR: zteplus-lite-arm64.xz is not a CRC32 XZ stream (header={hdr[:8].hex()})")
+          print(f"Verified zteplus-lite-arm64.xz: {size} bytes (<= 1730070 B; 80 B reserved for ZTEPSIG1), XZ CRC32 header ok (byte[7]=0x{hdr[7]:02x})")
           PY
 
   companion:

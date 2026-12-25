@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       rebuild_lite:
-        description: 'Force fresh Go build of zteplus-lite-arm5.xz instead of reusing pinned verified release artifact'
+        description: 'Force fresh Go build of zteplus-lite-arm5.xz and zteplus-lite-arm64.xz instead of reusing pinned verified release artifacts'
         required: false
         type: boolean
         default: false
@@ -26,12 +26,15 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Cryptographically pinned zteplus-lite-arm5.xz for decoupled release cadence.
-  # Leave empty for the first decoupled release to compile fresh; afterwards set
-  # LITE_REUSE_TAG and LITE_PINNED_SHA256 to skip rebuilding only when
-  # the Lite command and its target-specific local dependencies are unchanged.
+  # Cryptographically pinned ZTEPlus-Lite artifacts for decoupled release cadence.
+  # Leave empty to compile fresh; afterwards set LITE_REUSE_TAG together with
+  # LITE_PINNED_SHA256 (arm5) and/or LITE_ARM64_PINNED_SHA256 (arm64) to skip
+  # rebuilding each architecture only when its target-specific local dependencies
+  # are unchanged. Leaving LITE_ARM64_PINNED_SHA256 empty (e.g. when reusing arm5
+  # from an older tag that did not ship arm64) gracefully builds arm64 from source.
   LITE_REUSE_TAG: ""
   LITE_PINNED_SHA256: ""
+  LITE_ARM64_PINNED_SHA256: ""
 
 permissions:
   contents: read
@@ -522,8 +525,8 @@ jobs:
             exit 1
           fi
 
-          # Embed 80-byte Ed25519 signature trailer directly inside dist/zteplus
-          # and dist/zteplus-lite-arm5 so offline single-file uploads verify automatically.
+          # Embed 80-byte Ed25519 signature trailer directly inside dist/zteplus,
+          # dist/zteplus-lite-arm5, and dist/zteplus-lite-arm64 so offline single-file uploads verify automatically.
           if [ -n "${HAS_SIGN_KEY}" ]; then
             cat >/tmp/sign_elf.go <<'GO'
           package main
@@ -737,20 +740,156 @@ jobs:
           print(f"Verified zteplus-lite-arm5.xz: {size} bytes (<= 1.65 MiB), XZ CRC32 header ok (byte[7]=0x{hdr[7]:02x}), soft-float ARMv5 (no VFP/NEON)")
           PY
           fi
+
+          # Build or reuse static 64-bit ARM64 ZTEPlus-Lite (Beta) for ARM64 Lite routers.
+          LITE_ARM64_REUSED="false"
+          LITE_ARM64_PINNED_LOWER="$(printf '%s' "${LITE_ARM64_PINNED_SHA256:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          if [ "${REBUILD_LITE}" != "true" ] && [ -n "${LITE_REUSE_TAG:-}" ] && [ -n "${LITE_ARM64_PINNED_LOWER}" ]; then
+            # Include shared package verification and process isolation code.
+            # Query the ARM64 build, since target-specific imports can differ from arm5 or the host runner.
+            LITE_ARM64_DEPS="$(cd src/zteplus && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go list -mod=readonly -deps -f '{{if and .Module .Module.Main}}{{.ImportPath}}{{end}}' ./cmd/zteplus-lite)"
+            LITE_ARM64_INPUTS=(src/zteplus/go.mod src/zteplus/go.sum)
+            while IFS= read -r pkg; do
+              [[ "$pkg" == zteplus/* ]] || exit 1
+              LITE_ARM64_INPUTS+=("src/$pkg/")
+            done <<< "$LITE_ARM64_DEPS"
+            grep -Fxq 'zteplus/cmd/zteplus-lite' <<< "$LITE_ARM64_DEPS"
+            if ! git rev-parse --verify --quiet "refs/tags/${LITE_REUSE_TAG}^{commit}" >/dev/null; then
+              git fetch --tags --force origin || true
+            fi
+            if ! git rev-parse --verify --quiet "refs/tags/${LITE_REUSE_TAG}^{commit}" >/dev/null; then
+              echo "::warning::LITE_REUSE_TAG '${LITE_REUSE_TAG}' not found; falling back to from-source Go build for zteplus-lite-arm64.xz."
+            elif ! git diff --quiet "refs/tags/${LITE_REUSE_TAG}" HEAD -- "${LITE_ARM64_INPUTS[@]}"; then
+              echo "::notice::Lite ARM64 build inputs changed since ${LITE_REUSE_TAG}. Rebuilding zteplus-lite-arm64.xz."
+            else
+              rm -rf /tmp/reuse-lite-arm64
+              mkdir -p /tmp/reuse-lite-arm64
+              if ! gh release download "${LITE_REUSE_TAG}" \
+                --repo "${REPO}" \
+                -p "zteplus-lite-arm64.xz" \
+                -D /tmp/reuse-lite-arm64; then
+                echo "::warning::Could not download zteplus-lite-arm64.xz from ${LITE_REUSE_TAG}; falling back to from-source Go build."
+              else
+                GOT_LITE_ARM64_SHA="$(sha256sum /tmp/reuse-lite-arm64/zteplus-lite-arm64.xz | awk '{print tolower($1)}')"
+                if [ "${GOT_LITE_ARM64_SHA}" != "${LITE_ARM64_PINNED_LOWER}" ]; then
+                  echo "::warning::Downloaded zteplus-lite-arm64.xz SHA-256 (${GOT_LITE_ARM64_SHA}) != pinned (${LITE_ARM64_PINNED_LOWER}); falling back to from-source Go build."
+                elif ! xz -t /tmp/reuse-lite-arm64/zteplus-lite-arm64.xz; then
+                  echo "::warning::Downloaded zteplus-lite-arm64.xz failed xz integrity check; falling back to from-source Go build."
+                elif ! python3 - <<'PY'
+          import os
+          path = "/tmp/reuse-lite-arm64/zteplus-lite-arm64.xz"
+          size = os.path.getsize(path)
+          if size <= 0 or size > 1730150:
+              raise SystemExit(f"size {size} out of (0, 1730150] range")
+          with open(path, "rb") as f:
+              hdr = f.read(12)
+          if len(hdr) < 8 or hdr[:6] != b"\xfd7zXZ\x00" or hdr[6] != 0x00 or hdr[7] != 0x01:
+              raise SystemExit(f"invalid XZ CRC32 header: {hdr[:8].hex()}")
+          PY
+                then
+                  echo "::warning::Downloaded zteplus-lite-arm64.xz failed 1730150 B / XZ CRC32 check; falling back to from-source Go build."
+                else
+                  xzcat /tmp/reuse-lite-arm64/zteplus-lite-arm64.xz > /tmp/reuse-lite-arm64/zteplus-lite-arm64
+                  if ! python3 - <<'PY'
+          import struct
+          raw = open("/tmp/reuse-lite-arm64/zteplus-lite-arm64", "rb").read()
+          if len(raw) < 64 or raw[:4] != b"\x7fELF":
+              raise SystemExit("missing ELF64 header")
+          ei_class, ei_data = raw[4], raw[5]
+          e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+          (e_phoff,) = struct.unpack_from("<Q", raw, 32)
+          e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 54)
+          if ei_class != 2 or ei_data != 1 or e_type != 2 or e_machine != 0xb7:
+              raise SystemExit(f"unexpected ELF64 header class={ei_class} data={ei_data} type={e_type} machine={hex(e_machine)}")
+          if e_phentsize < 4 or e_phoff + e_phnum * e_phentsize > len(raw):
+              raise SystemExit(f"truncated ELF64 phdr table phoff={e_phoff} phentsize={e_phentsize} phnum={e_phnum} len={len(raw)}")
+          for i in range(e_phnum):
+              if struct.unpack_from("<I", raw, e_phoff + i * e_phentsize)[0] == 3:
+                  raise SystemExit("PT_INTERP present")
+          PY
+                  then
+                    echo "::warning::Downloaded zteplus-lite-arm64.xz failed ELF64 AArch64 static check; falling back to from-source Go build."
+                  else
+                    cp /tmp/reuse-lite-arm64/zteplus-lite-arm64.xz dist/zteplus-lite-arm64.xz
+                    LITE_ARM64_REUSED="true"
+                    echo "Reused verified zteplus-lite-arm64.xz from ${LITE_REUSE_TAG} (version ${LITE_VERSION}, sha256=${GOT_LITE_ARM64_SHA})."
+                  fi
+                fi
+              fi
+              rm -rf /tmp/reuse-lite-arm64
+            fi
+          else
+            echo "Skipping zteplus-lite-arm64.xz reuse (rebuild_lite=${REBUILD_LITE}, reuse_tag='${LITE_REUSE_TAG:-}', arm64_pinned=$([ -n "${LITE_ARM64_PINNED_LOWER}" ] && echo true || echo false)); will build from Go source."
+          fi
+
+          if [ "${LITE_ARM64_REUSED}" != "true" ]; then
+            (
+              cd src/zteplus
+              CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+                -ldflags="-s -w -X main.Version=${LITE_VERSION} -X main.BuildEpochUnix=${EPOCH}" \
+                -o ../../dist/zteplus-lite-arm64 ./cmd/zteplus-lite
+            )
+            LITE_ARM64_BUILD_META="$(go version -m dist/zteplus-lite-arm64)"
+            echo "${LITE_ARM64_BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+CGO_ENABLED=0$'
+            echo "${LITE_ARM64_BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+GOOS=linux$'
+            echo "${LITE_ARM64_BUILD_META}" | grep -qE '^[[:space:]]+build[[:space:]]+GOARCH=arm64$'
+            python3 - <<'PY'
+          import struct
+          raw = open("dist/zteplus-lite-arm64", "rb").read()
+          if len(raw) < 64 or raw[:4] != b"\x7fELF":
+              raise SystemExit("ERROR: missing ELF64 header")
+          ei_class, ei_data = raw[4], raw[5]
+          e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+          (e_phoff,) = struct.unpack_from("<Q", raw, 32)
+          e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 54)
+          if ei_class != 2 or ei_data != 1 or e_type != 2 or e_machine != 0xb7:
+              raise SystemExit(f"ERROR: unexpected ELF64 header class={ei_class} data={ei_data} type={e_type} machine={hex(e_machine)}")
+          if e_phentsize < 4 or e_phoff + e_phnum * e_phentsize > len(raw):
+              raise SystemExit(f"ERROR: truncated ELF64 phdr table phoff={e_phoff} phentsize={e_phentsize} phnum={e_phnum} len={len(raw)}")
+          for i in range(e_phnum):
+              p_type = struct.unpack_from("<I", raw, e_phoff + i * e_phentsize)[0]
+              if p_type == 3:
+                  raise SystemExit("ERROR: dynamic zteplus-lite-arm64 binary produced (PT_INTERP present)")
+          print(f"Verified ELF64 AArch64 static zteplus-lite-arm64: raw={len(raw)} B, e_machine=0x{e_machine:x}")
+          PY
+            # Append the same 80-byte ZTEPSIG1 Ed25519 signature trailer before xz compression (+80 B).
+            if [ -n "${HAS_SIGN_KEY}" ]; then
+              go run /tmp/sign_elf.go dist/zteplus-lite-arm64
+            fi
+            xz -9 --lzma2=dict=2MiB --check=crc32 -c dist/zteplus-lite-arm64 > dist/zteplus-lite-arm64.xz
+            xz -t dist/zteplus-lite-arm64.xz
+            python3 - <<'PY'
+          import os
+          path = "dist/zteplus-lite-arm64.xz"
+          size = os.path.getsize(path)
+          if size <= 0 or size > 1730150:
+              raise SystemExit(f"ERROR: zteplus-lite-arm64.xz size {size} bytes exceeds 1.65 MiB (1730150 B) ceiling")
+          with open(path, "rb") as f:
+              hdr = f.read(12)
+          if len(hdr) < 8 or hdr[:6] != b"\xfd7zXZ\x00" or hdr[6] != 0x00 or hdr[7] != 0x01:
+              raise SystemExit(f"ERROR: zteplus-lite-arm64.xz is not a CRC32 XZ stream (header={hdr[:8].hex()})")
+          print(f"Verified zteplus-lite-arm64.xz: {size} bytes (<= 1.65 MiB), XZ CRC32 header ok (byte[7]=0x{hdr[7]:02x}), static ELF64 AArch64")
+          PY
+          fi
           rm -f /tmp/sign_elf.go
           (cd dist && sha256sum zteplus-lite-arm5.xz > zteplus-lite-arm5.xz.sha256)
+          (cd dist && sha256sum zteplus-lite-arm64.xz > zteplus-lite-arm64.xz.sha256)
 
           SHA256="$(awk '{print $1}' dist/zteplus.xz.sha256)"
           SIZE="$(stat -c %s dist/zteplus.xz)"
           LITE_SHA256="$(awk '{print $1}' dist/zteplus-lite-arm5.xz.sha256)"
+          LITE_ARM64_SHA256="$(awk '{print $1}' dist/zteplus-lite-arm64.xz.sha256)"
 
           {
             echo "published=${PUBLISHED}"
             echo "sha256=${SHA256}"
             echo "size=${SIZE}"
             echo "lite_sha256=${LITE_SHA256}"
+            echo "lite_arm64_sha256=${LITE_ARM64_SHA256}"
             echo "lite_version=${LITE_VERSION}"
             echo "lite_reused=${LITE_REUSED}"
+            echo "lite_arm64_reused=${LITE_ARM64_REUSED}"
+            echo "lite_reuse_tag=${LITE_REUSE_TAG:-}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Download Android APK artifact
@@ -837,6 +976,7 @@ jobs:
           SHA256: ${{ steps.build.outputs.sha256 }}
           SIZE: ${{ steps.build.outputs.size }}
           LITE_SHA256: ${{ steps.build.outputs.lite_sha256 }}
+          LITE_ARM64_SHA256: ${{ steps.build.outputs.lite_arm64_sha256 }}
           LITE_VERSION: ${{ steps.build.outputs.lite_version }}
           APK_NAME: ${{ needs.build-android.outputs.apk_name }}
           ANDROID_RELEASE_SIGNED: ${{ needs.build-android.outputs.android_release_signed }}
@@ -845,6 +985,9 @@ jobs:
           set -euo pipefail
           test -s dist/zteplus-lite-arm5.xz
           test -s dist/zteplus-lite-arm5.xz.sha256
+          test -s dist/zteplus-lite-arm64.xz
+          test -s dist/zteplus-lite-arm64.xz.sha256
+          test -n "${LITE_ARM64_SHA256}"
           for f in \
             ZTEPlus-Tool-windows-amd64.exe \
             ZTEPlus-Tool-darwin-arm64.zip \
@@ -873,12 +1016,17 @@ jobs:
           pkg_sha = os.environ["SHA256"].strip().lower()
           lite_url = f'{base_dl}/zteplus-lite-arm5.xz'
           lite_sha = os.environ["LITE_SHA256"].strip().lower()
+          lite_arm64_url = f'{base_dl}/zteplus-lite-arm64.xz'
+          lite_arm64_sha = os.environ.get("LITE_ARM64_SHA256", "").strip().lower()
           lite_ver = os.environ["LITE_VERSION"].strip()
           size = int(os.environ["SIZE"])
 
           def read_sha256(path):
               with open(path, "r", encoding="utf-8") as sf:
                   return sf.read().strip().split()[0].lower()
+
+          if not lite_arm64_sha and os.path.isfile("dist/zteplus-lite-arm64.xz.sha256"):
+              lite_arm64_sha = read_sha256("dist/zteplus-lite-arm64.xz.sha256")
 
           files = [
               {
@@ -895,6 +1043,14 @@ jobs:
                   "sha256": lite_sha,
               },
           ]
+          if lite_arm64_sha:
+              files.append({
+                  "name": "zteplus-lite-arm64.xz",
+                  "kind": "zteplus-lite-arm64",
+                  "version": lite_ver,
+                  "url": lite_arm64_url,
+                  "sha256": lite_arm64_sha,
+              })
 
           tool_artifacts = [
               ("tool-windows-amd64", "ZTEPlus-Tool-windows-amd64.exe"),
@@ -1105,6 +1261,21 @@ jobs:
               json.dump(manifest, f, ensure_ascii=False, indent=2)
               f.write("\n")
           PY
+          python3 - <<'PY'
+          import json, os
+
+          manifest = json.load(open("dist/manifest.json", "r", encoding="utf-8"))
+          by_kind = {entry["kind"]: entry for entry in manifest.get("files", [])}
+          want_ver = os.environ["LITE_VERSION"].strip()
+          for kind, fname, env_key in (
+              ("zteplus-lite", "zteplus-lite-arm5.xz", "LITE_SHA256"),
+              ("zteplus-lite-arm64", "zteplus-lite-arm64.xz", "LITE_ARM64_SHA256"),
+          ):
+              entry = by_kind.get(kind)
+              want_sha = os.environ[env_key].strip().lower()
+              if not entry or entry.get("name") != fname or entry.get("version") != want_ver or entry.get("sha256") != want_sha:
+                  raise SystemExit(f"ERROR: dist/manifest.json missing or mismatched {kind} entry: {entry!r}")
+          PY
           rm -f /tmp/manifest-base.json /tmp/manifest-canonical.txt /tmp/manifest-canonical-v2.txt
           cat dist/manifest.json
 
@@ -1158,9 +1329,12 @@ jobs:
           rm -rf dist/release
           mkdir -p dist/release
 
+          (cd dist && sha256sum -c zteplus-lite-arm5.xz.sha256 && sha256sum -c zteplus-lite-arm64.xz.sha256)
+
           for f in \
             zteplus.xz \
             zteplus-lite-arm5.xz \
+            zteplus-lite-arm64.xz \
             manifest.json \
             "ZTEPlus-LICENSES-${TAG}.tar.gz" \
             ZTEPlus-Tool-windows-amd64.exe \
@@ -1267,6 +1441,7 @@ jobs:
           TARGET_SHA: ${{ needs.prepare.outputs.sha }}
           LITE_VERSION: ${{ steps.build.outputs.lite_version }}
           LITE_REUSED: ${{ steps.build.outputs.lite_reused }}
+          LITE_ARM64_REUSED: ${{ steps.build.outputs.lite_arm64_reused }}
           LITE_REUSE_TAG: ${{ steps.build.outputs.lite_reuse_tag }}
         run: |
           set -euo pipefail
@@ -1278,10 +1453,16 @@ jobs:
           sha = os.environ["TARGET_SHA"]
           lite_ver = os.environ["LITE_VERSION"].strip()
           lite_reused = os.environ.get("LITE_REUSED", "false").strip() == "true"
+          lite_arm64_reused = os.environ.get("LITE_ARM64_REUSED", "false").strip() == "true"
           lite_reuse_tag = os.environ.get("LITE_REUSE_TAG", "").strip()
           lite_label = f"`ZTEPlus-Lite v{lite_ver}`"
-          if lite_reused and lite_reuse_tag:
-              lite_label += f"，沿用 `{lite_reuse_tag}`"
+          if lite_reuse_tag:
+              if lite_reused and lite_arm64_reused:
+                  lite_label += f"，均沿用 `{lite_reuse_tag}`"
+              elif lite_reused:
+                  lite_label += f"，ARMv5 沿用 `{lite_reuse_tag}`"
+              elif lite_arm64_reused:
+                  lite_label += f"，ARM64 沿用 `{lite_reuse_tag}`"
           ver_doc = os.path.join("docs", "versions", f"{tag}.md")
 
           short_sha = sha[:7]
@@ -1291,7 +1472,7 @@ jobs:
               "<details>\n"
               f"<summary>构建校验与支持平台（提交 <code>{short_sha}</code> · <code>SHA256SUMS.txt</code>）</summary>\n\n"
               f"- **构建提交**：`{sha}`（全套 CI 离线门禁通过后构建，统一校验见 `SHA256SUMS.txt`）\n"
-              f"- **包含产物**：ARM64 控制面 `zteplus.xz`、ARMv5 轻量守护 `zteplus-lite-arm5.xz`（{lite_label}）及四端工具箱 `ZTEPlus-Tool`\n"
+              f"- **包含产物**：ARM64 控制面 `zteplus.xz`、ARMv5/ARM64 轻量守护 `zteplus-lite-arm5.xz` / `zteplus-lite-arm64.xz`（{lite_label}）及四端工具箱 `ZTEPlus-Tool`\n"
               "- **实机验证**：巡天 BE3600 Pro（256M）/ BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ / AX3000 E2631 Lite，"
               "以及 Windows (`amd64`) / macOS (`arm64`) / Android (`arm64`) 工具箱已实机验证；macOS (`amd64`) / Linux 已通过 CI 构建与单测。\n"
               f"- **相关文档**：[安装与还原]({blob_base}/docs/INSTALL-AND-RESTORE.md) · [支持机型]({blob_base}/docs/COMPATIBILITY.md) · [第三方声明]({blob_base}/THIRD_PARTY_NOTICES.md)\n\n"
@@ -1307,7 +1488,7 @@ jobs:
                   f"## ZTEPlus {tag}\n\n"
                   "面向中兴原厂路由器的零刷机开源增强套件与四端工具箱 `ZTEPlus-Tool`。\n\n"
                   "### 升级方式\n\n"
-                  "- **已安装路由面板**：进入 **「系统与维护 → 版本更新」** 在线检查升级，或上传新版 `zteplus.xz`（Lite 为 `zteplus-lite-arm5.xz`）。\n"
+                  "- **已安装路由面板**：进入 **「系统与维护 → 版本更新」** 在线检查升级，或上传新版 `zteplus.xz`（Lite 为 `zteplus-lite-arm5.xz` / `zteplus-lite-arm64.xz`）。\n"
                   "- **工具箱（Win / macOS / Linux / Android）**：在「关于」页点击「立即检查更新」，或前往 [`zteplus.org/download/`](https://zteplus.org/download/) 下载覆盖安装。\n"
                   + details_footer
               )
