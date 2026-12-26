@@ -20,7 +20,16 @@ import { DeviceList } from './devices'
 import { ExtensionStrip } from './ext-strip'
 import { GuardQuick } from './adblock'
 import { t } from './i18n'
-import { dualWanModeLabel, projectLiveWanPoints, wanSharePercent } from './dualwan'
+import {
+  dualWanModeLabel,
+  projectLiveWanPoints,
+  wanRoleLabel,
+  wanSharePercent,
+  wanTrafficBytes,
+  wanTrafficShares,
+  wanUploadRatio,
+  type WANStatsScope,
+} from './dualwan'
 import { computeMiniDeviceLimit, formatMeshBackhaul, formatMeshSummary } from './mesh'
 import { MeshNodeModal } from './mesh-modal'
 import type { Rate, WANInterface } from './model'
@@ -800,25 +809,154 @@ function RouterCard() {
   )
 }
 
+function formatUploadRatio(rxBytes: number, txBytes: number): { text: string; high: boolean } {
+  const r = wanUploadRatio(rxBytes, txBytes)
+  if (r === null) return { text: '—', high: false }
+  if (!Number.isFinite(r)) return { text: '∞', high: true }
+  return { text: percent(r), high: false }
+}
+
 function WANStats() {
   const { status, live, sample } = useConsole()
   const wan = status.wan
+  const ifaces = wan.interfaces ?? []
+  const multiWAN = ifaces.length >= 2
+  const [scope, setScope] = useState<WANStatsScope>('total')
   const ratio = wan.daily_rx_bytes ? percent(wan.daily_tx_bytes / wan.daily_rx_bytes) : '—'
   const connections = count(live && sample ? sample.conntrack_entries : wan.conntrack_entries)
+
+  if (!multiWAN) {
+    return (
+      <Card
+        title={
+          <>
+            <TrendingUp class="blue" />
+            {ifaceLabel(wan.iface)}
+          </>
+        }
+      >
+        <div class="wan-grid">
+          <Metric label={t.totalDown} value={bytes(wan.rx_bytes_total)} />
+          <Metric label={t.totalUp} value={bytes(wan.tx_bytes_total)} />
+          <Metric label={t.dailyRatio} value={ratio} />
+          <Metric label={t.activeLinks} value={connections} />
+        </div>
+      </Card>
+    )
+  }
+
+  const modeTag = dualWanModeLabel(wan.dual_wan)
+  const shares = wanTrafficShares(ifaces, scope)
+  const aggDown = scope === 'daily' ? wan.daily_rx_bytes : wan.rx_bytes_total
+  const aggUp = scope === 'daily' ? wan.daily_tx_bytes : wan.tx_bytes_total
+  const hasSplitTraffic = ifaces.some((w) => wanTrafficBytes(w, scope).total > 0)
+  const ratioThreshold = wan.pcdn_ratio_threshold > 0 ? wan.pcdn_ratio_threshold : 1.5
+  const wanColors = ['blue', 'wan2', 'teal']
+
   return (
     <Card
       title={
         <>
           <TrendingUp class="blue" />
-          {ifaceLabel(wan.iface)}
+          <span>{t.dualWanTraffic}</span>
+          <small class="wan-stats-ifaces">{ifaces.map((w) => w.iface || w.label).join(' + ')}</small>
         </>
+      }
+      side={
+        <div class="wan-stats-side">
+          {modeTag && <span class="wan-mode-tag">{modeTag}</span>}
+          <div class="wan-pills" role="group" aria-label="统计口径">
+            <button type="button" class="wan-pill" aria-pressed={scope === 'total'} onClick={() => setScope('total')}>
+              累计
+            </button>
+            <button type="button" class="wan-pill" aria-pressed={scope === 'daily'} onClick={() => setScope('daily')}>
+              今日
+            </button>
+          </div>
+        </div>
       }
     >
       <div class="wan-grid">
-        <Metric label={t.totalDown} value={bytes(wan.rx_bytes_total)} />
-        <Metric label={t.totalUp} value={bytes(wan.tx_bytes_total)} />
+        <Metric label={scope === 'daily' ? t.wanDailyDown : t.wanTotalDown} value={bytes(aggDown)} />
+        <Metric label={scope === 'daily' ? t.wanDailyUp : t.wanTotalUp} value={bytes(aggUp)} />
         <Metric label={t.dailyRatio} value={ratio} />
         <Metric label={t.activeLinks} value={connections} />
+      </div>
+
+      <div class="wan-split" aria-label="双 WAN 流量分担比例">
+        <div class="wan-split-head">
+          {ifaces.map((w, idx) => (
+            <span key={w.id} class={`wan-split-legend ${wanColors[idx % wanColors.length]}`}>
+              <i class="wan-split-swatch" />
+              <b>{w.label}</b>
+              <span>{hasSplitTraffic ? `${shares[w.id] ?? 0}%` : '0%'}</span>
+            </span>
+          ))}
+          <small class="wan-split-note push">
+            {scope === 'daily' ? '今日总流量分担' : '累计总流量分担'}
+          </small>
+        </div>
+        <div class="wan-split-track">
+          {hasSplitTraffic &&
+            ifaces.map((w, idx) => {
+              const pct = shares[w.id] ?? 0
+              if (pct <= 0) return null
+              return (
+                <span
+                  key={w.id}
+                  class={`wan-split-seg ${wanColors[idx % wanColors.length]}`}
+                  style={{ width: `${pct}%` }}
+                />
+              )
+            })}
+        </div>
+      </div>
+
+      <div class="wan-stats-cards">
+        {ifaces.map((w, idx) => {
+          const share = shares[w.id] ?? 0
+          const roleText = wanRoleLabel(w.role, wan.dual_wan?.mode)
+          const rInfo = formatUploadRatio(w.daily_rx_bytes, w.daily_tx_bytes)
+          const numericRatio = wanUploadRatio(w.daily_rx_bytes, w.daily_tx_bytes)
+          const ratioHigh = rInfo.high || (numericRatio !== null && numericRatio >= ratioThreshold)
+          const colorCls = wanColors[idx % wanColors.length]
+          return (
+            <div key={w.id} class={`wan-stat-card ${w.up ? '' : 'offline'}`}>
+              <div class="wan-stat-head">
+                <span class="wan-stat-title">
+                  <i class={`wan-dot ${w.up ? 'up' : 'down'}`} />
+                  <b>{w.label}</b>
+                  <small>{[w.iface, w.proto].filter(Boolean).join(' · ')}</small>
+                  {roleText && <span class="wan-role-tag">{roleText}</span>}
+                  {!w.up && <span class="wan-off-tag">未连接</span>}
+                </span>
+                <span class={`wan-stat-share ${colorCls}`}>{share}%</span>
+              </div>
+              <div class="wan-stat-grid">
+                <div class={`wan-stat-cell ${scope === 'total' ? 'active' : ''}`}>
+                  <small>{t.totalDown}</small>
+                  <b>{bytes(w.rx_bytes_total)}</b>
+                </div>
+                <div class={`wan-stat-cell ${scope === 'total' ? 'active' : ''}`}>
+                  <small>{t.totalUp}</small>
+                  <b>{bytes(w.tx_bytes_total)}</b>
+                </div>
+                <div class={`wan-stat-cell ${scope === 'daily' ? 'active' : ''}`}>
+                  <small>今日下载</small>
+                  <b>{bytes(w.daily_rx_bytes)}</b>
+                </div>
+                <div class={`wan-stat-cell ${scope === 'daily' ? 'active' : ''}`}>
+                  <small>今日上传</small>
+                  <b>{bytes(w.daily_tx_bytes)}</b>
+                </div>
+              </div>
+              <div class="wan-stat-foot">
+                <small>{t.dailyRatio}</small>
+                <b class={ratioHigh ? 'amber' : undefined}>{rInfo.text}</b>
+              </div>
+            </div>
+          )
+        })}
       </div>
     </Card>
   )
