@@ -1148,7 +1148,7 @@ func dialPublicWithTimeout(perIP time.Duration) func(context.Context, string, st
 		d := net.Dialer{Timeout: perIP}
 		var publicCount int
 		var lastErr error
-		for _, ip := range feedDialIPs(ips) {
+		for _, ip := range interleaveFeedDialIPs(ips) {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}

@@ -1247,6 +1247,17 @@ func fillZeroDefaultsWithDataDir(cfg *Config, dataDir string) {
 	}
 	if cfg.Devices == nil {
 		cfg.Devices = map[string]DeviceOverride{}
+	} else {
+		for mac, dev := range cfg.Devices {
+			icon := strings.ToLower(strings.TrimSpace(dev.Icon))
+			if !ValidDeviceIcon(icon) {
+				icon = ""
+			}
+			if icon != dev.Icon {
+				dev.Icon = icon
+				cfg.Devices[mac] = dev
+			}
+		}
 	}
 	if len(cfg.Notifications.Preferences) == 0 {
 		cfg.Notifications.Preferences = def.Notifications.Preferences

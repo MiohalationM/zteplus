@@ -80,6 +80,31 @@ func TestBackupRoundtrip(t *testing.T) {
 	if err != nil || decision.Decision != "blocked" {
 		t.Fatal("adblock feed not restored", decision, err)
 	}
+
+	// Downgrade resilience: a backup containing an unknown future device icon
+	// previews and restores cleanly with the unknown icon reset to "".
+	var future portableSettings
+	if err := (server.BackupRequest{Data: file.Data, Password: "private test password"}).Open(&future); err != nil {
+		t.Fatalf("open backup for future-icon mutation: %v", err)
+	}
+	dev := future.Devices[mac]
+	dev.Icon = "car"
+	future.Devices[mac] = dev
+	sealed, err := (server.BackupRequest{Password: "private test password"}).Seal(future)
+	if err != nil {
+		t.Fatalf("seal future-icon backup: %v", err)
+	}
+	cApp := newTestApp(t)
+	prevFuture, err := cApp.Backup(ctx, server.BackupRequest{Action: "preview", Password: "private test password", Data: sealed.Data})
+	if err != nil || prevFuture.Devices != 1 {
+		t.Fatalf("preview future-icon backup failed: (%+v, %v)", prevFuture, err)
+	}
+	if _, err := cApp.Backup(ctx, server.BackupRequest{Action: "restore", Password: "private test password", Data: sealed.Data, Confirm: prevFuture.Confirm}); err != nil {
+		t.Fatalf("restore future-icon backup failed: %v", err)
+	}
+	if got := cApp.store.Get().Devices[mac]; got.Alias != "TV" || got.Icon != "" {
+		t.Fatalf("restored future-icon device = %+v, want alias=TV icon=''", got)
+	}
 }
 
 func TestInterruptedBackupRestore(t *testing.T) {

@@ -24,7 +24,7 @@ Choose the operating depth based on who is running the adaptation:
 
 ## Industrialized 7-Phase Maintainer Bench Pipeline
 
-> **Scope**: **Maintainer / Full-Auto Bench Mode only** (reflects lessons learned across 11 ZTE models — including wired-only `ZXSLC SR1010` with USB 3.0, ARM64 no-`/Plugin` `ZXSLC SR6110`, and 128 MiB `tier1_config` `ZXSLC SR6001_T` / `ZXHN E2631_T`). **Community Contributor PRs stay lightweight** — contributors only need Steps 1–6 (read-only triage, minimal `DeviceProfile`/`hwprofile` edits, offline CI, and the standard Tier 1/2 live checklist).
+> **Scope**: **Maintainer / Full-Auto Bench Mode only** (reflects lessons learned across 12 ZTE models — including wired-only `ZXSLC SR1010` with USB 3.0, ARM64 no-`/Plugin` `ZXSLC SR6110` & `ZXSLC SR6211` (shared `E3630V10a` baseboard), and 128 MiB `tier1_config` `ZXSLC SR6001_T` / `ZXHN E2631_T`). **Community Contributor PRs stay lightweight** — contributors only need Steps 1–6 (read-only triage, minimal `DeviceProfile`/`hwprofile` edits, offline CI, and the standard Tier 1/2 live checklist).
 
 | Phase | Stage & Safety Gate | Checklist & Key Commands |
 | :--- | :--- | :--- |

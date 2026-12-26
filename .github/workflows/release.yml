@@ -1519,6 +1519,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Download signed release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.tag }}
+          path: staged
+
+      - name: Verify staged checksums before publishing
+        run: |
+          set -euo pipefail
+          test -s staged/release-notes.md
+          (cd staged/release && sha256sum -c SHA256SUMS.txt)
+          ls -lh staged/release/
+
       - name: Verify tag still targets pinned commit and refuse overwriting published release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1590,19 +1603,6 @@ jobs:
           else
             echo "No existing GitHub Release for ${TAG}; ready to create."
           fi
-
-      - name: Download signed release bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: release-bundle-${{ needs.prepare.outputs.tag }}
-          path: staged
-
-      - name: Verify staged checksums before publishing
-        run: |
-          set -euo pipefail
-          test -s staged/release-notes.md
-          (cd staged/release && sha256sum -c SHA256SUMS.txt)
-          ls -lh staged/release/
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

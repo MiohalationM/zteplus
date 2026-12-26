@@ -519,9 +519,13 @@ class ReleaseDryRunTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("bash"), "Bash required")
     def test_publish_guard_deletes_stale_drafts_and_blocks_published_or_api_errors(self):
+        self.assertLess(
+            RELEASE.index("name: Verify staged checksums before publishing\n"),
+            RELEASE.index("name: Verify tag still targets pinned commit and refuse overwriting published release\n"),
+        )
         step = RELEASE.split(
             "name: Verify tag still targets pinned commit and refuse overwriting published release\n", 1
-        )[1].split("      - name: Download signed release bundle", 1)[0]
+        )[1].split("      - name: Publish GitHub Release", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         self.assertNotIn("${{", script)
 

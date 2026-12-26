@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -491,7 +492,7 @@ func (a *Adblock) refreshFromURLWith(
 
 	isGzip, rawBytes, err := fetchFeedURLToFile(rctx, rawURL, caPool, 4, rawPath, resolveFn, dialFn)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, formatLiteFeedError(err)
 	}
 	parsePath := rawPath
 	feedBytes := int(rawBytes)
@@ -552,6 +553,47 @@ func (a *Adblock) refreshFromURLWith(
 	}
 	a.mu.Unlock()
 	return len(rules), feedBytes, nil
+}
+
+func formatLiteFeedError(err error) error {
+	if err == nil {
+		return nil
+	}
+	raw := err.Error()
+	low := strings.ToLower(raw)
+	// Preserve explicit SSRF / URL validation errors verbatim.
+	if strings.Contains(low, "blocked ") || strings.Contains(low, "malformed url") ||
+		strings.Contains(low, "only http://") || strings.Contains(low, "too many redirects") ||
+		strings.Contains(low, "downgrade") {
+		return err
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) || strings.Contains(low, "resolve failed") || strings.Contains(low, "no such host") {
+		return errors.New("域名解析失败（请检查联网与 DNS）：" + raw)
+	}
+	var (
+		unkAuth x509.UnknownAuthorityError
+		certInv x509.CertificateInvalidError
+		hostErr x509.HostnameError
+		recErr  tls.RecordHeaderError
+	)
+	if errors.As(err, &unkAuth) || errors.As(err, &certInv) || errors.As(err, &hostErr) || errors.As(err, &recErr) ||
+		strings.Contains(low, "x509:") || strings.Contains(low, "tls:") || strings.Contains(low, "certificate") {
+		return errors.New("HTTPS 证书或握手失败（请检查路由器时间）：" + raw)
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) || strings.Contains(low, "timeout") {
+		return errors.New("连接或响应超时（请检查联网或更换镜像源）：" + raw)
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		strings.Contains(low, "connection reset") || strings.Contains(low, "connection refused") {
+		return errors.New("连接被重置或拒绝（请检查联网或更换镜像源）：" + raw)
+	}
+	if strings.Contains(raw, "HTTP ") {
+		return errors.New("源站返回异常状态：" + raw)
+	}
+	return err
 }
 
 type parsedURL struct {

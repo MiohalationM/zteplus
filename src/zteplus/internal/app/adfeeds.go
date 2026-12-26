@@ -185,6 +185,43 @@ func capFeedDialIPs(ips []netip.Addr) []netip.Addr {
 	return out
 }
 
+// interleaveFeedDialIPs interleaves public IPv4 and IPv6 addresses (IPv4 first)
+// capped to maxFeedDialIPs so short-timeout checks like manifest fetches can
+// reach IPv6 on attempt #2 instead of spending the full window on dead IPv4s.
+func interleaveFeedDialIPs(ips []netip.Addr) []netip.Addr {
+	ordered := feedDialIPs(ips)
+	if len(ordered) <= 1 {
+		return ordered
+	}
+	var v4, v6, fake []netip.Addr
+	for _, ip := range ordered {
+		switch {
+		case ip.Is4() && feedFakeIPPrefix.Contains(ip):
+			fake = append(fake, ip)
+		case ip.Is4():
+			v4 = append(v4, ip)
+		default:
+			v6 = append(v6, ip)
+		}
+	}
+	out := make([]netip.Addr, 0, min(len(ordered), maxFeedDialIPs))
+	for i := 0; len(out) < maxFeedDialIPs && (i < len(v4) || i < len(v6)); i++ {
+		if i < len(v4) && len(out) < maxFeedDialIPs {
+			out = append(out, v4[i])
+		}
+		if i < len(v6) && len(out) < maxFeedDialIPs {
+			out = append(out, v6[i])
+		}
+	}
+	for _, ip := range fake {
+		if len(out) >= maxFeedDialIPs {
+			break
+		}
+		out = append(out, ip)
+	}
+	return out
+}
+
 const (
 	defaultFeedLocalDNSPort = 1054
 	feedPrimaryDNSTimeout   = 2 * time.Second
@@ -681,6 +718,13 @@ func (a *App) downloadAdImportOnce(ctx context.Context, raw string, limit int64,
 			parseFailed = true
 			return false, parseErr
 		}
+		if imp == nil || imp.BlockLen() == 0 {
+			skipped := 0
+			if imp != nil {
+				skipped = imp.Skipped
+			}
+			return true, fmt.Errorf("没有可用的拦截域名，已跳过 %d 条规则", skipped)
+		}
 		rules = imp
 		return false, nil
 	})
@@ -693,8 +737,24 @@ func (a *App) downloadAdImportOnce(ctx context.Context, raw string, limit int64,
 	return rules, nil
 }
 
+const (
+	adMirrorChainBudget   = 80 * time.Second
+	adMirrorMinAttemptRem = 5 * time.Second
+)
+
 func (a *App) downloadAdImportWithTimeout(ctx context.Context, raw string, limit int64, timeout time.Duration, st *server.FeedStatus) (*dnsguard.Import, error) {
-	rules, err := a.downloadAdImportOnce(ctx, raw, limit, timeout, st)
+	if timeout <= 0 {
+		timeout = 18 * time.Second
+	}
+	chainDeadline := time.Now().Add(adMirrorChainBudget)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(chainDeadline) {
+		chainDeadline = dl
+	}
+	attemptTimeout := timeout
+	if rem := time.Until(chainDeadline); rem > 0 && rem < attemptTimeout {
+		attemptTimeout = rem
+	}
+	rules, err := a.downloadAdImportOnce(ctx, raw, limit, attemptTimeout, st)
 	if err == nil {
 		return rules, nil
 	}
@@ -706,11 +766,24 @@ func (a *App) downloadAdImportWithTimeout(ctx context.Context, raw string, limit
 	if a.log != nil {
 		a.log.Printf("adblock: primary fetch %s failed (%v); fallbacks=%d", feedURLHost(raw), err, len(fallbacks))
 	}
+	triedMirrors := 0
 	for _, fallback := range fallbacks {
 		if ctx.Err() != nil {
 			break
 		}
-		fbRules, fbErr := a.downloadAdImportOnce(ctx, fallback, limit, timeout, st)
+		rem := time.Until(chainDeadline)
+		if rem < adMirrorMinAttemptRem {
+			if a.log != nil {
+				a.log.Printf("adblock: mirror budget exhausted for %s after %d fallback(s)", feedURLHost(raw), triedMirrors)
+			}
+			break
+		}
+		fbTimeout := timeout
+		if rem < fbTimeout {
+			fbTimeout = rem
+		}
+		triedMirrors++
+		fbRules, fbErr := a.downloadAdImportOnce(ctx, fallback, limit, fbTimeout, st)
 		if fbErr == nil {
 			if a.log != nil {
 				a.log.Printf("adblock: fetched %s via fallback mirror %s", feedURLHost(raw), feedURLHost(fallback))
@@ -720,6 +793,9 @@ func (a *App) downloadAdImportWithTimeout(ctx context.Context, raw string, limit
 		if a.log != nil {
 			a.log.Printf("adblock: fallback mirror %s failed (%v)", feedURLHost(fallback), fbErr)
 		}
+	}
+	if triedMirrors > 0 {
+		return nil, fmt.Errorf("%w（已自动尝试 %d 个备用镜像）", err, triedMirrors)
 	}
 	return nil, err
 }

@@ -623,4 +623,70 @@ func TestAdPresetMultiMirrorFallbackDialPriorityAndErrorDiagnosis(t *testing.T) 
 	if _, err := a.UpdateDevice("aa:bb:cc:dd:ee:42", server.DevicePatch{Icon: &bad}); err == nil {
 		t.Fatal("UpdateDevice accepted invalid icon key")
 	}
+
+	// 6. Patching an offline pre-saved device after reboot preserves saved alias/role/known.
+	aOffline := replayApp(t, hwprofile.TierStandard, &now, &atomic.Int32{})
+	const offlineMAC = "02:aa:bb:cc:dd:55"
+	if err := aOffline.store.Update(func(c *config.Config) error {
+		c.Devices[offlineMAC] = config.DeviceOverride{
+			Alias: "PS5",
+			Role:  model.RoleDirectClean,
+			Known: true,
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gp := "gamepad"
+	gotOffline, err := aOffline.UpdateDevice(offlineMAC, server.DevicePatch{Icon: &gp})
+	if err != nil {
+		t.Fatalf("UpdateDevice(offline saved mac): %v", err)
+	}
+	if gotOffline.Alias != "PS5" || gotOffline.Role != model.RoleDirectClean || !gotOffline.Known || gotOffline.Icon != "gamepad" {
+		t.Fatalf("offline UpdateDevice wiped saved policy: %+v", gotOffline)
+	}
+
+	// 7. HTTP 200 HTML maintenance page with 0 blocking rules falls back to next mirror,
+	// and all-failed error reports mirror attempt count.
+	aHTML := replayApp(t, hwprofile.TierStandard, &now, &atomic.Int32{})
+	var htmlHosts []string
+	aHTML.opts.UpdateHTTPClient.Transport = testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		htmlHosts = append(htmlHosts, r.URL.Host)
+		if r.URL.Host == "cdn.jsdelivr.net" {
+			return &http.Response{
+				StatusCode: 200,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("<html><body>Maintenance</body></html>")),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: 200,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("||ad.recovered.test^\n")),
+		}, nil
+	})
+	stHTML, err := aHTML.Feed(t.Context(), "adblock", server.FeedRequest{Action: "install", Preset: "anti_ad"})
+	if err != nil || stHTML.Count != 1 || !slices.Equal(htmlHosts, []string{"cdn.jsdelivr.net", "anti-ad.net"}) {
+		t.Fatalf("HTML 200 fallback = (%+v, %v, hosts=%v)", stHTML, err, htmlHosts)
+	}
+
+	aFail := replayApp(t, hwprofile.TierStandard, &now, &atomic.Int32{})
+	aFail.opts.UpdateHTTPClient.Transport = testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, syscall.ECONNRESET
+	})
+	if _, err := aFail.Feed(t.Context(), "adblock", server.FeedRequest{Action: "install", Preset: "anti_ad"}); err == nil || !strings.Contains(err.Error(), "已自动尝试 4 个备用镜像") {
+		t.Fatalf("all-mirrors-failed error = %v, want mirror count suffix", err)
+	}
+
+	// 8. interleaveFeedDialIPs interleaves IPv4 and IPv6 so short updater windows reach IPv6 on attempt #2.
+	interleaved := interleaveFeedDialIPs(mixed)
+	wantInterleaved := []netip.Addr{
+		netip.MustParseAddr("1.1.1.1"),
+		netip.MustParseAddr("2606:4700::1"),
+		netip.MustParseAddr("8.8.8.8"),
+		netip.MustParseAddr("2606:4700::2"),
+	}
+	if !slices.Equal(interleaved, wantInterleaved) {
+		t.Fatalf("interleaveFeedDialIPs = %v, want %v", interleaved, wantInterleaved)
+	}
 }

@@ -379,12 +379,10 @@ function DeviceEditor({ device, close, reload }: Close & { device: Device; reloa
         </label>
         <div class="field-group">
           <span class="field-label">设备图标</span>
-          <div class="icon-picker" role="radiogroup" aria-label="设备图标">
+          <div class="icon-picker" role="group" aria-label="设备图标">
             <button
               type="button"
-              role="radio"
               class="icon-pick"
-              aria-checked={icon === ''}
               aria-pressed={icon === ''}
               disabled={action.busy}
               title="按名称自动识别"
@@ -397,9 +395,7 @@ function DeviceEditor({ device, close, reload }: Close & { device: Device; reloa
               <button
                 key={key}
                 type="button"
-                role="radio"
                 class="icon-pick"
-                aria-checked={icon === key}
                 aria-pressed={icon === key}
                 disabled={action.busy}
                 title={label}

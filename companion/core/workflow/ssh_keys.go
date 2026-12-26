@@ -274,12 +274,16 @@ func readPublicKeyFingerprintFromPath(keyPath string) string {
 	return ""
 }
 
-func resolveSSHKeysProfile(ctx context.Context, tr Transport, req Request, profile ztecfg.DeviceProfile, autoProfile bool) (ztecfg.DeviceProfile, error) {
+func resolveSSHKeysProfile(ctx context.Context, tr Transport, req Request, deps Deps, profile ztecfg.DeviceProfile, autoProfile bool) (ztecfg.DeviceProfile, error) {
 	if autoProfile {
+		var liveBT string
 		if btOut, _, btCode, btErr := tr.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null"); btErr == nil && btCode == 0 {
-			if matched, ok := ztecfg.ProfileByBoardOrModel("", strings.TrimSpace(btOut)); ok {
-				profile = matched
-			}
+			liveBT = strings.TrimSpace(btOut)
+		}
+		if matched, ok := probeTransportProfile(ctx, tr, liveBT); ok {
+			profile = matched
+		} else if matched, ok := probeWebProfile(ctx, req, deps); ok {
+			profile = matched
 		}
 	}
 	caps := profile.Capabilities()
@@ -309,7 +313,7 @@ func ListAuthorizedKeys(ctx context.Context, req Request, deps Deps) ([]Authoriz
 	}
 	defer func() { _ = tr.Close() }()
 
-	profile, err = resolveSSHKeysProfile(ctx, tr, req, profile, autoProfile)
+	profile, err = resolveSSHKeysProfile(ctx, tr, req, deps, profile, autoProfile)
 	if err != nil {
 		return nil, err
 	}
@@ -360,7 +364,7 @@ func RemoveAuthorizedKey(ctx context.Context, req Request, deps Deps, fingerprin
 	}
 	defer func() { _ = tr.Close() }()
 
-	profile, err = resolveSSHKeysProfile(ctx, tr, req, profile, autoProfile)
+	profile, err = resolveSSHKeysProfile(ctx, tr, req, deps, profile, autoProfile)
 	if err != nil {
 		return nil, err
 	}

@@ -205,6 +205,41 @@ func profileHintFromXML(xmlDoc []byte, containerKey string) (ztecfg.DeviceProfil
 	return ztecfg.DeviceProfile{}, false
 }
 
+// probeTransportProfile resolves a router's DeviceProfile over a live SSH/Telnet
+// session when auto-detecting. It tries /proc/capability/boardtype first, then
+// falls back to sendcmd DevInfo (ModelName / ProductClass / HostName) so models
+// on shared baseboards (such as ZXSLC SR6211 reporting E3630V10a) still resolve
+// accurately without aliasing the shared baseboard code.
+func probeTransportProfile(ctx context.Context, tr Transport, liveBT string) (ztecfg.DeviceProfile, bool) {
+	if strings.TrimSpace(liveBT) != "" {
+		if matched, ok := ztecfg.ProfileByBoardOrModel("", strings.TrimSpace(liveBT)); ok {
+			return matched, true
+		}
+	}
+	if tr == nil {
+		return ztecfg.DeviceProfile{}, false
+	}
+	out, _, code, err := tr.Run(ctx, "sendcmd 1 DB p DevInfo 2>/dev/null")
+	if err != nil || code != 0 || strings.TrimSpace(out) == "" {
+		return ztecfg.DeviceProfile{}, false
+	}
+	tbl := extractXMLTable([]byte(out), "DevInfo")
+	if tbl == "" {
+		tbl = out
+	}
+	fields := parseDMFields(tbl)
+	for _, key := range []string{"ModelName", "ProductClass", "HostName"} {
+		val := strings.TrimSpace(fields[key])
+		if val == "" {
+			continue
+		}
+		if matched, ok := ztecfg.ProfileByBoardOrModel(val, ""); ok {
+			return matched, true
+		}
+	}
+	return ztecfg.DeviceProfile{}, false
+}
+
 // ResolveContainerProfile determines the owning DeviceProfile for a decoded
 // Type-4 config.bin container using a single unified precedence across
 // workflow and localui:

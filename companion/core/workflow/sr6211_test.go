@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"zteplus-companion/core/ztecfg"
 )
 
@@ -348,7 +350,76 @@ func TestLiteSSHStartScriptDeferredLANOnlyStart(t *testing.T) {
 	if strings.Contains(liteSSHStartScript, "-p 22") || strings.Contains(liteSSHStartScript, `-p "22"`) {
 		t.Fatal("liteSSHStartScript must not bind wildcard -p 22")
 	}
+	if !strings.Contains(liteSSHStartScript, `/^0\.0\.0\.0$/d`) {
+		t.Fatal("liteSSHStartScript detect_lan_ip must reject unspecified 0.0.0.0 address")
+	}
 	if runtime.GOOS != "windows" {
 		assertPOSIXShellSyntax(t, "liteSSHStartScript", liteSSHStartScript)
+	}
+}
+
+type sr6211DevInfoShell struct {
+	*liteFakeShell
+	devInfoXML string
+}
+
+func (s *sr6211DevInfoShell) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	if strings.Contains(cmd, "sendcmd 1 DB p DevInfo") {
+		s.mu.Lock()
+		s.seen = append(s.seen, cmd)
+		s.mu.Unlock()
+		return s.devInfoXML, "", 0, nil
+	}
+	return s.liteFakeShell.Run(ctx, cmd)
+}
+
+func TestSR6211AutoRestoreAndSSHKeysResolveViaDevInfo(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))) + " test@sr6211\n"
+
+	base := newSR6211FakeShell(3200)
+	base.files[liteAuthorizedKeysPath] = []byte(authLine)
+	base.files[LiteRecordPath] = []byte(`{"profile_id":"sr6211","mode":"lite_beta","product":"zteplus-lite-arm64"}`)
+	sh := &sr6211DevInfoShell{
+		liteFakeShell: base,
+		devInfoXML:    `<Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="ZXSLC SR6211"/></Row></Tbl>`,
+	}
+	deps := Deps{
+		OpenSSH: func(context.Context, Request) (Transport, error) { return sh, nil },
+		Probe:   func(context.Context, string, int, time.Duration) bool { return false },
+		Sleep:   func(context.Context, time.Duration) error { return nil },
+	}
+	req := Request{
+		Host:      "192.168.5.1",
+		WorkDir:   t.TempDir(),
+		ProfileID: "auto",
+	}
+
+	keys, err := ListAuthorizedKeys(context.Background(), req, deps)
+	if err != nil {
+		t.Fatalf("ListAuthorizedKeys(auto, sr6211 shared board): %v", err)
+	}
+	if len(keys) != 1 || keys[0].Comment != "test@sr6211" {
+		t.Fatalf("ListAuthorizedKeys = %+v, want 1 SR6211 Lite key", keys)
+	}
+
+	res, err := RestoreStock(context.Background(), req, deps, RestoreOptions{Tier: RestoreStandard}, nil)
+	if err != nil {
+		t.Fatalf("RestoreStock(auto, standard, sr6211 shared board): %v", err)
+	}
+	if res == nil || !res.SSHKept {
+		t.Fatalf("RestoreStock(standard) = %+v, want SSHKept=true", res)
+	}
+	for _, cmd := range base.seen {
+		if strings.Contains(cmd, "PluginInfo") || strings.Contains(cmd, "/Plugin/zteplus") {
+			t.Fatalf("SR6211 auto standard restore touched /Plugin or PluginInfo: %q", cmd)
+		}
 	}
 }

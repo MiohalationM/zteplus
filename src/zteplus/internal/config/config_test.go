@@ -105,6 +105,33 @@ func TestOpenCreatesDefaultsWithSecrets(t *testing.T) {
 	if s2.Get().Auth.HAToken != c.Auth.HAToken {
 		t.Fatal("secret not stable across reopen")
 	}
+
+	// Downgrade resilience: unknown future device icon key resets to "" on Open().
+	rawCfg, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rawCfg, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["devices"] = map[string]any{
+		"aa:bb:cc:dd:ee:02": map[string]any{"role": "adblock_only", "alias": "EV", "icon": "car"},
+	}
+	patched, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, patched, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s3, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open with unknown future icon failed: %v", err)
+	}
+	if got := s3.Get().Devices["aa:bb:cc:dd:ee:02"]; got.Alias != "EV" || got.Icon != "" {
+		t.Fatalf("unknown future icon should reset to empty, got %+v", got)
+	}
 }
 
 func TestOpenIgnoresLegacyProxyCoreFeedKeys(t *testing.T) {

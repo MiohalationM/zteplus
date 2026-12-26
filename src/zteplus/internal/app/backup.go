@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"zteplus/internal/config"
@@ -156,6 +157,16 @@ func (p *portableSettings) apply(cfg *config.Config) {
 		cfg.Devices = map[string]config.DeviceOverride{}
 	} else {
 		cfg.Devices = maps.Clone(p.Devices)
+		for mac, d := range cfg.Devices {
+			icon := strings.ToLower(strings.TrimSpace(d.Icon))
+			if !config.ValidDeviceIcon(icon) {
+				icon = ""
+			}
+			if icon != d.Icon {
+				d.Icon = icon
+				cfg.Devices[mac] = d
+			}
+		}
 	}
 	cfg.WOL = slices.Clone(p.WOL)
 	cfg.Adblock.Whitelist = slices.Clone(p.Allow)
@@ -192,6 +203,14 @@ func (p *portableSettings) validateSettings(cfg config.Config) error {
 		return errors.New("备份缺少日期或配置数量超过限制")
 	}
 	for mac, d := range p.Devices {
+		icon := strings.ToLower(strings.TrimSpace(d.Icon))
+		if !config.ValidDeviceIcon(icon) {
+			icon = ""
+		}
+		if icon != d.Icon {
+			d.Icon = icon
+			p.Devices[mac] = d
+		}
 		norm, err := util.NormalizeMAC(mac)
 		if err != nil || mac != norm || stewards.ValidateDevicePatch(d) != nil {
 			return errors.New("备份中的设备设置无效")

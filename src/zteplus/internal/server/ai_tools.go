@@ -2515,6 +2515,14 @@ func (s *Server) handleConfigPushTool(ctx context.Context, raw json.RawMessage) 
 				validationErrors = append(validationErrors, fmt.Sprintf("devices[%d] (%s): invalid role %q", i, mac, *d.Role))
 				continue
 			}
+			if d.Alias != nil && len(strings.TrimSpace(*d.Alias)) > 64 {
+				validationErrors = append(validationErrors, fmt.Sprintf("devices[%d] (%s): alias too long", i, mac))
+				continue
+			}
+			if d.Icon != nil && !config.ValidDeviceIcon(strings.ToLower(strings.TrimSpace(*d.Icon))) {
+				validationErrors = append(validationErrors, fmt.Sprintf("devices[%d] (%s): invalid icon %q", i, mac, *d.Icon))
+				continue
+			}
 			if d.PauseMinutes != 0 {
 				validationErrors = append(validationErrors, fmt.Sprintf("devices[%d] (%s): pause_minutes 临时暂停为非持久化运行态，不支持在 config_push 中批量下发，请改用单步 device_update", i, mac))
 				continue

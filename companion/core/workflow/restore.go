@@ -425,11 +425,12 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 				return profile, false, liveFW, err
 			}
 		}
-		if liveBT != "" {
-			if matched, ok := ztecfg.ProfileByBoardOrModel("", liveBT); ok {
-				if isAutoProfileID(req.ProfileID) {
-					return matched, true, liveFW, nil
-				}
+		if isAutoProfileID(req.ProfileID) {
+			if matched, ok := probeTransportProfile(ctx, liveTr, liveBT); ok {
+				return matched, true, liveFW, nil
+			}
+			if matched, ok := probeWebProfile(ctx, req, deps); ok {
+				return matched, true, liveFW, nil
 			}
 		}
 		return profile, false, liveFW, nil

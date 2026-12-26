@@ -2341,6 +2341,25 @@ func (a *App) UpdateDevice(mac string, patch server.DevicePatch) (model.Device, 
 	}
 	if !ok {
 		cur = model.Device{MAC: mac, Role: model.RoleSmart}
+		if norm, nErr := util.NormalizeMAC(mac); nErr == nil {
+			if saved, hasSaved := a.store.Get().Devices[norm]; hasSaved {
+				role := saved.Role
+				if role == "" {
+					role = model.RoleSmart
+				}
+				cur = model.Device{
+					MAC:           norm,
+					Alias:         saved.Alias,
+					Icon:          saved.Icon,
+					Role:          role,
+					AdblockBypass: saved.AdblockBypass,
+					Known:         saved.Known,
+					UUCoexist:     saved.UUCoexist,
+					SmartHome:     saved.SmartHome,
+					Paused:        saved.Paused,
+				}
+			}
+		}
 	}
 	ov := deviceOverride(cur)
 	var until time.Time

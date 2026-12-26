@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -3640,8 +3641,25 @@ func TestArchAwareHeadroomCapsAndVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read VERSION: %v", err)
 	}
-	if strings.TrimSpace(string(rawVer)) != "0.2.0-beta" || Version != "0.2.0-beta" {
+	if strings.TrimSpace(string(rawVer)) != "0.2.1-beta" || Version != "0.2.1-beta" {
 		t.Fatalf("version mismatch: file=%q var=%q", strings.TrimSpace(string(rawVer)), Version)
+	}
+	// Verify readable Chinese download error classification preserves raw detail.
+	for _, tc := range []struct {
+		in   error
+		want string
+	}{
+		{errors.New("resolve failed: cdn.jsdelivr.net"), "域名解析失败"},
+		{x509.UnknownAuthorityError{}, "HTTPS 证书或握手失败"},
+		{context.DeadlineExceeded, "连接或响应超时"},
+		{syscall.ECONNRESET, "连接被重置或拒绝"},
+		{errors.New("HTTP 502"), "源站返回异常状态"},
+		{errors.New("blocked non-public IP 192.168.5.1"), "blocked non-public IP"},
+	} {
+		got := formatLiteFeedError(tc.in)
+		if got == nil || !strings.Contains(got.Error(), tc.want) {
+			t.Fatalf("formatLiteFeedError(%v) = %v, want %q", tc.in, got, tc.want)
+		}
 	}
 	if maxRulesCapFor("arm64") != 100000 || cacheSizeCapFor("arm64") != 4096 ||
 		maxCacheBytesFor("arm64") != 2_000_000 || maxFeedBytesFor("arm64") != 8<<20 {

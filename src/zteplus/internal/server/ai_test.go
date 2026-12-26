@@ -505,6 +505,15 @@ func TestMCPReadWriteToolsAndConfigPush(t *testing.T) {
 		t.Fatalf("config_push dry_run incremented write_calls: %d -> %d", beforeAI.WriteCalls, afterPreviewAI.WriteCalls)
 	}
 
+	// config_push dry_run catches invalid device icons upfront before apply.
+	code, payload, isErr, raw = mcpCallTool(t, ts, tok, "config_push", map[string]any{
+		"dry_run": true,
+		"devices": []map[string]any{{"mac": "aa:bb:cc:dd:ee:01", "icon": "car"}},
+	})
+	if code != http.StatusOK || isErr || payload["valid"] != false || !strings.Contains(string(raw), "invalid icon") {
+		t.Fatalf("invalid device icon in config_push dry_run should report valid=false: code=%d isErr=%v raw=%s", code, isErr, raw)
+	}
+
 	// config_push with dry_run=false and invalid section refuses without applying anything.
 	code, payload, isErr, raw = mcpCallTool(t, ts, tok, "config_push", map[string]any{
 		"dry_run":   false,
