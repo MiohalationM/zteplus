@@ -635,7 +635,8 @@ type AuthConfig struct {
 type AIConfig struct {
 	Enabled          bool     `json:"enabled"`
 	AllowWrite       *bool    `json:"allow_write,omitempty"`        // nil => false (Read-Only Diagnostics by default); true => Full Debug & Tune
-	AllowStockTuning bool     `json:"allow_stock_tuning,omitempty"` // default false; requires valid ZTEPlus-Tool firmware-bound attestation
+	AllowStockTuning bool     `json:"allow_stock_tuning,omitempty"` // default false; Level-3 stock tuning opt-in
+	AllowStockWeb    bool     `json:"allow_stock_web,omitempty"`    // default false; requires verified 0600 stock-web.cred outside config.json
 	Token            string   `json:"token,omitempty"`              // 32-byte RawURLEncoding Bearer token; minted lazily on first enable or rotate
 	DisabledTools    []string `json:"disabled_tools,omitempty"`     // individual MCP tool names disabled by admin
 }

@@ -414,22 +414,10 @@ func stopDropbearCmdForProfile(profile ztecfg.DeviceProfile, detached bool) stri
 	if !profile.UsesQDUUAutostart() {
 		return stopDropbearCmd(detached)
 	}
-	body := `if [ -r /var/run/dropbear.pid ]; then pid=$(cat /var/run/dropbear.pid 2>/dev/null); ` +
-		`case "$pid" in ""|*[!0-9]*) ;; *) [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && kill "$pid" 2>/dev/null || true ;; esac; fi; ` +
-		`for p in /proc/[0-9]*; do pid=${p#/proc/}; ` +
-		`[ "$pid" = "$$" ] || [ "$pid" = "$PPID" ] && continue; ` +
-		`[ -r "$p/cmdline" ] || continue; ` +
-		`arg0=$(tr "\000" "\n" < "$p/cmdline" 2>/dev/null | sed -n 1p); ` +
-		`case "$arg0" in /Plugin/ssh32/dropbear|*/dropbear|dropbear) kill "$pid" 2>/dev/null || true ;; esac; done; ` +
-		`killall dropbear 2>/dev/null || true; sleep 1; ` +
-		`if [ -r /var/run/dropbear.pid ]; then pid=$(cat /var/run/dropbear.pid 2>/dev/null); ` +
-		`case "$pid" in ""|*[!0-9]*) ;; *) [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && kill -9 "$pid" 2>/dev/null || true ;; esac; fi; ` +
-		`for p in /proc/[0-9]*; do pid=${p#/proc/}; ` +
-		`[ "$pid" = "$$" ] || [ "$pid" = "$PPID" ] && continue; ` +
-		`[ -r "$p/cmdline" ] || continue; ` +
-		`arg0=$(tr "\000" "\n" < "$p/cmdline" 2>/dev/null | sed -n 1p); ` +
-		`case "$arg0" in /Plugin/ssh32/dropbear|*/dropbear|dropbear) kill -9 "$pid" 2>/dev/null || true ;; esac; done; ` +
-		`killall -9 dropbear 2>/dev/null || true; rm -f /var/run/dropbear.pid`
+	body := `k() { for p in /proc/[0-9]*; do pid=${p#/proc/}; [ "$pid" = "$$" ] || [ "$pid" = "$PPID" ] && continue; ` +
+		`[ -r "$p/cmdline" ] || continue; arg0=$(tr "\000" "\n" < "$p/cmdline" 2>/dev/null | sed -n 1p); ` +
+		`case "$arg0" in */dropbear|dropbear) kill "$1" "$pid" 2>/dev/null || true ;; esac; done; }; ` +
+		`k -TERM; killall dropbear 2>/dev/null || true; sleep 1; k -KILL; killall -9 dropbear 2>/dev/null || true; rm -f /var/run/dropbear.pid`
 	if !detached {
 		return body
 	}
@@ -908,28 +896,81 @@ type qduuChanges struct {
 	restoreEnable                       string
 }
 
-func (q *qduuChanges) rollback(ctx context.Context, tr Transport) {
+// A cancelled sync leaves the outcome of mv unknown. Probe both paths
+// so a second recovery pass can also finish a previously interrupted restore.
+func restoreStockFile(ctx context.Context, tr Transport, backup, original string) error {
+	exists, err := remoteFileExists(ctx, tr, backup)
+	if err != nil {
+		return fmt.Errorf("检查 %s 失败: %w", backup, err)
+	}
+	if exists {
+		cmd := "mv -f " + shellQuote(backup) + " " + shellQuote(original) + " && sync"
+		if _, _, rc, err := runWithMinTimeout(ctx, tr, cmd, liteTelnetWriteTimeout); err != nil {
+			return fmt.Errorf("恢复 %s 失败: %w", original, err)
+		} else if rc != 0 {
+			return fmt.Errorf("恢复 %s 失败（rc=%d）", original, rc)
+		}
+	}
+	if ok, err := remoteFileExists(ctx, tr, original); err != nil {
+		return fmt.Errorf("核验 %s 失败: %w", original, err)
+	} else if !ok {
+		return fmt.Errorf("恢复后未找到 %s", original)
+	}
+	return nil
+}
+
+func (q *qduuChanges) rollbackWithErr(ctx context.Context, tr Transport) error {
+	if tr == nil {
+		return errors.New("workflow: 回滚 QDUU 变更失败：连接已关闭")
+	}
+	var errs []error
 	if q.restoreEnable != "" {
-		_ = setQDUUEnable(ctx, tr, q.restoreEnable)
+		if err := setQDUUEnable(ctx, tr, q.restoreEnable); err != nil {
+			errs = append(errs, err)
+			if isRetryableTelnetError(err) {
+				return err
+			}
+		} else {
+			q.restoreEnable = ""
+		}
 	}
 	if q.backedUpStockBin {
-		cmd := fmt.Sprintf("if [ -e %s ]; then mv -f %s %s && sync; fi",
-			shellQuote(QDUUStockBackupPath), shellQuote(QDUUStockBackupPath), shellQuote(QDUUPluginPath))
-		_, _, _, _ = tr.Run(ctx, cmd)
+		if err := restoreStockFile(ctx, tr, QDUUStockBackupPath, QDUUPluginPath); err != nil {
+			errs = append(errs, err)
+			if isRetryableTelnetError(err) {
+				return errors.Join(errs...)
+			}
+		} else {
+			q.backedUpStockBin = false
+		}
 	} else if q.createdHook {
-		if state, err := checkQDUUPluginSafe(ctx, tr); err == nil && state == "zteplus" {
-			_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(QDUUPluginPath)+" && sync")
+		if state, err := checkQDUUPluginSafe(ctx, tr); err != nil {
+			errs = append(errs, err)
+		} else if state == "zteplus" {
+			if _, _, code, err := runWithMinTimeout(ctx, tr, "rm -f "+shellQuote(QDUUPluginPath)+" && sync", liteTelnetWriteTimeout); err != nil || code != 0 {
+				errs = append(errs, fmt.Errorf("清理 %s 失败（rc=%d, err=%v）", QDUUPluginPath, code, err))
+			}
 		}
 	}
 	if q.backedUpStockConf {
-		cmd := fmt.Sprintf("if [ -e %s ]; then mv -f %s %s && sync; fi",
-			shellQuote(QDUUConfStockBackupPath), shellQuote(QDUUConfStockBackupPath), shellQuote(QDUUConfPath))
-		_, _, _, _ = tr.Run(ctx, cmd)
+		if err := restoreStockFile(ctx, tr, QDUUConfStockBackupPath, QDUUConfPath); err != nil {
+			errs = append(errs, err)
+			if isRetryableTelnetError(err) {
+				return errors.Join(errs...)
+			}
+		} else {
+			q.backedUpStockConf = false
+		}
 	} else if q.createdConf {
 		if data, err := downloadFileQDUU(ctx, tr, QDUUConfPath); err == nil && string(data) == QDUUConfContent {
-			_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(QDUUConfPath)+" && sync")
+			if _, _, code, err := runWithMinTimeout(ctx, tr, "rm -f "+shellQuote(QDUUConfPath)+" && sync", liteTelnetWriteTimeout); err != nil || code != 0 {
+				errs = append(errs, fmt.Errorf("清理 %s 失败（rc=%d, err=%v）", QDUUConfPath, code, err))
+			}
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func deployQDUUHook(ctx context.Context, tr Transport, host string) error {
@@ -939,8 +980,9 @@ func deployQDUUHook(ctx context.Context, tr Transport, host string) error {
 func deployQDUUHookWithOptions(ctx context.Context, tr Transport, host string, chainStockUU bool) error {
 	var q qduuChanges
 	if err := q.deployWithOptions(ctx, tr, host, chainStockUU); err != nil {
-		q.rollback(ctx, tr)
-		return err
+		rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return errors.Join(err, q.rollbackWithErr(rbCtx, tr))
 	}
 	return nil
 }
@@ -955,13 +997,13 @@ func (q *qduuChanges) deployWithOptions(ctx context.Context, tr Transport, host 
 		return err
 	}
 	if st.needsBackupConf {
+		q.backedUpStockConf = true
 		mvConfCmd := fmt.Sprintf("mv %s %s && sync", shellQuote(QDUUConfPath), shellQuote(QDUUConfStockBackupPath))
-		if _, errOut, code, mvErr := tr.Run(ctx, mvConfCmd); mvErr != nil {
+		if _, errOut, code, mvErr := runWithMinTimeout(ctx, tr, mvConfCmd, liteTelnetWriteTimeout); mvErr != nil {
 			return fmt.Errorf("workflow: 备份原厂 %s 失败: %w", QDUUConfPath, mvErr)
 		} else if code != 0 {
 			return fmt.Errorf("workflow: 备份原厂 %s 失败（rc=%d）: %s", QDUUConfPath, code, truncate(strings.TrimSpace(errOut), 160))
 		}
-		q.backedUpStockConf = true
 		if err := uploadFileQDUU(ctx, tr, host, QDUUConfPath, []byte(QDUUConfContent), 0o644); err != nil {
 			return fmt.Errorf("workflow: 写入 %s 失败: %w", QDUUConfPath, err)
 		}
@@ -973,14 +1015,14 @@ func (q *qduuChanges) deployWithOptions(ctx context.Context, tr Transport, host 
 	}
 
 	if st.needsBackupBin {
+		q.backedUpStockBin = true
 		mvBinCmd := fmt.Sprintf("mv %s %s && (chmod +x %s 2>/dev/null || true) && sync",
 			shellQuote(QDUUPluginPath), shellQuote(QDUUStockBackupPath), shellQuote(QDUUStockBackupPath))
-		if _, errOut, code, mvErr := tr.Run(ctx, mvBinCmd); mvErr != nil {
+		if _, errOut, code, mvErr := runWithMinTimeout(ctx, tr, mvBinCmd, liteTelnetWriteTimeout); mvErr != nil {
 			return fmt.Errorf("workflow: 备份原厂 %s 失败: %w", QDUUPluginPath, mvErr)
 		} else if code != 0 {
 			return fmt.Errorf("workflow: 备份原厂 %s 失败（rc=%d）: %s", QDUUPluginPath, code, truncate(strings.TrimSpace(errOut), 160))
 		}
-		q.backedUpStockBin = true
 		if err := uploadFileQDUU(ctx, tr, host, QDUUPluginPath, []byte(qduuChainHookScript), 0o755); err != nil {
 			return fmt.Errorf("workflow: 写入 %s 失败: %w", QDUUPluginPath, err)
 		}
@@ -1270,7 +1312,7 @@ func setupStaticARM64SSH(
 	telnetBootstrapped bool,
 	preflight sshPreflightFunc,
 	emit ProgressFunc,
-) (*SSHResult, error) {
+) (_ *SSHResult, retErr error) {
 	host := req.HostOrDefault()
 	res := &SSHResult{PluginInfoRow: -1}
 	if backup != nil {
@@ -1282,14 +1324,29 @@ func setupStaticARM64SSH(
 		return nil, err
 	}
 	rbTransport := write
+	var closeRecovery func()
 	var replacedWrite Transport
 	var verifyToClose Transport
 	sshCommitted := false
+	replaceWrite := func(fresh Transport) {
+		// reconnectOpenTelnet already closed the previous write transport.
+		write = fresh
+		rbTransport = fresh
+		replacedWrite = fresh
+	}
+	clearWrite := func() {
+		write = nil
+		rbTransport = nil
+		replacedWrite = nil
+	}
 	defer func() {
 		if !sshCommitted {
-			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			defer cancel()
-			startup.rollback(rbCtx, rbTransport)
+			if rbErr := startup.recoverStartup(rbTransport, telnetBootstrapped, req, deps, backup); rbErr != nil {
+				retErr = errors.Join(retErr, rbErr)
+			}
+		}
+		if closeRecovery != nil {
+			closeRecovery()
 		}
 		if verifyToClose != nil {
 			_ = verifyToClose.Close()
@@ -1298,8 +1355,19 @@ func setupStaticARM64SSH(
 			_ = replacedWrite.Close()
 		}
 	}()
-	dirOut, _, dirCode, _ := write.Run(ctx, "test -d "+SSH32Dir+" && echo yes || echo no")
-	res.PreExistingDir = dirCode == 0 && strings.TrimSpace(lastNonEmptyLineLite(dirOut)) == "yes"
+	preDir, dirErr := remoteDirExists(ctx, write, SSH32Dir)
+	if dirErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(dirErr) {
+		if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+			replaceWrite(fresh)
+			preDir, dirErr = remoteDirExists(ctx, write, SSH32Dir)
+		} else {
+			clearWrite()
+		}
+	}
+	if dirErr != nil {
+		return nil, fmt.Errorf("workflow: 无法确认 %s 是否已存在，已中止以保护原有密钥: %w", SSH32Dir, dirErr)
+	}
+	res.PreExistingDir = preDir
 	existingMeta, _ := readSSHCompanionMetaLite(ctx, write)
 
 	fastPathReady := false
@@ -1332,7 +1400,7 @@ func setupStaticARM64SSH(
 		}
 		free, dfErr = dfBytes(ctx, write, PluginRoot)
 		if dfErr != nil {
-			return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
+			return nil, fmt.Errorf("workflow: 无法读取 /Plugin 剩余空间: %w", dfErr)
 		}
 		if free-fastAuthPeak < FlashFloorBytes {
 			return nil, fmt.Errorf("%w: 追加 SSH 公钥预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
@@ -1352,7 +1420,7 @@ func setupStaticARM64SSH(
 		}
 		free, dfErr = dfBytes(ctx, write, PluginRoot)
 		if dfErr != nil {
-			return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
+			return nil, fmt.Errorf("workflow: 无法读取 /Plugin 剩余空间: %w", dfErr)
 		}
 		if free-sshPeak < FlashFloorBytes {
 			return nil, fmt.Errorf("%w: 部署 ARM64 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
@@ -1439,6 +1507,15 @@ func setupStaticARM64SSH(
 			if errors.As(probeErr, &readAbort) || errors.Is(probeErr, sshclient.ErrHostKeyChanged) || ctx.Err() != nil {
 				return nil, probeErr
 			}
+			if telnetBootstrapped && isRetryableTelnetError(probeErr) {
+				Emit(emit, StepSSH, TotalSteps, "快速追加 SSH 公钥时 Telnet 连接异常，正在重连", safeErr(probeErr), LevelWarn, 41)
+				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+					replaceWrite(fresh)
+				} else {
+					clearWrite()
+					return nil, fmt.Errorf("workflow: 快速追加 SSH 公钥超时且 Telnet 重连失败: %w", probeErr)
+				}
+			}
 			Emit(emit, StepSSH, TotalSteps, "快速追加 SSH 公钥验证未通过，将回退到完整重新部署 Dropbear", safeErr(probeErr), LevelWarn, 42)
 			fastPathReady = false
 			verify = nil
@@ -1456,7 +1533,7 @@ func setupStaticARM64SSH(
 			}
 			free, dfErr = dfBytes(ctx, write, PluginRoot)
 			if dfErr != nil {
-				return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
+				return nil, fmt.Errorf("workflow: 无法读取 /Plugin 剩余空间: %w", dfErr)
 			}
 			if free-sshPeak < FlashFloorBytes {
 				return nil, fmt.Errorf("%w: 部署 ARM64 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
@@ -1481,98 +1558,188 @@ func setupStaticARM64SSH(
 			}
 			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer rbCancel()
-			if _, _, rbCode, rbErr := write.Run(rbCtx, "rm -rf "+SSH32Dir+" && mv "+QDUUSSHPrevDir+" "+SSH32Dir); rbErr != nil || rbCode != 0 {
+			rbTr, rbClose, rbConnErr := acquireRecoveryTransport(rbCtx, write, telnetBootstrapped, req, deps, backup)
+			if rbConnErr != nil {
+				return fmt.Errorf("回滚原 %s 失败（无法重连路由器）: %w", SSH32Dir, rbConnErr)
+			}
+			if rbClose != nil {
+				// Keep the recovery connection for the deferred UU restore.
+				rbTransport, closeRecovery = rbTr, rbClose
+			}
+			if _, _, rbCode, rbErr := rbTr.Run(rbCtx, "if [ -d "+QDUUSSHPrevDir+" ]; then rm -rf "+SSH32Dir+" && mv "+QDUUSSHPrevDir+" "+SSH32Dir+"; else exit 2; fi"); rbErr != nil || rbCode != 0 {
 				return fmt.Errorf("回滚原 %s 失败（rc=%d, err=%v）", SSH32Dir, rbCode, rbErr)
 			}
-			_, _, _, _ = write.Run(rbCtx, "/bin/sh "+SSH32Dir+"/start.sh 2>/dev/null || true")
+			_, _, _, _ = rbTr.Run(rbCtx, "/bin/sh "+SSH32Dir+"/start.sh 2>/dev/null || true")
 			return nil
 		}
 		failWithRollback := func(err error) (*SSHResult, error) {
+			if telnetBootstrapped && write != nil && (isRetryableTelnetError(err) || ctx.Err() != nil) {
+				_ = write.Close()
+				clearWrite()
+			}
 			if rbErr := rollbackPreExisting(); rbErr != nil {
-				return nil, fmt.Errorf("%w（%v）", err, rbErr)
+				return nil, errors.Join(err, rbErr)
 			}
 			return nil, err
 		}
 		Emit(emit, StepUpload, TotalSteps, "正在上传静态 ARM64 dropbear 运行时", "BusyBox v1.17.2 免 base64 传输", LevelInfo, 45)
-		if _, _, code, err := write.Run(ctx, "mkdir -p "+SSH32Dir+" "+SSH32Dir+"/dbd "+QDUUStageDir); err != nil || code != 0 {
-			return failWithRollback(fmt.Errorf("workflow: 无法创建 %s 或暂存目录", SSH32Dir))
-		}
 		stageDropbearXZ := QDUUStageDir + "/dropbear-arm64.xz"
-		defer func() { _, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(stageDropbearXZ)) }()
-		if err := uploadFileQDUU(ctx, write, host, stageDropbearXZ, dropbearXZ, 0o644); err != nil {
-			return failWithRollback(fmt.Errorf("workflow: 上传 %s 失败: %w", stageDropbearXZ, err))
-		}
-		targetBin := SSH32Dir + "/dropbear"
-		tmpBin := targetBin + ".new"
-		if _, errOut, code, err := write.Run(ctx, fmt.Sprintf("xzcat %s > %s", shellQuote(stageDropbearXZ), shellQuote(tmpBin))); err != nil || code != 0 {
-			_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
-			return failWithRollback(fmt.Errorf("workflow: 解压 dropbear-arm64.xz 失败（rc=%d）: %s", code, truncate(strings.TrimSpace(errOut), 160)))
-		}
-		if err := verifyRemoteARM64ELF(ctx, write, tmpBin); err != nil {
-			_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
-			return failWithRollback(err)
-		}
-		if _, _, code, err := write.Run(ctx, fmt.Sprintf("chmod 0755 %s && mv -f %s %s && ln -sf dropbear %s/dropbearkey",
-			shellQuote(tmpBin), shellQuote(tmpBin), shellQuote(targetBin), SSH32Dir)); err != nil || code != 0 {
-			_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
-			return failWithRollback(fmt.Errorf("workflow: 安装 ARM64 dropbear 二进制失败"))
-		}
-		if err := uploadFileQDUU(ctx, write, host, SSH32Dir+"/start.sh", []byte(ssh32StartScriptARM64), 0o755); err != nil {
-			return failWithRollback(fmt.Errorf("workflow: 上传 %s/start.sh 失败: %w", SSH32Dir, err))
-		}
-		if err := uploadFileQDUU(ctx, write, host, SSH32Dir+"/stop.sh", []byte(ssh32StopScriptARM64), 0o755); err != nil {
-			return failWithRollback(fmt.Errorf("workflow: 上传 %s/stop.sh 失败: %w", SSH32Dir, err))
-		}
-		authPath := SSH32Dir + "/dbd/authorized_keys"
-		var authData []byte
-		if opts.ReplaceAllKeys {
-			authData = []byte(strings.TrimSpace(authorizedLine) + "\n")
-		} else {
-			existing, _, readErr := readRemoteAuthorizedKeysQDUU(ctx, write, authPath)
-			if readErr != nil {
-				return failWithRollback(readErr)
+		defer func() {
+			if write != nil {
+				_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(stageDropbearXZ))
 			}
-			authData = mergeAuthorizedKeys(existing, authorizedLine)
+		}()
+		uploadCtx := withLiteHTTPPullState(ctx)
+		dropbearInstalled := false
+		deployStaticARM64Tree := func() error {
+			if _, _, code, err := runWithMinTimeout(uploadCtx, write, "mkdir -p "+SSH32Dir+" "+SSH32Dir+"/dbd "+QDUUStageDir, liteTelnetWriteTimeout); err != nil {
+				return err
+			} else if code != 0 {
+				return fmt.Errorf("workflow: 无法创建 %s 或暂存目录（rc=%d）", SSH32Dir, code)
+			}
+			if !dropbearInstalled {
+				if err := uploadFileQDUU(uploadCtx, write, host, stageDropbearXZ, dropbearXZ, 0o644); err != nil {
+					return fmt.Errorf("workflow: 上传 %s 失败: %w", stageDropbearXZ, err)
+				}
+				targetBin := SSH32Dir + "/dropbear"
+				tmpBin := targetBin + ".new"
+				if _, errOut, code, err := runWithMinTimeout(uploadCtx, write, fmt.Sprintf("xzcat %s > %s", shellQuote(stageDropbearXZ), shellQuote(tmpBin)), liteTelnetWriteTimeout); err != nil {
+					if !isRetryableTelnetError(err) {
+						_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
+					}
+					return err
+				} else if code != 0 {
+					_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
+					return fmt.Errorf("workflow: 解压 dropbear-arm64.xz 失败（rc=%d）: %s", code, truncate(strings.TrimSpace(errOut), 160))
+				}
+				if err := verifyRemoteARM64ELF(uploadCtx, write, tmpBin); err != nil {
+					if !isRetryableTelnetError(err) {
+						_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
+					}
+					return err
+				}
+				if _, _, code, err := runWithMinTimeout(uploadCtx, write, fmt.Sprintf("chmod 0755 %s && mv -f %s %s && ln -sf dropbear %s/dropbearkey",
+					shellQuote(tmpBin), shellQuote(tmpBin), shellQuote(targetBin), SSH32Dir), liteTelnetWriteTimeout); err != nil {
+					if !isRetryableTelnetError(err) {
+						_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
+					}
+					return err
+				} else if code != 0 {
+					_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
+					return fmt.Errorf("workflow: 安装 ARM64 dropbear 二进制失败（rc=%d）", code)
+				}
+				dropbearInstalled = true
+				_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(stageDropbearXZ))
+			}
+			if err := uploadFileQDUU(uploadCtx, write, host, SSH32Dir+"/start.sh", []byte(ssh32StartScriptARM64), 0o755); err != nil {
+				return fmt.Errorf("workflow: 上传 %s/start.sh 失败: %w", SSH32Dir, err)
+			}
+			if err := uploadFileQDUU(uploadCtx, write, host, SSH32Dir+"/stop.sh", []byte(ssh32StopScriptARM64), 0o755); err != nil {
+				return fmt.Errorf("workflow: 上传 %s/stop.sh 失败: %w", SSH32Dir, err)
+			}
+			authPath := SSH32Dir + "/dbd/authorized_keys"
+			var authData []byte
+			if opts.ReplaceAllKeys {
+				authData = []byte(strings.TrimSpace(authorizedLine) + "\n")
+			} else {
+				existing, _, readErr := readRemoteAuthorizedKeysQDUU(uploadCtx, write, authPath)
+				if readErr != nil {
+					return readErr
+				}
+				authData = mergeAuthorizedKeys(existing, authorizedLine)
+			}
+			if err := uploadFileQDUU(uploadCtx, write, host, authPath, authData, 0o600); err != nil {
+				return fmt.Errorf("workflow: 写入 authorized_keys 失败: %w", err)
+			}
+			if _, _, code, err := runWithMinTimeout(uploadCtx, write, fmt.Sprintf(
+				"chmod 0700 %s %s/dbd; chmod 0600 %s; chmod 0755 %s/dropbear %s/*.sh",
+				SSH32Dir, SSH32Dir, authPath, SSH32Dir, SSH32Dir), liteTelnetWriteTimeout); err != nil {
+				return err
+			} else if code != 0 {
+				return fmt.Errorf("workflow: 设置 ssh32 权限失败（rc=%d）", code)
+			}
+			return startup.deploy(uploadCtx, write, host)
 		}
-		if err := uploadFileQDUU(ctx, write, host, authPath, authData, 0o600); err != nil {
-			return failWithRollback(fmt.Errorf("workflow: 写入 authorized_keys 失败: %w", err))
-		}
-		if _, _, code, err := write.Run(ctx, fmt.Sprintf(
-			"chmod 0700 %s %s/dbd; chmod 0600 %s; chmod 0755 %s/dropbear %s/*.sh",
-			SSH32Dir, SSH32Dir, authPath, SSH32Dir, SSH32Dir)); err != nil || code != 0 {
-			return failWithRollback(fmt.Errorf("workflow: 设置 ssh32 权限失败"))
-		}
-		if err := startup.deploy(ctx, write, host); err != nil {
-			return failWithRollback(err)
+		if err := deployStaticARM64Tree(); err != nil {
+			if telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(err) {
+				Emit(emit, StepSSH, TotalSteps, "Telnet 写入超时或连接中断，等待闪存稳定后自动重连重试", safeErr(err), LevelWarn, 50)
+				if sleepErr := deps.sleep(ctx, 2*time.Second); sleepErr == nil {
+					if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+						replaceWrite(fresh)
+						if startup.qduu {
+							if rbErr := startup.rollbackWithErr(ctx, write); rbErr != nil {
+								return failWithRollback(errors.Join(err, fmt.Errorf("重试前清理 QDUU 状态失败: %w", rbErr)))
+							}
+							startup.qduuChanges = qduuChanges{}
+						}
+						if _, _, rc, cleanErr := write.Run(ctx, fmt.Sprintf("rm -f %s %s/*.new %s/*.tmp %s/*.b64 %s/dbd/*.tmp %s/dbd/*.b64",
+							shellQuote(stageDropbearXZ), SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir)); cleanErr != nil {
+							return failWithRollback(fmt.Errorf("重试前清理临时文件失败: %w", cleanErr))
+						} else if rc != 0 {
+							return failWithRollback(fmt.Errorf("重试前清理临时文件失败（rc=%d）", rc))
+						}
+						if dropbearInstalled {
+							okBin, exErr := remoteFileExists(ctx, write, SSH32Dir+"/dropbear")
+							if exErr != nil {
+								_ = write.Close()
+								clearWrite()
+								return failWithRollback(fmt.Errorf("重试前核验已上传文件失败: %w", exErr))
+							}
+							if !okBin {
+								dropbearInstalled = false
+							}
+						}
+						var retryPeak int64
+						if dropbearInstalled {
+							retryPeak = int64(len(ssh32StartScriptARM64)+len(ssh32StopScriptARM64)+len(authorizedLine)+1) + startup.flashBytes() + 32*1024
+						} else {
+							retryPeak = startup.staticARM64FlashPeak(int64(len(dropbearXZ)), int64(len(authorizedLine)+1))
+						}
+						retryFree, retryDFErr := dfBytes(ctx, write, PluginRoot)
+						if retryDFErr != nil {
+							err = fmt.Errorf("workflow: 重试前无法读取 /Plugin 剩余空间: %w", retryDFErr)
+						} else if retryFree-retryPeak < FlashFloorBytes {
+							err = fmt.Errorf("%w: 重试部署 ARM64 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
+								ErrFlashFloor, humanBytes(retryPeak), humanBytes(retryFree), humanBytes(retryFree-retryPeak), humanBytes(FlashFloorBytes))
+						} else {
+							err = deployStaticARM64Tree()
+						}
+					} else {
+						clearWrite()
+					}
+				}
+			}
+			if err != nil {
+				return failWithRollback(err)
+			}
 		}
 		Emit(emit, StepUpload, TotalSteps, "已部署静态 ARM64 Dropbear", SSH32Dir, LevelInfo, 55)
 
 		startCmd := "/bin/sh " + SSH32Dir + "/start.sh 2>&1"
 		if telnetBootstrapped {
-			if _, _, _, stopErr := write.Run(ctx, stopDropbearCmdForProfile(profile, false)); stopErr != nil && ctx.Err() == nil {
+			stopErr := stopBeforeStart(ctx, write, stopDropbearCmdForProfile(profile, false))
+			if stopErr != nil && ctx.Err() == nil && isRetryableTelnetError(stopErr) {
 				Emit(emit, StepSSH, TotalSteps, "Telnet 连接中断，正在自动重连", safeErr(stopErr), LevelWarn, 56)
 				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
-					if replacedWrite != nil {
-						_ = replacedWrite.Close()
-					}
-					write = fresh
-					rbTransport = fresh
-					replacedWrite = fresh
-					_, _, _, _ = write.Run(ctx, stopDropbearCmdForProfile(profile, false))
+					replaceWrite(fresh)
+					stopErr = stopBeforeStart(ctx, write, stopDropbearCmdForProfile(profile, false))
+				} else {
+					clearWrite()
+					return failWithRollback(fmt.Errorf("workflow: 停止旧 Dropbear 时 Telnet 断开且重连失败: %w", stopErr))
 				}
 			}
+			if stopErr != nil {
+				return failWithRollback(stopErr)
+			}
 		}
-		_, _, code, startErr := write.Run(ctx, startCmd)
-		if startErr != nil && telnetBootstrapped && ctx.Err() == nil {
+		_, _, code, startErr := runWithMinTimeout(ctx, write, startCmd, liteTelnetWriteTimeout)
+		if startErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(startErr) {
 			Emit(emit, StepSSH, TotalSteps, "启动 SSH 时 Telnet 连接中断，正在自动重连重试", safeErr(startErr), LevelWarn, 57)
 			if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
-				if replacedWrite != nil {
-					_ = replacedWrite.Close()
-				}
-				write = fresh
-				rbTransport = fresh
-				replacedWrite = fresh
-				_, _, code, startErr = write.Run(ctx, startCmd)
+				replaceWrite(fresh)
+				_, _, code, startErr = runWithMinTimeout(ctx, write, startCmd, liteTelnetWriteTimeout)
+			} else {
+				clearWrite()
 			}
 		}
 		if startErr != nil {
@@ -1598,7 +1765,7 @@ func setupStaticARM64SSH(
 		if probeErr != nil || verify == nil {
 			diagSuffix := diagnoseSSHVerifyFailure(ctx, write, probeErr, emit)
 			if rbErr := rollbackPreExisting(); rbErr != nil {
-				return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录且恢复原状失败（%v）: %v%s", ErrSSHNotVerified, rbErr, probeErr, diagSuffix)
+				return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录且恢复原状失败（%w）: %v%s", ErrSSHNotVerified, rbErr, probeErr, diagSuffix)
 			}
 			return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v%s", ErrSSHNotVerified, probeErr, diagSuffix)
 		}
@@ -1742,7 +1909,7 @@ func installDirectFlashELFs(
 
 	freeNow, dfErr := dfBytes(ctx, tr, PluginRoot)
 	if dfErr != nil {
-		return nil, nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
+		return nil, nil, fmt.Errorf("workflow: 无法读取 /Plugin 剩余空间: %w", dfErr)
 	}
 	// Do not borrow space from predicted compression or the previous generation.
 	elfEstimate := rawDaemonBytes + 16384
@@ -1791,7 +1958,7 @@ func installDirectFlashELFs(
 	// or actual flash free space dropped below the 2.50 MiB floor).
 	postFree, postErr := dfBytes(ctx, tr, PluginRoot)
 	if postErr != nil {
-		return uploaded, swapped, fmt.Errorf("%w: Direct-ELF 写入后无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, postErr)
+		return uploaded, swapped, fmt.Errorf("workflow: Direct-ELF 写入后无法读取 /Plugin 剩余空间: %w", postErr)
 	}
 	if postFree-extraAssetsBytes < FlashFloorBytes {
 		return uploaded, swapped, fmt.Errorf("%w: Direct-ELF 写入后 /Plugin 实测剩余 %s，配套文件仍需预留 %s，无法保留 %s 安全底线，已中止安装",
@@ -1953,12 +2120,33 @@ func extractDirectELF(ctx context.Context, tr Transport, stagedXZ, targetPath st
 // defaults, MultiAPCfg has Enable=0 and Mode=2 (Auto), which is routed mode
 // and must not trigger a false-positive warning.
 func probeQDUUBridgeMode(ctx context.Context, tr Transport) (bool, string) {
+	bridge := ""
+	routedWAN := false
 	for _, tbl := range []string{"WANCIP", "WANCPPP", "WANC"} {
-		if out, _, code, err := tr.Run(ctx, "sendcmd 1 DB p "+tbl+" 2>/dev/null"); err == nil && code == 0 && strings.TrimSpace(out) != "" {
-			if bridgeDetail, ok := detectBridgeOnlyWANC(tbl, out); ok {
-				return true, bridgeDetail
-			}
+		if ctx.Err() != nil {
+			return false, "unknown"
 		}
+		out, _, code, err := tr.Run(ctx, "sendcmd 1 DB p "+tbl+" 2>/dev/null")
+		if err != nil {
+			return false, "unknown"
+		}
+		if code != 0 {
+			continue
+		}
+		detail, routed := classifyWANC(tbl, out)
+		if routed {
+			routedWAN = true
+			break
+		}
+		if bridge == "" {
+			bridge = detail
+		}
+	}
+	if !routedWAN && bridge != "" {
+		return true, bridge
+	}
+	if ctx.Err() != nil {
+		return false, "unknown"
 	}
 	if out, _, code, err := tr.Run(ctx, "sendcmd 1 DB p MultiAPCfg 2>/dev/null"); err == nil && code == 0 && strings.TrimSpace(out) != "" {
 		fields := parseDMFields(out)
@@ -1970,10 +2158,13 @@ func probeQDUUBridgeMode(ctx context.Context, tr Transport) (bool, string) {
 			return true, "MultiAPCfg.Mode=" + mode
 		}
 	}
+	if routedWAN {
+		return false, "routed"
+	}
 	return false, ""
 }
 
-func detectBridgeOnlyWANC(table, out string) (string, bool) {
+func classifyWANC(table, out string) (string, bool) {
 	if !strings.Contains(out, "<Row") {
 		return "", false
 	}
@@ -1984,6 +2175,9 @@ func detectBridgeOnlyWANC(table, out string) (string, bool) {
 			continue
 		}
 		fields := parseDMFields(segment)
+		if fields["Enable"] == "0" {
+			continue
+		}
 		wancName := strings.TrimSpace(fields["WANCName"])
 		connType := strings.TrimSpace(fields["ConnType"])
 		workMode := strings.TrimSpace(fields["WorkMode"])
@@ -1992,7 +2186,7 @@ func detectBridgeOnlyWANC(table, out string) (string, bool) {
 		lowConn := strings.ToLower(connType)
 		lowWork := strings.ToLower(workMode)
 		lowMode := strings.ToLower(mode)
-		if strings.Contains(lowName, "pppoe") || strings.Contains(lowName, "dhcp") || strings.Contains(lowName, "static") ||
+		if table == "WANCPPP" || strings.Contains(lowName, "pppoe") || strings.Contains(lowName, "dhcp") || strings.Contains(lowName, "static") ||
 			strings.Contains(lowConn, "routed") || strings.Contains(lowConn, "pppoe") || strings.Contains(lowConn, "dhcp") || strings.Contains(lowConn, "static") {
 			hasRouted = true
 			continue
@@ -2016,10 +2210,7 @@ func detectBridgeOnlyWANC(table, out string) (string, bool) {
 			}
 		}
 	}
-	if hasRouted || bridgeDetail == "" {
-		return "", false
-	}
-	return bridgeDetail, true
+	return bridgeDetail, hasRouted
 }
 
 func collectQDUUSSHFacts(ctx context.Context, tr Transport, res *InspectResult) {

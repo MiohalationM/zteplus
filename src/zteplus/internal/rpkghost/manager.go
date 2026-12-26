@@ -50,6 +50,7 @@ type registryDoc struct {
 }
 
 type packageSource struct {
+	TreeSHA256      string            `json:"tree_sha256,omitempty"`
 	SignatureStatus string            `json:"signature_status"`
 	Publisher       string            `json:"publisher,omitempty"`
 	MarketRepo      string            `json:"market_repo,omitempty"`
@@ -1223,7 +1224,7 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 		// Recheck the actual slot so a re-upload can still repair damage.
 		if existing != nil && !existing.usbQuarantined {
 			r := existing.rec
-			if (r.PackageSHA256 == rep.SHA256 || maps.Equal(rep.FileDigests, r.InstalledFileDigests)) && r.Publisher == rep.Publisher && r.SignatureStatus == rep.SignatureStatus &&
+			if len(rep.FileDigests) > 0 && maps.Equal(rep.FileDigests, r.InstalledFileDigests) && r.Publisher == rep.Publisher && r.SignatureStatus == rep.SignatureStatus &&
 				r.MarketRepo == marketRepo && r.MarketAssetID == marketAsset {
 				if _, e := m.verifyUSBSlotLocked(r, "pkg", r.Manifest.Version, r.EntrySHA256); e == nil {
 					return m.itemLocked(existing), nil
@@ -1637,10 +1638,22 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 				}
 			}
 		}
-	} else if rep.Manifest.EntryMode == rpkg.EntryModeXZRuntime && rep.Manifest.Entry != "" {
-		entrySHA, err = computeEntrySHA256(pkg, rep.Manifest)
-		if err != nil {
-			return failInPlace(err)
+	} else {
+		// Keep one compact checksum on flash, including the expanded entry for
+		// packages whose install-time decompression changes the file set.
+		fileDigests = rep.FileDigests
+		if rep.Manifest.EntryMode == rpkg.EntryModeXZRuntime {
+			entrySHA = fileDigests[entryFileRel(rep.Manifest)]
+		} else if rep.Manifest.Entry != "" && fileDigests[rep.Manifest.Entry] == "" {
+			root, e := os.OpenRoot(pkg)
+			if e != nil {
+				return failInPlace(e)
+			}
+			fileDigests, err = computeDirDigestsInRoot(root, rpkg.DefaultMaxFiles, rpkg.MaxExpanded)
+			root.Close()
+			if err != nil {
+				return failInPlace(err)
+			}
 		}
 	}
 	if err := os.Mkdir(config, 0700); err != nil {
@@ -1727,6 +1740,7 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 		USBVolumeID:     usbVolID,
 		InstalledAt:     m.o.Now().UTC().Format(time.RFC3339),
 	}
+	rec.TreeSHA256 = treeChecksum(fileDigests)
 	if isUSB {
 		rec.TrustedManifest = cloneManifest(&rep.Manifest)
 		rec.InstalledFileDigests = fileDigests
@@ -2106,6 +2120,11 @@ func (m *Manager) InstallScript(ctx context.Context, spec ScriptSpec) (Item, err
 		Autostart:      spec.Autostart,
 		InstalledAt:    m.o.Now().UTC().Format(time.RFC3339),
 	}
+	digests := map[string]string{"manifest.json": rpkg.Digest(manifestJSON), "bin/run.sh": rpkg.Digest([]byte(runScript))}
+	if stopScript != "" {
+		digests["bin/stop.sh"] = rpkg.Digest([]byte(stopScript))
+	}
+	rec.TreeSHA256 = treeChecksum(digests)
 	vals := map[string]any{}
 	wasRunning := existing != nil && existing.proc.alive()
 	prevAutostart := false

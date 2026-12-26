@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	_ "embed"
 	"errors"
@@ -12,6 +13,7 @@ import (
 
 	"zteplus/internal/mcp"
 	"zteplus/internal/stocktune"
+	"zteplus/internal/stockweb"
 )
 
 //go:embed assets/zteplus-router-SKILL.md
@@ -22,20 +24,22 @@ const (
 	AIEndpointPath = "/api/v1/mcp"
 
 	// Tool catalog counts exposed in AIStatus.
-	AIToolCount      = 30
-	AIReadToolCount  = 18
-	AIWriteToolCount = 12
-	AIStockToolCount = 6
+	AIToolCount         = 32
+	AIReadToolCount     = 19
+	AIWriteToolCount    = 13
+	AIStockToolCount    = 6
+	AIStockWebToolCount = 2
 )
 
 // AIToolItem describes one selectable MCP tool in the admin UI and status API.
 type AIToolItem struct {
 	Name        string `json:"name"`
-	Category    string `json:"category"` // system | stock_diagnostics | network | dns_adblock | devices_config | stock_tuning
+	Category    string `json:"category"` // system | stock_diagnostics | network | dns_adblock | devices_config | stock_tuning | stock_web
 	Label       string `json:"label"`
 	Description string `json:"description"`
 	Write       bool   `json:"write"`
 	StockTuning bool   `json:"stock_tuning,omitempty"`
+	StockWeb    bool   `json:"stock_web,omitempty"`
 	Enabled     bool   `json:"enabled"`
 }
 
@@ -81,6 +85,10 @@ var aiToolCatalog = []AIToolItem{
 	{Name: "stock_port_forward", Category: "stock_tuning", Label: "原厂端口转发与 UPnP", Description: "管理外网端口映射与 UPnP（永久禁止暴露 22/80/9099 等管理端口）", Write: true, StockTuning: true},
 	{Name: "stock_system_prefs", Category: "stock_tuning", Label: "原厂指示灯与动态 QoS 偏好", Description: "控制面板指示灯开关与原厂动态 QoS 带宽偏好", Write: true, StockTuning: true},
 	{Name: "stock_tuning_control", Category: "stock_tuning", Label: "底层调优事务确认与一键回滚", Description: "查询待确认事务状态、确认保留、立即撤回或一键还原全部底层调优至出厂基线", Write: true, StockTuning: true},
+
+	// 7. Stock :80 web admin bridge (verified isolated 0600 credential, on-demand login/logout).
+	{Name: "stock_web_status", Category: "stock_web", Label: "原厂网页高级设置查询", Description: "按需登录原厂后台查询 NAT 类型、防火墙防攻击、定时重启、Mesh 漫游阈值、DMZ、按 MAC 限速与 Samba 开关（绝不读取密码）", Write: false, StockWeb: true},
+	{Name: "stock_web_manage", Category: "stock_web", Label: "原厂网页高级设置修改", Description: "修改 NAT 类型、防火墙、定时重启、Mesh 漫游阈值、DMZ、按 MAC 限速与 Samba 开关（默认 dry_run 预览，用完即退，绝不改密码/拨号）", Write: true, StockWeb: true},
 }
 
 var aiToolIndex = func() map[string]AIToolItem {
@@ -132,6 +140,11 @@ func NormalizeDisabledTools(raw []string) ([]string, error) {
 
 // BuildAIToolStates computes effective per-tool enablement and live enabled counts.
 func BuildAIToolStates(allowWrite, allowStockTuning bool, disabled []string) (tools []AIToolItem, cleanDisabled []string, enabledRead, enabledWrite int) {
+	return BuildAIToolStatesWithStockWeb(allowWrite, allowStockTuning, false, disabled)
+}
+
+// BuildAIToolStatesWithStockWeb computes per-tool enablement including stock :80 web tools.
+func BuildAIToolStatesWithStockWeb(allowWrite, allowStockTuning, allowStockWeb bool, disabled []string) (tools []AIToolItem, cleanDisabled []string, enabledRead, enabledWrite int) {
 	disSet := make(map[string]bool, len(disabled))
 	for _, item := range disabled {
 		name := strings.TrimSpace(item)
@@ -147,7 +160,10 @@ func BuildAIToolStates(allowWrite, allowStockTuning bool, disabled []string) (to
 
 	tools = make([]AIToolItem, len(aiToolCatalog))
 	for i, item := range aiToolCatalog {
-		item.Enabled = (!item.Write || allowWrite) && (!item.StockTuning || (allowWrite && allowStockTuning)) && !disSet[item.Name]
+		item.Enabled = (!item.Write || allowWrite) &&
+			(!item.StockTuning || (allowWrite && allowStockTuning)) &&
+			(!item.StockWeb || allowStockWeb) &&
+			!disSet[item.Name]
 		if item.Enabled {
 			if item.Write {
 				enabledWrite++
@@ -166,6 +182,8 @@ type AIAuthConfig struct {
 	AllowWrite              bool
 	AllowStockTuning        bool
 	StockTuningLockedReason string
+	AllowStockWeb           bool
+	StockWebLockedReason    string
 	Token                   string
 	DisabledTools           []string
 }
@@ -184,29 +202,32 @@ type AIAuditEvent struct {
 
 // AIStatus is returned by GET/PATCH /api/v1/ai and token management endpoints.
 type AIStatus struct {
-	PluginTools       []pluginToolStatus `json:"plugin_tools,omitempty"`
-	Enabled           bool               `json:"enabled"`
-	AllowWrite        bool               `json:"allow_write"`
-	AllowStockTuning  bool               `json:"allow_stock_tuning"`
-	Configured        bool               `json:"configured"`
-	Token             string             `json:"token,omitempty"`
-	MaskedToken       string             `json:"masked_token,omitempty"`
-	EndpointPath      string             `json:"endpoint_path"`
-	ToolCount         int                `json:"tool_count"`
-	ReadTools         int                `json:"read_tools"`
-	WriteTools        int                `json:"write_tools"`
-	StockTools        int                `json:"stock_tools"`
-	EnabledToolCount  int                `json:"enabled_tool_count"`
-	EnabledReadTools  int                `json:"enabled_read_tools"`
-	EnabledWriteTools int                `json:"enabled_write_tools"`
-	DisabledTools     []string           `json:"disabled_tools"`
-	Tools             []AIToolItem       `json:"tools"`
-	StockTuning       stocktune.Status   `json:"stock_tuning"`
-	LastUsedAt        string             `json:"last_used_at,omitempty"`
-	LastClientIP      string             `json:"last_client_ip,omitempty"`
-	TotalCalls        int64              `json:"total_calls"`
-	WriteCalls        int64              `json:"write_calls"`
-	RecentCalls       []AIAuditEvent     `json:"recent_calls"`
+	PluginTools       []pluginToolStatus  `json:"plugin_tools,omitempty"`
+	Enabled           bool                `json:"enabled"`
+	AllowWrite        bool                `json:"allow_write"`
+	AllowStockTuning  bool                `json:"allow_stock_tuning"`
+	AllowStockWeb     bool                `json:"allow_stock_web"`
+	Configured        bool                `json:"configured"`
+	Token             string              `json:"token,omitempty"`
+	MaskedToken       string              `json:"masked_token,omitempty"`
+	EndpointPath      string              `json:"endpoint_path"`
+	ToolCount         int                 `json:"tool_count"`
+	ReadTools         int                 `json:"read_tools"`
+	WriteTools        int                 `json:"write_tools"`
+	StockTools        int                 `json:"stock_tools"`
+	StockWebTools     int                 `json:"stock_web_tools"`
+	EnabledToolCount  int                 `json:"enabled_tool_count"`
+	EnabledReadTools  int                 `json:"enabled_read_tools"`
+	EnabledWriteTools int                 `json:"enabled_write_tools"`
+	DisabledTools     []string            `json:"disabled_tools"`
+	Tools             []AIToolItem        `json:"tools"`
+	StockTuning       stocktune.Status    `json:"stock_tuning"`
+	StockWeb          stockweb.StatusView `json:"stock_web"`
+	LastUsedAt        string              `json:"last_used_at,omitempty"`
+	LastClientIP      string              `json:"last_client_ip,omitempty"`
+	TotalCalls        int64               `json:"total_calls"`
+	WriteCalls        int64               `json:"write_calls"`
+	RecentCalls       []AIAuditEvent      `json:"recent_calls"`
 }
 
 // AIPatch is the PATCH /api/v1/ai request payload.
@@ -214,6 +235,7 @@ type AIPatch struct {
 	Enabled          *bool     `json:"enabled,omitempty"`
 	AllowWrite       *bool     `json:"allow_write,omitempty"`
 	AllowStockTuning *bool     `json:"allow_stock_tuning,omitempty"`
+	AllowStockWeb    *bool     `json:"allow_stock_web,omitempty"`
 	DisabledTools    *[]string `json:"disabled_tools,omitempty"`
 }
 
@@ -239,8 +261,8 @@ func (s *Server) handleAIPatch(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &patch, 8192) {
 		return
 	}
-	if patch.Enabled == nil && patch.AllowWrite == nil && patch.AllowStockTuning == nil && patch.DisabledTools == nil {
-		writeError(w, http.StatusBadRequest, "invalid_ai_patch", "请提供 enabled、allow_write、allow_stock_tuning 或 disabled_tools 字段")
+	if patch.Enabled == nil && patch.AllowWrite == nil && patch.AllowStockTuning == nil && patch.AllowStockWeb == nil && patch.DisabledTools == nil {
+		writeError(w, http.StatusBadRequest, "invalid_ai_patch", "请提供 enabled、allow_write、allow_stock_tuning、allow_stock_web 或 disabled_tools 字段")
 		return
 	}
 	st, err := s.be.UpdateAI(patch)
@@ -335,6 +357,56 @@ func (s *Server) handleStockTuningRollbackAll(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, res)
 }
 
+type stockWebBackend interface {
+	StockWebStatus() stockweb.StatusView
+	VerifyStockWeb(ctx context.Context, password string, useSaved, enable bool) (AIStatus, error)
+	ClearStockWebCredential() (AIStatus, error)
+	ReadStockWeb(ctx context.Context, sections []string) (stockweb.Snapshot, error)
+	ManageStockWeb(ctx context.Context, req stockweb.ManageRequest) (stockweb.ManageResult, error)
+}
+
+type stockWebVerifyRequest struct {
+	Password string `json:"password,omitempty"`
+	UseSaved bool   `json:"use_saved,omitempty"`
+	Enable   *bool  `json:"enable,omitempty"`
+}
+
+func (s *Server) handleStockWebVerify(w http.ResponseWriter, r *http.Request) {
+	sw, ok := s.be.(stockWebBackend)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "stock_web_unsupported", "当前平台不支持原厂网页接口控制")
+		return
+	}
+	var req stockWebVerifyRequest
+	if !decodeJSON(w, r, &req, 4096) {
+		return
+	}
+	enable := true
+	if req.Enable != nil {
+		enable = *req.Enable
+	}
+	st, err := sw.VerifyStockWeb(r.Context(), req.Password, req.UseSaved, enable)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "stock_web_verify_failed", err.Error())
+		return
+	}
+	s.writeAIStatus(w, st)
+}
+
+func (s *Server) handleStockWebCredDelete(w http.ResponseWriter, r *http.Request) {
+	sw, ok := s.be.(stockWebBackend)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "stock_web_unsupported", "当前平台不支持原厂网页接口控制")
+		return
+	}
+	st, err := sw.ClearStockWebCredential()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "stock_web_clear_failed", err.Error())
+		return
+	}
+	s.writeAIStatus(w, st)
+}
+
 // ---- /api/v1/mcp Bearer auth & Streamable HTTP entrypoint ----
 
 func (s *Server) aiAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -378,8 +450,7 @@ func parseBearerToken(header string) (string, bool) {
 	return tok, true
 }
 
-func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
-	cfg := s.be.AIAuthConfig()
+func applyAIAuthToCallContext(base mcp.CallContext, cfg AIAuthConfig) mcp.CallContext {
 	var disabledMap map[string]bool
 	if len(cfg.DisabledTools) > 0 {
 		disabledMap = make(map[string]bool, len(cfg.DisabledTools))
@@ -387,13 +458,31 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			disabledMap[name] = true
 		}
 	}
-	opts := mcp.CallContext{
-		PluginTools:             s.pluginTools,
-		AllowWrite:              cfg.AllowWrite,
-		AllowStockTuning:        cfg.AllowStockTuning,
-		StockTuningLockedReason: cfg.StockTuningLockedReason,
-		DisabledTools:           disabledMap,
-		ClientIP:                clientIP(r),
+	base.AllowWrite = cfg.AllowWrite
+	base.AllowStockTuning = cfg.AllowStockTuning
+	base.StockTuningLockedReason = cfg.StockTuningLockedReason
+	base.AllowStockWeb = cfg.AllowStockWeb
+	base.StockWebLockedReason = cfg.StockWebLockedReason
+	base.DisabledTools = disabledMap
+	return base
+}
+
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	cfg := s.be.AIAuthConfig()
+	opts := applyAIAuthToCallContext(mcp.CallContext{
+		PluginTools: s.pluginTools,
+		ClientIP:    clientIP(r),
+		RefreshAuth: func(cur mcp.CallContext) (mcp.CallContext, *mcp.HTTPStatusError) {
+			live := s.be.AIAuthConfig()
+			if !live.Enabled {
+				return cur, &mcp.HTTPStatusError{
+					Status:  http.StatusForbidden,
+					Code:    "ai_disabled",
+					Message: "AI MCP interface is disabled",
+				}
+			}
+			return applyAIAuthToCallContext(cur, live), nil
+		},
 		OnToolCall: func(ev mcp.ToolAudit) {
 			if s.be == nil {
 				return
@@ -409,7 +498,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				DurationMS: ev.DurationMS,
 			})
 		},
-	}
+	}, cfg)
 	s.mcpSrv.ServeHTTP(w, r, opts)
 }
 

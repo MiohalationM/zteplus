@@ -59,3 +59,10 @@ test('collectDeviceActions exposes declarative web_ui.device_action slots only f
   assert.equal(url, `/api/v1/rpkg-ui/custom-ctrl/#mac=${encodeURIComponent(mac)}&ip=192.168.5.42`)
   assert.equal(deviceActionURL({ webUIPath: '/other/path/', path: '/#mac={mac}' }, { mac, ip: '', alias: '', hostname: '' }), '')
 })
+
+test('installed static pages expose device actions without a service process', () => {
+  const item = { id: 'notes', running: false, web_ui_path: '/api/v1/rpkg-ui/notes/',
+    manifest: { kind: 'page', web_ui: { device_action: { label: '备注' } } } }
+  assert.equal(collectDeviceActions([item])[0].label, '备注')
+  assert.deepEqual(collectDeviceActions([{ ...item, web_ui_path: '' }]), [])
+})

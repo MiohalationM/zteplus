@@ -32,11 +32,20 @@ func (b *Backend) AIAuthConfig() server.AIAuthConfig {
 			allowStock = true
 		}
 	}
+	allowStockWeb := false
+	stockWebReason := ""
+	if !b.stockWebSaved {
+		stockWebReason = "尚未验证并保存原厂后台密码"
+	} else if b.cfg.AI.AllowStockWeb {
+		allowStockWeb = true
+	}
 	return server.AIAuthConfig{
 		Enabled:                 b.cfg.AI.Enabled,
 		AllowWrite:              allowWrite,
 		AllowStockTuning:        allowStock,
 		StockTuningLockedReason: lockedReason,
+		AllowStockWeb:           allowStockWeb,
+		StockWebLockedReason:    stockWebReason,
 		Token:                   b.cfg.AI.Token,
 		DisabledTools:           slices.Clone(b.cfg.AI.DisabledTools),
 	}
@@ -61,11 +70,14 @@ func (b *Backend) aiStatusLocked() server.AIStatus {
 	allowWrite := b.cfg.AI.AllowWriteEnabled()
 	stStatus := b.StockTuningStatus()
 	allowStock := allowWrite && b.cfg.AI.AllowStockTuning && b.stock != nil
-	tools, cleanDisabled, enabledRead, enabledWrite := server.BuildAIToolStates(allowWrite, allowStock, b.cfg.AI.DisabledTools)
+	swStatus := b.stockWebStatusLocked()
+	allowStockWeb := swStatus.Enabled
+	tools, cleanDisabled, enabledRead, enabledWrite := server.BuildAIToolStatesWithStockWeb(allowWrite, allowStock, allowStockWeb, b.cfg.AI.DisabledTools)
 	return server.AIStatus{
 		Enabled:           b.cfg.AI.Enabled,
 		AllowWrite:        allowWrite,
 		AllowStockTuning:  allowStock,
+		AllowStockWeb:     allowStockWeb,
 		Configured:        b.cfg.AI.Token != "",
 		Token:             b.cfg.AI.Token,
 		MaskedToken:       server.MaskToken(b.cfg.AI.Token),
@@ -74,12 +86,14 @@ func (b *Backend) aiStatusLocked() server.AIStatus {
 		ReadTools:         server.AIReadToolCount,
 		WriteTools:        server.AIWriteToolCount,
 		StockTools:        server.AIStockToolCount,
+		StockWebTools:     server.AIStockWebToolCount,
 		EnabledToolCount:  enabledRead + enabledWrite,
 		EnabledReadTools:  enabledRead,
 		EnabledWriteTools: enabledWrite,
 		DisabledTools:     cleanDisabled,
 		Tools:             tools,
 		StockTuning:       stStatus,
+		StockWeb:          swStatus,
 		LastUsedAt:        b.aiLastUsedAt,
 		LastClientIP:      b.aiLastClientIP,
 		TotalCalls:        b.aiTotalCalls,
@@ -123,6 +137,16 @@ func (b *Backend) UpdateAI(patch server.AIPatch) (server.AIStatus, error) {
 			next.AllowStockTuning = false
 		}
 	}
+	if patch.AllowStockWeb != nil {
+		if *patch.AllowStockWeb {
+			if !b.stockWebSaved {
+				return server.AIStatus{}, errors.New("请先输入并验证路由器原厂管理密码，再开启原厂网页接口")
+			}
+			next.AllowStockWeb = true
+		} else {
+			next.AllowStockWeb = false
+		}
+	}
 	if patch.DisabledTools != nil {
 		next.DisabledTools = slices.Clone(normalizedDisabled)
 	}
@@ -159,6 +183,7 @@ func (b *Backend) DeleteAIToken() (server.AIStatus, error) {
 	b.cfg.AI.Token = ""
 	b.cfg.AI.Enabled = false
 	b.cfg.AI.AllowStockTuning = false
+	b.cfg.AI.AllowStockWeb = false
 	return b.aiStatusLocked(), nil
 }
 

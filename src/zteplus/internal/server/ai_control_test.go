@@ -20,6 +20,10 @@ func TestManualToolSelectionMatchesMCP(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatal("stock opt-in failed")
 	}
+	res, _, _ = c.do(http.MethodPost, "/api/v1/ai/stock-web/verify", map[string]any{"password": "ok", "enable": true}, true)
+	if res.StatusCode != http.StatusOK {
+		t.Fatal("stock web opt-in failed")
+	}
 	catalog := server.AIToolCatalog()
 	list := func(t *testing.T) map[string]bool {
 		t.Helper()

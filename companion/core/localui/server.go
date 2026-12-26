@@ -58,7 +58,7 @@ type Options struct {
 	LegacyWorkDir string
 	ListenAddr    string // default "127.0.0.1:0"
 	Version       string
-	Platform      string // "windows" | "darwin" | "linux" | "android"
+	Platform      string // "windows" | "darwin" | "linux" | "android" | "ios"
 	Hooks         HostHooks
 	// Deps optionally overrides the production workflow transports (test seam).
 	Deps *workflow.Deps
@@ -130,7 +130,7 @@ func Start(opts Options) (*Instance, error) {
 		profDir = DefaultProfileDir()
 	}
 	legacyDir := strings.TrimSpace(opts.LegacyWorkDir)
-	if legacyDir == "" && strings.TrimSpace(opts.ProfileDir) == "" && platform != "android" {
+	if legacyDir == "" && strings.TrimSpace(opts.ProfileDir) == "" && !isMobilePlatform(platform) {
 		legacyDir = LegacyWorkDir()
 	}
 	srv.legacyWorkDir = legacyDir
@@ -322,6 +322,9 @@ func (s *server) signalShutdown() {
 }
 
 func (s *server) effectiveWorkDir(override string) string {
+	if isMobilePlatform(s.platform) && strings.TrimSpace(s.baseWorkDir) != "" {
+		return filepath.Clean(s.baseWorkDir)
+	}
 	if strings.TrimSpace(override) != "" {
 		return filepath.Clean(override)
 	}
@@ -329,6 +332,72 @@ func (s *server) effectiveWorkDir(override string) string {
 		return filepath.Clean(s.baseWorkDir)
 	}
 	return DefaultWorkDir("")
+}
+
+// resolveSSHKeyPath resolves a stored or caller-supplied SSH key path. On
+// sandboxed mobile platforms (especially iOS where re-signing can change the
+// container UUID directory), relative paths and stale container absolute paths
+// referencing ".../ZTEPlus/<rel>" are re-anchored inside the live workDir.
+func (s *server) resolveSSHKeyPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !isMobilePlatform(s.platform) {
+		return raw
+	}
+	wd := s.effectiveWorkDir("")
+	if wd == "" {
+		return raw
+	}
+	if !filepath.IsAbs(raw) {
+		cleaned := filepath.Clean(raw)
+		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+			return ""
+		}
+		return filepath.Join(wd, cleaned)
+	}
+	if _, err := os.Stat(raw); err == nil {
+		return raw
+	}
+	// Migrate stale iOS/Android sandbox path after container UUID change.
+	slash := filepath.ToSlash(raw)
+	for _, marker := range []string{"/ZTEPlus/", "/zteplus/"} {
+		if idx := strings.LastIndex(slash, marker); idx >= 0 {
+			rel := filepath.Clean(filepath.FromSlash(slash[idx+len(marker):]))
+			if rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				cand := filepath.Join(wd, rel)
+				if _, err := os.Stat(cand); err == nil {
+					return cand
+				}
+			}
+		}
+	}
+	// Drop non-existent stale absolute sandbox paths so auto-discovery finds the live key.
+	return ""
+}
+
+// persistSSHKeyPath converts an SSH key path inside the mobile sandbox workDir
+// to a container-independent relative path (e.g. "keys/zteplus_ed25519") before
+// writing profile.json.
+func (s *server) persistSSHKeyPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !isMobilePlatform(s.platform) {
+		return raw
+	}
+	wd := s.effectiveWorkDir("")
+	if wd == "" {
+		return raw
+	}
+	if !filepath.IsAbs(raw) {
+		cleaned := filepath.Clean(raw)
+		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+			return ""
+		}
+		return filepath.ToSlash(cleaned)
+	}
+	rel, err := filepath.Rel(wd, raw)
+	if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return filepath.ToSlash(rel)
+	}
+	return raw
 }
 
 func (s *server) storageMode() string {
@@ -387,8 +456,20 @@ func (s *server) enableProfileStoreWithLegacy(dir, legacyDir string) {
 		s.cfg.ProfileID = ""
 		s.cfg.ProfilePinned = false
 	}
-	s.cfg.WorkDir = p.WorkDir
-	s.cfg.SSHKeyPath = p.SSHKeyPath
+	if isMobilePlatform(s.platform) {
+		s.cfg.WorkDir = ""
+		resolvedKey := s.resolveSSHKeyPath(p.SSHKeyPath)
+		s.cfg.SSHKeyPath = resolvedKey
+		migratedKey := s.persistSSHKeyPath(resolvedKey)
+		if migratedKey != p.SSHKeyPath || p.WorkDir != "" {
+			p.WorkDir = ""
+			p.SSHKeyPath = migratedKey
+			migrated = true
+		}
+	} else {
+		s.cfg.WorkDir = p.WorkDir
+		s.cfg.SSHKeyPath = p.SSHKeyPath
+	}
 	s.cfg.SSHHostKey = p.hostKeyFor(s.cfg.Host)
 	s.cfg.Dropbear = p.Dropbear
 	s.cfg.MirrorMode = p.MirrorMode
@@ -1026,6 +1107,10 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	pinnedHostKey := s.hostKeyFor(host)
 
+	if isMobilePlatform(s.platform) {
+		body.WorkDir = ""
+		body.SSHKeyPath = s.resolveSSHKeyPath(body.SSHKeyPath)
+	}
 	effectiveWD := s.effectiveWorkDir(body.WorkDir)
 	req := workflow.Request{
 		Host:        host,
@@ -1172,7 +1257,7 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		nextProfile.ProfileID = ""
 	}
 	nextProfile.WorkDir = body.WorkDir
-	nextProfile.SSHKeyPath = body.SSHKeyPath
+	nextProfile.SSHKeyPath = s.persistSSHKeyPath(body.SSHKeyPath)
 	nextProfile.Dropbear = body.Dropbear
 	nextProfile.RememberPassword = remember
 	nextProfile.AutoBackup = autoBackup
@@ -1418,12 +1503,12 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	workDir := prev.WorkDir
-	if body.WorkDir != nil {
+	if body.WorkDir != nil && !isMobilePlatform(s.platform) {
 		workDir = *body.WorkDir
 	}
 	sshKeyPath := prev.SSHKeyPath
 	if body.SSHKeyPath != nil {
-		sshKeyPath = *body.SSHKeyPath
+		sshKeyPath = s.resolveSSHKeyPath(*body.SSHKeyPath)
 	}
 	sshBindAddr := prev.SSHBindAddr
 	if body.SSHBindAddr != nil {
@@ -1467,7 +1552,7 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		p.ProfileID = ""
 	}
 	p.WorkDir = next.WorkDir
-	p.SSHKeyPath = next.SSHKeyPath
+	p.SSHKeyPath = s.persistSSHKeyPath(next.SSHKeyPath)
 	p.Dropbear = next.Dropbear
 	p.MirrorMode = next.MirrorMode
 	p.MirrorPrefix = next.MirrorPrefix
@@ -1626,13 +1711,13 @@ func (s *server) handleResetSSHHostKey(w http.ResponseWriter, r *http.Request) {
 // rememberSSHKey updates the active in-memory and saved SSH key path after a
 // successful SSH bootstrap so subsequent actions immediately use it.
 func (s *server) rememberSSHKey(keyPath string) {
-	keyPath = strings.TrimSpace(keyPath)
+	keyPath = s.resolveSSHKeyPath(keyPath)
 	if keyPath == "" {
 		return
 	}
 	s.mu.Lock()
 	s.cfg.SSHKeyPath = keyPath
-	s.profile.SSHKeyPath = keyPath
+	s.profile.SSHKeyPath = s.persistSSHKeyPath(keyPath)
 	dir := s.profileDir
 	p := s.profile
 	pw := s.cfg.WebPassword
@@ -2031,11 +2116,11 @@ func (s *server) handleStockTuningAuthorize(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	defer func() { done(opErr) }()
-	extExported := s.platform != "android"
+	extExported := !isMobilePlatform(s.platform)
 	if body.ExternalExported != nil {
 		extExported = *body.ExternalExported
 	}
-	if strings.EqualFold(strings.TrimSpace(s.platform), "android") && !extExported {
+	if isMobilePlatform(s.platform) && !extExported {
 		opErr = errors.New("请先将原厂冷备导出到应用外部并确认，再核验原厂设置授权")
 		writeError(w, http.StatusInternalServerError, opErr)
 		return
@@ -2462,9 +2547,12 @@ func (s *server) handleArtifacts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleDiscover(w http.ResponseWriter, r *http.Request) {
-	workDir := strings.TrimSpace(r.URL.Query().Get("work_dir"))
-	if workDir == "" {
-		workDir = s.config().WorkDir
+	workDir := ""
+	if !isMobilePlatform(s.platform) {
+		workDir = strings.TrimSpace(r.URL.Query().Get("work_dir"))
+		if workDir == "" {
+			workDir = s.config().WorkDir
+		}
 	}
 	s.mu.Lock()
 	profDir := s.profileDir

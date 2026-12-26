@@ -133,6 +133,9 @@ func (f *fakeShell) Run(ctx context.Context, command string) (string, string, in
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if command == postRebootFlashReadyCmd {
+		return "/Plugin rw\nREADY\n", "", 0, nil
+	}
 	if res, ok := f.commands[command]; ok {
 		return res.stdout, res.stderr, res.code, nil
 	}

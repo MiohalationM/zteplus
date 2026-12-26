@@ -178,7 +178,7 @@
 
 全程约 **3～5 分钟**，保留原有宽带拨号与 Wi-Fi，准备路由器原厂管理员密码即可开始：
 
-1. **下载全平台工具箱**：前往 [GitHub Releases](https://github.com/MiohalationM/zteplus/releases)（或引导页 [`zteplus.org`](https://zteplus.org)）下载对应手机或电脑版本（手机端目前支持 Android，暂不支持 iOS）。
+1. **下载全平台工具箱**：前往 [GitHub Releases](https://github.com/MiohalationM/zteplus/releases)（或引导页 [`zteplus.org`](https://zteplus.org)）下载对应手机或电脑版本（手机端支持 Android APK 与 iOS 未签名 IPA）。
 2. **连上路由器 Wi-Fi**：打开工具箱，输入路由器地址（默认 `192.168.5.1`）与原厂管理密码，工具箱会自动完成机型体检并导出校验原厂冷备。
 3. **按需二选一**：
    - **一键安装全套**：自动冷备 → 固化永久公钥 SSH 并关临时 Telnet → 关闭静默升级 → 启动控制台，完成后浏览器访问 **`http://192.168.5.1:9099`**。
@@ -189,7 +189,7 @@
 
 - **Windows 拦截提示**：点「更多信息 → 仍要运行」；后续新版支持在工具箱内直接「一键更新」。
 - **macOS 未公证提示**：先对照 Release 页面 `SHA256SUMS.txt` 核对校验和，再在「系统设置 → 隐私与安全性」点「仍要打开」，并在弹窗允许本地网络权限。
-- **备份位置**：桌面端冷备与 SSH 私钥保存在用户目录 `Documents/ZTEPlus`（删工具箱不丢）；手机端请在冷备完成后点「导出」另存到下载目录或网盘。
+- **备份位置**：桌面端冷备与 SSH 私钥保存在用户目录 `Documents/ZTEPlus`（删工具箱不丢）；手机端（Android / iOS）请在冷备完成后点「导出」另存到下载目录、文件 App 或网盘。
 - **纯 Wi-Fi 提示**：首次开临时 Telnet 时路由器会重启约 1 分钟，期间切勿断电；恢复后确认设备回连该路由器 Wi-Fi，向导会自动续跑。
 
 </details>

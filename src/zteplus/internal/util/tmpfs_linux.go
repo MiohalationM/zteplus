@@ -51,6 +51,9 @@ func GrowTmpfs(path string, extra int64) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if resolved, rerr := filepath.EvalSymlinks(clean); rerr == nil && resolved != "" {
+		clean = resolved
+	}
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(clean, &st); err != nil {
 		return 0, err
@@ -58,8 +61,9 @@ func GrowTmpfs(path string, extra int64) (int64, error) {
 	if uint32(st.Type) != tmpfsMagic {
 		return 0, errors.New("util: path is not on tmpfs")
 	}
-	if !isTmpfsMountPoint(clean) {
-		return 0, errors.New("util: path is not a tmpfs mount point")
+	opts, ok := tmpfsMountOptions(clean)
+	if !ok {
+		return 0, fmt.Errorf("util: path %s is not a tmpfs mount point", clean)
 	}
 	total := int64(st.Blocks) * int64(st.Bsize)
 	if total <= 0 {
@@ -67,24 +71,60 @@ func GrowTmpfs(path string, extra int64) (int64, error) {
 	}
 	next := total + extra
 	sizeKiB := (next + 1023) >> 10
-	if err := syscall.Mount("tmpfs", clean, "tmpfs", syscall.MS_REMOUNT, fmt.Sprintf("size=%dk", sizeKiB)); err != nil {
+	remountFlags := tmpfsRemountFlags(opts) | syscall.MS_REMOUNT
+	data := fmt.Sprintf("size=%dk", sizeKiB)
+	if err := syscall.Mount("tmpfs", clean, "tmpfs", remountFlags, data); err != nil {
+		if err2 := syscall.Mount("", clean, "", remountFlags, data); err2 != nil {
+			return 0, fmt.Errorf("remount %s (%s): %w", clean, data, err)
+		}
+	}
+	// Verify the kernel actually raised the tmpfs block limit: some embedded
+	// kernels (observed on ZTE Linux 5.4.196) return 0 from MS_REMOUNT while
+	// silently leaving size= unchanged.
+	var after syscall.Statfs_t
+	if err := syscall.Statfs(clean, &after); err != nil {
 		return 0, err
 	}
-	return sizeKiB << 10, nil
+	afterTotal := int64(after.Blocks) * int64(after.Bsize)
+	if afterTotal <= total {
+		return 0, fmt.Errorf("util: kernel ignored tmpfs remount size increase (cap remains %d MiB)", afterTotal>>20)
+	}
+	return afterTotal, nil
 }
 
-func isTmpfsMountPoint(path string) bool {
+func tmpfsMountOptions(path string) (string, bool) {
 	data, err := os.ReadFile("/proc/mounts")
 	if err != nil {
-		return false
+		return "", false
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		f := strings.Fields(line)
-		if len(f) >= 3 && f[2] == "tmpfs" && unescapeMountPath(f[1]) == path {
-			return true
+		if len(f) >= 4 && f[2] == "tmpfs" && unescapeMountPath(f[1]) == path {
+			return f[3], true
 		}
 	}
-	return false
+	return "", false
+}
+
+func tmpfsRemountFlags(opts string) uintptr {
+	var flags uintptr
+	for _, opt := range strings.Split(opts, ",") {
+		switch opt {
+		case "nosuid":
+			flags |= syscall.MS_NOSUID
+		case "nodev":
+			flags |= syscall.MS_NODEV
+		case "noexec":
+			flags |= syscall.MS_NOEXEC
+		case "noatime":
+			flags |= syscall.MS_NOATIME
+		case "nodiratime":
+			flags |= syscall.MS_NODIRATIME
+		case "relatime":
+			flags |= syscall.MS_RELATIME
+		}
+	}
+	return flags
 }
 
 func unescapeMountPath(s string) string {

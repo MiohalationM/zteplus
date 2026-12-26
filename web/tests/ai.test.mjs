@@ -63,30 +63,74 @@ test('maskAIToken prefers backend masked_token, falls back to 4…4 or placehold
   assert.equal(maskAIToken('', ''), AI_TOKEN_PLACEHOLDER)
 })
 
-test('ai.tsx defaults to 30 non-proxy MCP tools (18 read + 12 write, 6 stock_tuning) with zero proxy category', async () => {
+test('ai.tsx defaults to 32 non-proxy MCP tools (19 read + 13 write, 6 stock_tuning + 2 stock_web) with zero proxy category', async () => {
   const {
     AI_TOOL_CATEGORIES,
     DEFAULT_AI_READ_TOOLS,
     DEFAULT_AI_STOCK_TOOLS,
+    DEFAULT_AI_STOCK_WEB_TOOLS,
     DEFAULT_AI_TOOL_COUNT,
     DEFAULT_AI_WRITE_TOOLS,
     resolveAIStatusBadge,
+    resolveStockWebBadge,
     resolveUnlockableToolCount,
   } = await aiModPromise
 
-  assert.equal(DEFAULT_AI_READ_TOOLS, 18)
-  assert.equal(DEFAULT_AI_WRITE_TOOLS, 12)
+  assert.equal(DEFAULT_AI_READ_TOOLS, 19)
+  assert.equal(DEFAULT_AI_WRITE_TOOLS, 13)
   assert.equal(DEFAULT_AI_STOCK_TOOLS, 6)
-  assert.equal(DEFAULT_AI_TOOL_COUNT, 30)
+  assert.equal(DEFAULT_AI_STOCK_WEB_TOOLS, 2)
+  assert.equal(DEFAULT_AI_TOOL_COUNT, 32)
   assert.equal(AI_TOOL_CATEGORIES.some((c) => c.id === 'proxy'), false)
   assert.deepEqual(
     AI_TOOL_CATEGORIES.map((c) => c.id),
-    ['system', 'stock_diagnostics', 'network', 'dns_adblock', 'devices_config', 'stock_tuning'],
+    ['system', 'stock_diagnostics', 'network', 'dns_adblock', 'devices_config', 'stock_tuning', 'stock_web'],
   )
 
   assert.equal(resolveUnlockableToolCount(undefined), 24)
-  assert.equal(resolveUnlockableToolCount({ allow_stock_tuning: false, tool_count: 30, stock_tools: 6 }), 24)
-  assert.equal(resolveUnlockableToolCount({ allow_stock_tuning: true, tool_count: 30, stock_tools: 6 }), 30)
+  assert.equal(
+    resolveUnlockableToolCount({
+      allow_stock_tuning: false,
+      allow_stock_web: false,
+      tool_count: 32,
+      stock_tools: 6,
+      stock_web_tools: 2,
+    }),
+    24,
+  )
+  assert.equal(
+    resolveUnlockableToolCount({
+      allow_stock_tuning: true,
+      allow_stock_web: false,
+      tool_count: 32,
+      stock_tools: 6,
+      stock_web_tools: 2,
+    }),
+    30,
+  )
+  assert.equal(
+    resolveUnlockableToolCount({
+      allow_stock_tuning: true,
+      allow_stock_web: true,
+      tool_count: 32,
+      stock_tools: 6,
+      stock_web_tools: 2,
+    }),
+    32,
+  )
+
+  assert.deepEqual(resolveStockWebBadge({ allow_stock_web: false, stock_web: { supported: true, enabled: false, credential_saved: false } }), {
+    tone: 'muted',
+    label: '未开启',
+  })
+  assert.deepEqual(resolveStockWebBadge({ allow_stock_web: false, stock_web: { supported: true, enabled: false, credential_saved: true } }), {
+    tone: 'blue',
+    label: '已存密码 · 未开启',
+  })
+  assert.deepEqual(resolveStockWebBadge({ allow_stock_web: true, stock_web: { supported: true, enabled: true, credential_saved: true } }), {
+    tone: 'green',
+    label: '已验证开启',
+  })
 
   assert.deepEqual(resolveAIStatusBadge({ enabled: true, allow_write: false }), {
     tone: 'blue',
@@ -107,6 +151,7 @@ test('ai.tsx defaults to 30 non-proxy MCP tools (18 read + 12 write, 6 stock_tun
       enabled: true,
       allow_write: true,
       allow_stock_tuning: false,
+      allow_stock_web: false,
       enabled_tool_count: 24,
       enabled_read_tools: 18,
       enabled_write_tools: 6,
@@ -118,9 +163,22 @@ test('ai.tsx defaults to 30 non-proxy MCP tools (18 read + 12 write, 6 stock_tun
       enabled: true,
       allow_write: true,
       allow_stock_tuning: true,
+      allow_stock_web: false,
       enabled_tool_count: 30,
       enabled_read_tools: 18,
       enabled_write_tools: 12,
+    }),
+    { tone: 'amber', label: '已启用 · 含原厂设置' },
+  )
+  assert.deepEqual(
+    resolveAIStatusBadge({
+      enabled: true,
+      allow_write: true,
+      allow_stock_tuning: true,
+      allow_stock_web: true,
+      enabled_tool_count: 32,
+      enabled_read_tools: 19,
+      enabled_write_tools: 13,
     }),
     { tone: 'amber', label: '已启用 · 含原厂设置' },
   )
@@ -348,6 +406,23 @@ test('write master and presets cannot clear an explicit exclusion on a locked st
   assert.deepEqual(buildToolPresetPatch(tools, 'all', true, saved), {
     allow_write: true, disabled_tools: [],
   })
+
+  // Explicit exclusion on stock_web_manage must be preserved across write-master toggles
+  // whether Stock Web is currently locked OR already verified/enabled.
+  const webTools = [
+    { name: 'router_status', category: 'system', write: false, enabled: true },
+    { name: 'dns_update', category: 'dns_adblock', write: true, enabled: true },
+    { name: 'stock_web_status', category: 'stock_web', write: false, stock_web: true, enabled: true },
+    { name: 'stock_web_manage', category: 'stock_web', write: true, stock_web: true, enabled: false },
+  ]
+  for (const allowStockWeb of [false, true]) {
+    for (const nextWrite of [false, true]) {
+      assert.deepEqual(
+        buildAllowWriteTogglePatch(webTools, nextWrite, ['stock_web_manage'], allowStockWeb),
+        { allow_write: nextWrite, disabled_tools: ['stock_web_manage'] },
+      )
+    }
+  }
 })
 
 test('buildAIClientGuide masks tokens in preview while copying real tokens across all 5 clients', async () => {

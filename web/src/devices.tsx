@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks'
+import { useEffect, useState } from 'preact/hooks'
 import { lazy, Suspense } from 'preact/compat'
 import {
   ArrowDown,
@@ -504,9 +504,13 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
   const [sortBy, setSortBy] = useState<'total' | 'down' | 'up'>('total')
   const [selected, edit] = useState<Device>()
   const [limitDevice, setLimitDevice] = useState<Device>()
-  const [pluginActionModal, setPluginActionModal] = useState<{ device: Device; action: DevicePluginAction }>()
+  const [pluginActionModal, setPluginActionModal] = useState<{ device: Device; actionId: string }>()
   const qos = useDeviceQoS(view === 'full' || !!selected || !!limitDevice || !!pluginActionModal)
   const [resumingMac, setResumingMac] = useState('')
+  const currentAction = qos.actions.find(a => a.id === pluginActionModal?.actionId)
+  useEffect(() => {
+    if (pluginActionModal && !currentAction) setPluginActionModal(undefined)
+  }, [pluginActionModal, currentAction])
   const resumeAction = useAction()
   const { notify, status } = useConsole()
   const hooks = status?.plugins?.active_hooks ?? []
@@ -729,19 +733,19 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
           limitsLabel={qos.plugin?.manifest.web_ui?.device_action?.label || '限速与连接'}
           openLimits={() => setLimitDevice(selected)}
           pluginActions={qos.actions}
-          openPluginAction={(act) => setPluginActionModal({ device: selected, action: act })}
+          openPluginAction={(act) => setPluginActionModal({ device: selected, actionId: act.id })}
         />
       )}
       {target && (
         <DeviceLimitsDialog key={target.mac} device={target} name={deviceName(target)}
           qos={qos} close={() => setLimitDevice(undefined)} />
       )}
-      {pluginActionModal && (
+      {pluginActionModal && currentAction && (
         <DevicePluginActionDialog
-          key={`${pluginActionModal.action.id}:${pluginActionModal.device.mac}`}
+          key={`${currentAction.id}:${pluginActionModal.device.mac}`}
           device={devices.find((d) => d.mac === pluginActionModal.device.mac) || { ...pluginActionModal.device, online: false }}
           name={deviceName(devices.find((d) => d.mac === pluginActionModal.device.mac) || pluginActionModal.device)}
-          pluginAction={pluginActionModal.action}
+          pluginAction={currentAction}
           close={() => setPluginActionModal(undefined)}
         />
       )}

@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -474,6 +475,13 @@ func (m *Manager) AuthorizeStockTuningJSON(optionsJSON string, listener Progress
 	if optionsJSON != "" {
 		if err := json.Unmarshal([]byte(optionsJSON), &opts); err != nil {
 			return wrapError(fmt.Errorf("mobile: 原厂调优授权选项不是合法 JSON: %w", err))
+		}
+	}
+	// This API always runs with mobile backup retention rules.
+	if opts.Platform != "ios" && opts.Platform != "android" {
+		opts.Platform = "android"
+		if runtime.GOOS == "ios" {
+			opts.Platform = "ios"
 		}
 	}
 	if opts.ToolVersion == "" {

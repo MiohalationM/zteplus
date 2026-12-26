@@ -93,7 +93,12 @@ OFFICIAL_APPLETS: tuple[AppletSpec, ...] = (
     AppletSpec("ssh-tunnel", "sshtunnel", "zteplus-plugin-ssh-tunnel", "ssh-tunnel", "applet_ssh_tunnel", False, 0, "/api/health"),
 )
 
-APPLET_BY_NAME = {a.name: a for a in OFFICIAL_APPLETS}
+# Local applets are opt-in until their source repositories are published.
+# Keep --fetch --applets all reproducible with the released repositories.
+LOCAL_APPLETS = (
+    AppletSpec("mcast-relay", "mcastrelay", "zteplus-plugin-mcast-relay", "mcast-relay", "applet_mcast_relay", True, 0, "/health"),
+)
+APPLET_BY_NAME = {a.name: a for a in (*OFFICIAL_APPLETS, *LOCAL_APPLETS)}
 
 PRESETS = {
     "stdlib-5": ["lan-speed", "ddns", "home-dns", "net-capture", "smart-qos"],
@@ -271,6 +276,8 @@ def fetch_repos(plugins_dir: Path, specs: list[AppletSpec], org: str = "Miohalat
             continue
         except FileNotFoundError:
             pass
+        if spec in LOCAL_APPLETS:
+            raise FileNotFoundError(f"local applet {spec.name!r} requires {plugins_dir / spec.repo}")
         dest = plugins_dir / spec.repo
         url = f"https://github.com/{org}/{spec.repo}.git"
         print(f"Fetching {url} -> {dest}")

@@ -601,13 +601,16 @@ func fetchFeedWithOpts(
 	if directTimeout <= 0 {
 		directTimeout = 18 * time.Second
 	}
-	directTr := &http.Transport{
-		DialContext:           dial,
-		DisableKeepAlives:     true,
-		TLSClientConfig:       tlsCfg,
-		TLSHandshakeTimeout:   6 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-	}
+	directTr := newProxyAwareTransport(
+		&http.Transport{
+			DialContext:           dial,
+			DisableKeepAlives:     true,
+			TLSClientConfig:       tlsCfg,
+			TLSHandshakeTimeout:   6 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+		},
+		clampFetchTimeout(5*time.Second, 5*time.Second, directTimeout),
+	)
 	defer directTr.CloseIdleConnections()
 	client := &http.Client{
 		Transport: directTr,

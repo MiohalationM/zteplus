@@ -65,6 +65,12 @@ func TestOpenWriteTransportRetriesPostRebootUnreadyTelnetShell(t *testing.T) {
 		OpenTelnet: func(context.Context, Request) (Transport, error) {
 			attempts++
 			tr := newPWFakeTransport()
+			tr.onRun = func(cmd string) (string, string, int, error) {
+				if cmd == postRebootFlashReadyCmd {
+					return "/Plugin rw\nREADY", "", 0, nil
+				}
+				return "", "", 0, nil
+			}
 			if attempts == 1 {
 				tr.onRun = func(cmd string) (string, string, int, error) {
 					return "", "", 1, errors.New("telnet: connection closed")

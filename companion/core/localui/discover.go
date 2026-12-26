@@ -57,7 +57,7 @@ func searchRoots(workDir, platform string) []string {
 		}
 	}
 	add(workDir)
-	if platform == "android" {
+	if isMobilePlatform(platform) {
 		return roots
 	}
 	if exe, err := os.Executable(); err == nil {
@@ -314,7 +314,7 @@ func discoverLocalResources(baseWorkDir, workDirOverride, profileDir, legacyDir,
 	if hasLegacy {
 		backupDirs = append(backupDirs, filepath.Join(legacyDir, "backups"))
 	}
-	if len(roots) > 0 && platform != "android" {
+	if len(roots) > 0 && !isMobilePlatform(platform) {
 		backupDirs = append(backupDirs, filepath.Join(roots[len(roots)-1], "backups"))
 	}
 	for _, bdir := range backupDirs {

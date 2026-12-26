@@ -115,7 +115,7 @@ export async function api<T = void>(
       signal: abort.signal,
       cache: 'no-store',
       credentials: 'same-origin',
-      redirect: /^\/(rpkg|timeline)(?:[/?]|$)/.test(path) ? 'error' : 'follow',
+      redirect: /^(?:\/(?:rpkg|timeline)(?:[/?]|$)|\/ai\/stock-web(?:[/?]|$))/.test(path) ? 'error' : 'follow',
       body: upload ? data : JSON.stringify(data),
     })
     const raw = await res.text()
@@ -216,7 +216,7 @@ export type Remote<T> = {
 // disconnect. Views tied to an authorization can drop it on refresh and hide.
 export function useRemote<T>(
   path: string | null, pollMs = 0, { reuseWithinPoll = false, clearOnRefresh = false, shareCache = false } = {},
-): Remote<T> {
+): Remote<T> & { adopt: (data: T) => void } {
   const cache = useRef<Map<string, { data: T; expires: number }>>()
   const cached = path ? cache.current?.get(path) : undefined
   const sharedInitial = path && shareCache && sharedRemoteCache.has(path) ? (sharedRemoteCache.get(path) as T) : undefined
@@ -321,12 +321,24 @@ export function useRemote<T>(
       window.removeEventListener('focus', onFocus)
     }
   }, [path, pollMs, read, reload, reuseWithinPoll, clearOnRefresh])
-  if (state.path === path) return { data: state.data, error: state.error, reload }
+  // A mutation response supersedes polls that started before the write.
+  function adopt(data: T) {
+    if (!path) return
+    revision.current++
+    loading.current = false
+    cache.current?.delete(path)
+    if (shareCache) {
+      sharedRemoteSeq.set(path, (sharedRemoteSeq.get(path) ?? 0) + 1)
+      sharedRemoteCache.set(path, data)
+    }
+    setState({ path, data, error: '' })
+  }
+  if (state.path === path) return { data: state.data, error: state.error, reload, adopt }
   // On a return visit, start the zoom in the click frame, before the polling effect runs.
   const data = cached && cached.expires > Date.now()
     ? cached.data
     : (path && shareCache && sharedRemoteCache.has(path) ? (sharedRemoteCache.get(path) as T) : undefined)
-  return { data, error: '', reload }
+  return { data, error: '', reload, adopt }
 }
 
 export function useTelemetry(status?: Status) {

@@ -47,8 +47,16 @@ def parse_manifest(manifest_path):
     return entries, malformed
 
 
+def _is_excluded_credential_name(name):
+    norm = (name[2:] if name.startswith("./") else name).rstrip("/")
+    base = posixpath.basename(norm)
+    return base == "stock-web.cred" or base.startswith(".stock-web.cred.tmp-")
+
+
 def _unsafe_archive_name(name):
     if not name or name.startswith("/") or "\\" in name or "\x00" in name:
+        return True
+    if _is_excluded_credential_name(name):
         return True
     norm = name[2:] if name.startswith("./") else name
     parts = [p for p in norm.split("/") if p]
@@ -68,6 +76,8 @@ def _unsafe_archive_link(member):
         resolved = posixpath.normpath(target)
     else:
         resolved = posixpath.normpath(posixpath.join(posixpath.dirname(norm), target))
+    if _is_excluded_credential_name(resolved):
+        return True
     parts = [p for p in resolved.split("/") if p]
     return ".." in parts or not (resolved == "Plugin" or resolved.startswith("Plugin/"))
 

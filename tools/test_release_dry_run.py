@@ -46,6 +46,27 @@ def _extract_python_blocks(text):
 
 
 class ReleaseDryRunTests(unittest.TestCase):
+    def test_unsigned_ipa_rejects_ad_hoc_and_macho_signatures(self):
+        script = (WORKFLOWS.parents[1] / "companion/scripts/build-ios.sh").read_text(encoding="utf-8")
+        check = script[script.index("if SIGN_INFO="):script.index("# 6) Package")]
+        stubs = """
+            APP_BUNDLE=fixture
+            EXECUTABLE=fixture
+            codesign() { echo "$SIGNATURE" >&2; return "$SIGN_RC"; }
+            otool() { echo "$COMMANDS"; }
+        """
+        unsigned = "fixture: code object is not signed at all"
+        for info, rc, commands, valid in (
+            (unsigned, 1, "LC_MAIN", True),
+            ("Signature=adhoc", 0, "LC_MAIN", False),
+            (unsigned, 1, "LC_CODE_SIGNATURE", False),
+            ("unexpected tool failure", 1, "LC_MAIN", False),
+        ):
+            with self.subTest(info=info, commands=commands):
+                env = dict(os.environ, SIGNATURE=info, SIGN_RC=str(rc), COMMANDS=commands)
+                result = subprocess.run(["bash", "-ec", stubs + check], env=env, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+
     @unittest.skipUnless(shutil.which("ruby"), "Ruby required for workflow YAML syntax check")
     def test_workflow_yaml_syntax(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,7 +144,7 @@ class ReleaseDryRunTests(unittest.TestCase):
                 self.assertIn("persist-credentials: false", step.split("\n      - ", 1)[0])
 
     def test_every_build_job_checks_out_the_pinned_sha(self):
-        for job in ("web", "go", "go-test-heavy", "companion", "companion-desktop", "companion-android", "tools"):
+        for job in ("web", "go", "go-test-heavy", "companion", "companion-desktop", "companion-android", "companion-ios", "tools"):
             with self.subTest(job=job):
                 body = CI.split(f"\n  {job}:\n", 1)[1]
                 body = re.split(r"\n  [a-z-]+:\n", body, 1)[0]
@@ -242,6 +263,7 @@ class ReleaseDryRunTests(unittest.TestCase):
             "name: Assemble full license compliance bundle", 1
         )[0]
         self.assertIn("LITE_ARM64_SHA256: ${{ steps.build.outputs.lite_arm64_sha256 }}", manifest_step)
+        self.assertIn("IPA_NAME: ${{ needs.build-ios.outputs.ipa_name }}", manifest_step)
         self.assertIn("test -s dist/zteplus-lite-arm64.xz", manifest_step)
         self.assertIn("test -s dist/zteplus-lite-arm64.xz.sha256", manifest_step)
         self.assertIn('test -n "${LITE_ARM64_SHA256}"', manifest_step)
@@ -251,7 +273,7 @@ class ReleaseDryRunTests(unittest.TestCase):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 (work / "dist").mkdir()
-                for suffix in ("windows-amd64.exe", "darwin-amd64.zip", "darwin-arm64.zip", "linux-amd64", "linux-arm64"):
+                for suffix in ("windows-amd64.exe", "darwin-amd64.zip", "darwin-arm64.zip", "linux-amd64", "linux-arm64", "ios-arm64.ipa"):
                     (work / "dist" / f"ZTEPlus-Tool-{suffix}.sha256").write_text("a" * 64 + "\n", encoding="utf-8")
                 arm64_sha = "d" * 64
                 env = {
@@ -265,6 +287,7 @@ class ReleaseDryRunTests(unittest.TestCase):
                     "LITE_SHA256": "c" * 64,
                     "LITE_VERSION": "0.2.0-beta",
                     "APK_NAME": "ZTEPlus-Tool-android-debug-preview.apk",
+                    "IPA_NAME": "ZTEPlus-Tool-ios-arm64.ipa",
                 }
                 if mode == "env":
                     env["LITE_ARM64_SHA256"] = arm64_sha.upper()
@@ -281,6 +304,14 @@ class ReleaseDryRunTests(unittest.TestCase):
                 self.assertEqual(len(manifest["files"]), len(by_kind))
                 self.assertIn("zteplus-lite", by_kind)
                 self.assertIn("zteplus-lite-arm64", by_kind)
+                self.assertIn("tool-ios-arm64", by_kind)
+                self.assertEqual(by_kind["tool-ios-arm64"]["name"], "ZTEPlus-Tool-ios-arm64.ipa")
+
+                # Missing IPA artifact/env must fail closed.
+                bad_env = dict(env)
+                bad_env.pop("IPA_NAME")
+                bad = subprocess.run([sys.executable, "-I", "-c", script], env=bad_env, cwd=work, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(bad.returncode, 0)
 
                 arm5 = by_kind["zteplus-lite"]
                 self.assertEqual(arm5["name"], "zteplus-lite-arm5.xz")
@@ -303,9 +334,11 @@ class ReleaseDryRunTests(unittest.TestCase):
         stage_step = RELEASE.split("name: Stage and verify release artifacts and checksums", 1)[1].split(
             "name: Evaluate release signing and publish gates", 1
         )[0]
+        self.assertIn("IPA_NAME: ${{ needs.build-ios.outputs.ipa_name }}", stage_step)
         self.assertIn("sha256sum -c zteplus-lite-arm5.xz.sha256 && sha256sum -c zteplus-lite-arm64.xz.sha256", stage_step)
         self.assertIn("zteplus-lite-arm5.xz \\", stage_step)
         self.assertIn("zteplus-lite-arm64.xz \\", stage_step)
+        self.assertIn('"${IPA_NAME}"; do', stage_step)
         self.assertIn("SHA256SUMS.txt", stage_step)
 
         notes_step = RELEASE.split("name: Prepare Release Notes", 1)[1].split(
@@ -333,6 +366,8 @@ class ReleaseDryRunTests(unittest.TestCase):
                 rendered = (work / "dist" / "release-notes.md").read_text(encoding="utf-8")
                 self.assertIn("zteplus-lite-arm5.xz", rendered)
                 self.assertIn("zteplus-lite-arm64.xz", rendered)
+                self.assertIn("ZTEPlus-Tool-ios-arm64.ipa", rendered)
+                self.assertIn("未签名，需自行签名", rendered)
                 self.assertIn(expect_fragment, rendered)
 
     @unittest.skipUnless(

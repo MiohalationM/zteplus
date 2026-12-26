@@ -64,7 +64,7 @@ License:  MIT (see docs/licenses/LICENSE-musl-MIT.txt)
 
 ### 2.4 工具箱内嵌静态资产与依赖（`companion/`）
 
-路由器本体 `src/zteplus/` 保持 100% 纯 Go 标准库零第三方依赖；以下列出四端工具箱 `ZTEPlus-Tool`（Windows / macOS / Linux / Android，不含 iOS）使用的资产与依赖。
+路由器本体 `src/zteplus/` 保持 100% 纯 Go 标准库零第三方依赖；以下列出全平台工具箱 `ZTEPlus-Tool`（Windows / macOS / Linux / Android / iOS）使用的资产与依赖。
 
 1. **`companion/core/workflow/assets/ca-certificates.crt`（Mozilla CA Root Certificate Bundle / curl — MPL-2.0）**
    * 上游：Mozilla NSS CA 根证书列表，经 [curl CA Extract](https://curl.se/docs/caextract.html) 导出（`167,431 B`）；
@@ -147,13 +147,13 @@ License:  MIT (see docs/licenses/LICENSE-musl-MIT.txt)
 
 - `zteplus.xz`、`zteplus-lite-arm5.xz` 与 `zteplus-lite-arm64.xz`：`src/zteplus/` 纯 Go 标准库交叉编译 + `xz --check=crc32`；
 - `dropbear-arm64.xz` / `dropbear-arm5.xz`：[`tools/build_dropbear_arm64.sh`](tools/build_dropbear_arm64.sh) 与 [`tools/build_dropbear_arm5.sh`](tools/build_dropbear_arm5.sh)（Zig `0.17.1` + 静态 `musl libc`）；
-- `ZTEPlus-Tool`：`companion/` 与 `companion/scripts/package-macos-app.sh`、`companion/scripts/build-android.sh`。
+- `ZTEPlus-Tool`：`companion/` 与 `companion/scripts/package-macos-app.sh`、`companion/scripts/build-android.sh`、`companion/scripts/build-ios.sh`。
 
 ---
 
 ## 5. 源码分发与校验
 
-### 5.1 GitHub Releases 自动发布产物表（正式签发共 13 个文件，与 `.github/workflows/release.yml` 一致）
+### 5.1 GitHub Releases 自动发布产物表（正式签发共 14 个文件，与 `.github/workflows/release.yml` 一致）
 
 | # | Release 文件名 | 平台 / 用途 | 校验 / 签名 |
 |---:|---|---|---|
@@ -168,8 +168,9 @@ License:  MIT (see docs/licenses/LICENSE-musl-MIT.txt)
 | 9 | `ZTEPlus-Tool-darwin-amd64.zip` | macOS Intel 工具箱启动包 | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
 | 10 | `ZTEPlus-Tool-linux-amd64` | Linux x86_64 静态工具箱 | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
 | 11 | `ZTEPlus-Tool-linux-arm64` | Linux ARM64 静态工具箱 | 哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
-| 12 | `ZTEPlus-Tool-android-arm64.apk` | Android ARM64 (API 26+) 正式签名工具箱应用（不含 iOS；手动 `workflow_dispatch` 未配置签名密钥时改名为 `ZTEPlus-Tool-android-debug-preview.apk` 并仅产预览产物） | 正式 tag 发布强制要求 Release Keystore 签名（`apksigner` 校验 fail-closed），哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
-| 13 | `SHA256SUMS.txt` | 上述全部 **12** 个发布文件（含 `manifest.json` 与 `manifest.json.sig`，仅排除自身）的统一 SHA-256 校验汇总清单 | `sha256sum -c SHA256SUMS.txt` |
+| 12 | `ZTEPlus-Tool-android-arm64.apk` | Android ARM64 (API 26+) 正式签名工具箱应用（手动 `workflow_dispatch` 未配置签名密钥时改名为 `ZTEPlus-Tool-android-debug-preview.apk` 并仅产预览产物） | 正式 tag 发布强制要求 Release Keystore 签名（`apksigner` 校验 fail-closed），哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
+| 13 | `ZTEPlus-Tool-ios-arm64.ipa` | iOS 16.0+ ARM64 未签名工具箱应用（SideStore / AltStore / TrollStore 自签安装，内嵌 Go `c-archive` `ZTEPlusCore.xcframework`） | 未签名 IPA 校验 fail-closed（无个人签名与 Team ID），哈希见 `SHA256SUMS.txt` 与 `manifest.json` |
+| 14 | `SHA256SUMS.txt` | 上述全部 **13** 个发布文件（含 `manifest.json` 与 `manifest.json.sig`，仅排除自身）的统一 SHA-256 校验汇总清单 | `sha256sum -c SHA256SUMS.txt` |
 
 > 正式 tag 推送（`push` `v*`）强制先通过全套 CI 门禁（`release_mode: true`）、仅在最终 `publish-release` 作业授予 `contents: write` 权限，并拒绝覆盖已发布的非草稿 Release；手动 `workflow_dispatch` 默认 `publish_release: false`（仅上传预览产物）。
 

@@ -517,7 +517,7 @@ func runInstallPreflight(
 //  3. SSH transport ready (optionally bootstrapped automatically after preflight);
 //  4. transactional upload, PluginInfo registration, startup & health probe,
 //     with full rollback on failure.
-func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOptions, emit ProgressFunc) (*InstallResult, error) {
+func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOptions, emit ProgressFunc) (_ *InstallResult, retErr error) {
 	configMode := strings.ToLower(strings.TrimSpace(opts.ConfigMode))
 	switch configMode {
 	case "", "auto", "preserve", "reset":
@@ -771,7 +771,9 @@ func InstallZTEPlus(ctx context.Context, req Request, deps Deps, opts InstallOpt
 		}
 		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		rollbackInstallTx(rbCtx, tr, deps, host, &tx)
+		if rbErr := rollbackInstallTx(rbCtx, tr, deps, host, &tx); rbErr != nil {
+			retErr = errors.Join(retErr, rbErr)
+		}
 	}()
 
 	recordPreRec := func(rec installRecord) error {
@@ -1150,20 +1152,38 @@ type uploadedFileTx struct {
 // remoteDirExists checks whether dir exists on the router and fails closed on
 // transport errors, non-zero exit codes, or unexpected output.
 func remoteDirExists(ctx context.Context, tr Transport, dir string) (bool, error) {
-	out, _, code, err := tr.Run(ctx, "test -d "+dir+" && echo yes || echo no")
+	out, _, code, err := runWithMinTimeout(ctx, tr, "test -d "+dir+" && echo yes || echo no", liteTelnetWriteTimeout)
 	if err != nil {
 		return false, err
 	}
 	if code != 0 {
 		return false, fmt.Errorf("检查目录 %s 状态失败（rc=%d）", dir, code)
 	}
-	switch strings.TrimSpace(out) {
+	switch lastNonEmptyLineLite(out) {
 	case "yes":
 		return true, nil
 	case "no":
 		return false, nil
 	default:
 		return false, fmt.Errorf("检查目录 %s 状态返回异常输出: %q", dir, truncate(strings.TrimSpace(out), 80))
+	}
+}
+
+func remoteFileExists(ctx context.Context, tr Transport, filePath string) (bool, error) {
+	out, _, code, err := runWithMinTimeout(ctx, tr, "test -f "+filePath+" && echo yes || echo no", liteTelnetWriteTimeout)
+	if err != nil {
+		return false, err
+	}
+	if code != 0 {
+		return false, fmt.Errorf("检查文件 %s 状态失败（rc=%d）", filePath, code)
+	}
+	switch lastNonEmptyLineLite(out) {
+	case "yes":
+		return true, nil
+	case "no":
+		return false, nil
+	default:
+		return false, fmt.Errorf("检查文件 %s 状态返回异常输出: %q", filePath, truncate(strings.TrimSpace(out), 80))
 	}
 }
 
@@ -1254,23 +1274,25 @@ fi && `
 	return nil
 }
 
-func rollbackInstallTx(ctx context.Context, tr Transport, deps Deps, host string, tx *installTx) {
+func rollbackInstallTx(ctx context.Context, tr Transport, deps Deps, host string, tx *installTx) error {
 	if tx.startedNewDaemon {
 		_, _, _, _ = tr.Run(ctx, "/bin/sh "+AppDir+"/stop.sh 2>/dev/null || true")
 		_, _, _, _ = tr.Run(ctx, stopZTEPlusProcessCmd(tx.profile))
 	}
 	if tx.startedNewDaemon && (verifyMainStopped(ctx, tr) != nil || markInstalling(ctx, tr, tx.txID) != nil) {
-		return
+		return errors.New("安装回滚前未能确认主程序停止和维护标记")
 	}
-	tx.qduu.rollback(ctx, tr)
+	rbErr := tx.qduu.rollbackWithErr(ctx, tr)
 	if tx.registeredNewPluginRow && !tx.profile.UsesQDUUAutostart() {
 		_, _ = deletePluginInfo(ctx, tr, "zteplus")
 	}
 	if !rollbackSwappedBinaries(ctx, tr, tx.swappedBinaries) || !rollbackUploadedFiles(ctx, tr, tx.uploadedFiles) {
-		return
+		return errors.Join(rbErr, errors.New("安装文件回滚未完成"))
 	}
-	if tx.guarded && finishInstall(ctx, tr, false) != nil {
-		return
+	if tx.guarded {
+		if err := finishInstall(ctx, tr, false); err != nil {
+			return errors.Join(rbErr, err)
+		}
 	}
 	if !tx.existedAppDir && tx.createdDirs {
 		_, _, _, _ = tr.Run(ctx, "rm -rf "+AppDir)
@@ -1300,6 +1322,7 @@ func rollbackInstallTx(ctx context.Context, tr Transport, deps Deps, host string
 		}
 		_, _, _, _ = tr.Run(ctx, startZTEPlusDetachedCmd(tx.profile))
 	}
+	return rbErr
 }
 
 func rollbackUploadedFiles(ctx context.Context, tr Transport, files []uploadedFileTx) bool {

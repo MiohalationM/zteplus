@@ -98,7 +98,7 @@ func pluginTools(opts CallContext) []registeredTool {
 	var out []registeredTool
 	seen := map[string]bool{}
 	for _, d := range opts.PluginTools() {
-		if !strings.HasPrefix(d.Name, "plugin_") || !d.ReadOnly || d.StockTuning || d.Handler == nil || seen[d.Name] {
+		if !strings.HasPrefix(d.Name, "plugin_") || !d.ReadOnly || d.StockTuning || d.StockWeb || d.Handler == nil || seen[d.Name] {
 			continue
 		}
 		seen[d.Name] = true
@@ -413,9 +413,23 @@ func (s *Server) handleOne(ctx context.Context, req RPCRequest, opts CallContext
 		resp := NewRPCResult(req.ID, map[string]any{})
 		return &resp, "", nil
 	case "tools/list":
+		if opts.RefreshAuth != nil {
+			fresh, httpErr := opts.RefreshAuth(opts)
+			if httpErr != nil {
+				return nil, "", httpErr
+			}
+			opts = fresh
+		}
 		resp := NewRPCResult(req.ID, s.listTools(opts))
 		return &resp, "", nil
 	case "tools/call":
+		if opts.RefreshAuth != nil {
+			fresh, httpErr := opts.RefreshAuth(opts)
+			if httpErr != nil {
+				return nil, "", httpErr
+			}
+			opts = fresh
+		}
 		resp, httpErr := s.callTool(ctx, req.ID, req.Params, opts)
 		return resp, "", httpErr
 	case "resources/list":
@@ -475,6 +489,9 @@ func (s *Server) listTools(opts CallContext) ListToolsResult {
 			continue
 		}
 		if entry.def.StockTuning && !opts.AllowStockTuning {
+			continue
+		}
+		if entry.def.StockWeb && !opts.AllowStockWeb {
 			continue
 		}
 		if opts.IsToolDisabled(entry.def.Name) {
@@ -626,6 +643,31 @@ func (s *Server) callTool(ctx context.Context, id json.RawMessage, rawParams jso
 			OK:         false,
 			Summary:    "blocked (stock tuning locked)",
 			Error:      "stock tuning level-3 locked",
+			Duration:   dur,
+			DurationMS: dur.Milliseconds(),
+		})
+		resp := NewRPCResult(id, CallToolResult{
+			Content: []ContentItem{{Type: "text", Text: msg}},
+			IsError: true,
+		})
+		return &resp, nil
+	}
+
+	// Enforce stock :80 web admin gate even if a client ignores tools/list filtering.
+	if tool.def.StockWeb && !opts.AllowStockWeb {
+		dur := time.Since(start)
+		msg := fmt.Sprintf("原厂网页接口（:80）未开启，禁止调用「%s」。", tool.def.Name)
+		if reason := strings.TrimSpace(opts.StockWebLockedReason); reason != "" {
+			msg += "原因：" + reason + "。"
+		}
+		msg += "请在管理后台「AI 与 MCP」中输入并验证原厂路由器密码后开启该能力。"
+		emitToolAudit(opts.OnToolCall, ToolAudit{
+			Tool:       tool.def.Name,
+			Write:      isWrite,
+			ClientIP:   opts.ClientIP,
+			OK:         false,
+			Summary:    "blocked (stock web locked)",
+			Error:      "stock web interface locked",
 			Duration:   dur,
 			DurationMS: dur.Milliseconds(),
 		})

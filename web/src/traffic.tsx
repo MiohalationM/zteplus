@@ -822,7 +822,7 @@ function WANStats() {
   const ifaces = wan.interfaces ?? []
   const multiWAN = ifaces.length >= 2
   const [scope, setScope] = useState<WANStatsScope>('total')
-  const ratio = wan.daily_rx_bytes ? percent(wan.daily_tx_bytes / wan.daily_rx_bytes) : '—'
+  const ratio = formatUploadRatio(wan.daily_rx_bytes, wan.daily_tx_bytes).text
   const connections = count(live && sample ? sample.conntrack_entries : wan.conntrack_entries)
 
   if (!multiWAN) {

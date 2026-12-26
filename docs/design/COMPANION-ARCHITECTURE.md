@@ -1,6 +1,6 @@
-# ZTEPlus 工具箱（`ZTEPlus-Tool`）— 统一四端跨平台架构设计
+# ZTEPlus 工具箱（`ZTEPlus-Tool`）— 统一跨平台架构设计
 
-> 目标：一套纯 Go 共享核心（`companion/core`）+ 一套共享本地交互界面（`companion/core/localui`），同时服务 **Windows / macOS / Linux / Android** 四个平台（**明确不支持 iOS**），覆盖中兴原厂固件路由器（`4B8+` / `7B4+` / `2B4+` / `7B6+` 等四大固件族，已真机验证 6 款设备）的**一键体检、配置冷备、Telnet 开关、SSH 固化、静默升级锁定、ZTEPlus / ZTEPlus-Lite 可选安装与升级、面板密码重置、两档恢复，以及桌面端 AI 调试命令行（`ctl`）与 MCP Stdio 桥接（`mcp`）**，且**不破坏 `src/zteplus` 路由器本体零第三方 Go 依赖红线**。
+> 目标：一套纯 Go 共享核心（`companion/core`）+ 一套共享本地交互界面（`companion/core/localui`），同时服务 **Windows / macOS / Linux / Android / iOS** 五个平台（iOS 16+ 提供未签名 IPA），覆盖中兴原厂固件路由器（`4B8+` / `7B4+` / `2B4+` / `7B6+` 等四大固件族，已真机验证 6 款设备）的**一键体检、配置冷备、Telnet 开关、SSH 固化、静默升级锁定、ZTEPlus / ZTEPlus-Lite 可选安装与升级、面板密码重置、两档恢复，以及桌面端 AI 调试命令行（`ctl`）与 MCP Stdio 桥接（`mcp`）**，且**不破坏 `src/zteplus` 路由器本体零第三方 Go 依赖红线**。
 
 ---
 
@@ -10,7 +10,7 @@
 
 | 维度 | 架构方案（Go Core + `core/localui` + 薄壳） | 对比：Electron / Tauri / 原生四套 UI / Python |
 | --- | --- | --- |
-| **四端复用（无 iOS）** | **Windows / macOS / Linux** 通过 `CGO_ENABLED=0` 一次交叉编译出单文件原生程序；**Android** 通过 `gomobile bind -target=android/arm64` 编译为 `zteplus.aar` 嵌入薄 Kotlin 壳；四端共享 100% 相同的 Go 工作流与响应式 Web UI。**明确不做 iOS**（iOS 侧载与 App Store 限制与局域网原厂引导/离线文件刷写定位不符） | 原生四套 UI 维护成本 4 倍且易漂移；Electron 体积 > 100 MiB；Python 依赖运行环境且难以移动端化 |
+| **跨平台复用** | Windows / macOS / Linux 交叉编译为单文件程序。Android 通过 `gomobile bind` 将 Go 核心嵌入 Kotlin 壳。iOS 通过 `c-archive` 和 XCFramework 接入 SwiftUI 与 WKWebView，发布未签名 IPA，需自行签名安装。五端共用 Go 工作流与响应式界面。 | 分别维护原生界面容易产生行为差异 |
 | **零外部进程依赖** | 纯 Go 实现 HTTP、AES-256-CBC、zlib、CRC32、Ed25519、RFC 854 Telnet 与纯 Go SSH（`golang.org/x/crypto/ssh`），核心链条**不含任何 `os/exec`**，100% 满足 Android 沙箱约束与 Windows 绿色单文件要求 | 依赖系统 `ssh.exe` / `python` 的脚本在 Android 上直接不可用，在桌面端也容易受环境变量/执行策略影响 |
 | **仓库隔离** | `companion/` 使用独立 `companion/go.mod`，仅依赖 Go 官方子仓库 `golang.org/x/crypto`（Android 构建时的 `golang.org/x/mobile/bind` 仅在 `build-android.sh` 中临时解析并自动还原）；**`src/zteplus/go.mod` 始终保持 100% 零第三方依赖** | — |
 | **协议一致性** | 与 `src/zteplus` 共享同一语言、脚本资产（内嵌脚本与 `src/zteplus/scripts/` 测试锁死字节一致）与升级清单格式 | — |
@@ -58,7 +58,7 @@ Android 不重复实现任何路由协议或界面表单，而是通过 `compani
 ```text
 companion/
 ├── go.mod                        # 独立模块 module zteplus-companion（仅依赖 golang.org/x/crypto）
-├── README.md                     # 四端使用、本地构建与 CI/Release 指南
+├── README.md                     # 五端使用、本地构建与 CI/Release 指南
 ├── core/
 │   ├── ztecfg/                   # 中兴 Type-4 config.bin 编解码、多机型密钥表、TelnetCfg + PortControl 补丁与往返校验
 │   ├── webclient/                # 原厂 Web HTTP 客户端（SHA-256 加盐登录、会话抢占握手、设备信息、导出/导入 config.bin、重启等待）
@@ -67,7 +67,7 @@ companion/
 │   ├── sshclient/                # 纯 Go SSH 客户端（Ed25519 生成、双用户名探测、流式上传与 SHA-256 校验）
 │   ├── shell/                    # 共享 ShellTransport 接口
 │   ├── workflow/                 # 高层幂等状态机 + go:embed 资产（assets/：init.sh、watchdog、dropbear.gz、ca-certificates.crt）
-│   ├── localui/                  # 四端共享回环 HTTP + SSE 服务、路由发现、应用内冷备库（backups.go）、加密档案库、上传/下载端点与 HostHooks
+│   ├── localui/                  # 五端共享回环 HTTP + SSE 服务、路由发现、应用内冷备库（backups.go）、加密档案库、上传/下载端点与 HostHooks
 │   │   └── ui/                   # go:embed 零外链响应式中文向导（桌面 + 390px 移动竖屏，浅/深色自动适配）
 │   ├── mcpclient/                # Streamable HTTP MCP 客户端、ai-profile.json (0600) 凭据管理与 Stdio JSON-RPC 2.0 桥接
 │   └── mobile/                   # gomobile 兼容薄门面（StartLocalUI / LocalServer / ActivityListener + JSON Manager）
@@ -132,7 +132,7 @@ companion/
 
 | 流水线 | 覆盖范围 | 关键保障 |
 | --- | --- | --- |
-| **CI (`.github/workflows/ci.yml`)** | `web`、`go`（路由器本体）、`companion`（`gofmt` / `go vet` / `-race` / 脚本 `bash -n` + `shellcheck`）、`companion-desktop`（5 平台交叉编译矩阵 + macOS `.zip` 启动包打包验证）、`companion-android`（JDK 17 + Gradle 8.11.1 + `gomobile bind` + `assembleDebug` + `git diff` 确认 `go.mod`/`go.sum` 零污染）、`tools`；支持 `workflow_call` 传入 `ref` 供发版流水线直接复用 | 每次 PR/push 与每次正式发版均先拦截四端编译回归、脚本语法问题与 Android/gomobile 绑定破坏 |
+| **CI (`.github/workflows/ci.yml`)** | `web`、`go`（路由器本体）、`companion`（`gofmt` / `go vet` / `-race` / 脚本 `bash -n` + `shellcheck`）、`companion-desktop`（5 平台交叉编译矩阵 + macOS `.zip` 启动包打包验证）、`companion-android`（JDK 17 + Gradle 8.11.1 + `gomobile bind` + `assembleDebug` + `git diff` 确认 `go.mod`/`go.sum` 零污染）、`tools`；支持 `workflow_call` 传入 `ref` 供发版流水线直接复用 | 每次 PR/push 与每次正式发版均先拦截五端编译回归、脚本语法问题与 Android/gomobile 绑定破坏 |
 | **Release (`.github/workflows/release.yml`)** | `prepare`（锁定 tag 对应精确提交 SHA 并前置校验正式签发 Secrets）→ 并行 `ci`（复用 `ci.yml`）+ `build-android` → `build-release` → `publish-release`，正式 tag 发布交付：1) 路由器 ARM64 `zteplus.xz`（CRC32 + 强制内嵌 80 字节 `ZTEPSIG1` Ed25519 签名尾标）与 `zteplus-lite-arm5.xz`；2) 签名 `manifest.json`（覆盖 `ZTEPLUS-MANIFEST-V1`/`V2` 规范载荷）+ `manifest.json.sig`；3) 完整许可证合规包 `ZTEPlus-LICENSES-<tag>.tar.gz`；4) 桌面 5 目标（`windows-amd64.exe`、`darwin-arm64.zip`、`darwin-amd64.zip`、`linux-amd64`、`linux-arm64`）；5) 正式签名 Android `android-arm64.apk`；6) 统一校验汇总 `SHA256SUMS.txt` | 全流程运行在 `ubuntu-latest` runner，全部下游任务强制检出并核对同一精确提交 SHA；正式 tag 推送强制要求 `RELEASE_ED25519_PRIVATE_KEY` 与 Android 正式签名 Secrets（传递 `REQUIRE_RELEASE_SIGNING=1` 且禁止静默回退 Debug APK）；仅手动 `workflow_dispatch` 未配置 Android Keystore 时以 `ZTEPlus-Tool-android-debug-preview.apk` 明确标注预览包；临时 Keystore 在 `if: always()` 中强制清理 |
 
 ---
@@ -145,4 +145,4 @@ companion/
 4. **闪存底线保护**：写入 `/Plugin` 前必须检查剩余空间扣除新包后仍 `>= 2.5 MiB`（2,621,440 B）。
 5. **先验 SSH 后关 Telnet**：`SetupSSH` 必须确认新生成的 Ed25519 私钥可正常 SSH 登录成功后，才默认关闭明文 Telnet（且锁定 4 项静默升级开关）。
 6. **本地界面最小攻击面**：本地 UI 服务仅绑定 `127.0.0.1` 随机端口，强制一次性 Token 鉴权（`X-ZTEPlus-Token` 头或 `HttpOnly; SameSite=Strict` Cookie）、校验 `Host` 与 `Origin`、禁止跨域与严格 CSP；上传限额 10 MiB 并清洗文件名，备份下载严格限制在 `<workDir>/backups/` 内；日志与事件流经 `workflow.Redact` 过滤，严禁输出管理员密码、Telnet 口令、SSH 私钥或 Wi-Fi PSK。
-7. **多机型扩展点**：`ztecfg` 将型号密钥表、内部主板代号别名（`Aliases`，如 `E3710P` → `SR7110`）与配置策略抽象为 `DeviceProfile`，配合分档最长词元匹配（防止短前缀 `BE5100` 遮蔽 `BE5100 Pro+`）及同密钥兄弟机型 `DevInfo` 隔离（`workflow.ResolveContainerProfile`）；未来扩展中兴其他 4B8+ 机型只需追加 Profile，本地 UI 下拉框按 `/api/profiles` 动态渲染，无需改工作流或四端壳。
+7. **多机型扩展点**：`ztecfg` 将型号密钥表、内部主板代号别名（`Aliases`，如 `E3710P` → `SR7110`）与配置策略抽象为 `DeviceProfile`，配合分档最长词元匹配（防止短前缀 `BE5100` 遮蔽 `BE5100 Pro+`）及同密钥兄弟机型 `DevInfo` 隔离（`workflow.ResolveContainerProfile`）；未来扩展中兴其他 4B8+ 机型只需追加 Profile，本地 UI 下拉框按 `/api/profiles` 动态渲染，无需改工作流或五端壳。

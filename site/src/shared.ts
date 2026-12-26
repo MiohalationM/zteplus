@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 
 export const origin = 'https://zteplus.org'
 export const github = 'https://github.com/MiohalationM/zteplus'
-export const latestRelease = 'v2.3.3'
+export const latestRelease = 'v2.3.5'
 export const qqGroupNumber = '1020223454'
 export const qqGroupUrl = 'https://qm.qq.com/q/lRM06u19rW'
 export const read = (file: string) => readFileSync(file, 'utf8')

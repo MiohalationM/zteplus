@@ -2777,6 +2777,33 @@ func TestPrepareMarketClientsHeaderTimeout(t *testing.T) {
 	if nilTr, ok := nilClient.Transport.(*http.Transport); !ok || nilTr.ResponseHeaderTimeout < 30*time.Second {
 		t.Fatalf("nil transport not upgraded: %+v", nilClient.Transport)
 	}
+
+	// Custom RoundTripper implementing marketConfigurableTransport is upgraded without double-cloning.
+	wrapped := &stubConfigurableMarketTransport{tr: &http.Transport{ResponseHeaderTimeout: 12 * time.Second, DisableKeepAlives: true}}
+	wrappedDL := prepareMarketDownloadClient(&http.Client{Transport: wrapped})
+	wrappedGot, ok := wrappedDL.Transport.(*stubConfigurableMarketTransport)
+	if !ok || wrappedGot == wrapped || wrappedGot.tr.ResponseHeaderTimeout < 30*time.Second || wrappedGot.tr.DisableKeepAlives || wrappedGot.tr.MaxIdleConnsPerHost < 4 {
+		t.Fatalf("configurable transport not upgraded: %+v", wrappedDL.Transport)
+	}
+	if prepareMarketDownloadClient(wrappedDL).Transport != wrappedDL.Transport {
+		t.Fatal("configurable transport unexpectedly double-cloned")
+	}
+}
+
+type stubConfigurableMarketTransport struct{ tr *http.Transport }
+
+func (s *stubConfigurableMarketTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return s.tr.RoundTrip(req)
+}
+
+func (s *stubConfigurableMarketTransport) ConfigureMarketTransport(
+	needsClone func(*http.Transport) bool,
+	configure func(*http.Transport) *http.Transport,
+) http.RoundTripper {
+	if !needsClone(s.tr) {
+		return s
+	}
+	return &stubConfigurableMarketTransport{tr: configure(s.tr)}
 }
 
 func TestMarketIncludeRepoTopics(t *testing.T) {

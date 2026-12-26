@@ -23,15 +23,16 @@ export async function buildDemo() {
   writeFileSync('dist/demo/console.html', html)
   const tools = Array.from(
     source('src/zteplus/internal/server/ai.go').matchAll(
-      /Name: "([^"]+)", Category: "([^"]+)", Label: "([^"]+)", Description: "([^"]+)", Write: (true|false)(, StockTuning: true)?/g,
+      /Name: "([^"]+)", Category: "([^"]+)", Label: "([^"]+)", Description: "([^"]+)", Write: (true|false)(, StockTuning: true)?(, StockWeb: true)?/g,
     ),
-    ([, name, category, label, description, write, stock]) => ({
+    ([, name, category, label, description, write, stock, stockWeb]) => ({
       name,
       category,
       label,
       description,
       write: write === 'true',
       stock_tuning: !!stock,
+      stock_web: !!stockWeb,
     }),
   )
   if (
@@ -73,7 +74,7 @@ export async function buildDemo() {
     <link rel="stylesheet" href="/demo/demo.css?v=${demoCssV}"><script defer src="/demo/toolbar.js?v=${toolbarV}"></script>
     </head><body><header>
     <a href="/" class="brand" aria-label="返回官网" title="返回官网">${icon('chevron-left')}<img src="/assets/mark.svg" width="27" height="27" alt="">ZTEPlus</a>
-    <div class="badge"><h1>在线交互演示</h1><span>本地模拟数据，不改动任何真实设备</span></div>
+    <div class="badge"><h1>在线交互演示</h1><span>本地模拟，请勿输入真实路由器密码</span></div>
     <div class="switcher" role="group" aria-label="预览尺寸">
     <button aria-pressed="true" data-size="desktop" aria-label="桌面视口">${icon('monitor')}<span>桌面</span></button>
     <button aria-pressed="false" data-size="phone" aria-label="手机视口">${icon('smartphone')}<span>手机</span></button></div>

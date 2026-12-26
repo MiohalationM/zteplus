@@ -298,8 +298,17 @@
   }
 
   function isAndroidPlatform() {
+    return !!(state.capabilities && state.capabilities.platform === "android");
+  }
+
+  function isIOSPlatform() {
+    return !!(state.capabilities && state.capabilities.platform === "ios");
+  }
+
+  function isMobilePlatform() {
     return !!(state.capabilities && (
       state.capabilities.platform === "android" ||
+      state.capabilities.platform === "ios" ||
       state.capabilities.storage_mode === "app_internal"
     ));
   }
@@ -307,7 +316,10 @@
   function connectionAbortHint(errMsg) {
     var s = String(errMsg || "");
     if (/(:22\b.*i\/o timeout|i\/o timeout.*:22\b|路由器端 :22 已监听)/i.test(s)) {
-      if (isAndroidPlatform()) {
+      if (isIOSPlatform()) {
+        return "连接路由器 :22 超时：请先确认已允许「本地网络」权限、关闭 VPN 与「无线局域网助理」，确认未连接访客 Wi-Fi 后重试；若仍超时可导出迁移包在电脑端一键完成。";
+      }
+      if (isMobilePlatform()) {
         return "连接路由器 :22 超时：请先关闭手机移动数据（5G 双网加速/WLAN+）与 VPN、确认未连接访客 Wi-Fi 后重试；若仍超时可导出迁移包在电脑端一键完成。";
       }
       return "连接路由器 :22 超时：请先关闭 VPN、网络加速工具或本机防火墙对局域网 22 端口的拦截，确认未连接访客 Wi-Fi 后重试。";
@@ -315,7 +327,10 @@
     if (!/software caused connection abort|connection reset|broken pipe|unexpected eof|\beof\b/i.test(s)) {
       return "";
     }
-    if (isAndroidPlatform()) {
+    if (isIOSPlatform()) {
+      return "连接被 iOS 系统或 VPN 中断：请先关闭 VPN、确认已授予「本地网络」权限，操作与等待路由器重启期间请保持本应用在前台亮屏，再直接重试。";
+    }
+    if (isMobilePlatform()) {
       return "连接被手机系统或 VPN 中断：请先关闭手机 VPN / 双网加速，保持屏幕常亮且不要切到后台，再直接重试。";
     }
     return "连接在执行过程中中断：请先关闭 VPN 或网络加速工具，确认局域网连接稳定后重试。";
@@ -413,7 +428,7 @@
 
   function isSandboxStorage() {
     var caps = state.capabilities || {};
-    return caps.platform === "android" || caps.storage_mode === "app_internal" || caps.storage_mode === "sandbox";
+    return caps.platform === "android" || caps.platform === "ios" || caps.storage_mode === "app_internal" || caps.storage_mode === "sandbox";
   }
 
   function findProfileMeta(id) {
@@ -528,7 +543,9 @@
         : "备份保存在独立数据目录（软件升级/重装不丢失），可随时点「导出」另存。";
     }
     if ($("storage-note")) {
-      $("storage-note").textContent = "备份与私钥均保存在本机目录，重装工具箱不会删除。";
+      $("storage-note").textContent = isAndroid
+        ? mobileStorage
+        : "备份与私钥均保存在本机目录，重装工具箱不会删除。";
     }
   }
 
@@ -539,7 +556,7 @@
         if (!res || !res.ok) { return; }
         state.capabilities = {
           platform: res.platform || "",
-          storage_mode: res.storage_mode || (res.platform === "android" ? "app_internal" : "user_dir"),
+          storage_mode: res.storage_mode || ((res.platform === "android" || res.platform === "ios") ? "app_internal" : "user_dir"),
           native_picker: !!res.native_picker,
           native_dir_picker: !!res.native_dir_picker,
           can_open_dir: !!res.can_open_dir,
@@ -687,9 +704,13 @@
     var hintBox = $("gate-hints");
     if (!hintBox) { return; }
     var list = Array.isArray(hints) ? hints.slice() : [];
-    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
-    if (msg && isAndroid && list.length === 0) {
-      list.push("手机端请确认已连接路由器 Wi-Fi，并暂时关闭移动数据加速或 VPN 或网络加速工具后重试。");
+    var isMobile = isMobilePlatform();
+    if (msg && isMobile && list.length === 0) {
+      if (isIOSPlatform()) {
+        list.push("iPhone / iPad 请确认已连接路由器 Wi-Fi、允许「本地网络」权限，并暂时关闭 VPN 后重试。");
+      } else {
+        list.push("手机端请确认已连接路由器 Wi-Fi，并暂时关闭移动数据加速或 VPN 或网络加速工具后重试。");
+      }
     }
     if (msg && state.reconnect && state.reconnect.pending) {
       list.push("操作中断时，请先查看顶部「离线恢复与说明」，无需重复操作。");
@@ -3972,7 +3993,8 @@
     var upgBtn = $("btn-about-upgrade-router");
     if (!badge || !text) { return; }
 
-    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
+    var isAndroid = isAndroidPlatform();
+    var isIOS = isIOSPlatform();
     var effCaps = resolveEffectiveCapabilities(state.lastInspect);
     var routerName = isLiteProduct(effCaps) ? "ZTEPlus-Lite" : "ZTEPlus";
     var selfLabel = isAndroid ? "一键下载并更新 APK" : "一键更新工具箱";
@@ -4007,7 +4029,7 @@
     var latestRouter = rawLatestRouter ? ("v" + rawLatestRouter.replace(/^v/i, "")) : latest;
     var badgeVer = info.tool_update_available ? latest : latestRouter;
     var curTool = info.current_tool_version ? ("v" + info.current_tool_version.replace(/^v/i, "")) : ($("version") ? $("version").textContent : "");
-    var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && (!isAndroid || state.capabilities.can_install_apk));
+    var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && !isIOS && (!isAndroid || state.capabilities.can_install_apk));
 
     if (info.tool_update_available || info.router_update_available) {
       badge.textContent = "发现 " + badgeVer;
@@ -4016,7 +4038,7 @@
       if (info.tool_update_available) {
         lines.push("工具箱当前 " + curTool + "，可升级至 " + latest + (canSelfUpdate
           ? (isAndroid ? "（支持 App 内验签下载并唤起系统覆盖安装）" : "（支持原地验签替换并重启，免重复系统授权）")
-          : "（可前往发行版页面下载）"));
+          : (isIOS ? "（可前往发行版页面下载新版 IPA 更新）" : "（可前往发行版页面下载）")));
       } else {
         lines.push("工具箱当前 " + curTool + " 已是最新");
       }
@@ -4054,10 +4076,11 @@
     var rawLatestRouter = info.latest_router_version || info.latest_version;
     var latestRouter = rawLatestRouter ? ("v" + rawLatestRouter.replace(/^v/i, "")) : latest;
     var bannerVer = info.tool_update_available ? latest : latestRouter;
-    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
+    var isAndroid = isAndroidPlatform();
+    var isIOS = isIOSPlatform();
     var effCaps = resolveEffectiveCapabilities(state.lastInspect);
     var routerName = isLiteProduct(effCaps) ? "ZTEPlus-Lite" : "ZTEPlus";
-    var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && (!isAndroid || state.capabilities.can_install_apk));
+    var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && !isIOS && (!isAndroid || state.capabilities.can_install_apk));
 
     if (pill) {
       pill.textContent = "发现 " + bannerVer;
@@ -4104,7 +4127,7 @@
 
   function runToolSelfUpdate() {
     if (state.busy || state.relaunchLock) { return; }
-    var isAndroid = state.capabilities.platform === "android" || state.capabilities.storage_mode === "app_internal";
+    var isAndroid = isAndroidPlatform();
     var latest = (state.updateInfo && state.updateInfo.latest_version)
       ? ("v" + state.updateInfo.latest_version.replace(/^v/i, ""))
       : "最新版本";

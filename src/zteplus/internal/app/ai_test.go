@@ -3,10 +3,14 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +19,7 @@ import (
 	"zteplus/internal/netcap"
 	"zteplus/internal/server"
 	"zteplus/internal/stocktune"
+	"zteplus/internal/stockweb"
 )
 
 func TestAppAIConfigAndTokenLifecycle(t *testing.T) {
@@ -25,7 +30,7 @@ func TestAppAIConfigAndTokenLifecycle(t *testing.T) {
 	if st.Enabled || st.Configured || st.Token != "" || st.AllowWrite {
 		t.Fatalf("initial AIStatus unexpected: %+v", st)
 	}
-	if st.EndpointPath != "/api/v1/mcp" || st.ToolCount != 30 || st.ReadTools != 18 || st.WriteTools != 12 || st.StockTools != 6 {
+	if st.EndpointPath != "/api/v1/mcp" || st.ToolCount != 32 || st.ReadTools != 19 || st.WriteTools != 13 || st.StockTools != 6 || st.StockWebTools != 2 {
 		t.Fatalf("unexpected AIStatus metadata: %+v", st)
 	}
 	if st.RecentCalls == nil || len(st.RecentCalls) != 0 {
@@ -318,5 +323,140 @@ func TestResolveCaptureIfaceMapsAliasesToConfiguredBridge(t *testing.T) {
 		if got := resolveCaptureIface(tc.req, tc.br); got != tc.want {
 			t.Errorf("resolveCaptureIface(%q, %q) = %q, want %q", tc.req, tc.br, got, tc.want)
 		}
+	}
+}
+
+func TestAppStockWebCredentialIsolatedFromBackupsAndDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	credPath := filepath.Join(dir, "stock-web.cred")
+	secret := "StockRouterSecret987!"
+	cs := stockweb.NewCredStore(credPath)
+	if err := cs.Save(stockweb.Credential{
+		Password:   secret,
+		VerifiedAt: "2026-12-26T00:00:00Z",
+		Model:      "ZXSLC SR7110",
+		Firmware:   "V1.0.0.4B8.8000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sw := stockweb.NewService(stockweb.ServiceOptions{CredPath: credPath})
+	a := newFeatureApp(t, nil, func(o *Options) {
+		o.StockWeb = sw
+	})
+	enTrue := true
+	st, err := a.UpdateAI(server.AIPatch{Enabled: &enTrue, AllowStockWeb: &enTrue})
+	if err != nil || !st.AllowStockWeb || !st.StockWeb.CredentialSaved {
+		t.Fatalf("UpdateAI allow_stock_web: st=%+v err=%v", st, err)
+	}
+	// Stock password must NEVER appear in AIStatus, config.json, portable backups, or diagnostics.
+	rawStatus, _ := json.Marshal(st)
+	if strings.Contains(string(rawStatus), secret) {
+		t.Fatal("AIStatus leaked stock router password")
+	}
+	rawCfg, _ := os.ReadFile(a.Store().Path())
+	if strings.Contains(string(rawCfg), secret) {
+		t.Fatal("config.json leaked stock router password")
+	}
+	portable, err := a.captureSettings(a.Store().Get())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawPortable, _ := json.Marshal(portable)
+	if strings.Contains(string(rawPortable), secret) {
+		t.Fatal("portable backup leaked stock router password")
+	}
+	diag, err := a.ExportDiagnostics(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(diag.Content, secret) {
+		t.Fatal("ExportDiagnostics leaked stock router password")
+	}
+
+	// Clearing credential removes file and disables AllowStockWeb.
+	st2, err := a.ClearStockWebCredential()
+	if err != nil || st2.AllowStockWeb || st2.StockWeb.CredentialSaved {
+		t.Fatalf("ClearStockWebCredential: st=%+v err=%v", st2, err)
+	}
+	if _, err := os.Stat(credPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cred file remained after clear: %v", err)
+	}
+}
+
+func TestAppStockWebQueuedWriteBlockedAfterRevoke(t *testing.T) {
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	var writes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("_tag") {
+		case "login_token_json":
+			_ = json.NewEncoder(w).Encode(map[string]any{"_sessionToken": "t1", "logintoken": "s1"})
+		case "login_entry":
+			_ = json.NewEncoder(w).Encode(map[string]any{"sess_token": "t2", "login_need_refresh": true})
+		case "natmode_data":
+			if r.Method == http.MethodPost {
+				writes.Add(1)
+				_, _ = w.Write([]byte(`<ajax_response_xml_root><IF_ERRORID>0</IF_ERRORID><IF_ERRORSTR>SUCC</IF_ERRORSTR></ajax_response_xml_root>`))
+				return
+			}
+			select {
+			case <-inFlight:
+			default:
+				close(inFlight)
+			}
+			<-release
+			_, _ = w.Write([]byte(`<ajax_response_xml_root><IF_ERRORID>0</IF_ERRORID><IF_ERRORSTR>SUCC</IF_ERRORSTR><OBJ_FW_NATMODE_ID><Instance><ParaName>NatMode</ParaName><ParaValue>3</ParaValue></Instance></OBJ_FW_NATMODE_ID></ajax_response_xml_root>`))
+		case "vue_logout_data", "logout_entry":
+			_ = json.NewEncoder(w).Encode(map[string]any{"need_refresh": true})
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	credPath := filepath.Join(t.TempDir(), "stock-web.cred")
+	if err := stockweb.NewCredStore(credPath).Save(stockweb.Credential{Password: "pw"}); err != nil {
+		t.Fatal(err)
+	}
+	sw := stockweb.NewService(stockweb.ServiceOptions{BaseURL: srv.URL, CredPath: credPath})
+	a := newFeatureApp(t, nil, func(o *Options) { o.StockWeb = sw })
+	enTrue, enFalse := true, false
+	if _, err := a.UpdateAI(server.AIPatch{Enabled: &enTrue, AllowWrite: &enTrue, AllowStockWeb: &enTrue}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a read session that holds stockweb's session mutex.
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := a.ReadStockWeb(context.Background(), []string{"nat_mode"})
+		readDone <- err
+	}()
+	<-inFlight
+
+	// Queue a write behind the session mutex, then revoke AllowStockWeb before releasing the mutex.
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := a.ManageStockWeb(context.Background(), stockweb.ManageRequest{
+			Target:  "nat_mode",
+			NATMode: "fullcone",
+			DryRun:  false,
+		})
+		writeDone <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	if _, err := a.UpdateAI(server.AIPatch{AllowStockWeb: &enFalse}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+
+	if err := <-readDone; err != nil {
+		t.Fatalf("in-flight read failed: %v", err)
+	}
+	if err := <-writeDone; err == nil || !strings.Contains(err.Error(), "已关闭") {
+		t.Fatalf("queued write should abort after revoke, got err=%v", err)
+	}
+	if writes.Load() != 0 {
+		t.Fatalf("revoked queued write hit stock router %d times", writes.Load())
 	}
 }

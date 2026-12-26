@@ -30,7 +30,14 @@ export type AIAuditEvent = {
   duration_ms?: number
 }
 
-export type AIToolCategory = 'system' | 'network' | 'dns_adblock' | 'devices_config' | 'stock_diagnostics' | 'stock_tuning'
+export type AIToolCategory =
+  | 'system'
+  | 'network'
+  | 'dns_adblock'
+  | 'devices_config'
+  | 'stock_diagnostics'
+  | 'stock_tuning'
+  | 'stock_web'
 
 export type AIToolItem = {
   name: string
@@ -39,7 +46,18 @@ export type AIToolItem = {
   description: string
   write: boolean
   stock_tuning?: boolean
+  stock_web?: boolean
   enabled: boolean
+}
+
+export type StockWebStatus = {
+  supported: boolean
+  enabled: boolean
+  credential_saved: boolean
+  verified_at?: string
+  model?: string
+  firmware?: string
+  last_error?: string
 }
 
 export type StockTuningPendingTx = {
@@ -73,6 +91,7 @@ export type AIStatus = {
   enabled: boolean
   allow_write: boolean
   allow_stock_tuning?: boolean
+  allow_stock_web?: boolean
   configured: boolean
   token?: string
   masked_token?: string
@@ -81,6 +100,7 @@ export type AIStatus = {
   read_tools: number
   write_tools: number
   stock_tools?: number
+  stock_web_tools?: number
   enabled_tool_count?: number
   enabled_read_tools?: number
   enabled_write_tools?: number
@@ -97,6 +117,7 @@ export type AIStatus = {
   }[]
   tools?: AIToolItem[]
   stock_tuning?: StockTuningStatus
+  stock_web?: StockWebStatus
   last_used_at?: string
   last_client_ip?: string
   total_calls: number
@@ -108,6 +129,7 @@ export type AIPatch = {
   enabled?: boolean
   allow_write?: boolean
   allow_stock_tuning?: boolean
+  allow_stock_web?: boolean
   disabled_tools?: string[]
 }
 
@@ -130,9 +152,11 @@ export type AIClientGuide = {
 export const AI_TOKEN_PLACEHOLDER = '<YOUR_AI_TOKEN>'
 export const DEFAULT_AI_ENDPOINT_PATH = '/api/v1/mcp'
 export const DEFAULT_AI_ORIGIN = 'http://192.168.5.1:9099'
-export const DEFAULT_AI_READ_TOOLS = 18
-export const DEFAULT_AI_WRITE_TOOLS = 12
+export const DEFAULT_AI_READ_TOOLS = 19
+export const DEFAULT_AI_STD_READ_TOOLS = 18
+export const DEFAULT_AI_WRITE_TOOLS = 13
 export const DEFAULT_AI_STOCK_TOOLS = 6
+export const DEFAULT_AI_STOCK_WEB_TOOLS = 2
 export const DEFAULT_AI_TOOL_COUNT = DEFAULT_AI_READ_TOOLS + DEFAULT_AI_WRITE_TOOLS
 export const AI_IDLE_POLL_MS = 15000
 export const AI_PENDING_POLL_MS = 2000
@@ -195,18 +219,32 @@ export function resolveAIPollMs(hasPending: boolean): number {
 }
 
 export function resolveUnlockableToolCount(
-  status?: Pick<AIStatus, 'allow_stock_tuning' | 'tool_count' | 'read_tools' | 'write_tools' | 'stock_tools' | 'tools'>,
+  status?: Pick<
+    AIStatus,
+    | 'allow_stock_tuning'
+    | 'allow_stock_web'
+    | 'tool_count'
+    | 'read_tools'
+    | 'write_tools'
+    | 'stock_tools'
+    | 'stock_web_tools'
+    | 'tools'
+  >,
 ): number {
   const allowStock = !!status?.allow_stock_tuning
+  const allowStockWeb = !!status?.allow_stock_web
   if (status?.tools && status.tools.length > 0) {
-    return status.tools.filter((item) => !item.stock_tuning || allowStock).length
+    return status.tools.filter((item) => (!item.stock_tuning || allowStock) && (!item.stock_web || allowStockWeb)).length
   }
   const readTools = status?.read_tools ?? DEFAULT_AI_READ_TOOLS
   const writeTools = status?.write_tools ?? DEFAULT_AI_WRITE_TOOLS
   const total = status?.tool_count ?? readTools + writeTools
-  if (allowStock) return total
   const stockTools = status?.stock_tools ?? (status?.tool_count == null ? DEFAULT_AI_STOCK_TOOLS : 0)
-  return Math.max(0, total - stockTools)
+  const stockWebTools = status?.stock_web_tools ?? (status?.tool_count == null ? DEFAULT_AI_STOCK_WEB_TOOLS : 0)
+  let locked = 0
+  if (!allowStock) locked += stockTools
+  if (!allowStockWeb) locked += stockWebTools
+  return Math.max(0, total - locked)
 }
 
 export function formatStockActionToast(
@@ -246,6 +284,11 @@ export const AI_TOOL_CATEGORIES: readonly {
     id: 'stock_tuning',
     label: '原厂设置调优',
     hint: '调整 Wi-Fi 信道、静态 IP、端口转发与网络参数，高风险修改自带 60 秒回滚保护',
+  },
+  {
+    id: 'stock_web',
+    label: '原厂网页接口（:80）',
+    hint: '按需登录原厂后台管理 NAT 类型、防火墙、定时重启、Mesh 漫游、DMZ、按 MAC 限速与 Samba 开关',
   },
 ]
 
@@ -320,9 +363,11 @@ export function resolveAIStatusBadge(
     | 'enabled'
     | 'allow_write'
     | 'allow_stock_tuning'
+    | 'allow_stock_web'
     | 'tool_count'
     | 'read_tools'
     | 'stock_tools'
+    | 'stock_web_tools'
     | 'enabled_tool_count'
     | 'enabled_read_tools'
     | 'enabled_write_tools'
@@ -335,6 +380,11 @@ export function resolveAIStatusBadge(
   const total = status.tool_count ?? DEFAULT_AI_TOOL_COUNT
   const readTotal = status.read_tools ?? DEFAULT_AI_READ_TOOLS
   const stockTotal = status.stock_tools ?? (status.tool_count == null ? DEFAULT_AI_STOCK_TOOLS : 0)
+  const stockWebTotal = status.stock_web_tools ?? (status.tool_count == null ? DEFAULT_AI_STOCK_WEB_TOOLS : 0)
+  const lockedStock = status.allow_stock_tuning ? 0 : stockTotal
+  const lockedWeb = status.allow_stock_web ? 0 : stockWebTotal
+  const unlockableTotal = Math.max(0, total - lockedStock - lockedWeb)
+  const effectiveReadTotal = status.allow_stock_web ? readTotal : Math.max(0, readTotal - (stockWebTotal > 0 ? 1 : 0))
   if (typeof status.enabled_tool_count === 'number') {
     const enabledTotal = status.enabled_tool_count
     const enabledRead = status.enabled_read_tools ?? 0
@@ -343,18 +393,18 @@ export function resolveAIStatusBadge(
     if (enabledWrite === 0) {
       return {
         tone: 'blue',
-        label: enabledRead === readTotal ? t.aiStatusReadOnly : `已启用 · 只读 (${enabledRead}/${readTotal})`,
+        label: enabledRead === effectiveReadTotal ? t.aiStatusReadOnly : `已启用 · 只读 (${enabledRead}/${effectiveReadTotal})`,
       }
     }
-    if (status.allow_stock_tuning && enabledTotal === total) {
+    if ((status.allow_stock_tuning || status.allow_stock_web) && enabledTotal === unlockableTotal) {
       return { tone: 'amber', label: '已启用 · 含原厂设置' }
     }
-    if (enabledTotal === total || (!status.allow_stock_tuning && stockTotal > 0 && enabledTotal === total - stockTotal)) {
+    if (enabledTotal === unlockableTotal) {
       return { tone: 'green', label: t.aiStatusFull }
     }
     return { tone: 'green', label: `已启用 · 自定义 (${enabledTotal}/${total})` }
   }
-  if (status.allow_stock_tuning) return { tone: 'amber', label: '已启用 · 含原厂设置' }
+  if (status.allow_stock_tuning || status.allow_stock_web) return { tone: 'amber', label: '已启用 · 含原厂设置' }
   if (status.allow_write) return { tone: 'green', label: t.aiStatusFull }
   return { tone: 'blue', label: t.aiStatusReadOnly }
 }
@@ -372,12 +422,35 @@ export function resolveStockTuningBadge(status?: Pick<AIStatus, 'allow_stock_tun
   return { tone: 'muted', label: '未开启' }
 }
 
-export function groupAITools(tools: readonly AIToolItem[], allowStockTuning = true, stockTuningSupported = true) {
+export function resolveStockWebBadge(status?: Pick<AIStatus, 'allow_stock_web' | 'stock_web'>): {
+  tone: 'muted' | 'blue' | 'green' | 'amber'
+  label: string
+} {
+  if (status?.allow_stock_web && status.stock_web?.credential_saved) {
+    return status.stock_web.last_error ? { tone: 'amber', label: '密码需重验' } : { tone: 'green', label: '已验证开启' }
+  }
+  if (status?.stock_web?.credential_saved) {
+    return { tone: 'blue', label: '已存密码 · 未开启' }
+  }
+  return { tone: 'muted', label: '未开启' }
+}
+
+export function groupAITools(
+  tools: readonly AIToolItem[],
+  allowStockTuning = true,
+  stockTuningSupported = true,
+  allowStockWeb = false,
+  stockWebSupported = true,
+) {
   const normalized = tools.map(resolveAIToolItem)
-  return AI_TOOL_CATEGORIES.filter((cat) => stockTuningSupported || cat.id !== 'stock_tuning')
+  return AI_TOOL_CATEGORIES.filter(
+    (cat) => (stockTuningSupported || cat.id !== 'stock_tuning') && (stockWebSupported || cat.id !== 'stock_web'),
+  )
     .map((cat) => {
       const items = normalized.filter((item) => item.category === cat.id)
-      const unlockableItems = items.filter((item) => !item.stock_tuning || allowStockTuning)
+      const unlockableItems = items.filter(
+        (item) => (!item.stock_tuning || allowStockTuning) && (!item.stock_web || allowStockWeb),
+      )
       const enabledCount = items.filter((item) => item.enabled).length
       const enabledUnlockableCount = unlockableItems.filter((item) => item.enabled).length
       const unlockableCount = unlockableItems.length
@@ -407,8 +480,11 @@ function selectionPatch(
   nextEnabled: boolean,
   allowStockTuning: boolean,
   disabled?: readonly string[],
+  allowStockWeb = false,
 ): AIPatch {
-  const available = tools.filter((item) => !item.stock_tuning || allowStockTuning)
+  const available = tools.filter(
+    (item) => (!item.stock_tuning || allowStockTuning) && (!item.stock_web || allowStockWeb),
+  )
   const targets = available.filter(matches)
   const off = new Set(disabled ?? available.filter((item) => !item.enabled).map((item) => item.name))
   const changesWrite = targets.some((item) => item.write)
@@ -435,8 +511,9 @@ export function buildToolTogglePatch(
   nextEnabled: boolean,
   allowStockTuning = true,
   disabled?: readonly string[],
+  allowStockWeb = false,
 ): AIPatch {
-  return selectionPatch(tools, (item) => item.name === targetName, nextEnabled, allowStockTuning, disabled)
+  return selectionPatch(tools, (item) => item.name === targetName, nextEnabled, allowStockTuning, disabled, allowStockWeb)
 }
 
 export function buildCategoryTogglePatch(
@@ -445,19 +522,30 @@ export function buildCategoryTogglePatch(
   nextEnabled: boolean,
   allowStockTuning = true,
   disabled?: readonly string[],
+  allowStockWeb = false,
 ): AIPatch {
-  return selectionPatch(tools, (item) => resolveAIToolCategory(item) === category, nextEnabled, allowStockTuning, disabled)
+  return selectionPatch(
+    tools,
+    (item) => resolveAIToolCategory(item) === category,
+    nextEnabled,
+    allowStockTuning,
+    disabled,
+    allowStockWeb,
+  )
 }
 
 export function buildAllowWriteTogglePatch(
   tools: readonly AIToolItem[],
   nextAllowWrite: boolean,
   disabled: readonly string[] = [],
+  _allowStockWeb = false,
 ): AIPatch {
   if (tools.length === 0) return { allow_write: nextAllowWrite }
-  // The general write switch does not opt in to stock tuning.
+  // The general write switch preserves explicit exclusions on stock tuning and stock web tools.
   const off = tools.filter((item) =>
-    item.stock_tuning ? disabled.includes(item.name) : !item.write && !item.enabled,
+    item.stock_tuning || item.stock_web
+      ? disabled.includes(item.name)
+      : !item.write && !item.enabled,
   )
   return { allow_write: nextAllowWrite, disabled_tools: off.map((item) => item.name).sort() }
 }
@@ -467,10 +555,16 @@ export function buildToolPresetPatch(
   preset: 'all' | 'readonly' | 'none',
   allowStockTuning = true,
   disabled: readonly string[] = [],
+  allowStockWeb = false,
 ): AIPatch {
   const off = tools.filter((item) => {
-    if (item.stock_tuning && !allowStockTuning) return disabled.includes(item.name)
-    return preset === 'none' || (preset === 'readonly' && item.stock_tuning && disabled.includes(item.name))
+    if ((item.stock_tuning && !allowStockTuning) || (item.stock_web && !allowStockWeb)) {
+      return disabled.includes(item.name)
+    }
+    return (
+      preset === 'none' ||
+      (preset === 'readonly' && (item.stock_tuning || (item.stock_web && item.write)) && disabled.includes(item.name))
+    )
   })
   return { allow_write: preset === 'all', disabled_tools: off.map((item) => item.name).sort() }
 }
@@ -818,7 +912,11 @@ export function AICard() {
   const [busyOp, setBusyOp] = useState('')
   const [revealed, setRevealed] = useState(false)
   const [clientTab, setClientTab] = useState<AIClientTab>('generic')
-  const [pendingConfirm, setPendingConfirm] = useState<'rotate' | 'revoke' | 'enable_stock_tuning' | 'rollback_all'>()
+  const [pendingConfirm, setPendingConfirm] = useState<
+    'rotate' | 'revoke' | 'enable_stock_tuning' | 'rollback_all' | 'verify_stock_web' | 'clear_stock_web'
+  >()
+  const [stockWebPassword, setStockWebPassword] = useState('')
+  const [stockWebErr, setStockWebErr] = useState<string>()
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
   const [stockWarnings, setStockWarnings] = useState<string[]>([])
   const [liveRemaining, setLiveRemaining] = useState(0)
@@ -826,6 +924,13 @@ export function AICard() {
   useEffect(() => {
     setLatest(undefined)
   }, [remote.data])
+
+  useEffect(() => {
+    if (pendingConfirm !== 'verify_stock_web') {
+      setStockWebPassword('')
+      setStockWebErr(undefined)
+    }
+  }, [pendingConfirm])
 
   const data = latest ?? remote.data
   useEffect(() => {
@@ -837,6 +942,9 @@ export function AICard() {
   const stockPending = stockStatus?.pending ?? null
   const stockTuningSupported = sysInfo.data?.features?.stock_tuning !== false
   const allowStockTuning = stockTuningSupported && !!data?.allow_stock_tuning
+  const stockWebStatus = data?.stock_web
+  const stockWebSupported = stockWebStatus ? stockWebStatus.supported : stockTuningSupported
+  const allowStockWeb = stockWebSupported && !!data?.allow_stock_web && !!stockWebStatus?.credential_saved
   const pendingActive = !!stockPending
   const pendingTxId = resolveStockPendingTxId(stockPending)
   const pendingStage = (stockPending?.stage || '').trim()
@@ -872,6 +980,7 @@ export function AICard() {
   const pendingControls = resolveStockPendingControls(stockPending, busy)
   const badge = resolveAIStatusBadge(data)
   const stockBadge = resolveStockTuningBadge(data)
+  const stockWebBadge = resolveStockWebBadge(data)
   const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : DEFAULT_AI_ORIGIN
   const endpointURL = buildEndpointURL(origin, data?.endpoint_path)
   const readTools = data?.read_tools ?? DEFAULT_AI_READ_TOOLS
@@ -879,7 +988,7 @@ export function AICard() {
   const stockTools = data?.stock_tools ?? DEFAULT_AI_STOCK_TOOLS
   const toolCount = data?.tool_count ?? readTools + writeTools
   const tools = data?.tools ?? []
-  const toolGroups = groupAITools(tools, allowStockTuning, stockTuningSupported)
+  const toolGroups = groupAITools(tools, allowStockTuning, stockTuningSupported, allowStockWeb, stockWebSupported)
   const visibleToolCount = toolGroups.reduce((sum, group) => sum + group.totalCount, 0) || toolCount
   const unlockableToolCount = resolveUnlockableToolCount(data)
   const enabledReadTools = data?.enabled_read_tools ?? readTools
@@ -923,7 +1032,7 @@ export function AICard() {
   }
 
   function toggleAllowWrite(nextAllowWrite: boolean) {
-    const patch = buildAllowWriteTogglePatch(tools, nextAllowWrite, data?.disabled_tools)
+    const patch = buildAllowWriteTogglePatch(tools, nextAllowWrite, data?.disabled_tools, allowStockWeb)
     runOp(
       'allow_write',
       () => api<AIStatus>('/ai', 'PATCH', patch),
@@ -932,7 +1041,7 @@ export function AICard() {
   }
 
   function toggleSingleTool(tool: AIToolItem, nextEnabled: boolean) {
-    const patch = buildToolTogglePatch(tools, tool.name, nextEnabled, allowStockTuning, data?.disabled_tools)
+    const patch = buildToolTogglePatch(tools, tool.name, nextEnabled, allowStockTuning, data?.disabled_tools, allowStockWeb)
     runOp(
       `tool:${tool.name}`,
       () => api<AIStatus>('/ai', 'PATCH', patch),
@@ -941,7 +1050,14 @@ export function AICard() {
   }
 
   function toggleCategory(category: AIToolCategory, label: string, nextEnabled: boolean, hasLocked = false) {
-    const patch = buildCategoryTogglePatch(tools, category, nextEnabled, allowStockTuning, data?.disabled_tools)
+    const patch = buildCategoryTogglePatch(
+      tools,
+      category,
+      nextEnabled,
+      allowStockTuning,
+      data?.disabled_tools,
+      allowStockWeb,
+    )
     runOp(
       `cat:${category}`,
       () => api<AIStatus>('/ai', 'PATCH', patch),
@@ -983,6 +1099,83 @@ export function AICard() {
       setPendingConfirm(undefined)
       toggleStockTuning(false)
     }
+  }
+
+  function handleStockWebToggle(e: JSX.TargetedEvent<HTMLInputElement, Event>) {
+    const next = e.currentTarget.checked
+    if (next && !allowStockWeb) {
+      if (stockWebStatus?.credential_saved) {
+        setBusyOp('stock_web_verify')
+        setStockWebErr(undefined)
+        void action.run(async () => {
+          try {
+            const updated = await api<AIStatus>('/ai/stock-web/verify', 'POST', { use_saved: true, enable: true })
+            setLatest(updated)
+            setPendingConfirm(undefined)
+            void remote.reload()
+          } catch (err) {
+            setStockWebPassword('')
+            setStockWebErr(err instanceof Error ? err.message : String(err))
+            setPendingConfirm('verify_stock_web')
+            throw err
+          } finally {
+            setBusyOp('')
+          }
+        }, '原厂密码验证通过，已开启原厂网页接口')
+        return
+      }
+      e.currentTarget.checked = false
+      setStockWebPassword('')
+      setStockWebErr(undefined)
+      setPendingConfirm('verify_stock_web')
+      return
+    }
+    if (!next && allowStockWeb) {
+      setPendingConfirm(undefined)
+      runOp(
+        'stock_web_off',
+        () => api<AIStatus>('/ai', 'PATCH', { allow_stock_web: false } satisfies AIPatch),
+        '已关闭「允许 AI 调用原厂网页接口（:80）」',
+      )
+    }
+  }
+
+  function submitStockWebVerify() {
+    const password = stockWebPassword
+    if (!password.trim()) {
+      setStockWebErr('请输入路由器原厂管理后台密码')
+      return
+    }
+    setBusyOp('stock_web_verify')
+    setStockWebErr(undefined)
+    void action.run(async () => {
+      try {
+        const next = await api<AIStatus>('/ai/stock-web/verify', 'POST', { password, enable: true })
+        setLatest(next)
+        setStockWebPassword('')
+        setStockWebErr(undefined)
+        setPendingConfirm(undefined)
+        void remote.reload()
+      } catch (err) {
+        setStockWebPassword('')
+        setStockWebErr(err instanceof Error ? err.message : String(err))
+        throw err
+      } finally {
+        setBusyOp('')
+      }
+    }, '原厂密码验证通过并已开启原厂网页接口')
+  }
+
+  function confirmClearStockWebCred() {
+    runOp(
+      'stock_web_clear',
+      () => api<AIStatus>('/ai/stock-web/credential', 'DELETE'),
+      '已清除原厂后台密码并关闭原厂网页接口',
+      () => {
+        setStockWebPassword('')
+        setPendingConfirm(undefined)
+      },
+    )
   }
 
   function runStockAction(op: string, path: string, body: unknown, fallbackMsg: string) {
@@ -1027,7 +1220,7 @@ export function AICard() {
   }
 
   function applyPreset(preset: 'all' | 'readonly' | 'none') {
-    const patch = buildToolPresetPatch(tools, preset, allowStockTuning, data?.disabled_tools)
+    const patch = buildToolPresetPatch(tools, preset, allowStockTuning, data?.disabled_tools, allowStockWeb)
     const msg =
       preset === 'all'
         ? '已开放可用的内置工具'
@@ -1097,7 +1290,7 @@ export function AICard() {
       }
     >
       <small class="muted">
-        在局域网内通过局域网 AI 接口 (MCP) 或 ZTEPlus 工具箱接入 AI 助手，支持实时排查网络、查看域名过滤与调整设置。默认只读（仅开放 {DEFAULT_AI_READ_TOOLS} 项只读诊断工具，配置修改默认关闭），仅限局域网访问并受访问令牌保护。
+        在局域网内通过局域网 AI 接口 (MCP) 或 ZTEPlus 工具箱接入 AI 助手，支持实时排查网络、查看域名过滤与调整设置。默认只读（仅开放 {DEFAULT_AI_STD_READ_TOOLS} 项只读诊断工具，配置修改默认关闭），仅限局域网访问并受访问令牌保护。
       </small>
 
       <Failure error={remote.error} retry={remote.reload} />
@@ -1110,7 +1303,7 @@ export function AICard() {
               <small class="shrink">
                 {data.configured
                   ? 'AI / MCP 接入已暂停，当前客户端请求将返回 403；原有令牌与工具勾选已保留，点击右侧按钮可直接恢复。'
-                  : '启用后将自动生成 32 字节 Bearer 令牌并开启 /api/v1/mcp 接入点；未启用时零密钥落盘、零后台开销。'}
+                  : '首次启用时生成 MCP Bearer 令牌。原厂网页密码单独保存在 stock-web.cred，关闭 MCP 后仍需单独清除。'}
               </small>
               <Button
                 kind="primary"
@@ -1405,6 +1598,134 @@ export function AICard() {
               </div>
             )}
 
+            {stockWebSupported && (
+              <div class="ai-stock-inline">
+                <div class="ai-stock-inline-head">
+                  <span class="ai-stock-inline-label">
+                    <span>允许 AI 调用原厂网页接口（:80）</span>
+                    <Badge tone={stockWebBadge.tone}>{stockWebBadge.label}</Badge>
+                  </span>
+                  <Toggle
+                    label=""
+                    aria-label="允许 AI 调用原厂网页接口"
+                    checked={allowStockWeb}
+                    disabled={busy}
+                    onChange={handleStockWebToggle}
+                  />
+                </div>
+                <small class="muted">
+                  {allowStockWeb
+                    ? '开启后长期有效；AI 可按需登录本机原厂后台查询/调整 NAT 类型、防火墙、定时重启、Mesh 漫游、DMZ、按 MAC 限速与 Samba 开关，用完即退（写操作需同时开启「允许 AI 修改配置」）。'
+                    : '默认关闭；开启时需现场验证原厂后台密码（仅存独立 0600 文件，不进面板备份/快照与整机归档，也不暴露给 AI，开启后不设自动重锁）。'}
+                </small>
+                {stockWebStatus?.credential_saved && (stockWebStatus.model || stockWebStatus.verified_at) && (
+                  <small class="muted">
+                    {[stockWebStatus.model, stockWebStatus.firmware, stockWebStatus.verified_at ? `已验证 ${time(stockWebStatus.verified_at)}` : '']
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </small>
+                )}
+                {stockWebStatus?.last_error && (
+                  <div class="hint amber" role="status">
+                    {stockWebStatus.last_error}
+                  </div>
+                )}
+
+                {pendingConfirm === 'verify_stock_web' && (
+                  <div class="ai-confirm" role="region" aria-label="验证原厂管理密码">
+                    <div class="stack tight" style={{ flex: '1 1 240px' }}>
+                      <small>
+                        {typeof window !== 'undefined' && window.location.protocol !== 'https:'
+                          ? '当前为局域网 HTTP 访问，原厂密码将以明文提交至本机路由器，建议仅在可信局域网或加密隧道下操作。系统将现场登录本机 :80 验证有效并立即登出后再保存：'
+                          : '请输入原厂管理后台密码，系统将现场登录本机 `:80` 验证有效并立即登出后再保存：'}
+                      </small>
+                      <input
+                        type="password"
+                        value={stockWebPassword}
+                        placeholder="路由器原厂管理后台密码"
+                        autoComplete="current-password"
+                        disabled={busy}
+                        onInput={(e) => setStockWebPassword(e.currentTarget.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            submitStockWebVerify()
+                          }
+                        }}
+                      />
+                      {stockWebErr && <small class="red" role="alert">{stockWebErr}</small>}
+                    </div>
+                    <div class="actions">
+                      <Button
+                        kind="ghost"
+                        disabled={busy}
+                        onClick={() => {
+                          setStockWebPassword('')
+                          setPendingConfirm(undefined)
+                        }}
+                      >
+                        {t.cancel}
+                      </Button>
+                      <Button
+                        kind="primary"
+                        busy={busyOp === 'stock_web_verify'}
+                        disabled={busy || !stockWebPassword.trim()}
+                        onClick={submitStockWebVerify}
+                      >
+                        验证并开启
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {stockWebStatus?.credential_saved && pendingConfirm !== 'verify_stock_web' && (
+                  <div class="row wrap ai-stock-actions">
+                    <Button
+                      kind="ghost"
+                      class="inline-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        setStockWebPassword('')
+                        setPendingConfirm('verify_stock_web')
+                      }}
+                    >
+                      更新原厂密码
+                    </Button>
+                    <Button
+                      kind="ghost"
+                      class="inline-btn red"
+                      disabled={busy}
+                      onClick={() => setPendingConfirm(pendingConfirm === 'clear_stock_web' ? undefined : 'clear_stock_web')}
+                    >
+                      清除已存密码
+                    </Button>
+                  </div>
+                )}
+
+                {pendingConfirm === 'clear_stock_web' && (
+                  <div class="ai-confirm danger" role="alert">
+                    <div class="ai-confirm-copy">
+                      <AlertTriangle />
+                      <small>确认删除本机保存的原厂后台密码并立即关闭原厂网页接口？</small>
+                    </div>
+                    <div class="actions">
+                      <Button kind="ghost" disabled={busy} onClick={() => setPendingConfirm(undefined)}>
+                        {t.cancel}
+                      </Button>
+                      <Button
+                        kind="danger"
+                        busy={busyOp === 'stock_web_clear'}
+                        disabled={busy}
+                        onClick={confirmClearStockWebCred}
+                      >
+                        确认清除
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {toolGroups.length > 0 && (
               <div class="ai-tool-groups">
                 {toolGroups.map((group) => {
@@ -1455,8 +1776,36 @@ export function AICard() {
                                 <div class="row wrap ai-tool-item-top">
                                   <span class="ai-tool-label">{tool.label}</span>
                                   <code class="ai-tool-id">{tool.name}</code>
-                                  <Badge tone={tool.stock_tuning ? (allowStockTuning ? 'amber' : 'muted') : tool.write ? 'amber' : 'blue'}>
-                                    {tool.stock_tuning ? (allowStockTuning ? '原厂设置' : '未开启') : tool.write ? '配置修改' : '只读诊断'}
+                                  <Badge
+                                    tone={
+                                      tool.stock_tuning
+                                        ? allowStockTuning
+                                          ? 'amber'
+                                          : 'muted'
+                                        : tool.stock_web
+                                          ? allowStockWeb
+                                            ? tool.write
+                                              ? 'amber'
+                                              : 'blue'
+                                            : 'muted'
+                                          : tool.write
+                                            ? 'amber'
+                                            : 'blue'
+                                    }
+                                  >
+                                    {tool.stock_tuning
+                                      ? allowStockTuning
+                                        ? '原厂设置'
+                                        : '未开启'
+                                      : tool.stock_web
+                                        ? allowStockWeb
+                                          ? tool.write
+                                            ? '原厂网页写'
+                                            : '原厂网页读'
+                                          : '未验证'
+                                        : tool.write
+                                          ? '配置修改'
+                                          : '只读诊断'}
                                   </Badge>
                                 </div>
                                 <small class="muted">{tool.description}</small>
@@ -1466,7 +1815,11 @@ export function AICard() {
                                   label=""
                                   aria-label={`启用工具 ${tool.label}`}
                                   checked={tool.enabled}
-                                  disabled={busy || (!!tool.stock_tuning && !allowStockTuning)}
+                                  disabled={
+                                    busy ||
+                                    (!!tool.stock_tuning && !allowStockTuning) ||
+                                    (!!tool.stock_web && !allowStockWeb)
+                                  }
                                   onChange={(e) => toggleSingleTool(tool, e.currentTarget.checked)}
                                 />
                               </div>

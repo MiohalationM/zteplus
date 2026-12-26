@@ -34,6 +34,7 @@ import (
 	"zteplus/internal/server"
 	"zteplus/internal/stewards"
 	"zteplus/internal/stocktune"
+	"zteplus/internal/stockweb"
 	"zteplus/internal/timeline"
 	"zteplus/internal/util"
 	"zteplus/internal/wifi"
@@ -104,6 +105,8 @@ type Options struct {
 	DoctorDNS  func(context.Context) ([]string, error)
 	// StockTune overrides the stock system telemetry/tuning engine (tests).
 	StockTune *stocktune.Engine
+	// StockWeb overrides the local stock :80 web admin service (tests).
+	StockWeb *stockweb.Service
 }
 
 // GuardPlane is the subset SecGuard needs.  It is a separate interface so the
@@ -155,6 +158,8 @@ type App struct {
 	mesh           *stewards.MeshObserver
 	pluginHost     pluginHost
 	stock          *stocktune.Engine
+	stockWebMu     sync.Mutex
+	stockWeb       *stockweb.Service
 
 	hwMu        sync.Mutex
 	hwRefreshMu sync.Mutex // prevents concurrent 2s subprocess probes without blocking hwMu readers
@@ -231,18 +236,19 @@ type App struct {
 
 	// Shared scratch peaks. Never block waiting for this lock: a slow
 	// upload can own it before entering the plugin lifecycle lock.
-	packageWork        sync.Mutex
-	updateOpMu         sync.Mutex
-	updateMu           sync.Mutex
-	updatePending      *updatePending
-	updatePendingFlag  atomic.Bool
-	updateLastCheck    *server.UpdateCheck
-	updateLastCheckErr string
-	updateCheckGen     uint64
-	updateCheckCancel  context.CancelFunc
-	updateHealthCheck  func(context.Context) error
-	updateRestartHook  func()
-	updateStopHook     func()
+	packageWork         sync.Mutex
+	updateOpMu          sync.Mutex
+	updateMu            sync.Mutex
+	updatePending       *updatePending
+	updatePendingFlag   atomic.Bool
+	updateLastCheck     *server.UpdateCheck
+	updateLastCheckErr  string
+	updateTmpfsGrowNote string
+	updateCheckGen      uint64
+	updateCheckCancel   context.CancelFunc
+	updateHealthCheck   func(context.Context) error
+	updateRestartHook   func()
+	updateStopHook      func()
 
 	dpEngineFailed atomic.Bool
 	dpEngineErrMu  sync.RWMutex
@@ -537,6 +543,14 @@ func New(opts Options) (*App, error) {
 			stOpts.SkipProbe = true
 		}
 		a.stock = stocktune.NewEngine(stOpts)
+	}
+	if opts.StockWeb != nil {
+		a.stockWeb = opts.StockWeb
+	} else if a.plat == nil || a.plat.SupportsStockTuning() {
+		a.stockWeb = stockweb.NewService(stockweb.ServiceOptions{
+			CredPath: filepath.Join(filepath.Dir(store.Path()), "stock-web.cred"),
+			Now:      a.now,
+		})
 	}
 	return a, nil
 }

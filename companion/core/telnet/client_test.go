@@ -813,3 +813,42 @@ func TestRunBackgroundCommandOmitsIllegalAmpSemicolon(t *testing.T) {
 		t.Fatalf("wrapped command contains illegal POSIX '&;' syntax: %q", seen[0])
 	}
 }
+
+func TestRunWithTimeoutPreservesConfiguredMinimum(t *testing.T) {
+	srv := newMockServer(t)
+	srv.mu.Lock()
+	srv.commands["echo fast"] = mockResult{stdout: "fast", code: 0}
+	srv.mu.Unlock()
+	host, port := srv.addr()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, Config{
+		Host:         host,
+		Port:         port,
+		Password:     srv.password,
+		Timeout:      400 * time.Millisecond,
+		LoginTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	out, _, code, err := c.RunWithTimeout(context.Background(), "echo fast", 25*time.Second)
+	if err != nil || code != 0 || out != "fast" {
+		t.Fatalf("RunWithTimeout = (%q, %d, %v), want (fast, 0, nil)", out, code, err)
+	}
+
+	// Passing a smaller timeout than c.cfg.Timeout must NOT shorten the client's configured bound.
+	srv.hang.Store(true)
+	defer srv.hang.Store(false)
+	start := time.Now()
+	_, _, _, err = c.RunWithTimeout(context.Background(), "hang", 50*time.Millisecond)
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("RunWithTimeout(hang) err = %v, want ErrTimeout", err)
+	}
+	if elapsed < 300*time.Millisecond {
+		t.Fatalf("RunWithTimeout shortened configured 400ms timeout to %s", elapsed)
+	}
+}

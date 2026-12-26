@@ -1,3 +1,4 @@
+import { updateDownloads } from './downloads.ts'
 import type { SearchItem } from './shared.ts'
 
 const one = <T extends HTMLElement = HTMLElement>(selector: string, root: ParentNode = document) =>
@@ -166,7 +167,8 @@ if (osCards.length) {
   const ua = navigator.userAgent || ''
   let detected = ''
   if (/Android/i.test(ua)) detected = 'android'
-  else if (/Macintosh|Mac OS X/i.test(ua) && !/iPhone|iPad|iPod/i.test(ua)) detected = 'macos'
+  else if (/iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1)) detected = 'ios'
+  else if (/Macintosh|Mac OS X/i.test(ua)) detected = 'macos'
   else if (/Windows/i.test(ua)) detected = 'windows'
   else if (/Linux/i.test(ua)) detected = 'linux'
 
@@ -183,35 +185,10 @@ if (osCards.length) {
   }
 }
 
-const version = one('#version')
-if (version) {
-  // Prefer dl.zteplus.org (China-friendly Cloudflare edge cache), falling back to GitHub API.
-  const repo = 'MiohalationM/zteplus'
-  const dlOrigin = 'https://dl.zteplus.org'
-  const fetchLatest = () =>
-    fetch(`${dlOrigin}/latest.json`, { signal: AbortSignal.timeout?.(5000) })
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('mirror_status'))))
-      .catch(() =>
-        fetch(`https://api.github.com/repos/${repo}/releases/latest`, { signal: AbortSignal.timeout?.(5000) }).then(
-          (r) => (r.ok ? r.json() : null),
-        ),
-      )
-
-  fetchLatest()
-    .then((data) => {
-      if (!data || !/^v\d+\.\d+\.\d+$/.test(data.tag_name) || !Array.isArray(data.assets)) return
-      const assets = all('[data-asset]')
-      const names = new Set(data.assets.map((a: { name?: string }) => a.name).filter(Boolean))
-      if (!assets.every((el) => names.has(el.dataset.asset))) return
-      const dlBase = `${dlOrigin}/${data.tag_name}/`
-      const ghBase = `https://github.com/${repo}/releases/download/${data.tag_name}/`
-      for (const el of assets) el.setAttribute('href', dlBase + el.dataset.asset)
-      for (const el of all('[data-github-asset]')) el.setAttribute('href', ghBase + el.dataset.githubAsset)
-      version.textContent = `${data.tag_name} · 官方加速分流（dl.zteplus.org）`
-    })
-    .catch(() => {
-      /* Keep links to the pinned release when offline or rate limited. */
-    })
+if (one('#version')) {
+  void updateDownloads(document).catch(() => {
+    // Keep the pinned release when both sources fail.
+  })
 }
 
 // Tactile copy buttons (code blocks & Skill raw copy) with race-free timers & aria-live announcements.
@@ -233,9 +210,10 @@ async function handleCopyClick(button: HTMLElement, text: string, fallbackNode: 
       getSelection()?.removeAllRanges()
       getSelection()?.addRange(range)
     }
-    label.textContent = '已选中，请手动复制'
+    const selected = fallbackNode && getSelection()?.toString() === text
+    label.textContent = selected ? '已选中，请手动复制' : '请手动选择并复制'
     delay = 4000
-    announce('请按快捷键手动复制已选中内容')
+    announce(label.textContent)
   }
   const timer = window.setTimeout(() => {
     label.textContent = idleLabel
@@ -265,7 +243,7 @@ for (const button of all('[data-copy-text]')) {
   button.onclick = () => {
     const value = button.dataset.copyText || ''
     if (!value) return
-    void handleCopyClick(button, value, null, idleLabel)
+    void handleCopyClick(button, value, button.closest('.qr-meta')?.querySelector('code') ?? null, idleLabel)
   }
 }
 

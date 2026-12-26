@@ -2,15 +2,15 @@
 
 **ZTEPlus 是面向自有中兴零售路由器的零刷机本地管理与扩展平台。** 家庭用户在不替换原厂固件的前提下，完整保留原厂 Wi-Fi 驱动与 FFE/NPU 硬件加速，获得严格可逆的安装与恢复、全屋加密 DNS（DoT/DoH）与本地隐私/恶意/追踪域名过滤、设备管控、`.rpkg` 常驻插件生态与 AI MCP 运维能力。
 
-> **当前版本与机型基线**：线上公开发行基线为 **`v2.3.3`**（主程序正式版，插件生态与 USB 外置存储标注 Beta），已完成 **12 款**中兴零售机型登记（其中 **11 款**完成全链路真机闭环验收）与 `ZTEPlus-Lite 0.2.1-beta` ARM64/ARMv5 双架构演进。
+> **当前版本与机型基线**：线上公开发行基线为 **`v2.3.5`**（主程序正式版，插件生态与 USB 外置存储标注 Beta），已完成 **12 款**中兴零售机型登记（其中 **11 款**完成全链路真机闭环验收）与 `ZTEPlus-Lite 0.2.1-beta` ARM64/ARMv5 双架构演进。
 
 | 阅读目的 | 入口 |
 | :--- | :--- |
 | 确认机型支持级别与最低固件 | [兼容性矩阵](COMPATIBILITY.md) · [11 机型真机档案](devices/README.md) |
 | 安装、卸载与紧急救援 | [安装与恢复指南](INSTALL-AND-RESTORE.md) · [ZTEPlus 工具箱](../companion/README.md) |
-| 了解控制面与工具箱设计 | [总体架构设计](design/ARCHITECTURE-DESIGN.md) · [四端工具箱架构](design/COMPANION-ARCHITECTURE.md) |
+| 了解控制面与工具箱设计 | [总体架构设计](design/ARCHITECTURE-DESIGN.md) · [五端工具箱架构](design/COMPANION-ARCHITECTURE.md) |
 | 查阅插件包格式、权限与救援 | [插件 Beta 操作手册](PLUGIN-BETA.md) · [RPKG v1/v1.1/v1.2](design/RPKG-V1.md) · [插件生态与长期兼容](design/PLUGIN-ECOSYSTEM.md) |
-| 查阅历史版本变更与验收记录 | [发行说明（v2.0.0–v2.3.3）](versions/README.md) · [机主复验回执](design/DEVICE-VALIDATION.md) |
+| 查阅历史版本变更与验收记录 | [发行说明（v2.0.0–v2.3.5）](versions/README.md) · [机主复验回执](design/DEVICE-VALIDATION.md) |
 | 本机诊断、自动化与 AI 运维 | [健康中心与自动化](AUTOMATION.md) · [面板、事件时间线与 MCP](design/CONSOLE-AND-TIMELINE.md) |
 
 ---
@@ -81,7 +81,7 @@
 
 ## 5. 当前控制面、工具箱与已发布里程碑
 
-### 5.1 已发布版本演进（`v2.0.0` → `v2.3.3`）
+### 5.1 已发布版本演进（`v2.0.0` → `v2.3.5`）
 
 | 里程碑 | 核心交付 | 状态 |
 | :--- | :--- | :---: |
@@ -93,12 +93,13 @@
 | **`v2.3.1` 面板交互与插件细节修复** | 在线升级解压峰值预检与醒目报错、远程访问/插件界面加载过渡与静态资源私密缓存、侧边栏零闪烁、插件自动注入宿主 `SSL_CERT_FILE` 根证书与官方插件专属加速 | ✅ 已发布 |
 | **`v2.3.2` EasyMesh、双 WAN DNS 与兼容修复** | EasyMesh 子路由状态展示（PR #20）、双 WAN 分出口 DNS 解析与缓存隔离（PR #21）、进入系统页自动检查更新、升级时按空闲内存临时放宽 tmpfs 上限、兼容旁路由 Fake-IP（#19）与工具箱自动升级旧版 SSH 脚本 | ✅ 已发布 |
 | **`v2.3.3` AX5400 Pro+ 适配、规则多线回退与设备图标** | 新增 AX5400 Pro+（`ZXSLC SR6211`）Lite ARM64 适配（PR #22）与 `br0` 晚就绪延迟监听、内置过滤规则官方多线自动回退与 IPv4 优先拨号、设备手动选择图标与向下兼容、`ZTEPlus-Lite 0.2.1-beta` 中文下载排障提示 | ✅ 已发布 |
+| **`v2.3.5` AI 原厂网页接口、USB 迁移与代理更新** | 新增工具箱 iOS 未签名 IPA，修复首次固化 SSH 偶发超时（Issue #29）。新增 AI 原厂 `:80` 网页接口 MCP（独立 `0600` 凭据验证直管 NAT/防火墙/定时重启/Mesh 漫游/DMZ/按 MAC 限速/Samba）、USB 插件闪存↔U 盘双向迁移/去重与可选增量日志归档（PR #28）、联网设备页声明式 `web_ui.device_action` 插件入口（PR #26）、流量页双 WAN 分口展示（PR #24）、在线更新/市场/规则环境变量代理（#27）及 MCP 与面板一致性修复（PR #25） | ✅ 已发布 |
 
 ### 5.2 当前能力基线摘要
 
 - **路由器控制面（`src/zteplus/` + `web/`）**：零第三方依赖单文件 Go 控制面 + 内嵌离线 Preact/Vite 控制台；`:1054` 全屋加密 DNS（DoT/DoH）与零指针紧凑内存 `dnsguard` 过滤（16 槽位 / 17 套预设 / `compact`–`ultra` 四档）；按设备限速/暂停、24h 流量与异常上传预警、防蹭网推送、HA 桥接、IPv6 动态放行墙、WOL、安全护盾与抓包 `netcap`；分档本机快照、便携备份（`ZTEP0`/`ZTEP1`）与 80 字节 `ZTEPSIG1` Ed25519 验签自升级（35s 只读试用 + 零拷贝 `.prev` 自动回退）。
-- **四端独立工具箱（`companion/` + `tools/`）**：覆盖 Windows (`amd64`)、macOS (`arm64`/`amd64`)、Linux (`amd64`/`arm64`) 与 Android (`arm64` APK)，内嵌 3 套 MIT Dropbear 2026.94（含静态 `musl libc` ARM64/ARMv5）；提供离线冷备库、同机身份校验、`standard`/`full` 两档零残留复原与主程序失联时的网络/插件独立救援；`tools/` 保留零 pip 依赖 Python 3.10+ 离线契约与只读巡检工具。
-- **AI 运维与插件生态（`plugins/` + `skills/`）**：原生 `/api/v1/mcp` 提供 30 个路由器工具（18 只读 + 6 标准写 + 6 默认锁定的 Level-3 原厂调优工具）与 `zteplus-tool ctl` / `mcp`；完整版支持 RPKG v1.2 多插件、原生 DNS/`REDIRECT` 钩子与社区市场按架构/空间自动分发，Lite 保留单槽运行与独立救援。
+- **五端独立工具箱（`companion/` + `tools/`）**：覆盖 Windows (`amd64`)、macOS (`arm64`/`amd64`)、Linux (`amd64`/`arm64`)、Android (`arm64` APK) 与 iOS 16+（未签名 IPA），内嵌 3 套 MIT Dropbear 2026.94（含静态 `musl libc` ARM64/ARMv5）；提供离线冷备库、同机身份校验、`standard`/`full` 两档零残留复原与主程序失联时的网络/插件独立救援；`tools/` 保留零 pip 依赖 Python 3.10+ 离线契约与只读巡检工具。
+- **AI 运维与插件生态（`plugins/` + `skills/`）**：原生 `/api/v1/mcp` 提供 32 个路由器工具（18 标准只读 + 6 标准写 + 6 默认锁定的原厂底层调优 + 2 验证原厂密码解锁的原厂网页接口工具）与 `zteplus-tool ctl` / `mcp`；完整版支持 RPKG v1.2 多插件、原生 DNS/`REDIRECT` 钩子与社区市场按架构/空间自动分发，Lite 保留单槽运行与独立救援。
 
 ---
 
@@ -106,7 +107,7 @@
 
 每次正式版本（含 `v2.3.0` 及后续版本）放行均须满足以下离线与真机门禁（早期 `v2.0.0` 逐项验证归档见 [`versions/v2.0.0-validation.md`](versions/v2.0.0-validation.md)）：
 
-- **全量离线 CI 零告警**：`src/zteplus`、`companion` 均须 `gofmt` 零差异、`go vet` 与 `go test -race` 全绿；`web/` 满足零外链且总 gzip `≤ 250 KiB`、单 JS `≤ 100 KiB`；`tools/`（含 `REQUIRE_RPKG_INTEROP=1` 与 11 机型公开契约校验）与 `site/` 全站链接/锚点校验全绿。
+- **全量离线 CI 零告警**：`src/zteplus`、`companion` 均须 `gofmt` 零差异、`go vet` 与 `go test -race` 全绿；`web/` 满足零外链且总 gzip `≤ 250 KiB`、单 JS `≤ 100 KiB`；`tools/`（含 `REQUIRE_RPKG_INTEROP=1` 与 12 机型公开契约校验）与 `site/` 全站链接/锚点校验全绿。
 - **体积、闪存与可逆性守卫**：`src/zteplus/go.mod` 零第三方依赖；Lite ARMv5 严守零 VFP/NEON 与签名后 `≤ 1,730,150 B` 压缩上限；完整版 `/Plugin` 与 Lite `/status` 安装及原地升级后严格保持 `≥ 2.50 MiB` 余量；恢复路径零残留且不破坏原厂固件、Wi-Fi 与 FFE。
 - **构建、签名与隐私合规**：先经 [release-dry-run.yml](../.github/workflows/release-dry-run.yml) 预演再打正式 `v*` tag；逐项核对 `manifest.json`、Ed25519 签名、`SHA256SUMS.txt`、[`SOURCE-OFFER.md`](../SOURCE-OFFER.md) 与 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)；严禁任何真实 `config.bin`、原始 XML、MAC/SN、密码或本地归档入库。
 - **证据分层披露**：严格区分离线回归通过、历史真机记录与本版实机验收，未覆盖的机型或长稳场景（如 USB 长稳、Lite 单槽带载、Android 多机型后台保活）继续如实标明 Beta 或待社区补验。

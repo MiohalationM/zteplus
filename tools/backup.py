@@ -16,12 +16,14 @@ Usage:
 import argparse
 import hashlib
 import http.client
+import io
 import json
 import os
 import posixpath
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from http.cookies import SimpleCookie
 from urllib.parse import urlencode
@@ -152,12 +154,34 @@ def _normalised_member_name(name):
     return norm
 
 
+EXCLUDED_CREDENTIAL_PATTERNS = (
+    "stock-web.cred",
+    ".stock-web.cred.tmp-*",
+)
+
+
+def is_excluded_credential_member(name):
+    """Return True for isolated local credential files that must never enter
+    /Plugin archives or cold backups."""
+    norm = _normalised_member_name(name).rstrip("/")
+    base = posixpath.basename(norm)
+    return base == "stock-web.cred" or base.startswith(".stock-web.cred.tmp-")
+
+
+def build_plugin_tar_cmd(existing_paths):
+    rel_paths = [p.lstrip("/") for p in existing_paths]
+    excludes = " ".join("--exclude='%s'" % pat for pat in EXCLUDED_CREDENTIAL_PATTERNS)
+    return "cd / && tar %s -czf - %s 2>/dev/null" % (excludes, " ".join(rel_paths))
+
+
 def _safe_plugin_member(member):
-    """Reject traversal, absolute/backslash names, devices, FIFOs and links
-    that escape the Plugin/ subtree.  The ORIGINAL member.name is inspected
-    before any `./` stripping."""
+    """Reject traversal, absolute/backslash names, devices, FIFOs, isolated
+    credential files, and links that escape the Plugin/ subtree. The ORIGINAL
+    member.name is inspected before any `./` stripping."""
     name = member.name
     if not name or name.startswith("/") or "\\" in name or "\x00" in name:
+        return False
+    if is_excluded_credential_member(name):
         return False
     norm = _normalised_member_name(name)
     parts = [p for p in norm.split("/") if p]
@@ -178,6 +202,8 @@ def _safe_plugin_member(member):
         else:
             base = posixpath.dirname(norm)
             resolved = posixpath.normpath(posixpath.join(base, target))
+        if is_excluded_credential_member(resolved):
+            return False
         resolved_parts = [p for p in resolved.split("/") if p]
         if ".." in resolved_parts or not (
                 resolved == "Plugin" or resolved.startswith("Plugin/")):
@@ -187,9 +213,31 @@ def _safe_plugin_member(member):
 
 def validate_tar_archive(archive_path):
     """Validate that a downloaded tar.gz is readable end-to-end and safe."""
+    with open(archive_path, "rb") as stream:
+        return _validate_tar_stream(stream)
+
+
+def save_plugin_archive(archive_path, data):
+    entries = _validate_tar_stream(io.BytesIO(data))
+    tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(archive_path), delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, archive_path)
+    except BaseException:
+        os.unlink(tmp.name)
+        raise
+    return entries
+
+
+def _validate_tar_stream(stream):
     entries = []
-    with tarfile.open(archive_path, "r:gz") as tf:
+    with tarfile.open(fileobj=stream, mode="r:gz") as tf:
         for member in tf.getmembers():
+            if is_excluded_credential_member(member.name):
+                raise ValueError("sensitive credential entry in archive: %s" % member.name)
             if not _safe_plugin_member(member):
                 raise ValueError("unsafe entry in archive: %s" % member.name)
             if member.isfile():
@@ -198,6 +246,9 @@ def validate_tar_archive(archive_path):
                     while fh.read(65536):
                         pass
             entries.append(member.name)
+        # tarfile can stop at the tar end marker before gzip checks its CRC.
+        while tf.fileobj.read(65536):
+            pass
     if not entries:
         raise ValueError("plugin archive is empty")
     return entries
@@ -348,17 +399,14 @@ def main():
     facts["plugin_paths"] = existing
     if existing:
         archive = os.path.join(dest, "plugin.tar.gz")
-        rel_paths = [p.lstrip("/") for p in existing]
         code, out, err = ssh_bytes(
             args.host, args.ssh_user, args.ssh_key,
-            "cd / && tar czf - %s 2>/dev/null" % " ".join(rel_paths),
+            build_plugin_tar_cmd(existing),
             bind_addr=args.bind_addr, port=args.ssh_port,
         )
         if code != 0 or not out:
             raise SystemExit("plugin archive transfer failed (rc=%s, stderr=%s)" % (code, err[:200]))
-        with open(archive, "wb") as fh:
-            fh.write(out)
-        entries = validate_tar_archive(archive)
+        entries = save_plugin_archive(archive, out)
         facts["plugin_tar_bytes"] = os.path.getsize(archive)
         facts["plugin_tar_entries"] = len(entries)
 

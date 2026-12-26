@@ -21,8 +21,9 @@ declare const DEMO_TOOLS: {
   description: string
   write: boolean
   stock_tuning: boolean
+  stock_web?: boolean
 }[]
-const updateNotes = '### 新功能\n\n- 查看 EasyMesh 子路由的回程和终端数\n- 双 WAN 支持分出口配置 DNS 和独立测速\n\n### 体验优化\n\n- 进入「系统与维护」时自动检查新版本'
+const updateNotes = '### 新功能\n\n- 新增 AI 原厂网页接口（:80）控制，验证密码后可直管 NAT、防火墙、定时重启、Mesh 漫游、DMZ 与按 MAC 限速\n- U 盘插件支持闪存与 U 盘双向迁移、安装去重与可选增量日志归档\n\n### 体验优化\n\n- 流量监控卡片适配双 WAN 分口展示，在线更新与市场支持跟随代理环境变量'
 const epoch = 'demo-session'
 const events: Body[] = []
 const automation: { rules: Body[]; history: Body[]; revision: number } = {
@@ -225,6 +226,9 @@ const ai = {
   enabled: true,
   allow_write: false,
   allow_stock_tuning: false,
+  allow_stock_web: false,
+  stock_web_saved: false,
+  stock_web_verified_at: '',
   configured: true,
   disabled_tools: [] as string[],
   token: 'DEMO_ONLY_NO_ACCESS',
@@ -241,35 +245,66 @@ const calls = ['router_status', 'traffic_stats', 'dns_status'].map((tool, i) => 
 function aiView({ method, path, body }: RequestData) {
   if (method === 'PATCH') {
     Object.assign(ai, body)
+    if (ai.enabled && !ai.configured) {
+      ai.configured = true
+      ai.token = 'DEMO_ONLY_' + crypto.randomUUID()
+    }
     if (!ai.allow_write) ai.allow_stock_tuning = false
   }
   if (path === '/ai/token') {
     ai.configured = method !== 'DELETE'
-    ai.token = ai.configured ? 'DEMO_ONLY_' + now() : ''
+    ai.token = ai.configured ? 'DEMO_ONLY_' + crypto.randomUUID() : ''
+    if (!ai.configured) {
+      ai.enabled = false
+      ai.allow_stock_tuning = false
+      ai.allow_stock_web = false
+    }
+  }
+  if (path === '/ai/stock-web/verify' && method === 'POST') {
+    ai.stock_web_saved = true
+    ai.stock_web_verified_at = iso()
+    if (body.enable !== false) ai.allow_stock_web = true
+  }
+  if (path === '/ai/stock-web/credential' && method === 'DELETE') {
+    ai.stock_web_saved = false
+    ai.stock_web_verified_at = ''
+    ai.allow_stock_web = false
   }
   if (path.startsWith('/ai/stock-tuning/')) return { ok: true, summary: '模拟操作完成' }
+  const allowStockWeb = ai.allow_stock_web && ai.stock_web_saved
   const tools = DEMO_TOOLS.map((t) => ({
     ...t,
     enabled:
       !ai.disabled_tools.includes(t.name) &&
       (!t.write || ai.allow_write) &&
-      (!t.stock_tuning || ai.allow_stock_tuning),
+      (!t.stock_tuning || ai.allow_stock_tuning) &&
+      (!t.stock_web || allowStockWeb),
   }))
   const filtered = tools.filter((t) => t.enabled)
   const writes = tools.filter((t) => t.write).length
   const writeEnabled = filtered.filter((t) => t.write).length
   return {
     ...ai,
+    allow_stock_web: allowStockWeb,
     endpoint_path: '/api/v1/mcp',
     tools,
     tool_count: tools.length,
     read_tools: tools.length - writes,
     write_tools: writes,
     stock_tools: tools.filter((t) => t.stock_tuning).length,
+    stock_web_tools: tools.filter((t) => t.stock_web).length,
     enabled_tool_count: filtered.length,
     enabled_read_tools: filtered.length - writeEnabled,
     enabled_write_tools: writeEnabled,
     stock_tuning: { baseline_count: 0 },
+    stock_web: {
+      supported: true,
+      enabled: allowStockWeb,
+      credential_saved: ai.stock_web_saved,
+      verified_at: ai.stock_web_verified_at || undefined,
+      model: 'ZXSLC SR7100',
+      firmware: 'V1.0.0.4B8.8000',
+    },
     last_used_at: calls[0].time,
     last_client_ip: calls[0].client_ip,
     total_calls: calls.length,

@@ -13,6 +13,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -201,16 +203,48 @@ func (s *sshStartup) deploy(ctx context.Context, tr Transport, host string) erro
 	if s.qduu {
 		return s.qduuChanges.deployWithOptions(ctx, tr, host, s.chainStockUU)
 	}
-	if _, _, code, err := tr.Run(ctx, "mkdir -p "+SSH32AppDir); err != nil || code != 0 {
-		return fmt.Errorf("无法创建 %s", SSH32AppDir)
+	if _, _, code, err := tr.Run(ctx, "mkdir -p "+SSH32AppDir); err != nil {
+		return fmt.Errorf("无法创建 %s: %w", SSH32AppDir, err)
+	} else if code != 0 {
+		return fmt.Errorf("无法创建 %s (rc=%d)", SSH32AppDir, code)
 	}
 	return uploadSSH32Wrappers(ctx, tr)
 }
 
-func (s *sshStartup) rollback(ctx context.Context, tr Transport) {
-	if s.qduu {
-		s.qduuChanges.rollback(ctx, tr)
+func (s *sshStartup) recoverStartup(current Transport, telnetOpen bool, req Request, deps Deps, backup *BackupResult) error {
+	if !s.qduu || s.qduuChanges == (qduuChanges{}) {
+		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	tr, closeTr, err := acquireRecoveryTransport(ctx, current, telnetOpen, req, deps, backup)
+	if err != nil {
+		return fmt.Errorf("无法连接设备恢复原厂 UU: %w", err)
+	}
+	if closeTr != nil {
+		defer closeTr()
+	}
+	err = s.rollbackWithErr(ctx, tr)
+	if current != nil && telnetOpen && isRetryableTelnetError(err) {
+		_ = current.Close()
+		fresh, closeFresh, dialErr := acquireRecoveryTransport(ctx, nil, true, req, deps, backup)
+		if dialErr != nil {
+			return errors.Join(err, dialErr)
+		}
+		defer closeFresh()
+		return s.rollbackWithErr(ctx, fresh)
+	}
+	return err
+}
+
+func (s *sshStartup) rollbackWithErr(ctx context.Context, tr Transport) error {
+	if s.qduu {
+		if tr == nil {
+			return errors.New("workflow: 回滚 QDUU 自启变更时连接不可用")
+		}
+		return s.qduuChanges.rollbackWithErr(ctx, tr)
+	}
+	return nil
 }
 
 func (s *sshStartup) activate(ctx context.Context, tr Transport, res *SSHResult, emit ProgressFunc) error {
@@ -246,7 +280,7 @@ func (s sshStartup) checkStockRows(ctx context.Context, tr Transport) error {
 	return assertStockRowsUntouched(s.rows, rows)
 }
 
-func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions, preBackup *BackupResult, preflight sshPreflightFunc, emit ProgressFunc) (*SSHResult, error) {
+func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions, preBackup *BackupResult, preflight sshPreflightFunc, emit ProgressFunc) (_ *SSHResult, retErr error) {
 	profile, err := resolveProfile(req.ProfileID)
 	if err != nil {
 		return nil, err
@@ -291,7 +325,11 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 	if activeTelnetPW != "" && req.TelnetPassword == "" {
 		req.TelnetPassword = activeTelnetPW
 	}
-	defer func() { _ = write.Close() }()
+	defer func() {
+		if write != nil {
+			_ = write.Close()
+		}
+	}()
 
 	if isAutoProfileID(req.ProfileID) && (backup == nil || backup.ProfileID == "") {
 		if btOut, _, btCode, btErr := write.Run(ctx, "cat /proc/capability/boardtype 2>/dev/null"); btErr == nil && btCode == 0 {
@@ -324,20 +362,37 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		return nil, err
 	}
 	rbTransport := write
+	var closeRecovery func()
 	var verifyToClose Transport
 	sshCommitted := false
 	defer func() {
 		if !sshCommitted {
-			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			defer cancel()
-			startup.rollback(rbCtx, rbTransport)
+			if rbErr := startup.recoverStartup(rbTransport, telnetBootstrapped, req, deps, backup); rbErr != nil {
+				retErr = errors.Join(retErr, rbErr)
+			}
+		}
+		if closeRecovery != nil {
+			closeRecovery()
 		}
 		if verifyToClose != nil {
 			_ = verifyToClose.Close()
 		}
 	}()
-	dirOut, _, dirCode, _ := write.Run(ctx, "test -d "+SSH32Dir+" && echo yes || echo no")
-	res.PreExistingDir = dirCode == 0 && strings.TrimSpace(dirOut) == "yes"
+	preDir, dirErr := remoteDirExists(ctx, write, SSH32Dir)
+	if dirErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(dirErr) {
+		if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+			write = fresh
+			rbTransport = fresh
+			preDir, dirErr = remoteDirExists(ctx, write, SSH32Dir)
+		} else {
+			write = nil
+			rbTransport = nil
+		}
+	}
+	if dirErr != nil {
+		return nil, fmt.Errorf("workflow: 无法确认 %s 是否已存在，已中止以保护原有密钥: %w", SSH32Dir, dirErr)
+	}
+	res.PreExistingDir = preDir
 	existingMeta, _ := readSSHCompanionMeta(ctx, write)
 
 	fastPathReady := false
@@ -371,7 +426,7 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		}
 		free, dfErr = dfBytes(ctx, write, PluginRoot)
 		if dfErr != nil {
-			return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
+			return nil, fmt.Errorf("workflow: 无法读取 /Plugin 剩余空间: %w", dfErr)
 		}
 		if free-fastAuthPeak < FlashFloorBytes {
 			return nil, fmt.Errorf("%w: 追加 SSH 公钥预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
@@ -394,7 +449,7 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		// Red line 4: independently enforce /Plugin >= 2.5 MiB floor before any ssh32 write.
 		free, dfErr = dfBytes(ctx, write, PluginRoot)
 		if dfErr != nil {
-			return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
+			return nil, fmt.Errorf("workflow: 无法读取 /Plugin 剩余空间: %w", dfErr)
 		}
 		if free-sshPeak < FlashFloorBytes {
 			return nil, fmt.Errorf("%w: 部署 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
@@ -487,6 +542,17 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 			if errors.As(probeErr, &readAbort) || errors.Is(probeErr, sshclient.ErrHostKeyChanged) || ctx.Err() != nil {
 				return nil, probeErr
 			}
+			if telnetBootstrapped && isRetryableTelnetError(probeErr) {
+				Emit(emit, StepSSH, TotalSteps, "快速追加 SSH 公钥时 Telnet 连接异常，正在重连", safeErr(probeErr), LevelWarn, 41)
+				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+					write = fresh
+					rbTransport = fresh
+				} else {
+					write = nil
+					rbTransport = nil
+					return nil, fmt.Errorf("workflow: 快速追加 SSH 公钥超时且 Telnet 重连失败: %w", probeErr)
+				}
+			}
 			Emit(emit, StepSSH, TotalSteps, "快速追加 SSH 公钥验证未通过，将回退到完整重新部署 Dropbear", safeErr(probeErr), LevelWarn, 42)
 			fastPathReady = false
 			verify = nil
@@ -505,7 +571,7 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 			}
 			free, dfErr = dfBytes(ctx, write, PluginRoot)
 			if dfErr != nil {
-				return nil, fmt.Errorf("%w: 无法读取 /Plugin 剩余空间: %w", ErrFlashFloor, dfErr)
+				return nil, fmt.Errorf("workflow: 无法读取 /Plugin 剩余空间: %w", dfErr)
 			}
 			if free-sshPeak < FlashFloorBytes {
 				return nil, fmt.Errorf("%w: 部署 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
@@ -533,25 +599,96 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 			}
 			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer rbCancel()
-			if _, _, rbCode, rbErr := write.Run(rbCtx, "rm -rf "+SSH32Dir+" && mv /tmp/zteplus-ssh32.prev "+SSH32Dir); rbErr != nil || rbCode != 0 {
+			rbTr, rbClose, rbConnErr := acquireRecoveryTransport(rbCtx, write, telnetBootstrapped, req, deps, backup)
+			if rbConnErr != nil {
+				return fmt.Errorf("回滚原 %s 失败（无法重连路由器）: %w", SSH32Dir, rbConnErr)
+			}
+			if rbClose != nil {
+				// Keep the recovery connection for the deferred UU restore.
+				rbTransport, closeRecovery = rbTr, rbClose
+			}
+			if _, _, rbCode, rbErr := rbTr.Run(rbCtx, "if [ -d /tmp/zteplus-ssh32.prev ]; then rm -rf "+SSH32Dir+" && mv /tmp/zteplus-ssh32.prev "+SSH32Dir+"; else exit 2; fi"); rbErr != nil || rbCode != 0 {
 				return fmt.Errorf("回滚原 %s 失败（rc=%d, err=%v）", SSH32Dir, rbCode, rbErr)
 			}
-			_, _, _, _ = write.Run(rbCtx, "/bin/sh "+SSH32Dir+"/start.sh 2>/dev/null || true")
+			_, _, _, _ = rbTr.Run(rbCtx, "/bin/sh "+SSH32Dir+"/start.sh 2>/dev/null || true")
 			return nil
 		}
 		failWithRollback := func(err error) (*SSHResult, error) {
+			if telnetBootstrapped && write != nil && (isRetryableTelnetError(err) || ctx.Err() != nil) {
+				_ = write.Close()
+				write = nil
+				rbTransport = nil
+			}
 			if rbErr := rollbackPreExisting(); rbErr != nil {
-				return nil, fmt.Errorf("%w（%v）", err, rbErr)
+				return nil, errors.Join(err, rbErr)
 			}
 			return nil, err
 		}
 
 		Emit(emit, StepUpload, TotalSteps, "正在上传 dropbear 运行时", "首次通过 Telnet 传输约需 15-30 秒", LevelInfo, 45)
-		if err := uploadSSH32Tree(ctx, write, dropbear, authorizedLine, opts.ReplaceAllKeys); err != nil {
-			return failWithRollback(err)
+		deployCtx := withLiteHTTPPullState(ctx)
+		uploadedFiles := map[string]bool{}
+		deploySSH32 := func() error {
+			if err := uploadSSH32TreeTracked(deployCtx, write, dropbear, authorizedLine, opts.ReplaceAllKeys, uploadedFiles); err != nil {
+				return err
+			}
+			return startup.deploy(deployCtx, write, req.HostOrDefault())
 		}
-		if err := startup.deploy(ctx, write, req.HostOrDefault()); err != nil {
-			return failWithRollback(err)
+		if err := deploySSH32(); err != nil {
+			if telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(err) {
+				Emit(emit, StepSSH, TotalSteps, "Telnet 上传超时或连接中断，等待闪存稳定后自动重连重试", safeErr(err), LevelWarn, 50)
+				if sleepErr := deps.sleep(ctx, 2*time.Second); sleepErr == nil {
+					if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+						write = fresh
+						rbTransport = fresh
+						if startup.qduu {
+							if rbErr := startup.rollbackWithErr(ctx, write); rbErr != nil {
+								return failWithRollback(errors.Join(err, fmt.Errorf("重试前清理 QDUU 状态失败: %w", rbErr)))
+							}
+							startup.qduuChanges = qduuChanges{}
+						}
+						if _, _, rc, cleanErr := write.Run(ctx, fmt.Sprintf("rm -f %s/*.tmp %s/*.b64 %s/dbd/*.tmp %s/dbd/*.b64 %s/*.tmp %s/*.b64",
+							SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir, SSH32AppDir, SSH32AppDir)); cleanErr != nil {
+							return failWithRollback(fmt.Errorf("重试前清理临时文件失败: %w", cleanErr))
+						} else if rc != 0 {
+							return failWithRollback(fmt.Errorf("重试前清理临时文件失败（rc=%d）", rc))
+						}
+						var remaining []dropbearFile
+						for _, f := range dropbear {
+							if uploadedFiles[f.Name] {
+								exists, exErr := remoteFileExists(ctx, write, SSH32Dir+"/"+f.Name)
+								if exErr != nil {
+									_ = write.Close()
+									write = nil
+									rbTransport = nil
+									return failWithRollback(fmt.Errorf("重试前核验已上传文件失败: %w", exErr))
+								}
+								if exists {
+									continue
+								}
+								delete(uploadedFiles, f.Name)
+							}
+							remaining = append(remaining, f)
+						}
+						retryPeak := startup.dynamicFlashPeak(remaining, int64(len(authorizedLine)+1))
+						retryFree, retryDFErr := dfBytes(ctx, write, PluginRoot)
+						if retryDFErr != nil {
+							err = fmt.Errorf("workflow: 重试前无法读取 /Plugin 剩余空间: %w", retryDFErr)
+						} else if retryFree-retryPeak < FlashFloorBytes {
+							err = fmt.Errorf("%w: 重试部署 ssh32 预计占用 %s，/Plugin 剩余 %s，写入后仅剩 %s（底线 %s）",
+								ErrFlashFloor, humanBytes(retryPeak), humanBytes(retryFree), humanBytes(retryFree-retryPeak), humanBytes(FlashFloorBytes))
+						} else {
+							err = deploySSH32()
+						}
+					} else {
+						write = nil
+						rbTransport = nil
+					}
+				}
+			}
+			if err != nil {
+				return failWithRollback(err)
+			}
 		}
 		Emit(emit, StepUpload, TotalSteps, "已部署 dropbear 运行时", SSH32Dir, LevelInfo, 55)
 
@@ -564,20 +701,33 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		// once (without rebooting) before failing.
 		startCmd := "/bin/sh " + SSH32Dir + "/start.sh 2>&1 | " + BusyBox + " tail -n 5"
 		if telnetBootstrapped {
-			if _, _, _, stopErr := write.Run(ctx, stopDropbearBody()); stopErr != nil && ctx.Err() == nil {
+			stopErr := stopBeforeStart(ctx, write, stopDropbearBody())
+			if stopErr != nil && ctx.Err() == nil && isRetryableTelnetError(stopErr) {
 				Emit(emit, StepSSH, TotalSteps, "Telnet 连接中断，正在自动重连", safeErr(stopErr), LevelWarn, 56)
 				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
 					write = fresh
-					_, _, _, _ = write.Run(ctx, stopDropbearBody())
+					rbTransport = fresh
+					stopErr = stopBeforeStart(ctx, write, stopDropbearBody())
+				} else {
+					write = nil
+					rbTransport = nil
+					return failWithRollback(fmt.Errorf("workflow: 停止旧 Dropbear 时 Telnet 断开且重连失败: %w", stopErr))
 				}
 			}
+			if stopErr != nil {
+				return failWithRollback(stopErr)
+			}
 		}
-		_, _, code, startErr := write.Run(ctx, startCmd)
-		if startErr != nil && telnetBootstrapped && ctx.Err() == nil {
+		_, _, code, startErr := runWithMinTimeout(ctx, write, startCmd, liteTelnetWriteTimeout)
+		if startErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(startErr) {
 			Emit(emit, StepSSH, TotalSteps, "启动 SSH 时 Telnet 连接中断，正在自动重连重试", safeErr(startErr), LevelWarn, 57)
 			if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
 				write = fresh
-				_, _, code, startErr = write.Run(ctx, startCmd)
+				rbTransport = fresh
+				_, _, code, startErr = runWithMinTimeout(ctx, write, startCmd, liteTelnetWriteTimeout)
+			} else {
+				write = nil
+				rbTransport = nil
 			}
 		}
 		if startErr != nil {
@@ -605,7 +755,7 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		if probeErr != nil || verify == nil {
 			diagSuffix := diagnoseSSHVerifyFailure(ctx, write, probeErr, emit)
 			if rbErr := rollbackPreExisting(); rbErr != nil {
-				return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录且恢复原状失败（%v）: %v%s", ErrSSHNotVerified, rbErr, probeErr, diagSuffix)
+				return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录且恢复原状失败（%w）: %v%s", ErrSSHNotVerified, rbErr, probeErr, diagSuffix)
 			}
 			return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v%s", ErrSSHNotVerified, probeErr, diagSuffix)
 		}
@@ -720,12 +870,70 @@ var ErrSSHNotVerified = errors.New("workflow: SSH 验证失败")
 // sshVerifyDiagCmd is a compact, read-only BusyBox-safe diagnostic one-liner
 // executed over the still-open bootstrap transport when post-start :22 login
 // verification fails. It distinguishes "Dropbear failed to start/listen" from
-// "Dropbear is listening on :22 but the client's SYN timed out (e.g. Android
-// 5G dual-channel / VPN / guest Wi-Fi)".
+// "Dropbear is listening on :22 but the client's SYN timed out (e.g. firewall
+// drop, bridge/AP isolation, VPN, or mobile dual-channel networking)".
 const sshVerifyDiagCmd = `(p=$(cat /var/run/dropbear.pid); d=no; [ -n "$p" ] && [ -d /proc/$p ] && d=yes; ` +
 	`l=$(netstat -ltn | awk '$4~/:22$/{printf "%s,",$4}'); ` +
 	`b=$(ifconfig br0 | awk '$1=="inet"{sub(/^addr:/,"",$2);print $2;exit}'); ` +
 	`echo "alive=$d pid=$p br0=$b listen=${l:-none} log=$(awk 'NF{a=b;b=c;c=$0}END{print a,b,c}' /var/log/ssh-boot.log)") 2>/dev/null`
+
+// sshVerifyNetDiagCmd is a second compact read-only diagnostic one-liner
+// (keeping each command well under the 480-byte BusyBox Telnet framing cap)
+// that samples filter-table non-FORWARD DROP/REJECT packet counts (port 22 and
+// total) plus the default-route interface to distinguish router vs bridge/AP mode.
+const sshVerifyNetDiagCmd = `(i=$(iptables -t filter -L -vnx | awk '/^Chain /{c=$2;next}c!="FORWARD"&&($3=="DROP"||$3=="REJECT"){s+=$1;if($4=="tcp"&&$0~/dpt:22([[:space:]]|$)/)p+=$1}END{printf "%d/%d",p+0,s+0}'); ` +
+	`r=$(ip r | awk '$1=="default"{for(j=1;j<NF;j++)if($j=="dev"){print $(j+1);exit}}'); ` +
+	`echo "ipt_drop=$i def_dev=${r:-none}") 2>/dev/null`
+
+func parseDiagToken(diag, key string) string {
+	prefix := key + "="
+	for _, field := range strings.Fields(diag) {
+		if val, ok := strings.CutPrefix(field, prefix); ok {
+			return val
+		}
+	}
+	return ""
+}
+
+func parseIPT22Drops(netDiag string) int {
+	val := parseDiagToken(netDiag, "ipt_drop")
+	p22, _, ok := strings.Cut(val, "/")
+	if !ok {
+		return 0
+	}
+	n, err := strconv.Atoi(p22)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func sshVerifyTimeoutAdvice(goos string, ipt22Drop int, isBridge bool) (emitHint, errReason string) {
+	var extra []string
+	if ipt22Drop > 0 {
+		extra = append(extra, fmt.Sprintf("路由器防火墙已拦截 :22（丢包 %d）", ipt22Drop))
+	}
+	if isBridge {
+		extra = append(extra, "路由器当前处于 AP/桥接模式（可能存在跨网段隔离或防火墙拦截）")
+	}
+	var baseHint, baseReason string
+	switch goos {
+	case "android":
+		baseHint = "请关闭手机移动数据/5G 双网加速与 VPN、确认未连访客 Wi-Fi 后重试，或导出迁移包改用电脑端完成"
+		baseReason = "疑似手机双网加速/VPN/访客 Wi-Fi 或路由器防火墙拦截了连接"
+	case "ios":
+		baseHint = "请确认已允许「本地网络」权限、关闭 VPN 与无线局域网助理、确认未连访客 Wi-Fi 后重试，或导出迁移包改用电脑端完成"
+		baseReason = "疑似本地网络权限/VPN/访客 Wi-Fi 或路由器防火墙拦截了连接"
+	default:
+		baseHint = "请检查电脑 VPN/代理/系统防火墙是否拦截局域网 22 端口，并确认未连接访客 Wi-Fi 或桥接/旁路由跨网段隔离后重试"
+		baseReason = "疑似 VPN/本机或路由器防火墙/访客 Wi-Fi 或桥接隔离拦截了连接"
+	}
+	if len(extra) > 0 {
+		prefix := strings.Join(extra, "，")
+		return prefix + "；" + baseHint, prefix + "，" + baseReason
+	}
+	return baseHint, baseReason
+}
 
 func sshListeningOnLAN(diag string) bool {
 	_, rest, ok := strings.Cut(diag, " listen=")
@@ -774,12 +982,22 @@ func sanitizeDiagSnippet(raw string, maxRunes int) string {
 }
 
 func diagnoseSSHVerifyFailure(ctx context.Context, write Transport, probeErr error, emit ProgressFunc) string {
+	return diagnoseSSHVerifyFailureForOS(ctx, write, probeErr, runtime.GOOS, emit)
+}
+
+func diagnoseSSHVerifyFailureForOS(ctx context.Context, write Transport, probeErr error, goos string, emit ProgressFunc) string {
+	return diagnoseSSHWithCommand(ctx, write, probeErr, goos, emit, sshVerifyDiagCmd)
+}
+
+var liteVerifyDiagCmd = strings.NewReplacer("/var/run/dropbear.pid", liteDropbearPIDFile, "/var/log/ssh-boot.log", liteSSHLogFile).Replace(sshVerifyDiagCmd)
+
+func diagnoseSSHWithCommand(ctx context.Context, write Transport, probeErr error, goos string, emit ProgressFunc, cmd string) string {
 	if write == nil || ctx.Err() != nil {
 		return ""
 	}
-	diagCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	diagCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, _, _, err := write.Run(diagCtx, sshVerifyDiagCmd)
+	out, _, _, err := write.Run(diagCtx, cmd)
 	if err != nil {
 		return ""
 	}
@@ -789,12 +1007,42 @@ func diagnoseSSHVerifyFailure(ctx context.Context, write Transport, probeErr err
 	}
 	listening22 := sshListeningOnLAN(diag)
 	isTimeout := probeErr != nil && strings.Contains(strings.ToLower(probeErr.Error()), "i/o timeout")
+
+	var extraParts []string
+	ipt22Drop := 0
+	isBridge := false
+	if listening22 && diagCtx.Err() == nil {
+		netOut, _, _, nerr := write.Run(diagCtx, sshVerifyNetDiagCmd)
+		if nerr == nil && diagCtx.Err() == nil {
+			netDiag := sanitizeDiagSnippet(netOut, 120)
+			defDev := parseDiagToken(netDiag, "def_dev")
+			if strings.Contains(netDiag, "ipt_drop=") {
+				ipt22Drop = parseIPT22Drops(netDiag)
+				extraParts = append(extraParts, netDiag)
+			}
+			bridge, detail := probeQDUUBridgeMode(diagCtx, write)
+			if bridge && !strings.HasPrefix(defDev, "ppp") {
+				isBridge = true
+				extraParts = append(extraParts, "mode=bridge("+sanitizeDiagSnippet(detail, 40)+")")
+			} else if defDev == "br0" && detail == "" {
+				isBridge = true
+				extraParts = append(extraParts, "mode=bridge(def_dev=br0)")
+			} else if detail == "routed" || (defDev != "" && defDev != "none" && defDev != "br0") {
+				extraParts = append(extraParts, "mode=router")
+			}
+		}
+	}
+	if len(extraParts) > 0 {
+		diag = sanitizeDiagSnippet(diag+" "+strings.Join(extraParts, " "), 340)
+	}
+
 	switch {
 	case listening22 && isTimeout:
+		emitHint, errReason := sshVerifyTimeoutAdvice(goos, ipt22Drop, isBridge)
 		Emit(emit, StepSSH, TotalSteps, "路由器端 :22 已监听，但本机连接超时",
-			diag+"；请关闭手机移动数据/5G 双网加速与 VPN、确认未连访客 Wi-Fi 后重试，或导出迁移包改用电脑端完成",
+			diag+"；"+emitHint,
 			LevelWarn, 58)
-		return fmt.Sprintf("（路由器端 :22 已监听，疑似手机双网加速/VPN/访客 Wi-Fi 拦截了连接；%s）", diag)
+		return fmt.Sprintf("（路由器端 :22 已监听，%s；%s）", errReason, diag)
 	case !listening22:
 		Emit(emit, StepSSH, TotalSteps, "路由器端 Dropbear 未监听 :22", diag, LevelWarn, 58)
 		return fmt.Sprintf("（路由器端 Dropbear 未监听 :22；%s）", diag)
@@ -814,6 +1062,133 @@ func openWriteTransport(ctx context.Context, req Request, deps Deps, preBackup *
 func openWriteTransportWithTelnetPassword(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, string, error) {
 	tr, telBoot, _, pw, err := openWriteTransportDetailed(ctx, req, deps, preBackup, emit)
 	return tr, telBoot, pw, err
+}
+
+// postRebootFlashReadyCmd is a zero-flash-wear BusyBox-safe barrier run once
+// right after a Telnet-enabling reboot. It checks whether /Plugin, /status, or
+// /owdptsplugin/bin is mounted read-only and calls sync to drain any cold-boot
+// SPI-NAND/JFFS2 write contention before Dropbear upload begins.
+const postRebootFlashReadyCmd = `({ if [ -d /owdptsplugin/bin ]; then echo NEED_BIN; fi; } && awk '$2=="/Plugin"||$2=="/status"||$2=="/owdptsplugin/bin"{print $2,$4}' /proc/mounts && sync && echo READY) 2>/dev/null`
+
+func checkFlashReady(out, profileID string) error {
+	mounts := map[string]string{}
+	needBin := false
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if strings.TrimSpace(line) == "NEED_BIN" {
+			needBin = true
+		}
+		if len(fields) == 2 {
+			mounts[fields[0]] = fields[1]
+		}
+	}
+	if lastNonEmptyLineLite(out) != "READY" {
+		return errors.New("闪存就绪探针缺少 READY")
+	}
+	check := func(mp string) error {
+		opts := "," + mounts[mp] + ","
+		if strings.Contains(opts, ",ro,") {
+			return fmt.Errorf("目标闪存分区 %s 仍为只读挂载（ro）", mp)
+		}
+		if !strings.Contains(opts, ",rw,") {
+			return fmt.Errorf("未确认 %s 可读写挂载", mp)
+		}
+		return nil
+	}
+	profile, known := ztecfg.ProfileByID(profileID)
+	if !known {
+		plugin, status := check("/Plugin"), check("/status")
+		if plugin == nil || status == nil {
+			return nil
+		}
+		return errors.Join(plugin, status)
+	}
+	if !profile.SupportsLitePlatform() {
+		return check("/Plugin")
+	}
+	if err := check("/status"); err != nil {
+		return err
+	}
+	if needBin || mounts["/owdptsplugin/bin"] != "" {
+		return check("/owdptsplugin/bin")
+	}
+	return nil
+}
+
+func waitForPostRebootFlashReady(ctx context.Context, tr Transport, telReq Request, deps Deps, emit ProgressFunc) (Transport, error) {
+	if tr == nil {
+		return nil, errors.New("workflow: nil transport during flash readiness check")
+	}
+	Emit(emit, StepTelnet, TotalSteps, "等待重启后闪存就绪",
+		"确认目标分区挂载并排空开机写入队列，避免冷启动 SPI-NAND 阻塞", LevelInfo, 31)
+
+	const maxAttempts = 6
+	var lastErr error
+	cur := tr
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if cur == nil {
+			reopened, err := deps.openTelnet(ctx, telReq)
+			if err != nil {
+				lastErr = err
+				if errors.Is(err, telnet.ErrAuthFailed) || ctx.Err() != nil {
+					break
+				}
+				if attempt < maxAttempts-1 {
+					if sleepErr := deps.sleep(ctx, 3*time.Second); sleepErr != nil {
+						return nil, sleepErr
+					}
+				}
+				continue
+			}
+			cur = reopened
+		}
+
+		out, _, rc, err := runWithMinTimeout(ctx, cur, postRebootFlashReadyCmd, 20*time.Second)
+		if err != nil {
+			lastErr = err
+			if isRetryableTelnetError(err) {
+				// Never reuse a timed-out or dropped Telnet stream; close and reconnect.
+				_ = cur.Close()
+				cur = nil
+				if attempt < maxAttempts-1 {
+					Emit(emit, StepTelnet, TotalSteps, "等待重启后闪存就绪",
+						fmt.Sprintf("冷启动闪存仍在写入（第 %d/%d 次等待），重新连接 Telnet 继续检测…", attempt+1, maxAttempts),
+						LevelInfo, 31)
+					if sleepErr := deps.sleep(ctx, 3*time.Second); sleepErr != nil {
+						return nil, sleepErr
+					}
+					continue
+				}
+			}
+			if cur != nil {
+				_ = cur.Close()
+			}
+			return nil, fmt.Errorf("workflow: 重启后等待闪存就绪失败: %w", lastErr)
+		}
+		if rc != 0 {
+			lastErr = fmt.Errorf("闪存就绪探针返回 rc=%d", rc)
+		} else {
+			lastErr = checkFlashReady(out, telReq.ProfileID)
+		}
+		if lastErr != nil {
+			if attempt < maxAttempts-1 {
+				Emit(emit, StepTelnet, TotalSteps, "等待重启后闪存就绪", lastErr.Error(), LevelInfo, 31)
+				if sleepErr := deps.sleep(ctx, 2*time.Second); sleepErr != nil {
+					_ = cur.Close()
+					return nil, sleepErr
+				}
+			}
+			continue
+		}
+		return cur, nil
+	}
+	if cur != nil {
+		_ = cur.Close()
+	}
+	if lastErr == nil {
+		lastErr = errors.New("闪存就绪检查超时")
+	}
+	return nil, fmt.Errorf("workflow: 重启后等待闪存就绪失败: %w", lastErr)
 }
 
 func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, bool, string, error) {
@@ -845,6 +1220,9 @@ func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, pre
 		return nil, false, false, "", fmt.Errorf("workflow: 开启 Telnet 失败: %w", err)
 	}
 	telReq := req
+	if isAutoProfileID(req.ProfileID) && preBackup != nil {
+		telReq.ProfileID = preBackup.ProfileID
+	}
 	if result.TelnetPassword != "" {
 		telReq.TelnetPassword = result.TelnetPassword
 	}
@@ -864,8 +1242,12 @@ func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, pre
 		tr, telErr = deps.openTelnet(ctx, telReq)
 		if telErr == nil && tr != nil {
 			if _, _, rc, probeErr := tr.Run(ctx, ":"); probeErr == nil && rc == 0 {
+				readyTr, flashErr := waitForPostRebootFlashReady(ctx, tr, telReq, deps, emit)
+				if flashErr != nil {
+					return nil, true, true, telReq.TelnetPassword, flashErr
+				}
 				Emit(emit, StepTelnet, TotalSteps, "Telnet 登录成功", "临时管理通道已就绪", LevelInfo, 32)
-				return tr, true, true, telReq.TelnetPassword, nil
+				return readyTr, true, true, telReq.TelnetPassword, nil
 			} else {
 				_ = tr.Close()
 				if probeErr != nil {
@@ -903,6 +1285,46 @@ func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, pre
 	return nil, true, true, telReq.TelnetPassword, fmt.Errorf("workflow: Telnet 已开启但超时未就绪（已重试 %d 次）: %v", maxTelnetAttempts, telErr)
 }
 
+func stopBeforeStart(ctx context.Context, tr Transport, cmd string) error {
+	_, _, rc, err := tr.Run(ctx, cmd)
+	if err != nil {
+		return fmt.Errorf("停止旧 Dropbear 失败: %w", err)
+	}
+	if rc != 0 {
+		return fmt.Errorf("停止旧 Dropbear 失败（rc=%d）", rc)
+	}
+	return nil
+}
+
+// isRetryableTelnetError reports whether err looks like a transient Telnet
+// timeout or dropped socket that can be safely recovered by reconnecting to an
+// already-open LAN Telnet session without rebooting the router.
+func isRetryableTelnetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, telnet.ErrAuthFailed) || errors.Is(err, ErrFlashFloor) ||
+		errors.Is(err, ErrBackupRequired) || errors.Is(err, ErrStockUUConflict) {
+		return false
+	}
+	if errors.Is(err, telnet.ErrTimeout) || errors.Is(err, telnet.ErrClosed) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "connection abort") ||
+		strings.Contains(low, "use of closed network connection")
+}
+
 // reconnectOpenTelnet re-dials an already-open LAN Telnet session without
 // rebooting the router when a long upload/start sequence hits a transient
 // socket abort (for example Android VPN/Doze ECONNABORTED).
@@ -918,6 +1340,21 @@ func reconnectOpenTelnet(ctx context.Context, current Transport, req Request, de
 		}
 	}
 	return nil, false
+}
+
+// acquireRecoveryTransport returns current if it is still non-nil, or dials a
+// fresh Telnet session using rbCtx when the previous session was closed on a
+// failed reconnect. The caller must run closeFn (when non-nil) after rollback.
+func acquireRecoveryTransport(rbCtx context.Context, current Transport, telnetBootstrapped bool, req Request, deps Deps, backup *BackupResult) (Transport, func(), error) {
+	if current != nil {
+		return current, nil, nil
+	}
+	if telnetBootstrapped {
+		if fresh, ok := reconnectOpenTelnet(rbCtx, nil, req, deps, backup); ok && fresh != nil {
+			return fresh, func() { _ = fresh.Close() }, nil
+		}
+	}
+	return nil, nil, errors.New("当前 Telnet 连接已关闭且无法重连")
 }
 
 // loadOrCreateKey loads an existing key or generates a new one at path.
@@ -1253,6 +1690,10 @@ func readDropbearHostKeyFingerprint(ctx context.Context, tr Transport) (string, 
 
 // uploadSSH32Tree deploys the dynamic Dropbear runtime.
 func uploadSSH32Tree(ctx context.Context, tr Transport, files []dropbearFile, authorizedLine string, replaceAllKeys bool) error {
+	return uploadSSH32TreeTracked(ctx, tr, files, authorizedLine, replaceAllKeys, nil)
+}
+
+func uploadSSH32TreeTracked(ctx context.Context, tr Transport, files []dropbearFile, authorizedLine string, replaceAllKeys bool, uploadedFiles map[string]bool) error {
 	authPath := SSH32Dir + "/dbd/authorized_keys"
 	var authData []byte
 	if replaceAllKeys {
@@ -1266,13 +1707,16 @@ func uploadSSH32Tree(ctx context.Context, tr Transport, files []dropbearFile, au
 	}
 	dirs := []string{SSH32Dir, SSH32Dir + "/dbd"}
 	for _, dir := range dirs {
-		if _, _, code, err := tr.Run(ctx, "mkdir -p "+dir); err != nil {
+		if _, _, code, err := runWithMinTimeout(ctx, tr, "mkdir -p "+dir, liteTelnetWriteTimeout); err != nil {
 			return err
 		} else if code != 0 {
 			return fmt.Errorf("workflow: 无法创建 %s（rc=%d）", dir, code)
 		}
 	}
 	for _, f := range files {
+		if uploadedFiles != nil && uploadedFiles[f.Name] {
+			continue
+		}
 		perm := uint32(0o644)
 		switch {
 		case f.Name == "dropbear" || strings.HasSuffix(f.Name, ".sh") ||
@@ -1283,14 +1727,19 @@ func uploadSSH32Tree(ctx context.Context, tr Transport, files []dropbearFile, au
 		if err := tr.UploadBytes(ctx, remote, f.Data, perm); err != nil {
 			return fmt.Errorf("workflow: 上传 %s 失败: %w", remote, err)
 		}
+		if uploadedFiles != nil {
+			uploadedFiles[f.Name] = true
+		}
 	}
 	if err := tr.UploadBytes(ctx, authPath, authData, 0o600); err != nil {
 		return fmt.Errorf("workflow: 写入 authorized_keys 失败: %w", err)
 	}
-	if _, _, code, err := tr.Run(ctx, fmt.Sprintf(
+	if _, _, code, err := runWithMinTimeout(ctx, tr, fmt.Sprintf(
 		"ln -sf dropbear %s/dropbearkey; chmod 0700 %s %s/dbd; chmod 0600 %s/dbd/authorized_keys; chmod 0755 %s/dropbear %s/*.sh",
-		SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir)); err != nil || code != 0 {
-		return fmt.Errorf("workflow: 设置 ssh32 权限失败")
+		SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir), liteTelnetWriteTimeout); err != nil {
+		return err
+	} else if code != 0 {
+		return fmt.Errorf("workflow: 设置 ssh32 权限失败（rc=%d）", code)
 	}
 	return nil
 }

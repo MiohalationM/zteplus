@@ -21,6 +21,7 @@ import (
 	"zteplus/internal/rpkghost"
 	"zteplus/internal/stewards"
 	"zteplus/internal/stocktune"
+	"zteplus/internal/stockweb"
 	"zteplus/internal/util"
 )
 
@@ -61,7 +62,7 @@ Start with stock_wifi_status(summary_only=true) and stock_hardware_perf(include_
 The second adds network observations. Missing means unknown. A global address on br0 does not prove prefix delegation. IPv6 default route presence does not prove Internet connectivity. station_links counts readable local apcli carriers only. Never infer Mesh node count, outages or wired backhaul. DHCP range totals include configured ranges regardless of enable state. Unique host-table addresses may be stale or static. Never derive free leases. clock.sntp_applied means ZTEPlus moved the clock forward on its last check. False does not prove a clock fault or reveal stock NTP settings. Check the stock home page for uncertain results.
 
 ### Optional plugin tools
-The 30 built-in tools are independent of plugin_status_<id>. Refresh tools/list after a grant change. An approved plugin exposes its read-only diagnostic tool even while stopped, backing off, failed, waiting_usb, or usb_detached so crashes and startup errors can be investigated; call it with optional include_logs=true to retrieve up to the last 30 lines (<= 4 KiB) of secret-redacted in-memory stdout/stderr logs. Distinguish host-observed state, memory, cgroup, CPU affinity, network hook counters, health_state, sanitized runtime_summary, and crash/error fields from plugin logs. No plugin install, control, configuration or author instructions are provided through these tools.
+The 32 built-in tools are independent of plugin_status_<id>. Refresh tools/list after a grant change. An approved plugin exposes its read-only diagnostic tool even while stopped, backing off, failed, waiting_usb, or usb_detached so crashes and startup errors can be investigated; call it with optional include_logs=true to retrieve up to the last 30 lines (<= 4 KiB) of secret-redacted in-memory stdout/stderr logs. Distinguish host-observed state, memory, cgroup, CPU affinity, network hook counters, health_state, sanitized runtime_summary, and crash/error fields from plugin logs. No plugin install, control, configuration or author instructions are provided through these tools.
 
 ### RPKG v1.1, shared runtimes, USB storage (Beta) & cross-vendor platforms
 - **Shared runtimes & dependencies**: kind="runtime" packages (for example zteplus-box) serve flat 1-level requires_pkg dependents (both strict thin-shell and optional: true soft-reuse). Inspect depended_by and missing_dependency in router_status(include_plugins=true) when diagnosing missing or locked runtimes.
@@ -87,6 +88,10 @@ Use stock_hardware_perf. Compare ethernet counters across two samples. Missing r
   1. Always call with dry_run=true first (the default) and show the exact diff/warnings to the user.
   2. When applying (dry_run=false), changes enter a readiness-aware auto-rollback window (Stage 1 waits for radio/DFS UP; Stage 2 counts down for explicit confirmation; never persists to flash before confirm).
   3. After verifying connectivity, call stock_tuning_control(action="confirm", transaction_id=...) or let the user confirm/cancel in the Web UI. Use stock_tuning_control(action="rollback_all") or ZTEPlus-Tool (zteplus-tool --cli rollback-stock-tuning) to restore every tuned stock key back to its original pre-tuning baseline.
+- For stock :80 web admin controls (stock_web_status + stock_web_manage — requires explicit admin password verification & opt-in via allow_stock_web; write calls also require allow_write):
+  1. Call stock_web_status(sections=[...]) first to inspect NAT mode (fullcone/port_restricted), firewall level & anti-DoS, scheduled smart reboot, EasyMesh roam RSSI thresholds, DMZ host, per-MAC stock rate limits, and USB Samba toggle.
+  2. Always preview writes with stock_web_manage(..., dry_run=true) first (the default), then apply with dry_run=false only after confirming the diff.
+  3. Each call logs into local 127.0.0.1:80 on demand and logs out immediately. Never attempts to read or modify passwords, WAN/PPPoE credentials, Wi-Fi SSID/PSK, factory reset, or firmware upgrades.
 - Always re-verify with router_doctor and net_probe after changes.
 `
 
@@ -1009,6 +1014,43 @@ func (s *Server) registerReadTools(srv *mcp.Server) {
 				return mcp.JSONResult(rep, fmt.Sprintf("table=%s rows=%d projection=allowlist", rep.Table, rep.RowCount)), nil
 			}
 			return mcp.JSONResult(rep, fmt.Sprintf("table=%s rows=%d redacted=%d", rep.Table, rep.RowCount, len(rep.RedactedFields))), nil
+		},
+	})
+
+	// 19. stock_web_status (requires verified stock :80 credential via allow_stock_web; read-only)
+	srv.RegisterTool(mcp.ToolDef{
+		Name:        "stock_web_status",
+		Title:       "Stock Web Admin Settings (Read-Only)",
+		Description: "Read whitelisted ZTE stock :80 web settings on demand (logs in and immediately logs out): NAT mode (fullcone/port_restricted), firewall level & anti-DoS, scheduled smart reboot, EasyMesh roaming RSSI thresholds, DMZ host, per-MAC stock bandwidth limits, and USB Samba sharing status. Never reads or returns passwords.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"sections": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string", "enum": []string{"nat_mode", "firewall", "smart_reboot", "mesh_roam", "dmz", "mac_rate_limits", "samba"}},
+					"description": "Optional subset of sections to read (default: all 7 sections).",
+				},
+			},
+		},
+		ReadOnly:   true,
+		StockWeb:   true,
+		Idempotent: true,
+		Handler: func(ctx context.Context, raw json.RawMessage) (mcp.ToolResult, error) {
+			sw, ok := s.be.(stockWebBackend)
+			if !ok {
+				return mcp.ErrorResult("当前平台不支持原厂网页接口"), nil
+			}
+			args, err := mcp.DecodeArgs[struct {
+				Sections []string `json:"sections"`
+			}](raw)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			snap, err := sw.ReadStockWeb(ctx, args.Sections)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			return mcp.JSONResult(snap, fmt.Sprintf("sections=%d", len(snap.Sections))), nil
 		},
 	})
 }
@@ -1997,6 +2039,120 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 			default:
 				return mcp.ErrorResult("unknown stock_tuning_control action: " + args.Action), nil
 			}
+		},
+	})
+
+	// 32. stock_web_manage (requires allow_write + verified stock :80 credential via allow_stock_web)
+	srv.RegisterTool(mcp.ToolDef{
+		Name:        "stock_web_manage",
+		Title:       "Manage Stock Web Admin Settings",
+		Description: "Preview (dry_run=true by default) or apply whitelisted ZTE stock :80 web settings on demand (logs in and immediately logs out): nat_mode (fullcone/port_restricted), firewall (anti_attack/levels), smart_reboot (enable/days/time), mesh_roam (rssi_24g/rssi_5g/signal_converse/vbss), dmz (enable/ip), mac_rate_limit (set/delete per-MAC Mbps cap + optional enable_qos), and samba (enable/auto_run toggle only). Never modifies passwords, Wi-Fi SSID/PSK, WAN/PPPoE credentials, or factory reset.",
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"target"},
+			"properties": map[string]any{
+				"target":          map[string]any{"type": "string", "enum": []string{"nat_mode", "firewall", "smart_reboot", "mesh_roam", "dmz", "mac_rate_limit", "samba"}},
+				"dry_run":         map[string]any{"type": "boolean", "description": "Preview exact diff without modifying the router (default true)."},
+				"nat_mode":        map[string]any{"type": "string", "enum": []string{"fullcone", "port_restricted"}},
+				"anti_attack":     map[string]any{"type": "boolean", "description": "firewall: enable anti-DoS / anti-attack protection"},
+				"ipv4_enable":     map[string]any{"type": "boolean", "description": "firewall: IPv4 firewall switch (dual-stack firmwares)"},
+				"ipv6_enable":     map[string]any{"type": "boolean", "description": "firewall: IPv6 firewall switch (dual-stack firmwares)"},
+				"ipv4_level":      map[string]any{"type": "string", "enum": []string{"High", "Middle", "Low"}},
+				"ipv6_level":      map[string]any{"type": "string", "enum": []string{"High", "Middle", "Low"}},
+				"level":           map[string]any{"type": "string", "enum": []string{"High", "Middle", "Low"}},
+				"enable":          map[string]any{"type": "boolean", "description": "Enable/disable switch for smart_reboot, dmz, or samba"},
+				"days":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "smart_reboot weekdays: sun, mon, tue, wed, thu, fri, sat, or daily"},
+				"time":            map[string]any{"type": "string", "description": "smart_reboot time in HH:MM (24h, e.g. 04:00)"},
+				"rssi_24g":        map[string]any{"type": "integer", "minimum": -90, "maximum": -40, "description": "mesh_roam 2.4GHz RSSI threshold in dBm"},
+				"rssi_5g":         map[string]any{"type": "integer", "minimum": -90, "maximum": -40, "description": "mesh_roam 5GHz RSSI threshold in dBm"},
+				"signal_converse": map[string]any{"type": "boolean", "description": "mesh_roam weak-signal BTM/roam steering toggle (when supported by firmware)"},
+				"vbss":            map[string]any{"type": "boolean", "description": "mesh_roam VBSS toggle (when supported by firmware)"},
+				"ip":              map[string]any{"type": "string", "description": "dmz: target private LAN IPv4 host address"},
+				"action":          map[string]any{"type": "string", "enum": []string{"set", "delete"}, "description": "mac_rate_limit action"},
+				"mac":             map[string]any{"type": "string", "description": "mac_rate_limit client MAC address (AA:BB:CC:DD:EE:FF)"},
+				"down_mbps":       map[string]any{"type": "number", "minimum": 0.1, "maximum": 10000, "description": "mac_rate_limit max download speed in Mbps"},
+				"up_mbps":         map[string]any{"type": "number", "minimum": 0.1, "maximum": 10000, "description": "mac_rate_limit max upload speed in Mbps"},
+				"enable_qos":      map[string]any{"type": "boolean", "description": "mac_rate_limit: optionally toggle stock dynamic QoS master switch"},
+				"auto_run":        map[string]any{"type": "boolean", "description": "samba: auto-start toggle"},
+			},
+		},
+		ReadOnly:   false,
+		StockWeb:   true,
+		Idempotent: true,
+		Handler: func(ctx context.Context, raw json.RawMessage) (mcp.ToolResult, error) {
+			sw, ok := s.be.(stockWebBackend)
+			if !ok {
+				return mcp.ErrorResult("当前平台不支持原厂网页接口"), nil
+			}
+			args, err := mcp.DecodeArgs[struct {
+				Target         string   `json:"target"`
+				DryRun         *bool    `json:"dry_run"`
+				NATMode        string   `json:"nat_mode"`
+				AntiAttack     *bool    `json:"anti_attack"`
+				IPv4Enable     *bool    `json:"ipv4_enable"`
+				IPv6Enable     *bool    `json:"ipv6_enable"`
+				IPv4Level      string   `json:"ipv4_level"`
+				IPv6Level      string   `json:"ipv6_level"`
+				Level          string   `json:"level"`
+				Enable         *bool    `json:"enable"`
+				Days           []string `json:"days"`
+				Time           string   `json:"time"`
+				RSSI24G        *int     `json:"rssi_24g"`
+				RSSI5G         *int     `json:"rssi_5g"`
+				SignalConverse *bool    `json:"signal_converse"`
+				VBSS           *bool    `json:"vbss"`
+				IP             string   `json:"ip"`
+				Action         string   `json:"action"`
+				MAC            string   `json:"mac"`
+				DownMbps       *float64 `json:"down_mbps"`
+				UpMbps         *float64 `json:"up_mbps"`
+				EnableQoS      *bool    `json:"enable_qos"`
+				AutoRun        *bool    `json:"auto_run"`
+			}](raw)
+			if err != nil {
+				return mcp.ErrorResult(err.Error()), nil
+			}
+			dryRun := true
+			if args.DryRun != nil {
+				dryRun = *args.DryRun
+			}
+			res, err := sw.ManageStockWeb(ctx, stockweb.ManageRequest{
+				Target:         args.Target,
+				DryRun:         dryRun,
+				NATMode:        args.NATMode,
+				AntiAttack:     args.AntiAttack,
+				IPv4Enable:     args.IPv4Enable,
+				IPv6Enable:     args.IPv6Enable,
+				IPv4Level:      args.IPv4Level,
+				IPv6Level:      args.IPv6Level,
+				Level:          args.Level,
+				Enable:         args.Enable,
+				Days:           args.Days,
+				Time:           args.Time,
+				RSSI24G:        args.RSSI24G,
+				RSSI5G:         args.RSSI5G,
+				SignalConverse: args.SignalConverse,
+				VBSS:           args.VBSS,
+				DMZIP:          args.IP,
+				Action:         args.Action,
+				MAC:            args.MAC,
+				DownMbps:       args.DownMbps,
+				UpMbps:         args.UpMbps,
+				EnableQoS:      args.EnableQoS,
+				AutoRun:        args.AutoRun,
+			})
+			if err != nil {
+				tr := mcp.ErrorResult(err.Error())
+				if res.PartialFailure {
+					tr.Summary = res.Summary
+					tr.NoMutation = false
+				}
+				return tr, nil
+			}
+			tr := mcp.JSONResult(res, res.Summary)
+			tr.DryRun = res.DryRun
+			tr.NoMutation = res.DryRun || res.NoChange
+			return tr, nil
 		},
 	})
 }

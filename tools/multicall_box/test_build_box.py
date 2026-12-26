@@ -73,6 +73,21 @@ func main() {{
         with self.assertRaises(ValueError):
             build_box.parse_applets("nonexistent-applet")
 
+    def test_local_multicast_applet(self) -> None:
+        specs = build_box.parse_applets("all,mcast-relay")
+        self.assertEqual(specs[:-1], build_box.parse_applets("all"))
+        relay = specs[-1]
+        self.assertEqual((relay.name, relay.web_port, relay.status_path), ("mcast-relay", 0, "/health"))
+        self.assertTrue(relay.pure_stdlib)
+        with self.assertRaisesRegex(FileNotFoundError, "local applet"):
+            build_box.fetch_repos(self.plugins_dir, [relay])
+        self._write_stub_plugin(relay.repo, relay.cmd_subdir, "relay")
+        mod = self.tmp / "relay-box"
+        build_box.generate_box_module(mod, self.plugins_dir, [relay])
+        binary = build_box.build_box(mod, [relay], self.tmp / "box", arch="host", offline=True)
+        subprocess.run([binary, "--has", "mcast-relay"], check=True)
+        self.assertEqual(subprocess.check_output([binary, "mcast-relay"], text=True).strip(), "relay:ok")
+
     def test_generate_build_and_dispatch_offline(self) -> None:
         specs = build_box.parse_applets("ddns,home-dns")
         mod_dir = self.tmp / "box-mod"

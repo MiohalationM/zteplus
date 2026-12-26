@@ -1,6 +1,6 @@
 # 兼容性矩阵
 
-当前公开发行版本为 **`v2.3.3`**（主程序正式版，插件生态与 USB 扩展存储标注 Beta），已登记 **12 款**中兴原厂路由器（其中 11 款完成全链路实机验收，问天 BE7200 Max 已完成装机/运行/重启实测、卸载待补验）。下表的实机标记适用于档案中记录的固件与功能。
+当前公开发行版本为 **`v2.3.5`**（主程序正式版，插件生态与 USB 扩展存储标注 Beta），已登记 **12 款**中兴原厂路由器（其中 11 款完成全链路实机验收，问天 BE7200 Max 已完成装机/运行/重启实测、卸载待补验）。下表的实机标记适用于档案中记录的固件与功能。
 
 | 新增功能 | 首发目标 | 当前证据与后续验证 |
 |---|---|---|
@@ -62,7 +62,7 @@
 | **macOS** | **macOS 12（Monterey）及以上**（含 macOS 13–15 / 26 / 27；Go 1.26 最低要求 macOS 12） | Apple Silicon (`arm64`) / Intel (`amd64`) | `ZTEPlus-Tool-darwin-{arm64,amd64}.zip` | ✅ 实机验证（`arm64`）<br />🧪 CI 构建（`amd64`） | 解压为 `ZTEPlus-Tool-macOS/` 文件夹（含 `启动 ZTEPlus 工具箱.command`、`使用说明.txt` 与内嵌 Dropbear 2026.94 + `musl libc` 的 `zteplus-tool`）；社区版未经公证，运行前请对照 `SHA256SUMS.txt` 校验 `shasum -a 256` 并在「系统设置 → 隐私与安全性」单独允许该工具（无需对目录递归清除属性） |
 | **Linux** | **Linux Kernel 3.2 及以上**（任意主流发行版，不依赖 glibc；不支持 WSL 1） | `x86_64` (`amd64`) / `ARM64` (`arm64`) | `ZTEPlus-Tool-linux-{amd64,arm64}` | 🧪 CI 构建 & 核心单测（Preview） | 完全静态二进制（`CGO_ENABLED=0`，内嵌 Dropbear 2026.94 + `musl libc`），桌面 GUI 可选 `xdg-open`/`zenity`，`--cli` 无头模式零图形依赖 |
 | **Android** | **Android 8.0（API 26）及以上**（`targetSdk 35` / Android 15+） | `arm64-v8a`（64 位 ARM，不含 32 位 `armeabi-v7a`） | `ZTEPlus-Tool-android-arm64.apk` | ✅ 还原/安装实测<br />🧪 全流程持续补验 | 侧载 APK（内嵌 Dropbear 2026.94 + `musl libc`），支持 Wi-Fi 进程绑定、前台保活、应用内冷备库与 SAF 文件选择/另存导出 |
-| **iOS** | — | — | ❌ 不支持 | — | 面向局域网原厂 Telnet/SSH 引导与离线文件刷写，不做 iOS 构建或 App Store 适配 |
+| **iOS** | **iOS 16.0 及以上**（iPhone / iPad） | ARM64 (`arm64`) | `ZTEPlus-Tool-ios-arm64.ipa` | 🧪 CI 构建 & 核心单测（自签侧载） | 未签名 IPA（静态内嵌 Go 核心与 Dropbear 2026.94，不含开发证书），支持 SideStore / AltStore / TrollStore 安装、本地网络授权、防息屏保活与系统分享/文件导出 |
 | **Python 工具（`tools/`）** | Windows 10+ / macOS 12+ / Linux + **Python 3.10+** | 跨架构 | 离线/只读脚本（零 pip 依赖） | ✅ CI 单测 + 实机验证 | 收敛为无状态离线核验（`zte_cfg.py` / `test_profile_contract.py` / `verify_rpkg.py`）与只读巡检（`backup.py` / `verify_backup.py` / `health_check.py`），安装与恢复统一使用 `ZTEPlus-Tool` |
 
 > 四端工具箱 `ZTEPlus-Tool` 的下载、独立使用场景、CLI 子命令（含 `zteplus-tool ctl` / `mcp`）与离线打包方式详见 [`companion/README.md`](../companion/README.md)。

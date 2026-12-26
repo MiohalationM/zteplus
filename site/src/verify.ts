@@ -1,3 +1,4 @@
+import { updateDownloads } from './downloads.ts'
 import { strict as assert } from 'node:assert'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { JSDOM } from 'jsdom'
@@ -30,13 +31,47 @@ for (const file of readdirSync('dist', { recursive: true, encoding: 'utf8' }).fi
   )
   if (path === '/download/') {
     const downloads = [...doc.querySelectorAll<HTMLAnchorElement>('a[data-asset]')]
-    assert.equal(new Set(downloads.map((link) => link.dataset.asset)).size, 7)
+    const assetSet = new Set(downloads.map((link) => link.dataset.asset))
+    assert.equal(assetSet.size, 8)
+    assert.ok(assetSet.has('ZTEPlus-Tool-ios-arm64.ipa'), 'Missing iOS IPA download asset')
     for (const link of downloads)
       assert.equal(link.href, `https://dl.zteplus.org/${latestRelease}/` + link.dataset.asset)
     const ghFallbacks = [...doc.querySelectorAll<HTMLAnchorElement>('a[data-github-asset]')]
-    assert.equal(new Set(ghFallbacks.map((link) => link.dataset.githubAsset)).size, 7)
+    assert.equal(new Set(ghFallbacks.map((link) => link.dataset.githubAsset)).size, 8)
     for (const link of ghFallbacks)
       assert.equal(link.href, `${github}/releases/download/${latestRelease}/` + link.dataset.githubAsset)
+
+    const full = { tag_name: 'v2.3.5', assets: downloads.map(link => ({ name: link.dataset.asset! })) }
+    const older = { tag_name: 'v2.3.3', assets: full.assets.filter(a => !a.name.endsWith('.ipa')) }
+    for (const first of [full, older, { ...full, assets: full.assets.filter(a => a.name !== 'SHA256SUMS.txt') },
+      { ...full, assets: [{ name: 'SHA256SUMS.txt' }] }, { ...full, tag_name: 'bad' }, { ...full, assets: null }]) {
+      const copy = doc.cloneNode(true) as Document
+      const ios = copy.querySelector('[data-os="ios"]')!
+      ios.classList.add('is-recommended')
+      const badge = ios.querySelector<HTMLElement>('.os-badge')!
+      badge.hidden = false
+      const calls: string[] = []
+      await updateDownloads(copy, async url => {
+        calls.push(String(url))
+        return Response.json(calls.length === 1 ? first : older)
+      })
+      assert.equal(calls[0], 'https://dl.zteplus.org/latest.json')
+      assert.equal(calls.length, first === full || first === older ? 1 : 2)
+      if (calls.length === 2) assert.match(calls[1], /^https:\/\/api\.github\.com\//)
+      const expected = first === full ? full : older
+      assert.equal(badge.hidden, first !== full)
+      assert.equal(ios.classList.contains('is-recommended'), first === full)
+      for (const a of copy.querySelectorAll<HTMLAnchorElement>('[data-asset],[data-github-asset]')) {
+        const name = a.dataset.asset || a.dataset.githubAsset!
+        if (expected.assets.some(asset => asset.name === name)) {
+          const base = a.dataset.asset ? 'https://dl.zteplus.org' : github + '/releases/download'
+          assert.equal(a.href, base + '/' + expected.tag_name + '/' + name)
+        } else {
+          assert.equal(a.href, github + '/releases')
+          assert.match(a.textContent!, /Releases.*v2\.3\.3 暂未包含/)
+        }
+      }
+    }
   }
   const ids = [...doc.querySelectorAll('[id]')].map((el) => el.id)
   assert.equal(ids.length, new Set(ids).size, 'Duplicate IDs on ' + path)

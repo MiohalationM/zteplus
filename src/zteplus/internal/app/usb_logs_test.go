@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"zteplus/internal/auth"
 	"zteplus/internal/config"
@@ -207,5 +208,62 @@ func BenchmarkUSBIdleArchive(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		a.scheduleUSBLogs(m)
+	}
+}
+
+func TestUSBDrainMultipleBatches(t *testing.T) {
+	a := newTestApp(t)
+	_, vid, _ := setupBoundUSBForBackupTest(t, a, 512<<20)
+	opts := a.signedHostOptions()
+	opts.DisableCgroup = true
+	m, err := rpkghost.New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	a.pluginHost.signed.Store(m)
+	if err = a.SetUSBLogs(vid, true, true); err != nil {
+		t.Fatal(err)
+	}
+	it, err := m.InstallScript(t.Context(), rpkghost.ScriptSpec{ID: "drain-demo", RunScript: "i=0; while [ $i -lt 600 ]; do echo backlog; i=$((i+1)); done; echo ready; exec sleep 300"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.StopAll(t.Context())
+	for _, eject := range []bool{false, true} {
+		if _, err = m.Start(t.Context(), it.ID); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			pending := m.PendingLogs()
+			if len(pending) > 0 && len(pending[0].Lines) == 256 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("plugin did not produce backlog")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, err = m.Stop(t.Context(), it.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		before := a.usbLog.archived
+		for range 130 {
+			a.recordEvent("dns.switch", "success")
+		}
+		if eject {
+			if err = a.EjectUSBVolume(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			a.flushUSBLogs(m)
+		}
+		if len(m.PendingLogs()) != 0 {
+			t.Fatal("plugin backlog still pending")
+		}
+		if got := a.usbLog.archived - before; got < 130+256 {
+			t.Fatalf("eject=%v drained only %d", eject, got)
+		}
 	}
 }

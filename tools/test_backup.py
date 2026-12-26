@@ -166,6 +166,30 @@ class BackupVerifierTests(unittest.TestCase):
 
 
 class ArchiveSafetyTests(unittest.TestCase):
+    def test_validate_before_publishing_plugin_archive(self):
+        with tempfile.TemporaryDirectory() as dest:
+            path = os.path.join(dest, "plugin.tar.gz")
+            with self.assertRaises(tarfile.ReadError):
+                backup.save_plugin_archive(path, b"broken")
+            self.assertEqual(os.listdir(dest), [])
+            with tempfile.TemporaryDirectory() as work:
+                source = os.path.join(work, "source.tar.gz")
+                make_tar_gz(source, {"Plugin/zteplus/demo": b"demo"})
+                with open(source, "rb") as stream:
+                    data = stream.read()
+                make_tar_gz(source, {"../escape": b"unsafe"})
+                with open(source, "rb") as stream, self.assertRaises(ValueError):
+                    backup.save_plugin_archive(path, stream.read())
+            with self.assertRaises(EOFError):
+                backup.save_plugin_archive(path, data[:-4])
+            self.assertEqual(os.listdir(dest), [])
+            backup.save_plugin_archive(path, data)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            with self.assertRaises(tarfile.ReadError):
+                backup.save_plugin_archive(path, b"broken")
+            with open(path, "rb") as saved:
+                self.assertEqual(saved.read(), data)
+
     def test_validate_tar_archive_rejects_traversal_absolute_backslash(self):
         for name in ("../evil", "/etc/passwd", "Plugin\\..\\evil", "Plugin/../../x"):
             with tempfile.TemporaryDirectory() as tmp:
@@ -207,6 +231,39 @@ class ArchiveSafetyTests(unittest.TestCase):
             failed = {name for name, ok, _ in results if not ok}
             self.assertIn("plugin archive paths safe", failed)
             self.assertIn("manifest hashes", failed)
+
+    def test_tar_cmd_and_validator_exclude_stock_web_credentials(self):
+        cmd = backup.build_plugin_tar_cmd(["/Plugin/zteplus", "/Plugin/apps/zteplus"])
+        self.assertIn("--exclude='stock-web.cred'", cmd)
+        self.assertIn("--exclude='.stock-web.cred.tmp-*'", cmd)
+        for bad_member in (
+            "Plugin/zteplus/stock-web.cred",
+            "Plugin/apps/zteplus/stock-web.cred",
+            "Plugin/zteplus/.stock-web.cred.tmp-99123",
+            "./Plugin/zteplus/stock-web.cred",
+        ):
+            with self.subTest(member=bad_member), tempfile.TemporaryDirectory() as tmp:
+                tar_path = os.path.join(tmp, "plugin.tar.gz")
+                make_tar_gz(tar_path, {
+                    "Plugin/zteplus/config.json": b"{}",
+                    bad_member: b'{"password":"secret"}',
+                })
+                with self.assertRaises(ValueError):
+                    backup.validate_tar_archive(tar_path)
+                with open(os.path.join(tmp, "config.bin"), "wb") as fh:
+                    fh.write(make_config_bin())
+                with open(os.path.join(tmp, "device.json"), "w", encoding="utf-8") as fh:
+                    json.dump({
+                        "host": "192.168.5.1",
+                        "verinfo": "softVersion=V1.0.0.4B8.8000",
+                        "uname": "Linux SR7100 5.4.196 aarch64",
+                        "plugin_paths": ["/Plugin/zteplus"],
+                    }, fh)
+                write_manifest(tmp)
+                results, rc = verify_backup.verify_backup_dir(tmp, mode="full", output=[])
+                self.assertNotEqual(rc, 0)
+                failed = {name for name, ok, _ in results if not ok}
+                self.assertIn("plugin archive paths safe", failed)
 
 
 if __name__ == "__main__":

@@ -155,7 +155,7 @@ All 8 official plugins and the official common runtime are open-sourced in stand
 
 Takes **3–5 minutes** while keeping your existing WAN/PPPoE and Wi-Fi settings. You only need your router's stock admin password:
 
-1. **Download `ZTEPlus-Tool`**: Grab the Android APK or desktop build (Windows / macOS / Linux) from [GitHub Releases](https://github.com/MiohalationM/zteplus/releases) (or [`zteplus.org`](https://zteplus.org)).
+1. **Download `ZTEPlus-Tool`**: Grab the Android APK, unsigned iOS IPA (iOS 16+, self-signing required), or desktop build (Windows / macOS / Linux) from [GitHub Releases](https://github.com/MiohalationM/zteplus/releases) (or [`zteplus.org`](https://zteplus.org)).
 2. **Connect to Router Wi-Fi**: Launch `ZTEPlus-Tool`, enter the router IP (default `192.168.5.1`) and stock admin password. It automatically identifies the hardware profile and exports a round-trip verified cold backup of `config.bin`.
 3. **Choose your mode**:
    - **One-Click Full Suite**: Cold backup → persist key-based Dropbear SSH & close plaintext Telnet → disable silent stock OTA → launch web console at **`http://192.168.5.1:9099`**.

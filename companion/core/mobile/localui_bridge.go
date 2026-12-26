@@ -83,11 +83,23 @@ func isDirWritable(dir string) bool {
 // StartLocalUIWithInstaller starts the Android local UI server with an optional
 // native APK installer callback enabling verified in-app updates.
 func StartLocalUIWithInstaller(workDir, profileDir, version string, listener ActivityListener, installer APKInstaller) (*LocalServer, error) {
+	return StartLocalUIForPlatform("android", workDir, profileDir, version, listener, installer)
+}
+
+// StartLocalUIForPlatform starts the loopback-only embedded ZTEPlus web UI
+// server for the given mobile platform ("android" or "ios").
+func StartLocalUIForPlatform(platform, workDir, profileDir, version string, listener ActivityListener, installer APKInstaller) (*LocalServer, error) {
 	if version == "" {
 		version = Version
 	}
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		plat = "android"
+	}
 	ensureWritableTempDir(profileDir, workDir)
-	localui.CleanupStaleAndroidUpdateAPKs(workDir)
+	if plat == "android" {
+		localui.CleanupStaleAndroidUpdateAPKs(workDir)
+	}
 
 	var hooks localui.HostHooks
 	if listener != nil {
@@ -95,7 +107,7 @@ func StartLocalUIWithInstaller(workDir, profileDir, version string, listener Act
 			listener.OnActivity(busy, summary)
 		}
 	}
-	if installer != nil {
+	if installer != nil && plat == "android" {
 		hooks.InstallAPK = func(apkPath string) error {
 			return installer.InstallAPK(apkPath)
 		}
@@ -106,7 +118,7 @@ func StartLocalUIWithInstaller(workDir, profileDir, version string, listener Act
 		ProfileDir: profileDir,
 		ListenAddr: "127.0.0.1:0",
 		Version:    version,
-		Platform:   "android",
+		Platform:   plat,
 		Hooks:      hooks,
 	})
 	if err != nil {
@@ -116,34 +128,63 @@ func StartLocalUIWithInstaller(workDir, profileDir, version string, listener Act
 	return &LocalServer{inst: inst}, nil
 }
 
+// Alive reports whether the embedded HTTP server is still actively serving.
+func (s *LocalServer) Alive() bool {
+	inst := s.instance()
+	if inst == nil {
+		return false
+	}
+	select {
+	case <-inst.Done():
+		return false
+	default:
+		return true
+	}
+}
+
 // URL returns the full authenticated local UI URL
-// ("http://127.0.0.1:<port>/?token=<token>"), or "" after Stop.
+// ("http://127.0.0.1:<port>/?token=<token>"), or "" after Stop or server exit.
 func (s *LocalServer) URL() string {
 	inst := s.instance()
 	if inst == nil {
 		return ""
 	}
-	return inst.URL()
+	select {
+	case <-inst.Done():
+		return ""
+	default:
+		return inst.URL()
+	}
 }
 
 // BaseURL returns the loopback origin ("http://127.0.0.1:<port>"), or "" after
-// Stop.
+// Stop or server exit.
 func (s *LocalServer) BaseURL() string {
 	inst := s.instance()
 	if inst == nil {
 		return ""
 	}
-	return inst.BaseURL()
+	select {
+	case <-inst.Done():
+		return ""
+	default:
+		return inst.BaseURL()
+	}
 }
 
 // Token returns the random session token protecting the local server, or ""
-// after Stop.
+// after Stop or server exit.
 func (s *LocalServer) Token() string {
 	inst := s.instance()
 	if inst == nil {
 		return ""
 	}
-	return inst.Token()
+	select {
+	case <-inst.Done():
+		return ""
+	default:
+		return inst.Token()
+	}
 }
 
 // WorkDir returns the effective backup and SSH key directory in use, or ""

@@ -23,6 +23,11 @@ import { PluginFrame } from './rpkg-frame'
 import { SpaceCleanupPanel } from './space-cleanup'
 import { Badge, Button, bytes, Card, Confirm, CopyButton, Failure, Loader, Modal, Password, Select, Selection, Toggle, useAction, useConsole, useModalClose, type Close } from './ui'
 
+function writableUSB(usb?: USBStorageStatus) {
+  const active = usb?.active_volume
+  return !!(usb?.bound_volume_id && active && !active.read_only && !usb.ejected && active.volume_id === usb.bound_volume_id)
+}
+
 const dnsScopeOptions = [
   { value: 'off', label: '关闭' },
   { value: 'lan', label: '全屋局域网（默认，自动跳过豁免设备）' },
@@ -98,7 +103,7 @@ export function ImportModal({
   dismissRef.current = close
   const reqIdRef = useRef(0)
   const manualStorageRef = useRef(false)
-  const usbActive = Boolean(usbStatus?.active_volume && !usbStatus.active_volume.read_only)
+  const usbActive = writableUSB(usbStatus)
   const [storage, setStorage] = useState<StorageTarget>('internal')
   const effectiveStorage: StorageTarget = usbActive ? storage : 'internal'
   const requestStorage: StorageTarget | undefined = usbActive ? effectiveStorage : undefined
@@ -1516,24 +1521,44 @@ export function PluginCard({
 export function USBStorageModal({
   close,
   usb,
+  adoptUSB,
+  refreshError,
   usbInfo,
   items = [],
   reload,
-}: Close & { usb?: USBStorageStatus; usbInfo?: USBInfo; items?: PluginItem[]; reload: () => Promise<void> }) {
+}: Close & {
+  usb?: USBStorageStatus
+  adoptUSB: (usb: USBStorageStatus) => void
+  refreshError: string
+  usbInfo?: USBInfo
+  items?: PluginItem[]
+  reload: () => Promise<void>
+}) {
   const action = useAction()
   const [busyOp, setBusyOp] = useState('')
   const [confirmUnbind, setConfirmUnbind] = useState(false)
-  const [move, setMove] = useState<{ item: PluginItem; volume: string }>()
+  const [move, setMove] = useState<{ id: string; volume: string; revision: string }>()
+  const [moveError, setMoveError] = useState('')
+  const target = items.find(item => item.id === move?.id)
   const active = usb?.active_volume
   const volumes = (usb?.volumes ?? []).filter((v) => v.mount_point !== active?.mount_point)
-  const ready = active && !active.read_only && !usb?.ejected && active.volume_id === usb?.bound_volume_id
+  const ready = writableUSB(usb) && !refreshError
+  const validMove = move && ready && usb?.bound_volume_id === move.volume &&
+    target && !target.running && ['stopped', 'failed'].includes(target.state) && target.etag === move.revision
+  useEffect(() => {
+    if (move && !validMove) {
+      setMove(undefined)
+      setMoveError('插件或卷状态已变化，请重新选择并确认迁移')
+    }
+  }, [move, validMove])
   const shareInfo = resolveUSBShareInfo(usbInfo)
 
   function toggleLog(key: 'events' | 'plugin_logs', label: string) {
-    return <Toggle label={label} checked={!!usb?.[key]} disabled={action.busy}
+    return <Toggle label={label} checked={!!usb?.[key]} disabled={action.busy || !!refreshError}
       onChange={(e) => {
+        if (action.busy || refreshError) return
         const body = { volume_id: usb?.bound_volume_id, events: !!usb?.events, plugin_logs: !!usb?.plugin_logs, [key]: e.currentTarget.checked }
-        runUSB(key, () => api('/rpkg/usb/logs', 'PUT', body), '日志归档设置已更新')
+        runUSB(key, async () => adoptUSB(await api<USBStorageStatus>('/rpkg/usb/logs', 'PUT', body)), '日志归档设置已更新')
       }} />
   }
 
@@ -1595,6 +1620,8 @@ export function USBStorageModal({
           </Button>
         </div>
 
+        <Failure error={refreshError && '状态刷新失败，请刷新后重试：' + refreshError} />
+        <Failure error={moveError} />
         {usb?.bound_volume_id && (
           active ? (
             <div class="inset stack tight">
@@ -1662,7 +1689,10 @@ export function USBStorageModal({
                 <div class="row between wrap rpkg-gap-sm" key={item.id}>
                   <span>{item.manifest.name} <Badge>{external ? 'USB' : '机内'}</Badge></span>
                   <Button disabled={busy || required || action.busy || (external && item.usb_volume_id !== usb?.bound_volume_id)}
-                    onClick={() => setMove({ item, volume: usb!.bound_volume_id! })}>
+                    onClick={() => {
+                      setMoveError('')
+                      setMove({ id: item.id, revision: item.etag, volume: usb!.bound_volume_id! })
+                    }}>
                     {required ? '需要 USB' : busy ? '请先停止' : external ? '迁回机内' : '移至 USB'}
                   </Button>
                 </div>
@@ -1714,16 +1744,22 @@ export function USBStorageModal({
         </div>
       </div>
 
-      {move && (
-        <Confirm title={move.item.storage_location === 'usb' ? '迁回机内' : '移至 USB'} close={() => setMove(undefined)}
+      {validMove && (
+        <Confirm title={target.storage_location === 'usb' ? '迁回机内' : '移至 USB'} close={() => setMove(undefined)}
           success="插件已迁移" task={async () => {
-            if (!ready || usb?.bound_volume_id !== move.volume) throw new Error('卷状态已变化，请重新选择')
-            await api('/rpkg/' + encodeURIComponent(move.item.id) + '/storage', 'PUT', {
-              volume_id: move.volume, storage: move.item.storage_location === 'usb' ? 'internal' : 'usb', etag: move.item.etag,
-            }, { timeoutMs: 600000 })
-            await reload()
+            try {
+              await api('/rpkg/' + encodeURIComponent(target.id) + '/storage', 'PUT', {
+                volume_id: move.volume, storage: target.storage_location === 'usb' ? 'internal' : 'usb', etag: target.etag,
+              }, { timeoutMs: 600000 })
+            } catch (error) {
+              setMoveError((error as Error).message + '，请重新选择并确认迁移')
+              throw error
+            } finally {
+              setMove(undefined)
+              await reload()
+            }
           }}>
-          确认迁移 {move.item.manifest.name} 的插件包和可写数据？校验并切换成功后清理原件。请保持供电和 USB 连接。
+          确认迁移 {target.manifest.name} 的插件包和可写数据？校验并切换成功后清理原件。请保持供电和 USB 连接。
         </Confirm>
       )}
       {confirmUnbind && (
@@ -2174,7 +2210,7 @@ export default function PluginsPage() {
       {dialog?.kind === 'config' && <ConfigModal item={dialog.item} close={() => setDialog(undefined)} reload={refreshAll} />}
       {dialog?.kind === 'logs' && <LogsModal item={dialog.item} close={() => setDialog(undefined)} />}
       {dialog?.kind === 'usb' && (
-        <USBStorageModal close={() => setDialog(undefined)} usb={usbStatus} usbInfo={usbInfo} items={items} reload={refreshAll} />
+        <USBStorageModal close={() => setDialog(undefined)} usb={usbStatus} adoptUSB={usbSource.adopt} refreshError={usbSource.error || source.error} usbInfo={usbInfo} items={items} reload={refreshAll} />
       )}
       {dialog?.kind === 'market-release' && (
         <ReleaseModal

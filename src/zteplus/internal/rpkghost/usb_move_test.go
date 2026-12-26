@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"zteplus/internal/rpkg"
 )
@@ -228,6 +229,39 @@ func TestUSBBusyProducerDoesNotStarveOtherLogs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	deadline := time.Now().Add(3 * time.Second)
+	// Wait until the busy producer genuinely exceeds the single-batch line cap (256 lines * 6 bytes)
+	// and the quiet producer has also flushed its line, so rotation is really exercised.
+	const minBurstBytes = 260 * uint64(len("burst\n"))
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		aaLogs := m.plugins["aa"].logs
+		zzLogs := m.plugins["zz"].logs
+		m.mu.Unlock()
+		aaLogs.mu.Lock()
+		aaReady := aaLogs.written >= minBurstBytes
+		aaLogs.mu.Unlock()
+		zzLogs.mu.Lock()
+		zzReady := zzLogs.written >= uint64(len("once\n"))
+		zzLogs.mu.Unlock()
+		if aaReady && zzReady {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	m.mu.Lock()
+	aaFinal := m.plugins["aa"].logs
+	zzFinal := m.plugins["zz"].logs
+	m.mu.Unlock()
+	aaFinal.mu.Lock()
+	aaWritten := aaFinal.written
+	aaFinal.mu.Unlock()
+	zzFinal.mu.Lock()
+	zzWritten := zzFinal.written
+	zzFinal.mu.Unlock()
+	if aaWritten < minBurstBytes || zzWritten < uint64(len("once\n")) {
+		t.Fatalf("producers did not reach batch threshold in time: aa=%d zz=%d", aaWritten, zzWritten)
+	}
 	for range 2 {
 		for _, d := range m.PendingLogs() {
 			if d.ID == "zz" && len(d.Lines) == 1 && d.Lines[0] == "once" {
@@ -237,4 +271,114 @@ func TestUSBBusyProducerDoesNotStarveOtherLogs(t *testing.T) {
 		}
 	}
 	t.Fatal("low-volume producer never received a turn")
+}
+
+func TestMovePreservesConcurrentUSBWrites(t *testing.T) {
+	for _, when := range []string{"copy", "commit", "same-size"} {
+		t.Run(when, func(t *testing.T) {
+			m, o, u := usbMoveHost(t)
+			ctx := t.Context()
+			it, err := m.InstallScript(ctx, ScriptSpec{ID: "db-demo", RunScript: "exit 0"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			it, err = m.MoveStorage(ctx, it.ID, it.ETag, StorageUSB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := filepath.Join(u.mountPoint, ".zteplus/plugins", it.ID, "data")
+			db := filepath.Join(data, "db")
+			if err = os.WriteFile(db, []byte("old"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			free := m.o.Free
+			changed := false
+			m.o.Free = func(dir string) (int64, error) {
+				_, copied := os.Stat(filepath.Join(o.Root, it.ID, "data/db"))
+				duringSave := m.plugins[it.ID].rec.StorageLocation == StorageInternal
+				if !changed && copied == nil && (when != "commit" || duringSave) {
+					changed = true
+					if e := os.WriteFile(db, []byte("new"), 0600); e != nil {
+						t.Fatal(e)
+					}
+					if e := os.Chtimes(db, info.ModTime(), info.ModTime()); e != nil {
+						t.Fatal(e)
+					}
+					if when != "same-size" {
+						if e := os.WriteFile(filepath.Join(data, "wal"), []byte("pending"), 0600); e != nil {
+							t.Fatal(e)
+						}
+					}
+				}
+				return free(dir)
+			}
+			_, err = m.MoveStorage(ctx, it.ID, it.ETag, StorageInternal)
+			m.o.Free = free
+			if !changed || !errors.Is(err, ErrUSBIntegrity) {
+				t.Fatalf("mutation=%t err=%v", changed, err)
+			}
+			if b, e := os.ReadFile(db); e != nil || string(b) != "new" {
+				t.Fatalf("lost database: %q %v", b, e)
+			}
+			if when != "same-size" {
+				if b, e := os.ReadFile(filepath.Join(data, "wal")); e != nil || string(b) != "pending" {
+					t.Fatalf("lost WAL: %q %v", b, e)
+				}
+			}
+		})
+	}
+}
+
+func TestMoveChecksInstalledFilesAndRecoversStage(t *testing.T) {
+	m, o, u := usbMoveHost(t)
+	ctx := t.Context()
+	const id = "repair-demo"
+	const script = "#!/bin/sh\nexit 0\n"
+	pkg := packTestPlugin(t, rpkg.Manifest{Format: 1, ID: id, Name: "Repair", Version: "1.0.0", Arch: "any", Kind: "service", Entry: "bin/run"}, map[string]string{"bin/run": script}, false)
+	install := func(storage string) Item {
+		it, err := m.InstallWithOptions(ctx, bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0, InstallOptions{Storage: storage})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return it
+	}
+	it := install(StorageInternal)
+	entry := filepath.Join(o.Root, id, "pkg/bin/run")
+	if err := os.WriteFile(entry, []byte("corrupt"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.MoveStorage(ctx, id, it.ETag, StorageUSB); !errors.Is(err, ErrUSBIntegrity) {
+		t.Fatalf("copied corrupt code: %v", err)
+	}
+	if err := os.WriteFile(entry, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(u.mountPoint, ".zteplus/plugins", id)
+	for _, name := range []string{"pkg", moveStage + "/.pending", moveStage + "/pkg"} {
+		if err := os.MkdirAll(filepath.Join(dst, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	moved, err := m.MoveStorage(ctx, id, it.ETag, StorageUSB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(dst, moveStage)); !os.IsNotExist(err) {
+		t.Fatal("stage retained")
+	}
+	entry = filepath.Join(dst, "pkg/bin/run")
+	if err = os.WriteFile(entry, []byte("corrupt"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	repaired := install(StorageUSB)
+	if repaired.ETag == moved.ETag {
+		t.Fatal("skipped repair")
+	}
+	if b, e := os.ReadFile(entry); e != nil || string(b) != script {
+		t.Fatalf("entry not repaired: %q %v", b, e)
+	}
 }

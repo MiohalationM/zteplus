@@ -103,8 +103,11 @@ func prepareLiteUpgrade(ctx context.Context, tr Transport, pf *litePreflightStat
 // cover unrelated changes to free space, or a stale .tmp file after a crash.
 func liteCheckUploadSpace(ctx context.Context, tr Transport, size int) error {
 	free, err := dfBytes(ctx, tr, LiteRoot)
-	if err != nil || size < 0 || free-FlashFloorBytes < (int64(size)+4095)/4096*4096+16384 {
-		return fmt.Errorf("%w: Lite 写入前 /status 可用空间不足或无法核对", ErrFlashFloor)
+	if err != nil {
+		return fmt.Errorf("Lite 写入前无法核对 %s 剩余空间: %w", LiteRoot, err)
+	}
+	if size < 0 || free-FlashFloorBytes < (int64(size)+4095)/4096*4096+16384 {
+		return fmt.Errorf("%w: Lite 写入前 /status 可用空间不足", ErrFlashFloor)
 	}
 	return nil
 }

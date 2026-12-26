@@ -104,6 +104,19 @@ type Backend struct {
 	stockFS *mockStockFS
 	stock   *stocktune.Engine
 
+	stockWebSaved      bool
+	stockWebVerifiedAt string
+	stockWebNATMode    string
+	stockWebAntiAttack bool
+	stockWebDMZEnable  bool
+	stockWebDMZIP      string
+	stockWebRebootEn   bool
+	stockWebRebootTime string
+	stockWebRoam24     int
+	stockWebRoam5      int
+	stockWebQoSEn      bool
+	stockWebSambaEn    bool
+
 	teleMu   sync.Mutex
 	teleSubs map[chan model.TrafficSample]struct{}
 

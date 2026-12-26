@@ -51,7 +51,7 @@ const (
 	defaultUpdateCheckPeriod = 24 * time.Hour
 	maxUpdateRedirects       = 3
 	updateTmpfsHeadroomBytes = 4 << 20 // 4 MiB tmpfs headroom
-	// The runtime tmpfs cap (32/64/96 MiB) is self-imposed by init.sh. When an
+	// The runtime tmpfs cap (32/96/128 MiB; 64 MiB on older init.sh) is self-imposed by init.sh. When an
 	// update needs more and RAM is plentiful, raise the cap temporarily instead
 	// of asking the user to stop plugins. Capped growth, RAM floor kept intact.
 	updateTmpfsGrowMaxBytes = 32 << 20
@@ -289,16 +289,24 @@ func (a *App) checkUpdateTmpfsSpace(runtimeDir string, need int64) error {
 	return nil
 }
 
+func (a *App) setTmpfsGrowNote(note string) {
+	a.updateMu.Lock()
+	a.updateTmpfsGrowNote = note
+	a.updateMu.Unlock()
+}
+
 // growRuntimeTmpfs raises the runtime tmpfs cap by the shortfall (plus slack)
 // when MemAvailable stays above updateTmpfsGrowMemFloor afterwards. Compact
 // 256M routers never qualify. Returns the new cap on success.
 func (a *App) growRuntimeTmpfs(runtimeDir string, shortfall, need int64) (int64, bool) {
 	if a.compactTier() {
+		a.setTmpfsGrowNote("skipped: compact tier")
 		return 0, false
 	}
 	grow := a.opts.RuntimeTmpfsGrow
 	if grow == nil {
 		if a.opts.RuntimeFreeSpace != nil {
+			a.setTmpfsGrowNote("skipped: injected RuntimeFreeSpace")
 			return 0, false // faked free space in tests: never touch real mounts
 		}
 		grow = util.GrowTmpfs
@@ -310,17 +318,33 @@ func (a *App) growRuntimeTmpfs(runtimeDir string, shortfall, need int64) (int64,
 	extra := shortfall + updateTmpfsGrowSlack
 	extra = (extra + (1<<20 - 1)) &^ (1<<20 - 1)
 	if shortfall <= 0 || extra > updateTmpfsGrowMaxBytes {
+		note := fmt.Sprintf("skipped: extra %.2f MiB exceeds cap %.2f MiB", bytesToMiB(extra), bytesToMiB(updateTmpfsGrowMaxBytes))
+		a.setTmpfsGrowNote(note)
+		a.log.Printf("update: raise runtime tmpfs cap %s", note)
 		return 0, false
 	}
 	avail, err := memAvail()
-	if err != nil || avail-max(extra, need) < updateTmpfsGrowMemFloor {
+	if err != nil {
+		note := fmt.Sprintf("skipped: meminfo error: %v", err)
+		a.setTmpfsGrowNote(note)
+		a.log.Printf("update: raise runtime tmpfs cap %s", note)
+		return 0, false
+	}
+	if avail-max(extra, need) < updateTmpfsGrowMemFloor {
+		note := fmt.Sprintf("skipped: mem_avail %.2f MiB - peak %.2f MiB < floor %.2f MiB",
+			bytesToMiB(avail), bytesToMiB(max(extra, need)), bytesToMiB(updateTmpfsGrowMemFloor))
+		a.setTmpfsGrowNote(note)
+		a.log.Printf("update: raise runtime tmpfs cap %s", note)
 		return 0, false
 	}
 	newSize, err := grow(runtimeDir, extra)
 	if err != nil {
+		note := fmt.Sprintf("failed: %v", err)
+		a.setTmpfsGrowNote(note)
 		a.log.Printf("update: raise runtime tmpfs cap skipped: %v", err)
 		return 0, false
 	}
+	a.setTmpfsGrowNote(fmt.Sprintf("raised to %.2f MiB (+%.2f MiB)", bytesToMiB(newSize), bytesToMiB(extra)))
 	return newSize, true
 }
 
@@ -1005,6 +1029,93 @@ func (a *App) remoteCheckRedirect(validate func(context.Context, string) error) 
 	}
 }
 
+type resolvedProxyKey struct{}
+
+var (
+	remoteProxyMu   sync.RWMutex
+	remoteProxyFunc = http.ProxyFromEnvironment
+)
+
+func currentRemoteProxyFunc() func(*http.Request) (*url.URL, error) {
+	remoteProxyMu.RLock()
+	fn := remoteProxyFunc
+	remoteProxyMu.RUnlock()
+	if fn == nil {
+		return http.ProxyFromEnvironment
+	}
+	return fn
+}
+
+type proxyAwareTransport struct {
+	direct  *http.Transport
+	proxied *http.Transport
+	proxy   func(*http.Request) (*url.URL, error)
+}
+
+// newProxyAwareTransport routes requests matching HTTP_PROXY/HTTPS_PROXY/NO_PROXY
+// through a standard dialer to the operator-configured proxy endpoint (allowing
+// LAN side-router proxies), while keeping direct and NO_PROXY requests strictly
+// bound to direct.DialContext (public-IP SSRF guard).
+func newProxyAwareTransport(direct *http.Transport, proxyDialTimeout time.Duration) *proxyAwareTransport {
+	if proxyDialTimeout <= 0 {
+		proxyDialTimeout = 5 * time.Second
+	}
+	proxied := direct.Clone()
+	proxied.Proxy = func(r *http.Request) (*url.URL, error) {
+		if u, ok := r.Context().Value(resolvedProxyKey{}).(*url.URL); ok && u != nil {
+			return u, nil
+		}
+		return nil, errors.New("proxy URL missing for proxied transport")
+	}
+	proxied.DialContext = (&net.Dialer{Timeout: proxyDialTimeout}).DialContext
+	return &proxyAwareTransport{
+		direct:  direct,
+		proxied: proxied,
+		proxy:   currentRemoteProxyFunc(),
+	}
+}
+
+func (t *proxyAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	proxyURL, err := t.proxy(req)
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL == nil {
+		return t.direct.RoundTrip(req)
+	}
+	proxiedReq := req.WithContext(context.WithValue(req.Context(), resolvedProxyKey{}, proxyURL))
+	return t.proxied.RoundTrip(proxiedReq)
+}
+
+func (t *proxyAwareTransport) CloseIdleConnections() {
+	if t == nil {
+		return
+	}
+	if t.direct != nil {
+		t.direct.CloseIdleConnections()
+	}
+	if t.proxied != nil {
+		t.proxied.CloseIdleConnections()
+	}
+}
+
+func (t *proxyAwareTransport) ConfigureMarketTransport(
+	needsClone func(*http.Transport) bool,
+	configure func(*http.Transport) *http.Transport,
+) http.RoundTripper {
+	if t == nil || t.direct == nil || t.proxied == nil || (!needsClone(t.direct) && !needsClone(t.proxied)) {
+		return t
+	}
+	cp := *t
+	if needsClone(t.direct) {
+		cp.direct = configure(t.direct)
+	}
+	if needsClone(t.proxied) {
+		cp.proxied = configure(t.proxied)
+	}
+	return &cp
+}
+
 func (a *App) remoteHTTPClient() *http.Client {
 	checkRedirect := a.remoteCheckRedirect(func(_ context.Context, next string) error {
 		return a.validateRemoteURL(next)
@@ -1028,7 +1139,7 @@ func (a *App) remoteHTTPClient() *http.Client {
 		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
 	return &http.Client{
-		Transport:     tr,
+		Transport:     newProxyAwareTransport(tr, 5*time.Second),
 		Timeout:       30 * time.Second,
 		CheckRedirect: checkRedirect,
 	}
@@ -1338,13 +1449,16 @@ func (a *App) fetchRemoteWithOpts(ctx context.Context, raw string, limit int64, 
 	if directTimeout <= 0 {
 		directTimeout = 20 * time.Second
 	}
-	directTr := &http.Transport{
-		DialContext:           dial,
-		DisableKeepAlives:     true,
-		TLSClientConfig:       tlsCfg,
-		TLSHandshakeTimeout:   clampFetchTimeout(opts.tlsHandshakeTimeout, 8*time.Second, directTimeout),
-		ResponseHeaderTimeout: clampFetchTimeout(opts.responseHeaderTimeout, 12*time.Second, directTimeout),
-	}
+	directTr := newProxyAwareTransport(
+		&http.Transport{
+			DialContext:           dial,
+			DisableKeepAlives:     true,
+			TLSClientConfig:       tlsCfg,
+			TLSHandshakeTimeout:   clampFetchTimeout(opts.tlsHandshakeTimeout, 8*time.Second, directTimeout),
+			ResponseHeaderTimeout: clampFetchTimeout(opts.responseHeaderTimeout, 12*time.Second, directTimeout),
+		},
+		clampFetchTimeout(5*time.Second, 5*time.Second, directTimeout),
+	)
 	defer directTr.CloseIdleConnections()
 	clientTimeout := directTimeout
 	if opts.idleTimeout > 0 {

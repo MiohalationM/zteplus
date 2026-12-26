@@ -30,11 +30,22 @@ func (a *App) AIAuthConfig() server.AIAuthConfig {
 			allowStock = true
 		}
 	}
+	allowStockWeb := false
+	stockWebLockedReason := ""
+	if !a.StockWebSupported() {
+		stockWebLockedReason = "当前平台不支持中兴原厂网页接口"
+	} else if !a.stockWeb.CredMeta().Saved {
+		stockWebLockedReason = "尚未验证并保存原厂后台密码"
+	} else if ai.AllowStockWeb {
+		allowStockWeb = true
+	}
 	return server.AIAuthConfig{
 		Enabled:                 ai.Enabled,
 		AllowWrite:              allowWrite,
 		AllowStockTuning:        allowStock,
 		StockTuningLockedReason: lockedReason,
+		AllowStockWeb:           allowStockWeb,
+		StockWebLockedReason:    stockWebLockedReason,
 		Token:                   ai.Token,
 		DisabledTools:           slices.Clone(ai.DisabledTools),
 	}
@@ -60,11 +71,14 @@ func (a *App) AIStatus() server.AIStatus {
 	allowWrite := ai.AllowWriteEnabled()
 	stStatus := a.StockTuningStatus()
 	allowStock := allowWrite && ai.AllowStockTuning && a.StockTuningSupported()
-	tools, cleanDisabled, enabledRead, enabledWrite := server.BuildAIToolStates(allowWrite, allowStock, ai.DisabledTools)
+	swStatus := a.StockWebStatus()
+	allowStockWeb := swStatus.Enabled
+	tools, cleanDisabled, enabledRead, enabledWrite := server.BuildAIToolStatesWithStockWeb(allowWrite, allowStock, allowStockWeb, ai.DisabledTools)
 	return server.AIStatus{
 		Enabled:           ai.Enabled,
 		AllowWrite:        allowWrite,
 		AllowStockTuning:  allowStock,
+		AllowStockWeb:     allowStockWeb,
 		Configured:        ai.Token != "",
 		Token:             ai.Token,
 		MaskedToken:       server.MaskToken(ai.Token),
@@ -73,12 +87,14 @@ func (a *App) AIStatus() server.AIStatus {
 		ReadTools:         server.AIReadToolCount,
 		WriteTools:        server.AIWriteToolCount,
 		StockTools:        server.AIStockToolCount,
+		StockWebTools:     server.AIStockWebToolCount,
 		EnabledToolCount:  enabledRead + enabledWrite,
 		EnabledReadTools:  enabledRead,
 		EnabledWriteTools: enabledWrite,
 		DisabledTools:     cleanDisabled,
 		Tools:             tools,
 		StockTuning:       stStatus,
+		StockWeb:          swStatus,
 		LastUsedAt:        lastUsedAt,
 		LastClientIP:      lastClientIP,
 		TotalCalls:        totalCalls,
@@ -98,6 +114,10 @@ func (a *App) UpdateAI(patch server.AIPatch) (server.AIStatus, error) {
 		if err != nil {
 			return server.AIStatus{}, err
 		}
+	}
+	if patch.AllowStockWeb != nil {
+		a.stockWebMu.Lock()
+		defer a.stockWebMu.Unlock()
 	}
 	if err := a.store.Update(func(c *config.Config) error {
 		if patch.AllowWrite != nil {
@@ -121,6 +141,19 @@ func (a *App) UpdateAI(patch server.AIPatch) (server.AIStatus, error) {
 			} else {
 				// Emergency kill switch: disabling ALWAYS succeeds immediately.
 				c.AI.AllowStockTuning = false
+			}
+		}
+		if patch.AllowStockWeb != nil {
+			if *patch.AllowStockWeb {
+				if !a.StockWebSupported() {
+					return errors.New("当前平台不支持中兴原厂网页接口")
+				}
+				if !a.stockWeb.CredMeta().Saved {
+					return errors.New("请先输入并验证路由器原厂管理密码，再开启原厂网页接口")
+				}
+				c.AI.AllowStockWeb = true
+			} else {
+				c.AI.AllowStockWeb = false
 			}
 		}
 		if patch.DisabledTools != nil {
@@ -160,12 +193,15 @@ func (a *App) RotateAIToken() (server.AIStatus, error) {
 }
 
 // DeleteAIToken implements server.Backend by clearing the token and disabling
-// the AI / MCP interface (including Level-3 stock tuning).
+// the AI / MCP interface (including Level-3 stock tuning and Stock Web).
 func (a *App) DeleteAIToken() (server.AIStatus, error) {
+	a.stockWebMu.Lock()
+	defer a.stockWebMu.Unlock()
 	if err := a.store.Update(func(c *config.Config) error {
 		c.AI.Token = ""
 		c.AI.Enabled = false
 		c.AI.AllowStockTuning = false
+		c.AI.AllowStockWeb = false
 		return nil
 	}); err != nil {
 		return server.AIStatus{}, err

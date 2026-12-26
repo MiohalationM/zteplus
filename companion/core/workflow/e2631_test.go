@@ -175,6 +175,9 @@ func (s *liteFakeShell) Run(_ context.Context, cmd string) (string, string, int,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seen = append(s.seen, cmd)
+	if cmd == postRebootFlashReadyCmd {
+		return "/status rw\nNEED_BIN\n/owdptsplugin/bin rw\nREADY\n", "", 0, nil
+	}
 
 	switch {
 	case strings.HasPrefix(cmd, "cd "+LiteDir+" && umask 077 && mkdir -p .previous/bin"):
@@ -249,11 +252,11 @@ func (s *liteFakeShell) Run(_ context.Context, cmd string) (string, string, int,
 	case strings.Contains(cmd, "df -k '/status'"):
 		return fmt.Sprintf("Filesystem 1K-blocks Used Available Use%% Mounted on\n/dev/mtdblock9 10240 %d %d 40%% /status\n",
 			10240-s.statusFreeKB, s.statusFreeKB), "", 0, nil
-	case strings.HasPrefix(cmd, "curl -sS --max-time 20 -o "):
+	case strings.HasPrefix(cmd, "curl -sS --connect-timeout 3 --max-time 8 -o "):
 		if s.failCurl {
 			return "", "curl failed", 7, nil
 		}
-		rest := strings.TrimPrefix(cmd, "curl -sS --max-time 20 -o '")
+		rest := strings.TrimPrefix(cmd, "curl -sS --connect-timeout 3 --max-time 8 -o '")
 		idx := strings.Index(rest, "' '")
 		if idx < 0 {
 			return "", "bad curl cmd", 1, nil
@@ -440,7 +443,7 @@ func TestUploadFileLiteHTTPPullAndPrintfFallback(t *testing.T) {
 		if !bytes.Equal(sh.files["/status/zteplus-lite/ssh/dropbear.xz"], binaryPayload) {
 			t.Fatal("http pull stored mismatched bytes")
 		}
-		if !containsSubstring(sh.seen, "curl -sS --max-time 20") {
+		if !containsSubstring(sh.seen, "curl -sS --connect-timeout 3 --max-time 8") {
 			t.Fatalf("expected curl pull command, got %v", sh.seen)
 		}
 	})

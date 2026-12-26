@@ -664,9 +664,9 @@ func TestInitScriptTmpfsSizeMatchesHWProfileTier(t *testing.T) {
 		case hwprofile.TierCompact:
 			return "32m"
 		case hwprofile.TierPro, hwprofile.TierUltra:
-			return "96m"
+			return "128m"
 		default:
-			return "64m"
+			return "96m"
 		}
 	}
 

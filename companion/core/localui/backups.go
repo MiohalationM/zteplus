@@ -85,10 +85,19 @@ func readBackupHint(path string, limit int64) []byte {
 	return data
 }
 
-// StorageMode returns "app_internal" on Android and "user_dir" on desktop
-// platforms.
+func isMobilePlatform(platform string) bool {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "android", "ios":
+		return true
+	default:
+		return false
+	}
+}
+
+// StorageMode returns "app_internal" on sandboxed mobile platforms (Android and
+// iOS) and "user_dir" on desktop platforms.
 func StorageMode(platform string) string {
-	if strings.EqualFold(strings.TrimSpace(platform), "android") {
+	if isMobilePlatform(platform) {
 		return "app_internal"
 	}
 	return "user_dir"

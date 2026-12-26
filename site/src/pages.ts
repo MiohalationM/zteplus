@@ -277,7 +277,7 @@ const pluginDevPillars: [string, string, string][] = [
 
 function steps() {
   return `<div class="trio steps">
-    <div><b>01</b><h3>连接自家 Wi-Fi</h3><p>先<a href="/devices/">核对机型和固件</a>，下载并校验 ZTEPlus 工具箱。用 Android 手机或电脑连接路由器。</p></div>
+    <div><b>01</b><h3>连接自家 Wi-Fi</h3><p>先<a href="/devices/">核对机型和固件</a>，下载并校验 ZTEPlus 工具箱。用 Android 手机、iPhone 或电脑连接路由器。</p></div>
     <div><b>02</b><h3>完成原厂冷备</h3><p>在工具箱内核对网关，输入原厂管理员密码。工具箱会检查机型，导出配置并逐字节校验。</p></div>
     <div><b>03</b><h3>选择安装方式</h3><p>一键安装全套，或仅开启永久公钥 SSH。安装全套后，在浏览器访问网关的 9099 端口。</p></div>
   </div>`
@@ -374,8 +374,15 @@ const platforms: [string, string, string, string, [string, string][]][] = [
     'smartphone',
     'Android',
     '8.0 及以上 · 64 位 ARM',
-    '安装 APK，允许访问本地网络。仅支持 Android 手机，暂不提供 iOS 版。',
+    '安装 APK，允许访问本地网络。首次安装路由器期间保持 Wi-Fi 连接。',
     [['ARM64 · APK', 'android-arm64.apk']],
+  ],
+  [
+    'smartphone',
+    'iOS',
+    'iOS 16 及以上 · 未签名 IPA',
+    '使用 SideStore / AltStore / TrollStore 自签安装，允许「本地网络」权限；路由器重启等待期间请保持前台亮屏。',
+    [['ARM64 · IPA', 'ios-arm64.ipa']],
   ],
   [
     'monitor',
@@ -426,7 +433,7 @@ export function downloadPage() {
     <details class="verify"><summary>${icon('shield-check')}如何校验下载文件？</summary><p>打开同一版本的 <a href="${dlBase}SHA256SUMS.txt" data-asset="SHA256SUMS.txt">SHA256SUMS.txt</a>（或直接核对 <a href="${ghBase}SHA256SUMS.txt" data-github-asset="SHA256SUMS.txt">GitHub 源站校验文件</a>），按文件名找到对应的 SHA256 值。用下方命令计算本地文件摘要，将「文件名」替换为下载文件的实际名称。Android 可使用本地文件校验工具。逐位核对，一致后再打开。</p>
     <dl><dt>Windows PowerShell</dt><dd><code>Get-FileHash -Algorithm SHA256 "文件名"</code></dd><dt>macOS</dt><dd><code>shasum -a 256 "文件名"</code></dd><dt>Linux</dt><dd><code>sha256sum "文件名"</code></dd></dl></details>
     <section class="quick"><h2>首次安装 · 约 3–5 分钟</h2>${steps()}
-    <aside class="notice">${icon('hard-drive')}<div><strong>请单独保存备份。</strong> Android 冷备后点「导出」另存，桌面端备份与 SSH 私钥位于用户目录的 <code>Documents/ZTEPlus</code>。请勿公开这些文件。</div></aside>
+    <aside class="notice">${icon('hard-drive')}<div><strong>请单独保存备份。</strong> 手机端（Android / iOS）冷备后点「导出」另存，桌面端备份与 SSH 私钥位于用户目录的 <code>Documents/ZTEPlus</code>。请勿公开这些文件。</div></aside>
     <aside class="notice warn">${icon('triangle-alert')}<div><strong>首次开启临时 Telnet 时路由器会重启约 1 分钟，请勿断电。</strong> 确认设备回连同一 Wi-Fi 后等待向导继续；装好后默认控制台地址为 <code>http://192.168.5.1:9099</code>（若改过网关请替换为实际地址）。</div></aside>
     <div class="actions">${textLink('/docs/install-and-restore/', '安装与恢复指南')}${textLink('/docs/companion/', '工具箱使用手册')}</div></section></div>`
 }

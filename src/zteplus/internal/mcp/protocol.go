@@ -360,6 +360,9 @@ type ToolDef struct {
 	// StockTuning marks a Level-3 stock router system tuning tool that requires
 	// both AllowWrite and AllowStockTuning (ZTEPlus-Tool attestation + admin toggle).
 	StockTuning bool
+	// StockWeb marks a stock :80 web admin bridge tool that requires AllowStockWeb
+	// (verified 0600 credential). Write StockWeb tools also require AllowWrite.
+	StockWeb    bool
 	Destructive bool
 	Idempotent  bool
 	Handler     ToolHandler
@@ -417,9 +420,17 @@ type CallContext struct {
 	// StockTuningLockedReason optionally carries the live attestation/lock reason
 	// (e.g. firmware version mismatch) so blocked MCP calls report actionable diagnostics.
 	StockTuningLockedReason string
+	// AllowStockWeb controls whether stock :80 web admin tools (StockWeb == true)
+	// are exposed and executable (verified isolated credential + admin toggle).
+	AllowStockWeb        bool
+	StockWebLockedReason string
 	// DisabledTools optionally lists individual tool names disabled by the admin.
 	// Disabled tools are hidden from tools/list and rejected by tools/call.
 	DisabledTools map[string]bool
+	// RefreshAuth optionally refreshes mutable authorization flags from live
+	// backend state before each tools/list or tools/call (including subsequent
+	// items in a JSON-RPC batch).
+	RefreshAuth func(CallContext) (CallContext, *HTTPStatusError)
 	// ClientIP records the caller's IP address for audit trails and self-lockout guards.
 	ClientIP string
 	// PreWriteCheck runs before any write tool executes. Returning a non-nil error

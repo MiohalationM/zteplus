@@ -5,16 +5,20 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -1825,6 +1829,17 @@ func TestSelfUpdateZeroCopyNextRenameTmpfsPrecheckAndRollbackAtomicity(t *testin
 		a.opts.MemAvailable = func() (int64, error) { return 1 << 30, nil }
 		if err := a.checkUpdateTmpfsSpace(rtDir, 40<<20); err == nil || grownBy != 0 {
 			t.Fatalf("oversized shortfall must refuse growth: err=%v grownBy=%d", err, grownBy)
+		}
+
+		// When the kernel silently ignores remount, diagnostics record the failure truthfully.
+		a.opts.RuntimeTmpfsGrow = func(string, int64) (int64, error) {
+			return 0, errors.New("util: kernel ignored tmpfs remount size increase (cap remains 64 MiB)")
+		}
+		if err := a.checkUpdateTmpfsSpace(rtDir, 8<<20); err == nil {
+			t.Fatal("expected error when kernel ignores tmpfs remount")
+		}
+		if note, _ := a.diagnosticSelfUpdate()["tmpfs_grow_last"].(string); !strings.Contains(note, "kernel ignored tmpfs remount") {
+			t.Fatalf("diagnosticSelfUpdate tmpfs_grow_last = %q", note)
 		}
 	})
 
@@ -4040,5 +4055,222 @@ func TestTmpfsGrowthReservesActualNeed(t *testing.T) {
 	avail = updateTmpfsGrowMemFloor + (8 << 20)
 	if _, ok := a.growRuntimeTmpfs(t.TempDir(), 1<<20, 16<<20); ok {
 		t.Fatal("growth ignored actual need")
+	}
+}
+
+func startTestConnectProxy(t *testing.T, targetAddr string, hits *atomic.Int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		hits.Add(1)
+		upConn, err := net.DialTimeout("tcp", targetAddr, 2*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			_ = upConn.Close()
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		clientConn, bufRW, err := hj.Hijack()
+		if err != nil {
+			_ = upConn.Close()
+			return
+		}
+		_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		go func() {
+			defer upConn.Close()
+			defer clientConn.Close()
+			_, _ = io.Copy(upConn, bufRW)
+		}()
+		go func() {
+			defer upConn.Close()
+			defer clientConn.Close()
+			_, _ = io.Copy(clientConn, upConn)
+		}()
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestRemoteFetchRespectsProxyAndKeepsDirectSSRFGuard(t *testing.T) {
+	if reflect.ValueOf(currentRemoteProxyFunc()).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
+		t.Fatal("default remote proxy function must be http.ProxyFromEnvironment")
+	}
+
+	targetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			_, _ = w.Write([]byte(`{"version":"2.3.5"}`))
+		case "/feed.txt":
+			_, _ = w.Write([]byte("0.0.0.0 ads.example.test\n"))
+		case "/redir-no-proxy":
+			http.Redirect(w, r, "https://direct.example.org/payload", http.StatusFound)
+		case "/redir-private":
+			http.Redirect(w, r, "https://192.168.1.1/secret", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(targetSrv.Close)
+
+	var proxyHits atomic.Int32
+	proxySrv := startTestConnectProxy(t, targetSrv.Listener.Addr().String(), &proxyHits)
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origProxy := currentRemoteProxyFunc()
+	t.Cleanup(func() {
+		remoteProxyMu.Lock()
+		remoteProxyFunc = origProxy
+		remoteProxyMu.Unlock()
+	})
+
+	feedLookupMu.Lock()
+	origPrimary := feedPrimaryLookup
+	origFallback := feedFallbackLookup
+	feedPrimaryLookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("192.168.1.50")}, nil
+	}
+	feedFallbackLookup = nil
+	feedLookupMu.Unlock()
+	t.Cleanup(func() {
+		feedLookupMu.Lock()
+		feedPrimaryLookup = origPrimary
+		feedFallbackLookup = origFallback
+		feedLookupMu.Unlock()
+	})
+
+	targetTLS := &tls.Config{
+		RootCAs:    targetSrv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
+		MinVersion: tls.VersionTLS12,
+	}
+	a := newFeatureApp(t, nil, nil)
+
+	// 1. Proxied HTTPS download via loopback/LAN proxy succeeds for both self-update and adblock feeds.
+	remoteProxyMu.Lock()
+	remoteProxyFunc = func(req *http.Request) (*url.URL, error) {
+		if strings.EqualFold(req.URL.Hostname(), "example.com") {
+			return proxyURL, nil
+		}
+		return nil, nil
+	}
+	remoteProxyMu.Unlock()
+
+	var buf bytes.Buffer
+	n, err := a.fetchRemoteWithOpts(t.Context(), "https://example.com/manifest.json", 4096, &buf, remoteFetchOpts{
+		validateURL:   validatePublicFeedURL,
+		directTLS:     targetTLS,
+		directTimeout: 5 * time.Second,
+	})
+	if err != nil || n == 0 || buf.String() != `{"version":"2.3.5"}` {
+		t.Fatalf("proxied fetchRemoteWithOpts failed: n=%d body=%q err=%v", n, buf.String(), err)
+	}
+	if proxyHits.Load() != 1 {
+		t.Fatalf("proxyHits=%d want 1", proxyHits.Load())
+	}
+
+	var feedBody string
+	err = fetchFeedWithOpts(t.Context(), "https://example.com/feed.txt", feedTransportOpts{
+		validateURL:   validatePublicFeedURL,
+		directTLS:     targetTLS,
+		directTimeout: 5 * time.Second,
+	}, func(resp *http.Response) (bool, error) {
+		raw, rerr := io.ReadAll(resp.Body)
+		feedBody = string(raw)
+		return false, rerr
+	})
+	if err != nil || !strings.Contains(feedBody, "ads.example.test") {
+		t.Fatalf("proxied fetchFeedWithOpts failed: body=%q err=%v", feedBody, err)
+	}
+	if proxyHits.Load() != 2 {
+		t.Fatalf("proxyHits=%d want 2", proxyHits.Load())
+	}
+
+	// 2. Host matching NO_PROXY (proxyFunc returns nil) still enforces direct dialFeed SSRF block.
+	buf.Reset()
+	_, err = a.fetchRemoteWithOpts(t.Context(), "https://direct.example.org/manifest.json", 4096, &buf, remoteFetchOpts{
+		validateURL:   validatePublicFeedURL,
+		directTLS:     targetTLS,
+		directTimeout: 5 * time.Second,
+	})
+	if !errors.Is(err, errFeedPolicy) {
+		t.Fatalf("direct NO_PROXY host resolving to private IP must fail policy, got: %v", err)
+	}
+	if proxyHits.Load() != 2 {
+		t.Fatalf("NO_PROXY request must not hit proxy: hits=%d", proxyHits.Load())
+	}
+
+	// 3. Redirect from proxied host to NO_PROXY host resolving to private IP enforces direct SSRF guard.
+	buf.Reset()
+	_, err = a.fetchRemoteWithOpts(t.Context(), "https://example.com/redir-no-proxy", 4096, &buf, remoteFetchOpts{
+		validateURL:   validatePublicFeedURL,
+		directTLS:     targetTLS,
+		directTimeout: 5 * time.Second,
+	})
+	if !errors.Is(err, errFeedPolicy) {
+		t.Fatalf("redirect to NO_PROXY private-IP host must fail policy, got: %v", err)
+	}
+	if proxyHits.Load() != 3 {
+		t.Fatalf("expected exactly one proxy hit before NO_PROXY redirect block, got %d", proxyHits.Load())
+	}
+
+	// 4. Redirect to private IP literal is blocked by CheckRedirect before opening a second proxy tunnel.
+	buf.Reset()
+	_, err = a.fetchRemoteWithOpts(t.Context(), "https://example.com/redir-private", 4096, &buf, remoteFetchOpts{
+		validateURL:   validatePublicFeedURL,
+		directTLS:     targetTLS,
+		directTimeout: 5 * time.Second,
+	})
+	if !errors.Is(err, errFeedPolicy) {
+		t.Fatalf("redirect to private IP literal must fail policy, got: %v", err)
+	}
+	if proxyHits.Load() != 4 {
+		t.Fatalf("expected exactly one proxy hit before private redirect block, got %d", proxyHits.Load())
+	}
+
+	// 5. MarketClient exposes proxyAwareTransport whose ConfigureMarketTransport updates both inner transports.
+	mc := a.MarketClient()
+	pat, ok := mc.Transport.(*proxyAwareTransport)
+	if !ok || pat.direct == nil || pat.proxied == nil {
+		t.Fatalf("MarketClient transport=%T, want *proxyAwareTransport", mc.Transport)
+	}
+	origDirect := pat.direct
+	origProxied := pat.proxied
+	configured := pat.ConfigureMarketTransport(
+		func(tr *http.Transport) bool {
+			return tr.ResponseHeaderTimeout < 30*time.Second || tr.DisableKeepAlives
+		},
+		func(tr *http.Transport) *http.Transport {
+			cp := tr.Clone()
+			cp.ResponseHeaderTimeout = 30 * time.Second
+			cp.DisableKeepAlives = false
+			return cp
+		},
+	).(*proxyAwareTransport)
+	if configured == pat || configured.direct == origDirect || configured.proxied == origProxied {
+		t.Fatal("ConfigureMarketTransport did not clone inner transports")
+	}
+	if configured.direct.ResponseHeaderTimeout != 30*time.Second || configured.direct.DisableKeepAlives ||
+		configured.proxied.ResponseHeaderTimeout != 30*time.Second || configured.proxied.DisableKeepAlives {
+		t.Fatalf("inner transports not updated: direct=%+v proxied=%+v", configured.direct, configured.proxied)
+	}
+	if origDirect.ResponseHeaderTimeout != 12*time.Second || !origDirect.DisableKeepAlives {
+		t.Fatal("ConfigureMarketTransport mutated original direct transport")
+	}
+	if again := configured.ConfigureMarketTransport(
+		func(tr *http.Transport) bool {
+			return tr.ResponseHeaderTimeout < 30*time.Second || tr.DisableKeepAlives
+		},
+		func(tr *http.Transport) *http.Transport { return tr.Clone() },
+	); again != configured {
+		t.Fatal("ConfigureMarketTransport unexpectedly double-cloned already-configured transport")
 	}
 }

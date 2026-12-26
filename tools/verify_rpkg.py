@@ -291,7 +291,7 @@ def _validate_manifest(manifest: dict) -> dict:
                 raise ValueError("invalid web_ui.device_action.path")
             da_path = (raw_path or "").strip() or "/#mac={mac}"
             if (
-                len(da_path) > 128
+                len(da_path.encode("utf-8")) > 128
                 or not (da_path.startswith("/") or da_path.startswith("#"))
                 or da_path.startswith("//")
                 or ".." in da_path

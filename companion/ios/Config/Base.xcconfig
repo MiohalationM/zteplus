@@ -1,0 +1,19 @@
+// Shared build configuration for ZTEPlus-Tool iOS.
+// Personal signing overrides belong ONLY in gitignored Config/LocalSigning.xcconfig.
+
+PRODUCT_BUNDLE_IDENTIFIER = io.github.miohalationm.zteplustool
+PRODUCT_NAME = ZTEPlus-Tool
+MARKETING_VERSION = 2.3.5
+CURRENT_PROJECT_VERSION = 20305
+IPHONEOS_DEPLOYMENT_TARGET = 16.0
+SWIFT_VERSION = 5.10
+TARGETED_DEVICE_FAMILY = 1,2
+CODE_SIGN_STYLE = Automatic
+DEVELOPMENT_TEAM =
+ENABLE_USER_SCRIPT_SANDBOXING = YES
+GENERATE_INFOPLIST_FILE = NO
+INFOPLIST_FILE = Resources/Info.plist
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+SWIFT_EMIT_LOC_STRINGS = YES
+
+#include? "LocalSigning.xcconfig"

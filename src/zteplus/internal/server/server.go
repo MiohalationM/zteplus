@@ -296,6 +296,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/ai/stock-tuning/confirm", s.authMutate(s.handleStockTuningConfirm))
 	mux.HandleFunc("POST /api/v1/ai/stock-tuning/cancel", s.authMutate(s.handleStockTuningCancel))
 	mux.HandleFunc("POST /api/v1/ai/stock-tuning/rollback-all", s.authMutate(s.handleStockTuningRollbackAll))
+	mux.HandleFunc("POST /api/v1/ai/stock-web/verify", s.authMutate(s.handleStockWebVerify))
+	mux.HandleFunc("DELETE /api/v1/ai/stock-web/credential", s.authMutate(s.handleStockWebCredDelete))
 
 	// AI Streamable HTTP MCP endpoint (AI Bearer token auth, LAN-only).
 	mux.HandleFunc("/api/v1/mcp", s.aiAuth(s.handleMCP))

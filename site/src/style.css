@@ -763,7 +763,8 @@ p a,
   color: #934e0a;
   background: #fff0dc;
 }
-.plugin-grid a:nth-child(5) .glyph {
+.plugin-grid a:nth-child(5) .glyph,
+.platforms section:nth-child(5) .glyph {
   color: #0f647d;
   background: #def5fe;
 }
@@ -786,7 +787,8 @@ p a,
   background: #352512;
   color: #fbbf69;
 }
-[data-theme='dark'] .plugin-grid a:nth-child(5) .glyph {
+[data-theme='dark'] .plugin-grid a:nth-child(5) .glyph,
+[data-theme='dark'] .platforms section:nth-child(5) .glyph {
   background: #122e39;
   color: #6bd4f4;
 }
@@ -1062,7 +1064,7 @@ footer {
   color: var(--muted);
 }
 .platforms {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   margin-top: 20px;
   align-items: start;
 }

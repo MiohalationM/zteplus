@@ -1,6 +1,6 @@
 # ZTEPlus 工具箱（`ZTEPlus-Tool`）
 
-轻量、跨平台、**可完全独立使用**的中兴原厂路由器一键工具箱（**Windows / macOS / Linux / Android**，**不含 iOS**）。
+轻量、跨平台、**可完全独立使用**的中兴原厂路由器一键工具箱（**Windows / macOS / Linux / Android / iOS**）。
 单一纯 Go 共享核心（`companion/core`）+ 单一内嵌响应式本地界面（`companion/core/localui`）+ 薄平台壳，单文件约 **8 MiB**，零外部 CLI 进程依赖，全部离线可测。
 
 > **无需安装 ZTEPlus 也可单独使用**：即使只想要原厂 `config.bin` 安全冷备、开启 LAN Telnet、固化永久公钥 SSH 或关闭 4 项后台静默升级，也可以直接下载 `ZTEPlus-Tool` 独立完成，ZTEPlus Web 控制台完全是可选项。
@@ -8,7 +8,7 @@
 > **现行实测机型**：**中兴巡天 BE5100（ZXSLC SR7100，固件 `V1.0.0.4B8.8000+`）**、**中兴巡天 BE5100 Pro+（ZXSLC SR7110，固件 `V1.0.0.4B8.8000+`）**、**中兴巡天 BE3600 Pro（ZXSLC SR7011，固件 `V1.0.0.2B4.8000+`，`Tier 2 紧凑档 · 256M`）**、**中兴问天 BE6800 Pro+（ZXSLC SR7310，固件 `V1.0.0.4B8.8000+`）**、**中兴问天 BE7200 Pro+（ZXSLC SR7410，固件 `V1.0.0.7B4.8000+`）**、**中兴星云 MAX（ZXSLC SR1010，固件 `V1.0.0.2B7.8000+`）**、**中兴巡天 AX3000（ZXHN E2631，固件 `V1.0.0.7B6.8000` / `V1.0.0.8B8.8000`，`ZTEPlus-Lite (Beta)`）**、**中兴巡天 AX3000 Pro+（ZXSLC SR6110，固件 `V1.0.0.5B7.8000+`，`ZTEPlus-Lite ARM64 Beta`）**、**中兴巡天青春版 AX1500（ZXSLC SR6001_T，固件 `V1.0.0.4B3.8000+`，Tier 1 仅基础工具箱）**、**中兴巡天 AX3000T（ZXHN E2631_T，固件 `V1.0.0.8B6.8000+`，Tier 1 仅基础工具箱）**，以及 **中兴 AX5400 Pro+（ZXSLC SR6211，固件 `V1.0.0.7B6.8000+`，`ZTEPlus-Lite ARM64 Beta`）**（默认自动识别机型）。
 > **问天 BE7200 Max**（[`ZXSLC SR7420`](../docs/devices/SR7420.md)，实测固件 `V1.0.0.2B4.8000`）请使用包含 `sr7420` 档案的工具箱。若旧版冷备显示为 BE7200 Pro+，请先重新识别并导出冷备。
 > **其他中兴机型**：通过 `companion/core/ztecfg/profile.go` 的 `DeviceProfile` 扩展，无需改动工作流与 UI，欢迎按 [`docs/DEVICE-ADAPTATION.md`](../docs/DEVICE-ADAPTATION.md) 提交适配 PR。
-> **不支持 iOS**：工具面向局域网原厂 Telnet / SSH 引导与离线文件刷写，桌面三端与 Android 侧载 APK 即可完整覆盖，不做 iOS 构建或 App Store 适配。
+> **iOS 自签安装**：提供未签名 `ZTEPlus-Tool-ios-arm64.ipa`（iOS 16+，支持 SideStore / AltStore / TrollStore 自签安装），不上架 App Store。
 
 <table>
   <tr>
@@ -24,7 +24,7 @@
         <img src="../docs/assets/toolbox-mobile.png" alt="ZTEPlus 工具箱 Android 手机端界面" width="100%" />
       </a>
       <br />
-      <b>手机端（Android）</b>
+      <b>手机端（Android / iOS）</b>
     </td>
   </tr>
 </table>
@@ -62,15 +62,18 @@ companion/
 │   ├── sshclient/                # 纯 Go SSH（Ed25519 生成、双用户名回退、原子上传 + sha256sum 校验）
 │   ├── shell/                    # 共享 ShellTransport 接口
 │   ├── workflow/                 # 幂等工作流状态机 + 内嵌资产（assets/：dropbear.gz、dropbear-arm5.xz、dropbear-arm64.xz、init.sh、watchdog、ca-certificates.crt）
-│   ├── localui/                  # 四端共享本地 HTTP/SSE 服务、加密档案库、文件上传/备份下载与 HostHooks
+│   ├── localui/                  # 全平台共享本地 HTTP/SSE 服务、加密档案库、文件上传/备份下载与 HostHooks
 │   │   └── ui/                   # go:embed 零外链响应式中文界面（适配桌面与 390px 手机竖屏）
 │   ├── mcpclient/                # Streamable HTTP MCP 客户端、ai-profile.json (0600) 凭据解析与 Stdio JSON-RPC 2.0 桥接
-│   └── mobile/                   # gomobile 兼容门面（StartLocalUI 本地界面桥接 + JSON Manager API）
+│   └── mobile/                   # 移动端共享门面（StartLocalUI 本地界面桥接 + JSON Manager API）
 ├── cmd/zteplus-tool/             # Windows / macOS / Linux 薄桌面入口（--app= 独立窗口 + --cli + AI ctl / mcp 桥接）
+├── cmd/zteplus-ios-core/         # iOS c-archive C ABI 导出入口（编译为 ZTEPlusCore.xcframework）
 ├── android/                      # 薄 Kotlin / Gradle Android 壳（WebView + WifiNetworkBinder + ForegroundService + SAF）
+├── ios/                          # 薄 SwiftUI / WKWebView iOS 壳（XcodeGen + 本地 SwiftPM 策略包，无个人签名绑定）
 └── scripts/
     ├── package-macos-app.sh      # 将 macOS 二进制打包为启动包（启动脚本 .command + 使用说明.txt + zteplus-tool）
-    └── build-android.sh          # 本地与 CI 通用：gomobile bind (.aar) + Gradle APK + .sha256
+    ├── build-android.sh          # 本地与 CI 通用：gomobile bind (.aar) + Gradle APK + .sha256
+    └── build-ios.sh              # 本地与 CI 通用：Go c-archive (.xcframework) + XcodeGen + 未签名 IPA + .sha256
 ```
 
 ---
@@ -87,6 +90,7 @@ companion/
 | **Linux** | **Linux Kernel 3.2+**（任意发行版，不含 WSL 1） | x86_64 | `ZTEPlus-Tool-linux-amd64` | 静态二进制（`CGO_ENABLED=0`） |
 | **Linux** | **Linux Kernel 3.2+**（任意发行版，不含 WSL 1） | ARM64 | `ZTEPlus-Tool-linux-arm64` | 静态二进制（`CGO_ENABLED=0`） |
 | **Android** | **Android 8.0+（API 26–35+）** | ARM64 (`arm64-v8a`) | `ZTEPlus-Tool-android-arm64.apk` | 64 位侧载 APK，内嵌 `zteplus.aar` |
+| **iOS** | **iOS 16.0+**（iPhone / iPad） | ARM64 (`arm64`) | `ZTEPlus-Tool-ios-arm64.ipa` | 未签名 IPA（SideStore / AltStore / TrollStore 自签安装），内嵌 `ZTEPlusCore.xcframework` |
 
 ### 3.2 桌面端图形界面（Windows / macOS / Linux）
 
@@ -116,6 +120,7 @@ companion/
 | **macOS** | `~/Documents/ZTEPlus` | `~/Library/Application Support/ZTEPlus-Tool` | AES-256-GCM（`0600` 本机密钥） |
 | **Linux** | `~/Documents/ZTEPlus`（无 `Documents` 时为 `~/ZTEPlus`） | `~/.config/ZTEPlus-Tool` | AES-256-GCM（`0600` 本机密钥） |
 | **Android** | 应用外部私有目录 `.../files/ZTEPlus` | `noBackupFilesDir/ZTEPlus-Tool`（不进入云备份） | AES-256-GCM（应用沙箱 `0600` 密钥） |
+| **iOS** | 应用内部 `Application Support/ZTEPlus` | `Application Support/ZTEPlus-Tool`（已标记不进入 iCloud 备份） | AES-256-GCM（应用沙箱 `0600` 密钥） |
 
 #### 恢复前如何看备份库
 
@@ -349,6 +354,16 @@ val server = Mobile.startLocalUI(workDir, profileDir, BuildConfig.VERSION_NAME, 
 val url = server.url() // http://127.0.0.1:<port>/?token=<token>
 ```
 
+### 4.4 iOS 未签名 IPA 本地构建（`companion/scripts/build-ios.sh`）
+
+在配备 Xcode 与 `xcodegen` 的 macOS 上运行以下命令，即可通过标准 Go `GOOS=ios GOARCH=arm64 -buildmode=c-archive` 编译静态 `ZTEPlusCore.xcframework` 并输出未签名 IPA 与 `.sha256`（不含开发团队签名，适配 SideStore / AltStore / TrollStore 自签）：
+
+```bash
+bash companion/scripts/build-ios.sh dist/ZTEPlus-Tool-ios-arm64.ipa 2.3.5
+```
+
+如需同时打入模拟器 `arm64` 切片便于本地 Xcode 调试，可附加 `IOS_INCLUDE_SIMULATOR=1`。
+
 ---
 
 ## 5. GitHub Actions CI 与 Release Secrets 配置
@@ -362,11 +377,12 @@ val url = server.url() // http://127.0.0.1:<port>/?token=<token>
 - `companion`：`gofmt`、`go vet`、`CGO_ENABLED=1 go test -race -count=1 ./...`，以及 `bash -n` / `shellcheck` 校验 `companion/scripts/*.sh`；
 - `companion-desktop`：5 目标交叉编译矩阵（`windows/amd64`、`darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64`），并对两个 macOS 目标实际执行 `package-macos-app.sh` 校验启动包结构与可执行权限；
 - `companion-android`：安装 JDK 17 + Gradle `8.11.1`，运行 `build-android.sh`（`debug` 模式）完整验证 `gomobile bind` + `gradle assembleDebug` 并确认 `companion/go.mod` / `go.sum` 无脏改动；
+- `companion-ios`：在 macOS Runner 上运行 `build-ios.sh`，完整验证 Go `c-archive` 静态库、`ZTEPlusToolCore` 单元测试、XcodeGen 与未签名 IPA 打包校验；
 - `tools`：Python 工具单元测试。
 
 ### 5.2 Release 流水线（`.github/workflows/release.yml`）与 Secrets
 
-正式发布时，工作流共发布 13 个文件（路由器 ARM64 `zteplus.xz`、ARMv5 软浮点轻量守护 `zteplus-lite-arm5.xz`、ARM64 轻量守护 `zteplus-lite-arm64.xz`、`manifest.json` + `.sig`、许可证包、Windows / macOS arm64 & amd64 / Linux amd64 & arm64 共 5 个桌面 `ZTEPlus-Tool` 产物、Android ARM64 APK，以及覆盖其余 12 个文件的 `SHA256SUMS.txt`）。
+正式发布时，工作流共发布 14 个文件（路由器 ARM64 `zteplus.xz`、ARMv5 软浮点轻量守护 `zteplus-lite-arm5.xz`、ARM64 轻量守护 `zteplus-lite-arm64.xz`、`manifest.json` + `.sig`、许可证包、Windows / macOS arm64 & amd64 / Linux amd64 & arm64 共 5 个桌面 `ZTEPlus-Tool` 产物、Android ARM64 APK、iOS ARM64 未签名 IPA，以及覆盖其余 13 个文件的 `SHA256SUMS.txt`）。
 
 仓库 **Settings → Secrets and variables → Actions** 可选配置以下 Secrets：
 
@@ -461,7 +477,7 @@ CGO_ENABLED=1 go test -race -count=1 ./...
 - **压缩字节一致性**：Go 的 `compress/flate` 与 zlib level-9 不保证逐位相同，因此重编码使用 `EncodeLike`——**未改动的分块原样复用原始压缩帧**，只有真正变化的块才重新压缩。未改动的容器重编码后与原始字节完全一致；改动过的容器以「解码回逐字节等于新 XML」作为放行条件。
 - **导入 `config.bin` 会重启**：走原厂 Web 路径的 Telnet 切换与 `restore --restore-config` 都需要约 1–2 分钟重启窗口。
 - **明文 Telnet 默认关闭**：`SetupSSH` 成功后默认关闭；调试时用 `--keep-telnet` 或 UI 勾选保留。
-- **不提供 iOS 版本**：见文首说明。
+- **iOS 需自签安装**：iOS 版本仅分发未签名 IPA，需使用 SideStore / AltStore / TrollStore 等工具自签安装，不上架 App Store。
 
 ---
 

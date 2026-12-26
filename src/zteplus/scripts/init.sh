@@ -56,8 +56,9 @@ $BB taskset -p 0xff $$ >/dev/null 2>&1 || true
 # ---------------------------------------------------------------------------
 # 1. tmpfs runtime area (aligned with internal/hwprofile.ClassifyTier:
 #    compact <=320 MiB or MemTotal <300 MiB -> 32m;
-#    standard -> 64m;
-#    pro/ultra >=768 MiB or MemTotal >=600 MiB -> 96m)
+#    standard -> 96m (demand-paged cap; avoids 64m squeeze on kernels where
+#      MS_REMOUNT size= is a no-op, such as ZTE Linux 5.4.196);
+#    pro/ultra >=768 MiB or MemTotal >=600 MiB -> 128m)
 # ---------------------------------------------------------------------------
 detect_tmpfs_size() {
   TOTAL_RAM_MB=0
@@ -77,9 +78,9 @@ detect_tmpfs_size() {
     if [ "$TOTAL_RAM_MB" -le 320 ]; then
       echo "32m"
     elif [ "$TOTAL_RAM_MB" -ge 768 ]; then
-      echo "96m"
+      echo "128m"
     else
-      echo "64m"
+      echo "96m"
     fi
     return 0
   fi
@@ -92,11 +93,11 @@ detect_tmpfs_size() {
       echo "32m"
       return 0
     elif [ "$MEM_KB" -ge 614400 ]; then
-      echo "96m"
+      echo "128m"
       return 0
     fi
   fi
-  echo "64m"
+  echo "96m"
 }
 
 if [ -z "$TMPFS_SIZE" ]; then

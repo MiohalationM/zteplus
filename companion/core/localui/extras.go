@@ -307,13 +307,13 @@ func (s *server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 func (s *server) resolveToolTarget() (targetOS, targetArch string) {
 	p := strings.ToLower(strings.TrimSpace(s.platform))
 	switch p {
-	case "windows", "darwin", "linux", "android":
+	case "windows", "darwin", "linux", "android", "ios":
 		targetOS = p
 	default:
 		targetOS = runtime.GOOS
 	}
-	if targetOS == "android" {
-		return "android", "arm64"
+	if targetOS == "android" || targetOS == "ios" {
+		return targetOS, "arm64"
 	}
 	return targetOS, runtime.GOARCH
 }
@@ -423,7 +423,7 @@ func (s *server) handleUpdatesCheck(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if targetOS == "android" && s.hooks.InstallAPK == nil {
+	if targetOS == "ios" || (targetOS == "android" && s.hooks.InstallAPK == nil) {
 		res.SelfUpdateSupported = false
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": res})
@@ -437,7 +437,11 @@ func (s *server) handleUpdatesCheck(w http.ResponseWriter, r *http.Request) {
 // to launch the system package installer.
 func (s *server) handleToolSelfUpdate(w http.ResponseWriter, r *http.Request) {
 	targetOS, targetArch := s.resolveToolTarget()
-	isAndroid := targetOS == "android" || s.storageMode() == "app_internal"
+	if targetOS == "ios" {
+		writeError(w, http.StatusNotImplemented, errors.New("iOS 端不支持应用内覆盖安装，请前往 GitHub Releases 下载新版 IPA 后通过 SideStore / AltStore / TrollStore 更新"))
+		return
+	}
+	isAndroid := targetOS == "android"
 	if isAndroid && s.hooks.InstallAPK == nil {
 		writeError(w, http.StatusNotImplemented, errors.New("当前 Android 环境暂不支持应用内安装，请前往 GitHub Releases 下载最新 APK 覆盖安装"))
 		return

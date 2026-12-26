@@ -471,6 +471,13 @@ class VerifyRpkgTests(unittest.TestCase):
                 "web_ui": {"unix_socket": True, "device_action": {"label": "限速与连接", "path": "//evil.test/#mac={mac}"}},
             }),
         ]
+        for suffix, valid in (("x", True), ("xx", False)):
+            cases.append(("device_action_utf8_" + suffix, valid, {
+                "format": 1, "id": "par-da-utf8", "name": "Parity UTF8", "version": "1.0.0",
+                "arch": "any", "kind": "service", "entry": "bin/run.sh",
+                "web_ui": {"unix_socket": True, "device_action": {
+                    "label": "设备", "path": "/" + "测" * 42 + suffix}},
+            }))
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             env = {

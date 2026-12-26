@@ -16,7 +16,7 @@
 | `zteplus.xz`（路由器控制面） | <https://github.com/MiohalationM/zteplus> | 随各 Release tag 锁定 | GPL-3.0 | 本仓库 `src/zteplus/`（纯 Go 标准库零第三方依赖，见 §2.1） |
 | `zteplus-lite-arm5.xz`（`ZTEPlus-Lite Beta` 轻量守护，面向无 `/Plugin` 软浮点机型如 `ZXHN E2631`） | <https://github.com/MiohalationM/zteplus> | 随各 Release tag 锁定 | GPL-3.0 | 本仓库 `src/zteplus/cmd/zteplus-lite/`（纯 Go 标准库零第三方依赖，`GOARCH=arm GOARM=5` 静态编译，`xz --lzma2=dict=2MiB --check=crc32` ≤ `1.65 MiB`） |
 | `zteplus-lite-arm64.xz`（`ZTEPlus-Lite Beta` 轻量守护，面向无 `/Plugin` ARM64 机型如 `ZXSLC SR6110`） | <https://github.com/MiohalationM/zteplus> | 随各 Release tag 锁定 | GPL-3.0 | 本仓库 `src/zteplus/cmd/zteplus-lite/`（纯 Go 标准库零第三方依赖，`GOARCH=arm64` 静态编译，`xz --lzma2=dict=2MiB --check=crc32` ≤ `1.65 MiB`） |
-| `ZTEPlus-Tool`（四端工具箱：Windows / macOS / Linux / Android，不含 iOS） | <https://github.com/MiohalationM/zteplus> | 随各 Release tag 锁定 | GPL-3.0（依赖 `golang.org/x/crypto` BSD-3-Clause；内嵌下述 `dropbear.gz`、`dropbear-arm64.xz`、`dropbear-arm5.xz` 与 `ca-certificates.crt`） | 本仓库 `companion/`（见 §2.3） |
+| `ZTEPlus-Tool`（全平台工具箱：Windows / macOS / Linux / Android / iOS） | <https://github.com/MiohalationM/zteplus> | 随各 Release tag 锁定 | GPL-3.0（依赖 `golang.org/x/crypto` BSD-3-Clause；内嵌下述 `dropbear.gz`、`dropbear-arm64.xz`、`dropbear-arm5.xz` 与 `ca-certificates.crt`） | 本仓库 `companion/`（见 §2.3） |
 | `companion/core/workflow/assets/dropbear.gz`（工具箱内嵌 Dropbear 2026.94 离线 SSH 引导二进制，ARM32 `/Plugin` 机型） | <https://github.com/mkj/dropbear> | Dropbear `2026.94`（raw ELF `191,020 B`，SHA-256 `5951a6d5d820cb906728b6f6c98e63e387b328294fa66d313c08a414f1fdbeca`；gzip `104,648 B`） | MIT-style | `go:embed` 打入 `ZTEPlus-Tool` 用于离线引导 `/Plugin/ssh32/`（**不打包入路由器 `zteplus.xz`**） |
 | `companion/core/workflow/assets/dropbear-arm64.xz`（工具箱内嵌 Dropbear 2026.94 + 静态链接 `musl libc` AArch64 离线 SSH 引导二进制，如 `ZXSLC SR7011`） | <https://github.com/mkj/dropbear> · <https://musl.libc.org/>（随 Zig `0.17.1` 工具链静态链接） | Dropbear `2026.94`（raw ELF `350,424 B`，SHA-256 `a7cfc231779dc808c497500844fb98ec12757e4d41a039f8821d5c83e6de96df`；xz `153,616 B` / `150.0 KiB`，SHA-256 `eb18b4da9f55672bb9e20d4ed2fbaa9a8bd2de84c208d553ce30ab8ac0421716`） | MIT-style（Dropbear）+ MIT（`musl libc`，见 [`docs/licenses/LICENSE-musl-MIT.txt`](docs/licenses/LICENSE-musl-MIT.txt)） | 由 [`tools/build_dropbear_arm64.sh`](tools/build_dropbear_arm64.sh) 可复现构建（`aarch64-linux-musl -mcpu=generic`，纯 LZMA2 + CRC32，零 `PT_INTERP`），`go:embed` 打入 `ZTEPlus-Tool` |
 | `companion/core/workflow/assets/dropbear-arm5.xz`（工具箱内嵌 Dropbear 2026.94 + 静态链接 `musl libc` 软浮点离线 SSH 引导二进制，`ZTEPlus-Lite Beta`） | <https://github.com/mkj/dropbear> · <https://musl.libc.org/>（随 Zig `0.17.1` 工具链静态链接） | Dropbear `2026.94`（raw ELF `314,064 B`，SHA-256 `174c43b13e1ad85291ba97eab1dd38861aa0ae78731997c0bf8c5588687ca41e`；xz `135,392 B` / `132.2 KiB`，SHA-256 `9e3a83e352f828fafd0b01bfbb4f5ab6dedda38fb17ff83decffc48b25ca7559`） | MIT-style（Dropbear）+ MIT（`musl libc`，见 [`docs/licenses/LICENSE-musl-MIT.txt`](docs/licenses/LICENSE-musl-MIT.txt)） | 由 [`tools/build_dropbear_arm5.sh`](tools/build_dropbear_arm5.sh) 可复现构建（`arm-linux-musleabi -mcpu=generic+v6+soft_float`，零 VFP/NEON），`go:embed` 打入 `ZTEPlus-Tool` |
@@ -86,9 +86,9 @@ npm run build        # tsc --noEmit && vite build
 * [`src/zteplus/web/dist/licenses.txt`](src/zteplus/web/dist/licenses.txt)
 * [`src/zteplus/web/dist/geist-license.txt`](src/zteplus/web/dist/geist-license.txt)
 
-### 2.3 四端工具箱 `ZTEPlus-Tool`（`companion/`，不含 iOS）
+### 2.3 全平台工具箱 `ZTEPlus-Tool`（`companion/`）
 
-工具箱统一覆盖 **Windows (`amd64`)、macOS (`arm64` / `amd64` `.zip` 启动包)、Linux (`amd64` / `arm64`)、Android (`arm64` APK)** 四个平台（明确不支持 iOS），与 `.github/workflows/release.yml` 保持一致：
+工具箱统一覆盖 **Windows (`amd64`)、macOS (`arm64` / `amd64` `.zip` 启动包)、Linux (`amd64` / `arm64`)、Android (`arm64` APK)、iOS (`arm64` 未签名 IPA)** 五个平台，与 `.github/workflows/release.yml` 保持一致：
 
 ```bash
 VERSION="2.0.0"
@@ -125,6 +125,9 @@ bash companion/scripts/package-macos-app.sh \
 
 # 4. Android arm64 APK（需 JDK 17、Gradle 8.11.1、Android SDK/NDK；自动调用 gomobile bind 并还原 go.mod/go.sum）
 bash companion/scripts/build-android.sh dist/ZTEPlus-Tool-android-arm64.apk "${VERSION}"
+
+# 5. iOS arm64 未签名 IPA（需 macOS + Xcode + XcodeGen；Go c-archive + XCFramework）
+bash companion/scripts/build-ios.sh dist/ZTEPlus-Tool-ios-arm64.ipa "${VERSION}"
 ```
 
 ---
@@ -154,8 +157,8 @@ bash companion/scripts/build-android.sh dist/ZTEPlus-Tool-android-arm64.apk "${V
 ## 5. 校验与签名说明
 
 ```bash
-# GitHub Releases 正式签发共 13 个发布文件（见 THIRD_PARTY_NOTICES.md §5.1）。
-# SHA256SUMS.txt 覆盖其余全部 12 个文件（含 manifest.json 与 manifest.json.sig）。
+# GitHub Releases 正式签发共 14 个发布文件（见 THIRD_PARTY_NOTICES.md §5.1）。
+# SHA256SUMS.txt 覆盖其余全部 13 个文件（含 manifest.json 与 manifest.json.sig）。
 (cd dist/release && sha256sum -c SHA256SUMS.txt)
 ```
 

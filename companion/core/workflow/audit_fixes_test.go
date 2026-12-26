@@ -370,8 +370,8 @@ func TestS3SetupSSHFlashFloorAndInstallEarlyPreflight(t *testing.T) {
 			DropbearPath: tree,
 			LockUpgrade:  true,
 		}, nil)
-		if !errors.Is(err, ErrFlashFloor) {
-			t.Fatalf("err = %v, want ErrFlashFloor when df fails", err)
+		if err == nil || errors.Is(err, ErrFlashFloor) || !strings.Contains(err.Error(), "df failed") {
+			t.Fatalf("err = %v, want df failure distinct from measured low space", err)
 		}
 		if len(env.shell.uploads) != 0 || env.shell.wroteCommand("mkdir -p") {
 			t.Fatalf("SetupSSH wrote despite df error: uploads=%v", env.shell.uploads)

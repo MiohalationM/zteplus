@@ -1592,26 +1592,36 @@ func marketJSONObserved(ctx context.Context, c *http.Client, path string, out an
 	return nil
 }
 
+type marketConfigurableTransport interface {
+	ConfigureMarketTransport(needsClone func(*http.Transport) bool, configure func(*http.Transport) *http.Transport) http.RoundTripper
+}
+
 func prepareMarketClient(base *http.Client, timeout time.Duration) *http.Client {
 	c := *base
 	c.CheckRedirect = marketRedirect
 	c.Timeout = timeout
+	needsClone := func(tr *http.Transport) bool {
+		return tr.ResponseHeaderTimeout < marketHeaderTimeout
+	}
+	configure := func(tr *http.Transport) *http.Transport {
+		cloned := tr.Clone()
+		cloned.ResponseHeaderTimeout = marketHeaderTimeout
+		return cloned
+	}
 	if c.Transport == nil {
 		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-			if dt.ResponseHeaderTimeout < marketHeaderTimeout {
-				cloned := dt.Clone()
-				cloned.ResponseHeaderTimeout = marketHeaderTimeout
-				c.Transport = cloned
+			if needsClone(dt) {
+				c.Transport = configure(dt)
 			} else {
 				c.Transport = dt
 			}
 		}
 	} else if tr, ok := c.Transport.(*http.Transport); ok && tr != nil {
-		if tr.ResponseHeaderTimeout < marketHeaderTimeout {
-			cloned := tr.Clone()
-			cloned.ResponseHeaderTimeout = marketHeaderTimeout
-			c.Transport = cloned
+		if needsClone(tr) {
+			c.Transport = configure(tr)
 		}
+	} else if ct, ok := c.Transport.(marketConfigurableTransport); ok {
+		c.Transport = ct.ConfigureMarketTransport(needsClone, configure)
 	}
 	return &c
 }
@@ -1656,6 +1666,8 @@ func prepareMarketDownloadClient(base *http.Client) *http.Client {
 		if needsClone(tr) {
 			c.Transport = configure(tr)
 		}
+	} else if ct, ok := c.Transport.(marketConfigurableTransport); ok {
+		c.Transport = ct.ConfigureMarketTransport(needsClone, configure)
 	}
 	return &c
 }

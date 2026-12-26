@@ -695,6 +695,9 @@ type stockUUConflictFakeShell struct {
 }
 
 func (s *stockUUConflictFakeShell) Run(_ context.Context, cmd string) (string, string, int, error) {
+	if strings.Contains(cmd, "/proc/mounts && sync && echo READY") {
+		return "/Plugin rw\nREADY", "", 0, nil
+	}
 	s.cmds = append(s.cmds, cmd)
 	switch {
 	case strings.Contains(cmd, "softVersion"):

@@ -188,6 +188,16 @@ func (c *Client) Run(ctx context.Context, command string) (stdout, stderr string
 	return c.runWithTimeout(ctx, command, c.cfg.Timeout)
 }
 
+// RunWithTimeout executes one command with an explicit minimum timeout bound.
+// If timeout is less than the client's configured Timeout, the configured
+// Timeout is preserved.
+func (c *Client) RunWithTimeout(ctx context.Context, command string, timeout time.Duration) (stdout, stderr string, code int, err error) {
+	if timeout < c.cfg.Timeout {
+		timeout = c.cfg.Timeout
+	}
+	return c.runWithTimeout(ctx, command, timeout)
+}
+
 func (c *Client) runWithTimeout(ctx context.Context, command string, timeout time.Duration) (string, string, int, error) {
 	if timeout <= 0 {
 		timeout = c.cfg.Timeout
@@ -300,15 +310,30 @@ func trimOutput(s string) string {
 // the reference TelnetTransport while using distinct .b64 / .tmp staging files
 // and preferring the ROM BusyBox base64 applet (stock BE5100 has no /bin/base64).
 func (c *Client) UploadBytes(ctx context.Context, remotePath string, data []byte, perm uint32) error {
-	if err := c.mkdirAll(ctx, parentDir(remotePath)); err != nil {
+	writeTimeout := c.cfg.Timeout
+	if writeTimeout < 25*time.Second {
+		writeTimeout = 25 * time.Second
+	}
+	if err := c.mkdirAllWithTimeout(ctx, parentDir(remotePath), writeTimeout); err != nil {
 		return err
 	}
 	tmpB64 := remotePath + ".b64"
 	tmpBin := remotePath + ".tmp"
-	if _, _, code, err := c.Run(ctx, fmt.Sprintf(": > %s", shellQuote(tmpB64))); err != nil {
+	if _, _, code, err := c.runWithTimeout(ctx, fmt.Sprintf(": > %s", shellQuote(tmpB64)), writeTimeout); err != nil {
 		return err
 	} else if code != 0 {
 		return fmt.Errorf("telnet: cannot create %s (rc=%d)", tmpB64, code)
+	}
+
+	cleanupIfAlive := func(err error, paths ...string) {
+		if errors.Is(err, ErrTimeout) || errors.Is(err, ErrClosed) {
+			return
+		}
+		var quoted []string
+		for _, p := range paths {
+			quoted = append(quoted, shellQuote(p))
+		}
+		_, _, _, _ = c.Run(ctx, "rm -f "+strings.Join(quoted, " "))
 	}
 
 	payload := base64.StdEncoding.EncodeToString(data)
@@ -321,11 +346,11 @@ func (c *Client) UploadBytes(ctx context.Context, remotePath string, data []byte
 			end = len(payload)
 		}
 		cmd := fmt.Sprintf("printf %%s %s >> %s", shellQuote(payload[i:end]), shellQuote(tmpB64))
-		if _, _, code, err := c.Run(ctx, cmd); err != nil {
-			_, _, _, _ = c.Run(ctx, "rm -f "+shellQuote(tmpB64))
+		if _, _, code, err := c.runWithTimeout(ctx, cmd, writeTimeout); err != nil {
+			cleanupIfAlive(err, tmpB64)
 			return err
 		} else if code != 0 {
-			_, _, _, _ = c.Run(ctx, "rm -f "+shellQuote(tmpB64))
+			cleanupIfAlive(nil, tmpB64)
 			return fmt.Errorf("telnet: base64 chunk write failed (rc=%d)", code)
 		}
 	}
@@ -340,31 +365,30 @@ func (c *Client) UploadBytes(ctx context.Context, remotePath string, data []byte
 		shellQuote(tmpB64),
 	)
 	if _, _, code, err := c.runWithTimeout(ctx, decodeCmd, decodeTimeout); err != nil {
-		_, _, _, _ = c.Run(ctx, "rm -f "+shellQuote(tmpB64)+" "+shellQuote(tmpBin))
+		cleanupIfAlive(err, tmpB64, tmpBin)
 		return err
 	} else if code != 0 {
-		_, _, _, _ = c.Run(ctx, "rm -f "+shellQuote(tmpB64)+" "+shellQuote(tmpBin))
+		cleanupIfAlive(nil, tmpB64, tmpBin)
 		return fmt.Errorf("telnet: base64 decode failed for %s (rc=%d)", remotePath, code)
 	}
-	cleanup := func() { _, _, _, _ = c.Run(ctx, "rm -f "+shellQuote(tmpBin)) }
 	if err := c.VerifySHA256(ctx, tmpBin, data); err != nil {
-		cleanup()
+		cleanupIfAlive(err, tmpBin)
 		return err
 	}
 	if perm != 0 {
-		if _, _, code, err := c.Run(ctx, fmt.Sprintf("chmod %04o %s", perm, shellQuote(tmpBin))); err != nil {
-			cleanup()
+		if _, _, code, err := c.runWithTimeout(ctx, fmt.Sprintf("chmod %04o %s", perm, shellQuote(tmpBin)), writeTimeout); err != nil {
+			cleanupIfAlive(err, tmpBin)
 			return err
 		} else if code != 0 {
-			cleanup()
+			cleanupIfAlive(nil, tmpBin)
 			return fmt.Errorf("telnet: chmod failed for %s (rc=%d)", remotePath, code)
 		}
 	}
-	if _, _, code, err := c.Run(ctx, "mv "+shellQuote(tmpBin)+" "+shellQuote(remotePath)); err != nil {
-		cleanup()
+	if _, _, code, err := c.runWithTimeout(ctx, "mv "+shellQuote(tmpBin)+" "+shellQuote(remotePath), writeTimeout); err != nil {
+		cleanupIfAlive(err, tmpBin)
 		return err
 	} else if code != 0 {
-		cleanup()
+		cleanupIfAlive(nil, tmpBin)
 		return fmt.Errorf("telnet: rename failed for %s (rc=%d)", remotePath, code)
 	}
 	return nil
@@ -438,10 +462,14 @@ func (c *Client) DownloadBytes(ctx context.Context, remotePath string) ([]byte, 
 }
 
 func (c *Client) mkdirAll(ctx context.Context, dir string) error {
+	return c.mkdirAllWithTimeout(ctx, dir, c.cfg.Timeout)
+}
+
+func (c *Client) mkdirAllWithTimeout(ctx context.Context, dir string, timeout time.Duration) error {
 	if dir == "" || dir == "/" || dir == "." {
 		return nil
 	}
-	_, _, code, err := c.Run(ctx, fmt.Sprintf("mkdir -p %s", shellQuote(dir)))
+	_, _, code, err := c.runWithTimeout(ctx, fmt.Sprintf("mkdir -p %s", shellQuote(dir)), timeout)
 	if err != nil {
 		return err
 	}

@@ -562,13 +562,29 @@ func TestAuthorizeAndRollbackStockTuningJSON(t *testing.T) {
 		t.Fatal("RollbackStockTuningJSON accepted invalid JSON")
 	}
 
-	// 2) Android gate rejects when external_exported=false.
+	for _, options := range []string{`{"external_exported":false}`, `{"platform":"linux"}`, `{"platform":"darwin"}`} {
+		if out, err := m.AuthorizeStockTuningJSON(options, nil); err == nil || !strings.Contains(out, "导出至外部") {
+			t.Fatalf("mobile export gate for %s: %s %v", options, out, err)
+		}
+	}
+	// 2) Mobile gate rejects when external_exported=false (both Android and iOS).
 	out, err := m.AuthorizeStockTuningJSON(`{"platform":"android","external_exported":false}`, nil)
 	if err == nil || !strings.Contains(out, `"ok":false`) {
 		t.Fatalf("expected android external-export rejection, got out=%s err=%v", out, err)
 	}
+	out, err = m.AuthorizeStockTuningJSON(`{"platform":"ios","external_exported":false}`, nil)
+	if err == nil || !strings.Contains(out, `"ok":false`) {
+		t.Fatalf("expected ios external-export rejection, got out=%s err=%v", out, err)
+	}
 
-	// 3) Android authorize succeeds when external_exported=true, auto-detects sr7410, and emits events.
+	// 2b) First mobile authorize on an empty workDir creates a fresh backup and
+	// requires exporting that new backup before issuing attestation.
+	out, err = m.AuthorizeStockTuningJSON(`{"platform":"android","external_exported":true}`, nil)
+	if err == nil || !strings.Contains(out, "导出") {
+		t.Fatalf("expected fresh mobile backup to require external export before attestation, got out=%s err=%v", out, err)
+	}
+
+	// 3) Android authorize succeeds once the matching backup exists and external_exported=true.
 	listener := &recordingListener{}
 	out, err = m.AuthorizeStockTuningJSON(`{"platform":"android","external_exported":true}`, listener)
 	if err != nil {

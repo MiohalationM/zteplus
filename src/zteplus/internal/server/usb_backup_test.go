@@ -257,8 +257,8 @@ func TestUSBBackupEndpointsLifecycleAndValidation(t *testing.T) {
 		t.Fatalf("second DELETE = %d, want 404", resp.StatusCode)
 	}
 
-	// 8. Ensure AIToolCount remains unchanged at 30.
-	if server.AIToolCount != 30 {
-		t.Fatalf("AIToolCount = %d, want 30", server.AIToolCount)
+	// 8. Ensure AIToolCount matches the current 32-tool built-in catalog.
+	if server.AIToolCount != 32 {
+		t.Fatalf("AIToolCount = %d, want 32", server.AIToolCount)
 	}
 }

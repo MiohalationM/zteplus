@@ -25,6 +25,7 @@
 | 平台 | 文件 | 说明 |
 | :--- | :--- | :--- |
 | **Android** | `ZTEPlus-Tool-android-arm64.apk` | Android 8.0+（`arm64-v8a`），连路由器 Wi-Fi 直接运行；冷备保存在沙箱内，完成后请点击 **「导出」** 另存 |
+| **iOS** | `ZTEPlus-Tool-ios-arm64.ipa` | iOS 16.0+（`arm64` 未签名 IPA），使用 SideStore / AltStore / TrollStore 自签安装并允许「本地网络」权限；操作期间保持前台亮屏，完成后请点击 **「导出」** 另存 |
 | **Windows** | `ZTEPlus-Tool-windows-amd64.exe` | Windows 10 (1607+) / 11 单文件绿色版；首次 SmartScreen 选「更多信息 → 仍要运行」 |
 | **macOS** | `ZTEPlus-Tool-darwin-{arm64,amd64}.zip` | macOS 12+；**社区版未经 Apple 公证**，运行前请对照 `SHA256SUMS.txt` 执行 `shasum -a 256` 校验，解压后在「系统设置 → 隐私与安全性」单独点击 **仍要打开**（无需对目录递归清除属性） |
 | **Linux** | `ZTEPlus-Tool-linux-{amd64,arm64}` | 静态二进制，`chmod +x` 后运行（无头环境可使用 `--cli`） |
@@ -80,7 +81,9 @@ REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -p 'test_rpkg_inter
 
 ### 3.2 使用 `zteplus-tool ctl` 与 MCP 远程诊断
 
-在控制台左侧「管理 → AI 与 MCP」开启局域网 MCP 并生成独立 Bearer 令牌后，可通过 `zteplus-tool ctl` 或支持 Streamable HTTP MCP 的 AI 客户端执行运维（路由器端提供 **30 个工具**：18 只读 + 6 标准写 + 6 默认锁定的 Level-3 原厂底层调优工具；`zteplus-tool mcp` 仅转接路由器已授权的操作；完整手册见 [`skills/zteplus-router/SKILL.md`](../skills/zteplus-router/SKILL.md)）：
+在控制台左侧「管理 → AI 与 MCP」开启局域网 MCP 并生成独立 Bearer 令牌后，可通过 `zteplus-tool ctl` 或支持 Streamable HTTP MCP 的 AI 客户端执行运维（路由器端提供 **32 个工具**：18 只读 + 6 标准写 + 6 默认锁定的 Level-3 原厂底层调优 + 2 默认锁定的原厂网页接口 `:80` 工具；`zteplus-tool mcp` 仅转接路由器已授权的操作；完整手册见 [`skills/zteplus-router/SKILL.md`](../skills/zteplus-router/SKILL.md)）：
+
+在「AI 与 MCP」验证原厂管理密码（`POST /api/v1/ai/stock-web/verify`）并开启原厂网页接口（`allow_stock_web`）后，AI 可通过 `stock_web_status` 查询设置。`stock_web_manage` 还需开启「允许 AI 修改配置」，默认只预览。原厂密码与 MCP 令牌独立保存，选择「清除已存密码」（`DELETE /api/v1/ai/stock-web/credential`）可删除密码并关闭接口。
 
 ```bash
 # 1) 保存路由器地址与 AI Bearer 令牌（或使用环境变量 ZTEPLUS_URL / ZTEPLUS_AI_TOKEN）
@@ -159,4 +162,4 @@ ZTEPlus-Tool mcp
 | [`SOURCE-OFFER.md`](../SOURCE-OFFER.md) | GPL-3.0 对应源码与可复现构建命令 |
 | [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) | 第三方许可证声明与 2.0 正式发行的 15 个文件清单 |
 | [`docs/design/API-CONTRACT.md`](design/API-CONTRACT.md) | HTTP API v1 与 Streamable HTTP MCP 契约 |
-| [`skills/zteplus-router/SKILL.md`](../skills/zteplus-router/SKILL.md) | AI 路由器运维排障手册（30 个路由器内置工具，插件按安装单独授权） |
+| [`skills/zteplus-router/SKILL.md`](../skills/zteplus-router/SKILL.md) | AI 路由器运维排障手册（32 个路由器内置工具，插件按安装单独授权） |

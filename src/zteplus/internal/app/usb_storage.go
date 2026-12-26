@@ -266,9 +266,7 @@ func (a *App) ejectUSBVolumeWithWork(ctx context.Context, emitDetached bool) err
 	}
 	err := m.EjectUSB(ctx)
 	if meta != nil {
-		if write := a.pendingUSBLogs(m); write != nil {
-			write(vol, meta)
-		}
+		a.drainUSBLogsLocked(m, vol, meta)
 		meta.Close()
 	}
 	if err == nil {

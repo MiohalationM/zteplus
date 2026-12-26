@@ -1,9 +1,10 @@
 # ZTEPlus 发行说明（`docs/versions/`）
 
-本目录记录 **ZTEPlus** 与独立四端工具箱 **`ZTEPlus-Tool`** 的公开发行说明。发布包、`manifest.json`（Ed25519 验签）与 `SHA256SUMS.txt` 请前往 [GitHub Releases](https://github.com/MiohalationM/zteplus/releases)，后续规划见 [`docs/ROADMAP.md`](../ROADMAP.md)。
+本目录记录 **ZTEPlus** 与独立五端工具箱 **`ZTEPlus-Tool`** 的公开发行说明。发布包、`manifest.json`（Ed25519 验签）与 `SHA256SUMS.txt` 请前往 [GitHub Releases](https://github.com/MiohalationM/zteplus/releases)，后续规划见 [`docs/ROADMAP.md`](../ROADMAP.md)。
 
 | 版本 | 类型 | 核心基线 | 状态 |
 | :--- | :--- | :--- | :--- |
+| **`v2.3.5`** | AI 原厂网页控制、USB 迁移归档与代理更新 | 新增工具箱 iOS 未签名 IPA，修复首次固化 SSH 偶发超时（Issue #29）。新增 AI 原厂 `:80` 网页接口 MCP（验证原厂密码直管 NAT/防火墙/定时重启/Mesh 漫游/DMZ/按 MAC 限速/Samba）、USB 插件双向迁移/安装去重与增量日志归档（#28）、设备页声明式插件槽位（#26）、流量页双 WAN 分口展示（#24）、在线更新/市场/规则环境变量代理（#27）及 MCP 一致性修复（#25） | [已发布](v2.3.5.md) |
 | **`v2.3.3`** | AX5400 Pro+ 适配、规则多线回退与设备图标 | 新增 AX5400 Pro+（`SR6211`）Lite ARM64 适配（#22）与 `br0` 晚就绪启动修复、设备手动选择图标与离线策略保护、全部内置过滤规则官方多线自动回退与 IPv4 优先拨号、`ZTEPlus-Lite 0.2.1-beta` 中文报错提示 | [已发布](v2.3.3.md) |
 | **`v2.3.2`** | EasyMesh、双 WAN DNS 与体验修复 | 新增 EasyMesh 子路由状态展示（#20）与双 WAN 分出口 DNS 解析/独立测速（#21）、进入系统页自动检查更新、升级时运行内存不足自动临时放宽上限、兼容旁路由 Fake-IP 透明代理（#19）及工具箱自动升级旧版 SSH 脚本修复红灯 | [已发布](v2.3.2.md) |
 | **`v2.3.1`** | 体验打磨与插件生态修复 | 在线升级解压峰值预检与醒目报错、远程访问与插件静态资源缓存及加载过渡、侧边栏菜单零闪烁、插件进程自动注入 `SSL_CERT_FILE` 根证书、官方插件优先 `dl.zteplus.org` 加速（严格与社区插件隔离） | [已发布](v2.3.1.md) |

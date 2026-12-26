@@ -966,7 +966,7 @@ async function loadApiModule() {
       }))
       build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
         contents: `
-          export const useCallback = (fn) => fn, useEffect = () => {}, useRef = () => ({}), useState = () => [null, () => {}]
+          export const useCallback = (fn) => fn, useEffect = () => {}, useRef = init => globalThis.__pmHarness.useRef(init), useState = init => globalThis.__pmHarness.useState(init)
           export const t = { errors: {}, timedOut: 'REQUEST_TIMEOUT', invalid: 'INVALID', disconnected: 'DISCONNECTED' }
         `,
         loader: 'js',
@@ -2259,6 +2259,9 @@ test('M22 + L1: ImportModal storage target preservation, usb_required gate, and 
     await new Promise((r) => setImmediate(r))
     runner.render(props)
 
+    runner.render({ ...props, usbStatus: { ...activeUsb, ejected: true } })
+    assert.equal(collectNodes(runner.getTree(), n => n.props?.['aria-label'] === '安装位置').length, 0)
+    runner.render(props)
     const targetGroup = collectNodes(runner.getTree(), (n) => n.type === 'div' && n.props?.['aria-label'] === '安装位置')[0]
     const targetBtns = collectNodes(targetGroup, (n) => n.type === 'button')
     assert.equal(targetBtns[1].props['aria-pressed'], true)
@@ -3824,7 +3827,7 @@ test('USB panel binds log settings and stopped migrations to the displayed disk 
   const volume = { mount_point: '/mnt/demo', volume_id: 'selected', bound: true, free_bytes: 1 << 28, total_bytes: 1 << 29 }
   const item = { id: 'runner', manifest: { name: 'Runner' }, etag: 'rev', state: 'stopped', storage_location: 'internal' }
   const usb = { active_volume: volume, bound_volume_id: 'selected', volumes: [volume], events: true, plugin_logs: false }
-  const props = { usb, items: [item], close() {}, reload: async () => {} }
+  const props = { usb, items: [item], close() {}, adoptUSB() {}, reload: async () => {} }
   const nodes = (type) => collectNodes(runner.getTree(), n => typeof n.type === 'function' && n.type(n.props)?.type === type)
   try {
     runner.render(props)
@@ -3836,8 +3839,23 @@ test('USB panel binds log settings and stopped migrations to the displayed disk 
     const move = () => nodes('Button').find(n => flattenText(n).includes('移至 USB'))
     move().props.onClick()
     runner.render()
+    runner.render({ ...props, items: [{ ...item, etag: 'changed' }] })
+    assert.equal(nodes('Confirm').length, 0)
+    runner.render(props)
+    move().props.onClick()
+    runner.render()
     await nodes('Confirm')[0].props.task()
     assert.deepEqual(calls[1].slice(0,3), ['/rpkg/runner/storage', 'PUT', { volume_id: 'selected', storage: 'usb', etag: 'rev' }])
+    let refreshed = false
+    globalThis.__pluginsApi.api = async () => { throw Object.assign(Error('版本冲突'), { status: 409 }) }
+    runner.render({ ...props, reload: async () => { refreshed = true } })
+    move().props.onClick()
+    runner.render()
+    await assert.rejects(nodes('Confirm')[0].props.task(), /版本冲突/)
+    runner.render()
+    assert.equal(refreshed, true)
+    assert.equal(nodes('Confirm').length, 0)
+    assert.ok(nodes('Failure').some(n => n.props.error?.includes('重新选择')))
     for (const override of [{ active_volume: null }, { ejected: true }, { active_volume: { ...volume, read_only: true } }]) {
       runner.render({ ...props, usb: { ...usb, ...override } })
       assert.ok(!move() || move().props.disabled)
@@ -3846,5 +3864,59 @@ test('USB panel binds log settings and stopped migrations to the displayed disk 
     runner.unmount()
     globalThis.__pluginsApi = before
     globalThis.__pmHarness = original
+  }
+})
+
+test('USB log PUT survives a failed refresh and blocks stale sibling writes until resynced', async () => {
+  const { USBStorageModal } = await loadPluginsHarness()
+  const { useRemote, api } = await loadApiModule()
+  const before = [globalThis.__pmHarness, globalThis.__pluginsApi, globalThis.fetch, globalThis.window]
+  const writes = []
+  let disk = { bound_volume_id: 'disk', volumes: [], events: false, plugin_logs: false }
+  let fail = false
+  globalThis.window = { setTimeout }
+  globalThis.__pluginsApi = { api, notify() {} }
+  globalThis.fetch = async (path, { method, body }) => {
+    if (method === 'PUT') {
+      assert.equal(path, '/api/v1/rpkg/usb/logs')
+      const data = JSON.parse(body)
+      writes.push(data)
+      disk = { ...disk, events: data.events, plugin_logs: data.plugin_logs, archived: 7 }
+    } else if (fail) {
+      return Response.json({ message: 'offline' }, { status: 500 })
+    }
+    return Response.json(disk)
+  }
+  let source
+  const runner = createHookRunner(() => {
+    source = useRemote('/rpkg/usb')
+    return USBStorageModal({ usb: source.data, adoptUSB: source.adopt, refreshError: source.error, reload: source.reload, close() {} })
+  })
+  const toggle = i => collectNodes(runner.getTree(), n => n.props?.onChange && n.props.label)[i].props
+  const check = () => ({ currentTarget: { checked: true } })
+  try {
+    runner.render()
+    await source.reload()
+    runner.render()
+    fail = true
+    toggle(0).onChange(check())
+    await new Promise(resolve => setImmediate(resolve))
+    runner.render()
+    assert.ok(source.error)
+    assert.equal(source.data.archived, 7)
+    assert.equal(toggle(0).checked, true)
+    assert.equal(toggle(1).disabled, true)
+    toggle(1).onChange(check())
+    assert.equal(writes.length, 1)
+    fail = false
+    await source.reload()
+    runner.render()
+    assert.equal(toggle(1).disabled, false)
+    toggle(1).onChange(check())
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(writes[1], { volume_id: 'disk', events: true, plugin_logs: true })
+  } finally {
+    runner.unmount()
+    ;[globalThis.__pmHarness, globalThis.__pluginsApi, globalThis.fetch, globalThis.window] = before
   }
 })

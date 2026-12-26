@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,7 +13,7 @@ import unittest
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 PREVIEW = (WORKFLOWS / "release-dry-run.yml").read_text(encoding="utf-8")
 CI = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
-ANDROID = CI.split("\n  companion-android:\n", 1)[1].split("\n  tools:\n", 1)[0]
+ANDROID = re.split(r"\n  [a-z-]+:\n", CI.split("\n  companion-android:\n", 1)[1], 1)[0]
 
 
 def step(name):

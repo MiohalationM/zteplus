@@ -42,6 +42,7 @@ jobs:
       companion: ${{ steps.detect.outputs.companion || steps.diff.outputs.companion }}
       companion_desktop: ${{ steps.detect.outputs.companion_desktop || steps.diff.outputs.companion_desktop }}
       companion_android: ${{ steps.detect.outputs.companion_android || steps.diff.outputs.companion_android }}
+      companion_ios: ${{ steps.detect.outputs.companion_ios || steps.diff.outputs.companion_ios }}
       tools: ${{ steps.detect.outputs.tools || steps.diff.outputs.tools }}
     steps:
       - name: Detect release_mode overrides
@@ -57,9 +58,11 @@ jobs:
           if [ "${SKIP_PACKAGING_CHECKS}" = "true" ]; then
             echo "companion_desktop=false" >> "$GITHUB_OUTPUT"
             echo "companion_android=false" >> "$GITHUB_OUTPUT"
+            echo "companion_ios=false" >> "$GITHUB_OUTPUT"
           else
             echo "companion_desktop=true" >> "$GITHUB_OUTPUT"
             echo "companion_android=true" >> "$GITHUB_OUTPUT"
+            echo "companion_ios=true" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/checkout@v4
@@ -90,7 +93,7 @@ jobs:
           fi
 
           run_all() {
-            for k in web go companion companion_desktop companion_android tools; do
+            for k in web go companion companion_desktop companion_android companion_ios tools; do
               echo "${k}=true" >> "$GITHUB_OUTPUT"
             done
           }
@@ -117,6 +120,7 @@ jobs:
           companion=false
           companion_desktop=false
           companion_android=false
+          companion_ios=false
           tools=false
 
           if grep -qE '^(web/|src/zteplus/web/dist/)' <<< "$CHANGED"; then
@@ -129,11 +133,14 @@ jobs:
           if grep -qE '^(companion/|src/zteplus/scripts/|tools/build_dropbear_.*\.sh$|docs/devices/profiles-contract\.json$)' <<< "$CHANGED"; then
             companion=true
           fi
-          if grep -vE '^(companion/android/|companion/scripts/build-android\.sh$)' <<< "$CHANGED" | grep -qE '^companion/'; then
+          if grep -vE '^(companion/(android|ios)/|companion/scripts/build-(android|ios)\.sh$)' <<< "$CHANGED" | grep -qE '^companion/'; then
             companion_desktop=true
           fi
           if grep -qE '^(companion/android/|companion/core/|companion/go\.(mod|sum)$|companion/scripts/build-android\.sh$)' <<< "$CHANGED"; then
             companion_android=true
+          fi
+          if grep -qE '^(companion/ios/|companion/cmd/zteplus-ios-core/|companion/core/|companion/go\.(mod|sum)$|companion/scripts/build-ios\.sh$)' <<< "$CHANGED"; then
+            companion_ios=true
           fi
           if grep -qE '^(tools/|companion/core/ztecfg/profile\.go$|src/zteplus/(cmd/rpkg/|internal/rpkg)|docs/devices/profiles-contract\.json$)' <<< "$CHANGED"; then
             tools=true
@@ -144,6 +151,7 @@ jobs:
           echo "companion=${companion}" >> "$GITHUB_OUTPUT"
           echo "companion_desktop=${companion_desktop}" >> "$GITHUB_OUTPUT"
           echo "companion_android=${companion_android}" >> "$GITHUB_OUTPUT"
+          echo "companion_ios=${companion_ios}" >> "$GITHUB_OUTPUT"
           echo "tools=${tools}" >> "$GITHUB_OUTPUT"
 
   web:
@@ -680,6 +688,57 @@ jobs:
             ${{ runner.temp }}/android-preview/ZTEPlus-Tool-android-arm64-debug-${{ inputs.ref }}.apk.sha256
           if-no-files-found: error
           retention-days: 3
+
+  companion-ios:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.companion_ios == 'true' }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Identify iOS sources
+        id: ios
+        env:
+          BRANCH_REHEARSAL: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.workflow_ref == format('{0}/.github/workflows/release-dry-run.yml@{1}', github.repository, github.ref) && inputs.release_mode && !inputs.skip_packaging_checks }}
+          EXPECTED_SHA: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$BRANCH_REHEARSAL" == true ]]; then
+            if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$(git rev-parse HEAD)" != "$EXPECTED_SHA" ]]; then
+              echo "::error::iOS job is not on the pinned commit."
+              exit 1
+            fi
+            if [[ ! -e companion/ios && ! -L companion/ios &&
+                  ! -e companion/cmd/zteplus-ios-core && ! -L companion/cmd/zteplus-ios-core &&
+                  ! -e companion/scripts/build-ios.sh && ! -L companion/scripts/build-ios.sh ]]; then
+              echo "This historical revision predates iOS. Skipping IPA build." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          test -s companion/ios/project.yml
+          test -s companion/scripts/build-ios.sh
+          echo "build=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v5
+        if: steps.ios.outputs.build == 'true'
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache-dependency-path: companion/go.sum
+      - name: Install XcodeGen
+        if: steps.ios.outputs.build == 'true'
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+      - name: Build unsigned iOS IPA and run Swift core tests
+        if: steps.ios.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ios-ci"
+          mkdir -m 700 "$out"
+          ipa="$out/ZTEPlus-Tool-ios-arm64.ipa"
+          bash companion/scripts/build-ios.sh "$ipa" 0.0.0-ci
+          test -s "$ipa"
+          test -s "$ipa.sha256"
+          git diff --exit-code -- companion/go.mod companion/go.sum
 
   tools:
     needs: [changes]

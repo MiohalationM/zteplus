@@ -1,0 +1,4 @@
+module ZTEPlusCore {
+    header "ZTEPlusCore.h"
+    export *
+}

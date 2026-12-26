@@ -35,6 +35,12 @@ python3 tools/multicall_box/build_box.py \
 
 # 5. 复现全部 8 插件 ARM64 体积矩阵 + Linux 5 进程 smaps_rollup PSS 对比
 python3 tools/multicall_box/build_box.py --fetch --benchmark
+
+# 6. 从本地源码加入组播转单播，保留现有八个插件
+# 需要同级目录 zteplus-plugin-mcast-relay/applet/，不改变公开 all 预设
+python3 tools/multicall_box/build_box.py \
+  --plugins-dir /path/to/plugins --applets all,mcast-relay \
+  --arch arm64 --xz --out /tmp/zteplus-box-with-relay
 ```
 
 薄壳 `run.sh` 按以下顺序自动解析共享运行时：`RPKG_DEP_BIN` → `RPKG_SHARED_BOX` → `RPKG_BUILTIN_BOX --applet` → 独立运行提示。

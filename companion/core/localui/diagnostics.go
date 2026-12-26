@@ -86,9 +86,9 @@ var (
 	diagSHA256FPRe        = regexp.MustCompile(`SHA256:[A-Za-z0-9+/=_-]{12,}`)
 	diagLongHexRe         = regexp.MustCompile(`(?i)\b[0-9a-f]{32,}\b`)
 	diagQuotedWinPathRe   = regexp.MustCompile(`"[A-Za-z]:\\[^"]*"|'[A-Za-z]:\\[^']*'|` + "`" + `[A-Za-z]:\\[^` + "`" + `]*` + "`")
-	diagQuotedLocalPathRe = regexp.MustCompile(`"/(?:Users|home|var/folders|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^"]*"|'/(?:Users|home|var/folders|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^']*'|` + "`" + `/(?:Users|home|var/folders|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^` + "`" + `]*` + "`")
+	diagQuotedLocalPathRe = regexp.MustCompile(`"/(?:Users|home|var/folders|var/mobile|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^"]*"|'/(?:Users|home|var/folders|var/mobile|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^']*'|` + "`" + `/(?:Users|home|var/folders|var/mobile|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^` + "`" + `]*` + "`")
 	diagWinPathRe         = regexp.MustCompile(`[A-Za-z]:\\[^\s"'` + "`" + `,;)\]]+`)
-	diagLocalPathRe       = regexp.MustCompile(`/(?:Users|home|var/folders|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)[^\s"'` + "`" + `,;)\]]*`)
+	diagLocalPathRe       = regexp.MustCompile(`/(?:Users|home|var/folders|var/mobile|private/var|data/user|data/data|storage/emulated|sdcard|mnt|tmp/Test)(?:Application Support/|[^\s"'` + "`" + `,;)\]])*`)
 	diagSpacesRe          = regexp.MustCompile(`\s+`)
 )
 
@@ -327,8 +327,8 @@ func buildDiagnosticReport(in diagnosticBuildInput) DiagnosticReport {
 		Platform:    runtime.GOOS,
 		StorageMode: StorageMode(in.Platform),
 	}
-	if in.Platform == "android" {
-		rep.Platform = "android"
+	if isMobilePlatform(in.Platform) {
+		rep.Platform = strings.ToLower(strings.TrimSpace(in.Platform))
 	}
 	if diagnosticVersion.MatchString(in.ToolVersion) {
 		rep.ToolVersion = in.ToolVersion

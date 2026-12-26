@@ -153,9 +153,9 @@ func TestAIAdminEndpointsAndAuthBoundaries(t *testing.T) {
 		t.Fatalf("GET /api/v1/ai=%d %s", resp.StatusCode, raw)
 	}
 	if out["enabled"] != false || out["configured"] != false || out["allow_write"] != false ||
-		out["allow_stock_tuning"] != false ||
-		out["endpoint_path"] != "/api/v1/mcp" || out["tool_count"] != float64(30) ||
-		out["read_tools"] != float64(18) || out["write_tools"] != float64(12) {
+		out["allow_stock_tuning"] != false || out["allow_stock_web"] != false ||
+		out["endpoint_path"] != "/api/v1/mcp" || out["tool_count"] != float64(32) ||
+		out["read_tools"] != float64(19) || out["write_tools"] != float64(13) {
 		t.Fatalf("unexpected initial AIStatus: %s", raw)
 	}
 
@@ -287,8 +287,8 @@ func TestMCPAuthOriginAndHTTPMethods(t *testing.T) {
 func TestMCPCatalogReadOnlyModeResourcesAndPrompts(t *testing.T) {
 	srv, be, ts := testServer(t, false)
 	total, readOnly, write := srv.MCPServer().ToolCounts()
-	if total != 30 || readOnly != 18 || write != 12 {
-		t.Fatalf("ToolCounts()=(%d,%d,%d) want (30,18,12)", total, readOnly, write)
+	if total != 32 || readOnly != 19 || write != 13 {
+		t.Fatalf("ToolCounts()=(%d,%d,%d) want (32,19,13)", total, readOnly, write)
 	}
 
 	c := newClient(t, ts)
@@ -639,7 +639,7 @@ func TestMCPPerToolSelectionAndCatalogParity(t *testing.T) {
 	tok := enableAI(t, c)
 
 	// 1. Assert 1:1 parity between AIToolCatalog() and tools registered on MCPServer().
-	_, body, err := srv.MCPServer().Dispatch(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), mcp.CallContext{AllowWrite: true, AllowStockTuning: true})
+	_, body, err := srv.MCPServer().Dispatch(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), mcp.CallContext{AllowWrite: true, AllowStockTuning: true, AllowStockWeb: true})
 	if err != nil {
 		t.Fatal(err)
 	}

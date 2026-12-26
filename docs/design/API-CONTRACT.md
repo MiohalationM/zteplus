@@ -191,9 +191,11 @@ type DNSConfig struct {
 
 | 端点 | 方法 | 说明 |
 |---|---|---|
-| `/api/v1/ai` | `GET` / `PATCH` | 查看/更新 `enabled`、`allow_write`、`allow_stock_tuning`、`disabled_tools`、30 工具目录、`stock_tuning` 凭证与审计环；关闭 `allow_stock_tuning` 立即熔断 |
+| `/api/v1/ai` | `GET` / `PATCH` | 查看/更新 `enabled`、`allow_write`、`allow_stock_tuning`、`allow_stock_web`、`disabled_tools`、32 项工具目录、`stock_tuning` 凭证与审计环；关闭 `allow_stock_tuning` 立即熔断 |
 | `/api/v1/ai/skill` | `GET` | 导出内嵌的 [`skills/zteplus-router/SKILL.md`](../../skills/zteplus-router/SKILL.md)（支持 `?download=1`） |
 | `/api/v1/ai/token` | `POST` / `DELETE` | 生成或轮换独立 AI Bearer 令牌，或吊销并关闭接入。已登录的管理面板也可通过 `GET /api/v1/ai` 读取当前令牌，请勿记录或分享完整响应。 |
+| `/api/v1/ai/stock-web/verify` | `POST` | 验证原厂管理密码并独立保存，或传 `use_saved: true` 复验。默认 `enable: true`，验证成功后开启原厂网页接口 |
+| `/api/v1/ai/stock-web/credential` | `DELETE` | 清除单独保存的原厂管理密码并关闭原厂网页接口 |
 | `/api/v1/ai/stock-tuning` | `GET` | 查询 `stocktune.Status`（固件绑定凭证状态、能力探测、待确认事务与变更日志） |
 | `/api/v1/ai/stock-tuning/{confirm,cancel,rollback-all}` | `POST` | 确认落盘、立即撤回当前待确认事务或按首次基线一键全量还原 |
 
@@ -205,6 +207,7 @@ type DNSConfig struct {
 * **Level 2 · 6 个标准写工具**：`dns_update`、`adblock_control`、`device_update`、`utilities_manage`、`config_backup`、`config_push`（默认 `dry_run: true` + `auto_backup: true` fail-closed + 失败自动热回滚）。
 * `config_push` 预览按手动保存时的规则合并并校验 DNS 设置，包含双 WAN 的第二线路。标量变更返回前后值，列表变更只显示数量。校验通过且 `changes` 为空时，执行请求返回 `applied: false` 和空的 `applied_sections`，保留已有保护快照，写入计数不变。
 * **Level 3 · 6 个受控原厂底层调优工具**（默认锁定，须 `ZTEPlus-Tool` 核验同固件冷备签发 `stock-tuning-attestation.json` 且管理员二次确认）：`stock_runtime_tune`、`stock_wifi_tune`、`stock_dhcp_leases`、`stock_port_forward`、`stock_system_prefs`、`stock_tuning_control`。
+* **2 个原厂网页工具**默认锁定，独立于底层调优授权。验证原厂密码并开启 `allow_stock_web` 后可用 `stock_web_status` 查询。使用 `stock_web_manage` 还须开启 `allow_write`，默认 `dry_run: true` 仅预览。两项均受 `disabled_tools` 限制。
 * **桌面转接**沿用 `zteplus-companion` 服务名。六个原 `companion_*` 标识仅用于兼容报错，既不发布，也不执行。路由器离线时请打开工具箱手动维护。
 * **3 个只读资源**：`zteplus://status`、`zteplus://config`、`zteplus://guide`。
 * **3 个提示词模板**：`diagnose-site`、`optimize-network`、`diagnose-plugin`。

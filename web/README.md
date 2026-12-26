@@ -20,7 +20,7 @@
 - **管理**：
   - **系统与维护（`/system`，支持 `/ai`、`/mcp`、`/notifications` 直达别名）**，含三标签页：
     - **状态与维护**：系统状态、处理器调度（`cpu.online` / `cpu.host_allowed` / `cpu.max_procs`）、安全护盾与原厂静默升级状态、一键体检、**健康中心与自动化**（本机样本对比、最多 16 条事件自动化规则与近期执行历史）、单文件 Ed25519 签名（`ZTEPSIG1`）自更新（35 秒确认窗口与 `423 update_pending_readonly` 只读试用保护）、加密配置备份与脱敏诊断包。
-    - **AI 与 MCP**：纯局域网 Streamable HTTP MCP（`/api/v1/mcp`）开关（首次启用默认只读）、Bearer 令牌管理、**30 项内置路由器工具**（18 只读 + 6 常规运维 + 6 默认锁定的 Level-3 原厂底层调优）、**按插件独立授权的只读诊断工具**（`plugin_status_<id>`）、3 项资源与 3 项内置 Prompt、调用审计，以及 5 标签页一键复制客户端配置（`通用 mcp.json`、`Claude Code`、`Codex`、`Antigravity`、`CLI / Stdio`）。
+    - **AI 与 MCP**：纯局域网 Streamable HTTP MCP（`/api/v1/mcp`）开关（首次启用默认只读）、Bearer 令牌管理、**32 项内置路由器工具**（18 只读 + 6 常规运维 + 6 默认锁定的 Level-3 原厂底层调优 + 2 默认锁定的原厂网页接口 `:80` 工具）、**按插件独立授权的只读诊断工具**（`plugin_status_<id>`）、3 项资源与 3 项内置 Prompt、调用审计，以及 5 标签页一键复制客户端配置（`通用 mcp.json`、`Claude Code`、`Codex`、`Antigravity`、`CLI / Stdio`）。
     - **消息通知**：多渠道推送配置、失败有限退避与发送测试。
 
 ## 插件中心（`.rpkg` Beta）与事件记录

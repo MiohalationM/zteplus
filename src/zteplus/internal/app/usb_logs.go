@@ -80,8 +80,23 @@ func (a *App) scheduleUSBLogs(m *rpkghost.Manager) {
 func (a *App) flushUSBLogs(m *rpkghost.Manager) {
 	a.usbBackupMu.Lock()
 	defer a.usbBackupMu.Unlock()
-	if write := a.pendingUSBLogs(m); write != nil {
-		write(usbstore.Volume{}, nil)
+	a.drainUSBLogsLocked(m, usbstore.Volume{}, nil)
+}
+
+// Bound shutdown work even if producers are still active. A failed batch
+// leaves its cursors untouched and must not spin on an unavailable disk.
+func (a *App) drainUSBLogsLocked(m *rpkghost.Manager, vol usbstore.Volume, meta *os.Root) {
+	deadline := time.Now().Add(2 * time.Second)
+	for i := 0; i < 32 && time.Now().Before(deadline); i++ {
+		write := a.pendingUSBLogs(m)
+		if write == nil {
+			return
+		}
+		before := a.usbLog
+		write(vol, meta)
+		if before.archived == a.usbLog.archived && before.lost == a.usbLog.lost {
+			return
+		}
 	}
 }
 

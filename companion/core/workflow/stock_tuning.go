@@ -332,14 +332,15 @@ func AuthorizeStockTuning(ctx context.Context, req Request, deps Deps, opts Auth
 		return nil, pluginPlatformUnsupportedErr(profile, "原厂底层调优授权")
 	}
 
-	isAndroid := strings.EqualFold(strings.TrimSpace(opts.Platform), "android")
+	platformLower := strings.ToLower(strings.TrimSpace(opts.Platform))
+	isMobile := platformLower == "android" || platformLower == "ios"
 	externalExported := opts.ExternalExported
-	if !isAndroid {
+	if !isMobile {
 		// Desktop / CLI stores backups in the user's filesystem outside the router.
 		externalExported = true
 	}
-	if isAndroid && !externalExported {
-		return nil, errors.New("workflow: Android 端解锁原厂底层联合调优前，请先将原厂冷备 config.bin 导出至外部存储或云盘，避免卸载应用后丢失冷备")
+	if isMobile && !externalExported {
+		return nil, errors.New("workflow: 手机端解锁原厂底层联合调优前，请先将原厂冷备 config.bin 导出至外部存储或云盘，避免卸载应用后丢失冷备")
 	}
 
 	Emit(emit, StepSSH, TotalSteps, "核验 SSH 救援通道", host, LevelInfo, 15)
@@ -432,6 +433,9 @@ func AuthorizeStockTuning(ctx context.Context, req Request, deps Deps, opts Auth
 				CleanStock: bk.CleanStock,
 			}
 			backupCreated = true
+			if isMobile {
+				return nil, fmt.Errorf("%w: 已为当前固件生成新的原厂冷备，请先在「配置备份」中点击「导出」另存到手机外部存储后再重新授权", ErrBackupRequired)
+			}
 		} else {
 			return nil, fmt.Errorf("%w: 未在 %s 找到与固件 %s 匹配的已校验原厂 config.bin 冷备；请先执行一次原厂冷备（或提供原厂 Web 密码自动冷备）", ErrBackupRequired, filepath.Join(workDir, "backups"), liveFW)
 		}
@@ -446,8 +450,10 @@ func AuthorizeStockTuning(ctx context.Context, req Request, deps Deps, opts Auth
 	if toolVer == "" {
 		toolVer = "ZTEPlus-Tool"
 	}
-	if isAndroid && !strings.Contains(strings.ToLower(toolVer), "android") {
+	if platformLower == "android" && !strings.Contains(strings.ToLower(toolVer), "android") {
 		toolVer += " Android"
+	} else if platformLower == "ios" && !strings.Contains(strings.ToLower(toolVer), "ios") {
+		toolVer += " iOS"
 	}
 
 	cleanCopy := cand.CleanStock

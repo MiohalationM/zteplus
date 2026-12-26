@@ -33,13 +33,14 @@ def build_fixture_manifest(tmp):
     script = script.replace('"/tmp/manifest-', '"manifest-')
     (tmp / "dist").mkdir()
     for suffix in ("windows-amd64.exe", "darwin-amd64.zip", "darwin-arm64.zip",
-                   "linux-amd64", "linux-arm64"):
+                   "linux-amd64", "linux-arm64", "ios-arm64.ipa"):
         (tmp / "dist" / f"ZTEPlus-Tool-{suffix}.sha256").write_text("a" * 64, encoding="utf-8")
     env = {
         "REPO": "fixture/fixture", "TAG": "v2.0.0", "VERSION": "2.0.0",
         "COMMIT": "ab12345", "PUBLISHED": "2000-01-01T00:00:00Z", "SIZE": "42",
         "SHA256": "b" * 64, "LITE_SHA256": "c" * 64, "LITE_VERSION": "0.2.0-beta",
         "APK_NAME": "ZTEPlus-Tool-android-debug-preview.apk",
+        "IPA_NAME": "ZTEPlus-Tool-ios-arm64.ipa",
     }
     subprocess.run([sys.executable, "-I", "-c", script], env=env, cwd=tmp, check=True, timeout=10)
     return json.loads((tmp / "manifest-base.json").read_text(encoding="utf-8"))

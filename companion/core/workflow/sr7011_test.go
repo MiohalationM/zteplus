@@ -336,6 +336,9 @@ func (s *sr7011FakeShell) Run(_ context.Context, cmd string) (string, string, in
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cmds = append(s.cmds, cmd)
+	if cmd == postRebootFlashReadyCmd {
+		return "/Plugin rw\nREADY\n", "", 0, nil
+	}
 
 	if strings.Contains(cmd, "PluginInfo") {
 		s.pluginInfoCalls++
@@ -2041,7 +2044,9 @@ func TestSR7011ChainStockUUFullLifecycleAndGuards(t *testing.T) {
 		if err := q1.enableWithOptions(ctx, sh1, "192.168.5.1", true); err == nil {
 			t.Fatal("expected deploy failure when uploading hook")
 		}
-		q1.rollback(ctx, sh1)
+		if err := q1.rollbackWithErr(ctx, sh1); err != nil {
+			t.Fatal(err)
+		}
 		if !bytes.Equal(sh1.files[QDUUPluginPath], stockBin) || !bytes.Equal(sh1.files[QDUUConfPath], stockConf) {
 			t.Fatal("deploy rollback did not restore exact stock UU files")
 		}
@@ -2062,7 +2067,9 @@ func TestSR7011ChainStockUUFullLifecycleAndGuards(t *testing.T) {
 		if err := q2.enableWithOptions(ctx, sh2, "192.168.5.1", true); err == nil {
 			t.Fatal("expected enable failure when QDCfg set fails")
 		}
-		q2.rollback(ctx, sh2)
+		if err := q2.rollbackWithErr(ctx, sh2); err == nil || !strings.Contains(err.Error(), "QDCfg") {
+			t.Fatalf("expected rollback to report the injected switch failure: %v", err)
+		}
 		if !bytes.Equal(sh2.files[QDUUPluginPath], stockBin) || !bytes.Equal(sh2.files[QDUUConfPath], stockConf) || sh2.qduuEnable != "0" {
 			t.Fatal("enable rollback did not restore exact stock UU files and QDCfg=0")
 		}

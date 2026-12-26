@@ -38,13 +38,13 @@ export const hasLimits = (r?: DeviceLimit) => !!(r?.up_limit_mbps || r?.down_lim
 // Keep client identifiers out of request URLs and access logs.
 export const deviceFrame = (mac: string) => '/api/v1/rpkg-ui/smart-qos/#mac=' + encodeURIComponent(mac)
 
-// Collect declarative `web_ui.device_action` slots from installed, running plugins.
+// Collect declarative `web_ui.device_action` slots from running services and installed static pages.
 // Excludes `smart-qos` because the Devices page already renders its richer QoS entry when installed.
 export function collectDeviceActions(items: readonly PluginItem[] | undefined): DevicePluginAction[] {
   if (!Array.isArray(items)) return []
   const out: DevicePluginAction[] = []
   for (const item of items) {
-    if (!item?.running || item.id === 'smart-qos' || !item.web_ui_path) continue
+    if (!item || (!item.running && item.manifest?.kind !== 'page') || item.id === 'smart-qos' || !item.web_ui_path) continue
     const spec = item.manifest?.web_ui?.device_action
     const label = spec?.label?.trim()
     if (!label) continue

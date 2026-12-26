@@ -555,6 +555,12 @@ func (a *App) diagnosticSelfUpdate() map[string]any {
 	} else {
 		out["backup"] = map[string]any{"exists": false}
 	}
+	a.updateMu.Lock()
+	growNote := a.updateTmpfsGrowNote
+	a.updateMu.Unlock()
+	if growNote != "" {
+		out["tmpfs_grow_last"] = growNote
+	}
 	return out
 }
 
