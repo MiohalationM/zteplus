@@ -22,6 +22,65 @@ export function wanSharePercent(w: Pick<WANInterface, 'rx_bps' | 'tx_bps'>, tota
   return Math.max(0, Math.min(100, Math.round((bps / totalBps) * 100)))
 }
 
+export type WANStatsScope = 'total' | 'daily'
+
+export function wanTrafficBytes(
+  w: Pick<WANInterface, 'rx_bytes_total' | 'tx_bytes_total' | 'daily_rx_bytes' | 'daily_tx_bytes'>,
+  scope: WANStatsScope,
+): { rx: number; tx: number; total: number } {
+  const rx = Math.max(0, Number(scope === 'daily' ? w.daily_rx_bytes : w.rx_bytes_total) || 0)
+  const tx = Math.max(0, Number(scope === 'daily' ? w.daily_tx_bytes : w.tx_bytes_total) || 0)
+  return { rx, tx, total: rx + tx }
+}
+
+// Compute integer traffic share percentages (0..100) for each WAN interface so
+// active interfaces always sum cleanly to 100%.
+export function wanTrafficShares(
+  ifaces: Pick<WANInterface, 'id' | 'rx_bytes_total' | 'tx_bytes_total' | 'daily_rx_bytes' | 'daily_tx_bytes'>[],
+  scope: WANStatsScope,
+): Record<string, number> {
+  const out: Record<string, number> = {}
+  const totals = ifaces.map((w) => ({ id: w.id, bytes: wanTrafficBytes(w, scope).total }))
+  const sum = totals.reduce((acc, item) => acc + item.bytes, 0)
+  if (!Number.isFinite(sum) || sum <= 0) {
+    for (const item of totals) out[item.id] = 0
+    return out
+  }
+  let assigned = 0
+  let maxId = totals[0]?.id ?? ''
+  let maxBytes = -1
+  for (const item of totals) {
+    const pct = Math.round((item.bytes / sum) * 100)
+    out[item.id] = pct
+    assigned += pct
+    if (item.bytes > maxBytes) {
+      maxBytes = item.bytes
+      maxId = item.id
+    }
+  }
+  if (maxId && assigned !== 100) {
+    out[maxId] = Math.max(0, Math.min(100, out[maxId] + (100 - assigned)))
+  }
+  return out
+}
+
+export function wanRoleLabel(role?: string, mode?: string): string {
+  if (role === 'primary') return '主线'
+  if (role === 'secondary') {
+    if (mode === 'policy_bind') return '分流'
+    if (mode === 'load_balance') return '副线'
+    return '备线'
+  }
+  return ''
+}
+
+export function wanUploadRatio(rxBytes: number, txBytes: number): number | null {
+  const rx = Math.max(0, Number(rxBytes) || 0)
+  const tx = Math.max(0, Number(txBytes) || 0)
+  if (rx <= 0) return tx > 0 ? Infinity : null
+  return tx / rx
+}
+
 export function projectLiveWanPoints(
   history: Rate[],
   wanView: string,
