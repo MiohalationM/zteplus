@@ -36,6 +36,24 @@ type DNSView struct {
 	QuicReject     bool              `json:"quic_reject"`
 	AutoProbeHours int               `json:"auto_probe_hours"`
 	AutoApply      bool              `json:"auto_apply"`
+	DualWANMode    string            `json:"dual_wan_mode,omitempty"`
+	WAN2Upstreams  []DNSUpstreamView `json:"wan2_upstreams,omitempty"`
+}
+
+// DualWANDNSView exposes live dual-WAN DNS egress routing, secondary-WAN
+// upstream health, and isolated cache metrics when dual-WAN is active.
+type DualWANDNSView struct {
+	Active          bool                `json:"active"`
+	Mode            string              `json:"mode"` // auto | custom | stock
+	WAN1Iface       string              `json:"wan1_iface,omitempty"`
+	WAN2Iface       string              `json:"wan2_iface,omitempty"`
+	WAN2Mark        uint32              `json:"wan2_mark,omitempty"`
+	WAN2BoundCount  int                 `json:"wan2_bound_count"`
+	WAN2BoundIPs    []string            `json:"wan2_bound_ips,omitempty"`
+	WAN2StockDNS    []string            `json:"wan2_stock_dns,omitempty"`
+	WAN2Active      bool                `json:"wan2_active"`
+	UpstreamsHealth []DNSUpstreamHealth `json:"upstreams_health,omitempty"`
+	Cache           *DNSCacheStatus     `json:"cache,omitempty"`
 }
 
 // DNSStatus is the GET /api/v1/dns response.
@@ -61,6 +79,7 @@ type DNSStatus struct {
 	LastAutoApplyStatus  string              `json:"last_auto_apply_status,omitempty"`
 	LastAutoApplySummary string              `json:"last_auto_apply_summary,omitempty"`
 	AutoProbeRunning     bool                `json:"auto_probe_running,omitempty"`
+	DualWANDNS           *DualWANDNSView     `json:"dual_wan_dns,omitempty"`
 }
 
 // DNSViewPreset is one built-in recommended upstream.
@@ -119,12 +138,15 @@ type DNSPatch struct {
 	QuicReject     *bool              `json:"quic_reject,omitempty"`
 	AutoProbeHours *int               `json:"auto_probe_hours,omitempty"`
 	AutoApply      *bool              `json:"auto_apply,omitempty"`
+	DualWANMode    *string            `json:"dual_wan_mode,omitempty"`
+	WAN2Upstreams  *[]DNSUpstreamView `json:"wan2_upstreams,omitempty"`
 }
 
 // DNSProbeRequest is the POST /api/v1/dns/probe body.
 type DNSProbeRequest struct {
 	Upstreams []DNSUpstreamView `json:"upstreams,omitempty"`
 	Domain    string            `json:"domain,omitempty"`
+	WAN       string            `json:"wan,omitempty"` // "" | "wan1" | "wan2"
 }
 
 // DNSProbeEntry is one measured candidate.

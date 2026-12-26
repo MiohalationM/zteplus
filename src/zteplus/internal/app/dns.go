@@ -14,6 +14,7 @@ import (
 	"zteplus/internal/dnsguard"
 	"zteplus/internal/model"
 	"zteplus/internal/server"
+	"zteplus/internal/stewards"
 )
 
 // stockDNS adapts the legacy loopback default to the router's LAN listener.
@@ -87,6 +88,108 @@ func (a *App) resolverConfig(cfg config.Config) dnsguard.ResolverConfig {
 	return rc
 }
 
+func (a *App) dualWANDNSRoute() stewards.DualWANDNSRoute {
+	if a.dualWANDNS == nil {
+		return stewards.DualWANDNSRoute{}
+	}
+	var extra []string
+	if a.mon != nil {
+		if dw := a.mon.WAN().DualWAN; dw != nil {
+			extra = dw.BoundIPs
+		}
+	}
+	return a.dualWANDNS.Snapshot(extra)
+}
+
+func (a *App) wan2ResolverConfig(cfg config.Config, route stewards.DualWANDNSRoute) *dnsguard.ResolverConfig {
+	if !route.Active || route.WAN2Mark == 0 || cfg.DNS.EffectiveDualWANMode() == "stock" {
+		return nil
+	}
+	d := cfg.DNS
+	mode := d.EffectiveDualWANMode()
+	var selected []config.DNSUpstream
+	if mode == "custom" {
+		selected = d.EnabledWAN2Upstreams()
+	}
+	if len(selected) == 0 {
+		selected = d.EnabledUpstreams()
+	}
+	cacheSize := a.clampDNSCacheSize(d.CacheSize) / 2
+	if cacheSize < 256 {
+		cacheSize = 256
+	}
+	cacheMaxBytes := a.hwLimits.DNSCacheMaxBytes / 2
+	rc := dnsguard.ResolverConfig{
+		Strategy:      d.Strategy,
+		StockFallback: d.StockFallback,
+		CacheEnabled:  d.CacheEnabled,
+		CacheSize:     cacheSize,
+		CacheMaxBytes: cacheMaxBytes,
+		MinTTL:        d.MinTTL,
+		MaxTTL:        d.MaxTTL,
+		OutboundMark:  route.WAN2Mark,
+	}
+	for _, u := range selected {
+		if u.Role != "domestic" {
+			continue
+		}
+		rc.Upstreams = append(rc.Upstreams, dnsguard.ResolverUpstream{
+			ID: u.ID, Name: u.Name, Address: u.Address, Role: u.Role,
+		})
+	}
+	if d.StockFallback || len(rc.Upstreams) == 0 {
+		if len(route.WAN2StockDNS) > 0 {
+			rc.StockAddress = route.WAN2StockDNS[0]
+		} else {
+			rc.StockAddress = a.effectiveStock(cfg)
+		}
+	}
+	if len(rc.Upstreams) == 0 && rc.StockAddress == "" {
+		return nil
+	}
+	return &rc
+}
+
+func (a *App) syncDualWANDNSResolver(cfg config.Config) error {
+	if a.dns == nil {
+		return nil
+	}
+	route := a.dualWANDNSRoute()
+	a.dualWANRouteMu.Lock()
+	a.dualWANRoute = route
+	a.dualWANRouteMu.Unlock()
+	rc := a.wan2ResolverConfig(cfg, route)
+	return a.dns.ApplyWAN2ResolverConfig(rc, route.WAN2Clients)
+}
+
+func (a *App) refreshDualWANDNSLocked(ctx context.Context, cfg config.Config) {
+	route := a.dualWANDNSRoute()
+	a.dualWANRouteMu.Lock()
+	prev := a.dualWANRoute
+	changed := !prev.Equal(route)
+	if changed {
+		a.dualWANRoute = route
+	}
+	a.dualWANRouteMu.Unlock()
+	if !changed {
+		return
+	}
+	// If only bound clients changed, update in place without dropping cache.
+	if prev.Active == route.Active &&
+		prev.WAN2Mark == route.WAN2Mark &&
+		prev.WAN2Iface == route.WAN2Iface &&
+		strings.Join(prev.WAN2StockDNS, ",") == strings.Join(route.WAN2StockDNS, ",") &&
+		fmt.Sprint(prev.PolicyMarks) == fmt.Sprint(route.PolicyMarks) {
+		a.dns.UpdateWAN2Clients(route.WAN2Clients)
+		return
+	}
+	_ = a.dns.ApplyWAN2ResolverConfig(a.wan2ResolverConfig(cfg, route), route.WAN2Clients)
+	if a.localDNSNeeded(cfg) && a.dns.Running() {
+		p := a.buildDevicePolicy(cfg, true)
+		_ = a.dp.Apply(ctx, model.ModeBypass, p)
+	}
+}
+
 // applyDNS pushes the persisted DNS block into the running :1054 resolver.
 // A configuration with no usable upstream is refused so the resolver can never
 // be left without an answer path.
@@ -96,6 +199,9 @@ func (a *App) applyDNS(cfg config.Config) error {
 		return errors.New("请至少启用一个 DNS 上游，或开启原厂 DNS 备用")
 	}
 	if err := a.dns.ApplyResolverConfig(rc); err != nil {
+		return err
+	}
+	if err := a.syncDualWANDNSResolver(cfg); err != nil {
 		return err
 	}
 	a.applyDNSHosts(cfg)
@@ -141,6 +247,8 @@ func (a *App) DNS() server.DNSStatus {
 			QuicReject:     cfg.Dataplane.QuicReject,
 			AutoProbeHours: cfg.DNS.AutoProbeHours,
 			AutoApply:      cfg.DNS.AutoApply,
+			DualWANMode:    cfg.DNS.EffectiveDualWANMode(),
+			WAN2Upstreams:  dnsUpstreamViews(cfg.DNS.WAN2Upstreams),
 		},
 		Presets:              dnsPresetViews(),
 		UpstreamsHealth:      dnsHealthViews(a.dns.UpstreamHealth()),
@@ -166,6 +274,22 @@ func (a *App) DNS() server.DNSStatus {
 	}
 	if !autoState.LastAutoApplyAt.IsZero() {
 		view.LastAutoApplyAt = autoState.LastAutoApplyAt.UTC().Format(time.RFC3339)
+	}
+	if route := a.dualWANDNSRoute(); route.Active {
+		w2Cache := dnsCacheView(a.dns.WAN2CacheStats())
+		view.DualWANDNS = &server.DualWANDNSView{
+			Active:          true,
+			Mode:            cfg.DNS.EffectiveDualWANMode(),
+			WAN1Iface:       route.WAN1Iface,
+			WAN2Iface:       route.WAN2Iface,
+			WAN2Mark:        route.WAN2Mark,
+			WAN2BoundCount:  len(route.WAN2Clients),
+			WAN2BoundIPs:    append([]string(nil), route.WAN2Clients...),
+			WAN2StockDNS:    append([]string(nil), route.WAN2StockDNS...),
+			WAN2Active:      a.dns.WAN2ResolverEnabled(),
+			UpstreamsHealth: dnsHealthViews(a.dns.WAN2UpstreamHealth()),
+			Cache:           &w2Cache,
+		}
 	}
 	return view
 }
@@ -276,6 +400,19 @@ func applyDNSPatch(c *config.Config, patch server.DNSPatch) error {
 	if patch.AutoApply != nil {
 		d.AutoApply = *patch.AutoApply
 	}
+	if patch.DualWANMode != nil {
+		d.DualWANMode = strings.ToLower(strings.TrimSpace(*patch.DualWANMode))
+	}
+	if patch.WAN2Upstreams != nil {
+		ups := make([]config.DNSUpstream, 0, len(*patch.WAN2Upstreams))
+		for _, u := range *patch.WAN2Upstreams {
+			ups = append(ups, config.DNSUpstream{
+				ID: strings.TrimSpace(u.ID), Name: strings.TrimSpace(u.Name),
+				Address: strings.TrimSpace(u.Address), Role: u.Role, Enabled: u.Enabled,
+			})
+		}
+		d.WAN2Upstreams = ups
+	}
 	if patch.Upstreams != nil {
 		ups := make([]config.DNSUpstream, 0, len(*patch.Upstreams))
 		for _, u := range *patch.Upstreams {
@@ -339,6 +476,16 @@ func (a *App) ProbeDNS(ctx context.Context, req server.DNSProbeRequest) (server.
 		SkipOverseasWithoutProxy: true,
 		Stock:                    a.effectiveStock(cfg),
 		CAFile:                   a.caFile(),
+	}
+	if strings.EqualFold(strings.TrimSpace(req.WAN), "wan2") {
+		route := a.dualWANDNSRoute()
+		if !route.Active || route.WAN2Mark == 0 {
+			return server.DNSProbeResult{}, errors.New("未检测到可用的双 WAN 第二出口")
+		}
+		opts.Dialer = dnsguard.NewMarkedDialer(route.WAN2Mark, opts.Timeout)
+		if len(route.WAN2StockDNS) > 0 {
+			opts.Stock = route.WAN2StockDNS[0]
+		}
 	}
 	results := dnsguard.ProbeUpstreams(ctx, targets, opts)
 	out := server.DNSProbeResult{

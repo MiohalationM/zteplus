@@ -142,6 +142,9 @@ type App struct {
 	devs           *stewards.DeviceRegistry
 	mon            *stewards.Monitor
 	links          stewards.LinkMeter
+	dualWANDNS     *stewards.DualWANDNSObserver
+	dualWANRouteMu sync.Mutex
+	dualWANRoute   stewards.DualWANDNSRoute
 	vendor         *stewards.VendorOrch
 	notify         *stewards.Center
 	sec            *stewards.SecGuard
@@ -478,7 +481,9 @@ func New(opts Options) (*App, error) {
 		a.mon.SetIfaceIPChecker(stewards.DefaultIfaceHasIP)
 		a.mon.SetDualWANProvider(stewards.NewZTEStockDualWANProvider())
 		a.mesh = stewards.NewMeshObserver(stewards.NewZTEStockMeshProvider(), time.Now)
+		a.dualWANDNS = stewards.NewDualWANDNSObserver(stewards.NewZTEStockDualWANDNSProvider(), time.Now)
 	}
+	_ = a.syncDualWANDNSResolver(cfg)
 	a.mon.SetPCDN(stewards.PCDNConfig{
 		Enabled: cfg.PCDN.Enabled, RatioThreshold: cfg.PCDN.RatioThreshold,
 		MinUploadMiB: cfg.PCDN.MinUploadMiB, WindowMinutes: cfg.PCDN.WindowMinutes,
@@ -1224,6 +1229,11 @@ func (a *App) buildDevicePolicy(cfg config.Config, standaloneDNS bool) dataplane
 		StandaloneDNS:    standaloneDNS,
 		AdblockFiltering: cfg.Adblock.Enabled,
 	}
+	if standaloneDNS && cfg.DNS.EffectiveDualWANMode() != "stock" {
+		if route := a.dualWANDNSRoute(); route.Active && len(route.PolicyMarks) > 0 {
+			p.DualWANMarks = append([]uint32(nil), route.PolicyMarks...)
+		}
+	}
 	for mac, d := range cfg.Devices {
 		role := d.Role
 		if d.UUCoexist {
@@ -1400,6 +1410,9 @@ func (a *App) reconcileDataplane(ctx context.Context) error {
 			return err
 		}
 		return a.dp.EnsureSecGuard(ctx)
+	}
+	if a.dualWANDNS != nil && !a.safeMode.Load() {
+		a.refreshDualWANDNSLocked(ctx, cfg)
 	}
 	return a.dp.Reconcile(ctx)
 }

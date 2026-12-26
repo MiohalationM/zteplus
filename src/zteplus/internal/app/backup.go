@@ -53,6 +53,7 @@ func cloneBoolPtr(p *bool) *bool {
 
 func cloneDNSConfig(d config.DNSConfig) config.DNSConfig {
 	d.Upstreams = slices.Clone(d.Upstreams)
+	d.WAN2Upstreams = slices.Clone(d.WAN2Upstreams)
 	d.Hosts = slices.Clone(d.Hosts)
 	return d
 }

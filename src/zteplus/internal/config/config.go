@@ -168,6 +168,8 @@ type DNSConfig struct {
 	Hosts           []DNSHost     `json:"hosts,omitempty"`            // max 256
 	AutoProbeHours  int           `json:"auto_probe_hours,omitempty"` // 0 = off (default); valid: 0 or 1..168
 	AutoApply       bool          `json:"auto_apply,omitempty"`       // default false; active only when AutoProbeHours > 0
+	DualWANMode     string        `json:"dual_wan_mode,omitempty"`    // "" | "auto" | "custom" | "stock"
+	WAN2Upstreams   []DNSUpstream `json:"wan2_upstreams,omitempty"`   // max 12; used when DualWANMode == "custom"
 	RealDNSPort     int           `json:"real_dns_port,omitempty"`    // default 1054
 	FilteredDNSPort int           `json:"filtered_dns_port,omitempty"`
 }
@@ -252,6 +254,29 @@ func (d *DNSConfig) Normalize() {
 // value while an explicit false is honoured.
 func (d *DNSConfig) NormalizeLoaded() { d.Normalize() }
 
+// EffectiveDualWANMode returns the normalized dual-WAN DNS strategy.
+func (d DNSConfig) EffectiveDualWANMode() string {
+	switch strings.ToLower(strings.TrimSpace(d.DualWANMode)) {
+	case "custom":
+		return "custom"
+	case "stock":
+		return "stock"
+	default:
+		return "auto"
+	}
+}
+
+// EnabledWAN2Upstreams returns the enabled WAN2-specific candidates in configured order.
+func (d DNSConfig) EnabledWAN2Upstreams() []DNSUpstream {
+	out := make([]DNSUpstream, 0, len(d.WAN2Upstreams))
+	for _, u := range d.WAN2Upstreams {
+		if u.Enabled {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
 // EnabledUpstreams returns the enabled candidates in configured order.
 func (d DNSConfig) EnabledUpstreams() []DNSUpstream {
 	out := make([]DNSUpstream, 0, len(d.Upstreams))
@@ -329,6 +354,40 @@ func (d *DNSConfig) Validate() error {
 	}
 	if !d.HasDomestic() && !d.StockFallback {
 		return errors.New("至少保留一个国内上游或开启原厂 DNS 备用，避免断网")
+	}
+	switch strings.ToLower(strings.TrimSpace(d.DualWANMode)) {
+	case "", "auto", "custom", "stock":
+	default:
+		return fmt.Errorf("不支持的双 WAN DNS 策略 %q", d.DualWANMode)
+	}
+	if len(d.WAN2Upstreams) > MaxDNSUpstreams {
+		return fmt.Errorf("WAN2 最多支持 %d 个 DNS 上游服务器", MaxDNSUpstreams)
+	}
+	seenW2 := make(map[string]bool, len(d.WAN2Upstreams))
+	for i, u := range d.WAN2Upstreams {
+		if !validDNSID(u.ID) {
+			return fmt.Errorf("第 %d 个 WAN2 DNS 上游的标识无效", i+1)
+		}
+		if seenW2[u.ID] {
+			return fmt.Errorf("WAN2 DNS 上游标识 %q 重复", u.ID)
+		}
+		seenW2[u.ID] = true
+		name := strings.TrimSpace(u.Name)
+		if name == "" || len([]rune(name)) > 48 || strings.ContainsFunc(name, unicode.IsControl) {
+			return fmt.Errorf("WAN2 DNS 上游 %q 的名称无效", u.ID)
+		}
+		if u.Role != "domestic" && u.Role != "overseas" {
+			return fmt.Errorf("WAN2 DNS 上游 %q 的分组类型 %q 无效", u.ID, u.Role)
+		}
+		if err := ValidateDNSAddress(u.Address); err != nil {
+			return err
+		}
+		if u.Role == "overseas" {
+			addr := strings.TrimSpace(u.Address)
+			if !strings.HasPrefix(addr, "https://") && !strings.HasPrefix(addr, "tls://") {
+				return fmt.Errorf("海外 WAN2 DNS 上游 %q 必须使用加密协议 DoH（https://）或 DoT（tls://）", u.ID)
+			}
+		}
 	}
 	if err := d.validateHosts(); err != nil {
 		return err
@@ -989,6 +1048,7 @@ func (c Config) Clone() Config {
 	}
 	c.Notifications.Preferences = maps.Clone(c.Notifications.Preferences)
 	c.DNS.Upstreams = slices.Clone(c.DNS.Upstreams)
+	c.DNS.WAN2Upstreams = slices.Clone(c.DNS.WAN2Upstreams)
 	c.DNS.Hosts = slices.Clone(c.DNS.Hosts)
 	c.Devices = maps.Clone(c.Devices)
 	c.WOL = slices.Clone(c.WOL)

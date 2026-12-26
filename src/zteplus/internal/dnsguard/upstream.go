@@ -45,6 +45,9 @@ type ResolverConfig struct {
 	// StockAddress is the original factory resolver used as the last resort.
 	// It is always dialled directly, never through another candidate.
 	StockAddress string
+	// OutboundMark sets Linux SO_MARK on outbound non-loopback upstream sockets
+	// so queries follow a specific dual-WAN policy routing table (e.g. 0x3 -> WAN2).
+	OutboundMark uint32
 }
 
 const (
