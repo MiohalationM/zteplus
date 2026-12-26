@@ -1991,6 +1991,79 @@ dialog::backdrop {
 }
 
 /* QQ group modal & inline triggers */
+.tools .qq-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  padding: 0 10px;
+  font-size: 13.5px;
+  font-weight: 560;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.tools .qq-btn svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.hero-community {
+  margin-top: 18px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+.hero-community svg {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+  flex: none;
+}
+.hero-community a {
+  color: var(--muted);
+}
+.hero-community a:hover {
+  color: var(--accent);
+}
+#menu nav .drawer-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 15px 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+@media (max-width: 1150px) {
+  .tools .qq-btn {
+    display: grid;
+    width: 36px;
+    padding: 0;
+  }
+  .tools .qq-btn span {
+    display: none;
+  }
+}
+@media (max-width: 960px) {
+  .tools .qq-btn {
+    width: 44px;
+    height: 44px;
+  }
+}
+@media (max-width: 740px) {
+  .hero-community {
+    justify-content: center;
+    margin-top: 14px;
+  }
+}
 .footer-link {
   color: inherit;
   font: inherit;
@@ -2017,9 +2090,10 @@ dialog::backdrop {
   opacity: 0.85;
 }
 .qr-dialog {
-  width: min(92vw, 372px);
+  width: min(92vw, 360px);
+  max-height: 92dvh;
   margin: auto;
-  overflow: hidden;
+  overflow: auto;
 }
 .qr-top {
   display: flex;
@@ -2052,7 +2126,9 @@ dialog::backdrop {
   text-align: center;
 }
 .qr-body img {
-  width: min(100%, 248px);
+  width: auto;
+  max-width: min(100%, 212px);
+  max-height: 44dvh;
   height: auto;
   border-radius: 14px;
   border: 1px solid var(--line);

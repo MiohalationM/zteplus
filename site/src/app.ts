@@ -43,7 +43,9 @@ darkMQ.addEventListener('change', (e) => {
 
 for (const button of all('[data-open]'))
   button.onclick = () => {
+    const parentDialog = button.closest('dialog')
     const target = one('#' + button.dataset.open)
+    if (parentDialog && parentDialog !== target) parentDialog.close()
     if (target instanceof HTMLDialogElement) return target.showModal()
     const drawer = one<HTMLDialogElement>('#doc-drawer')
     const titleEl = drawer.querySelector('.drawer-title')

@@ -1,5 +1,5 @@
 import { router } from './router.ts'
-import { cta, devices, github, githubIcon, icon, latestRelease, qqGroupNumber, shot, textLink } from './shared.ts'
+import { cta, devices, github, githubIcon, icon, latestRelease, qqGroupNumber, qqIcon, shot, textLink } from './shared.ts'
 
 const features = [
   [
@@ -291,6 +291,7 @@ export function home() {
       <h1>原厂固件，<br><em>无损增强。</em></h1>
       <p>为中兴原厂路由器打造的开源增强套件。<br>一部手机，搞定安装、管理与还原。</p>
       <div class="actions">${cta}<a class="btn" href="/demo/">${icon('circle-play')}在线体验</a></div>
+      <div class="hero-community">${qqIcon}<button type="button" class="inline-link" data-open="qq-group">加入 QQ 交流群（${qqGroupNumber}）</button><span>·</span><a href="${github}" target="_blank" rel="noopener noreferrer">GitHub 开源</a></div>
     </div>${router()}</section>${gallery()}</div>
     <section class="wrap features-wrap" aria-labelledby="core-features-heading"><h2 id="core-features-heading" class="sr-only">核心设计特点</h2><div class="trio features">${features.map(([glyph, title, text]) => `<div>${icon(glyph)}<h3>${title}</h3><p>${text}</p></div>`).join('')}</div></section>
     <section class="band"><div class="wrap split"><div>

@@ -14,6 +14,7 @@ export const icon = (name: string) => {
   return file.slice(file.indexOf('<svg')).replace('<svg', '<svg aria-hidden="true"').replace(/\s+/g, ' ')
 }
 export const githubIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .8a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.55v-2.14c-3.21.71-3.89-1.36-3.89-1.36-.52-1.35-1.28-1.7-1.28-1.7-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.2 1.77 1.2 1.03 1.78 2.71 1.27 3.37.97.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.3 1.19-3.1-.12-.3-.52-1.48.11-3.06 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.58.24 2.76.12 3.06.74.8 1.18 1.84 1.18 3.1 0 4.43-2.69 5.4-5.26 5.69.42.36.78 1.06.78 2.15v3.14c0 .3.2.66.8.55A11.5 11.5 0 0 0 12 .8Z"/></svg>`
+export const qqIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M21.395 15.035a39.548 39.548 0 0 0-.803-2.264l-1.079-2.695c.001-.032.014-.562.014-.836C19.526 4.632 17.351 0 12 0S4.474 4.632 4.474 9.241c0 .274.013.804.014.836l-1.08 2.695a38.97 38.97 0 0 0-.802 2.264c-1.021 3.283-.69 4.643-.438 4.673.54.065 2.103-2.472 2.103-2.472 0 1.469.756 3.387 2.394 4.771-.612.188-1.363.479-1.845.835-.434.32-.379.646-.301.778.343.578 5.883.369 7.482.189 1.6.18 7.14.389 7.483-.189.078-.132.132-.458-.301-.778-.483-.356-1.233-.646-1.846-.836 1.637-1.384 2.393-3.302 2.393-4.771 0 0 1.563 2.537 2.103 2.472.251-.03.581-1.39-.438-4.673z"/></svg>`
 export const textLink = (href: string, label: string) =>
   `<a class="text-link" href="${href}">${label}${icon(href.startsWith('http') ? 'arrow-up-right' : 'arrow-right')}</a>`
 export const cta = `<a class="btn primary" href="/download/">${icon('download')}下载工具箱</a>`
@@ -64,10 +65,11 @@ ${path === '/404.html' ? '<meta name="robots" content="noindex">' : `<link rel="
 <div class="tools">
 <button type="button" class="search-open" data-search aria-label="搜索文档">${icon('search')}<span>搜索文档</span><kbd>⌘ K</kbd></button>
 <button type="button" id="theme" aria-label="切换明暗主题" title="切换明暗主题">${icon('moon')}${icon('sun')}</button>
+<button type="button" class="qq-btn" data-open="qq-group" aria-label="加入 QQ 交流群 ${qqGroupNumber}" title="QQ 交流群 ${qqGroupNumber}">${qqIcon}<span>QQ 群</span></button>
 <a class="git" href="${github}" aria-label="GitHub 仓库" title="GitHub">${githubIcon}</a>
 <button type="button" class="mobile-menu" data-open="menu" aria-label="打开导航">${icon('menu')}</button>
 </div></div></header>
-<dialog id="menu" class="drawer"><div class="drawer-top">${logo}<button type="button" data-close aria-label="关闭导航">${icon('x')}</button></div><nav>${links}<a href="${github}">GitHub ${icon('arrow-up-right')}</a></nav></dialog>
+<dialog id="menu" class="drawer"><div class="drawer-top">${logo}<button type="button" data-close aria-label="关闭导航">${icon('x')}</button></div><nav>${links}<button type="button" class="drawer-action" data-open="qq-group">QQ 交流群 ${qqGroupNumber} ${icon('qr-code')}</button><a href="${github}">GitHub ${icon('arrow-up-right')}</a></nav></dialog>
 <main id="main">${main}</main>
 ${
   docs
@@ -79,7 +81,7 @@ ${
 <div class="search-list"><div role="status"></div><div id="results"></div></div>
 <div class="search-hints">↑ ↓ 切换　 ↵ 打开　 Esc 关闭</div></dialog>
 <dialog id="zoom" aria-label="截图预览"><button type="button" data-close aria-label="关闭预览">${icon('x')}</button><img alt=""></dialog>
-<dialog id="qq-group" class="qr-dialog" aria-label="加入 ZTEPlus QQ 交流群"><div class="qr-top"><strong>ZTEPlus 中兴路由交流群</strong><button type="button" data-close aria-label="关闭弹窗">${icon('x')}</button></div><div class="qr-body"><img loading="lazy" src="/assets/qq-group-qr.png" alt="ZTEPlus QQ 交流群二维码（群号 ${qqGroupNumber}）"><div class="qr-meta"><span>群号 <code>${qqGroupNumber}</code></span><button type="button" class="qr-copy" data-copy-text="${qqGroupNumber}">${icon('copy')}<span>复制群号</span></button></div><a class="btn primary qr-join" href="${qqGroupUrl}" target="_blank" rel="noopener noreferrer">直接打开 QQ 加群${icon('arrow-up-right')}</a><p>用户互助、日常折腾与中兴新机型适配交流（业余维护）。</p></div></dialog>
+<dialog id="qq-group" class="qr-dialog" aria-label="加入 ZTEPlus QQ 交流群"><div class="qr-top"><strong>ZTEPlus 中兴路由交流群</strong><button type="button" data-close aria-label="关闭弹窗">${icon('x')}</button></div><div class="qr-body"><img loading="lazy" width="440" height="753" src="/assets/qq-group-qr.png" alt="ZTEPlus QQ 交流群二维码（群号 ${qqGroupNumber}）"><div class="qr-meta"><span>群号 <code>${qqGroupNumber}</code></span><button type="button" class="qr-copy" data-copy-text="${qqGroupNumber}">${icon('copy')}<span>复制群号</span></button></div><a class="btn primary qr-join" href="${qqGroupUrl}" target="_blank" rel="noopener noreferrer">直接打开 QQ 加群${icon('arrow-up-right')}</a><p>日常折腾、互助答疑与新机型适配交流</p></div></dialog>
 <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 </body></html>`
 }
