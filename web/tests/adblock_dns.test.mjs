@@ -3,6 +3,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import * as esbuild from 'esbuild'
 import { t } from '../src/i18n.ts'
+import { dnsLogQuery, selectDNSLogEntries } from '../src/dns-log.ts'
 import {
   AD_REFRESH_PRESET_HOURS,
   DEFAULT_AD_FLASH_BUDGET_BYTES,
@@ -16,6 +17,31 @@ import {
   isAdSlotConfigured,
   isAdSlotOnline,
 } from '../src/model.ts'
+
+test('DNS search filters the full window before pagination without sending search text', () => {
+  const rows = Array.from({ length: 250 }, (_, i) => ({
+    time: new Date(i * 1000).toISOString(),
+    domain: i === 22 ? 'needle.example' : 'ordinary.example',
+    client: '192.0.2.20',
+    action: 'allowed',
+    rcode: 0,
+    device_mac: i === 22 ? '02:00:00:00:00:AB' : '',
+  }))
+  const labels = new Map([['02:00:00:00:00:ab', 'Office']])
+  for (const search of [' NEEDLE ', 'office']) {
+    const query = dnsLogQuery('', search, 100)
+    assert.equal(query.path, '/adblock/logs?limit=500')
+    const page = selectDNSLogEntries(rows, labels, query)
+    assert.deepEqual(page.entries, [rows[22]])
+    assert.equal(page.canLoadMore, false)
+  }
+  const next = selectDNSLogEntries(rows, labels, dnsLogQuery('allowed', '192.0.2.20', 100))
+  assert.equal(next.entries.length, 100)
+  assert.equal(next.entries[0], rows[249])
+  assert.equal(next.canLoadMore, true)
+  assert.equal(dnsLogQuery('', '  ', 100).path, '/adblock/logs?limit=100&action=')
+  assert.equal(dnsLogQuery('blocked', 'ad', 100).path, '/adblock/logs?limit=500&action=blocked')
+})
 
 test('adSlotKinds generates dynamic adblock slots up to maxLists and preserves extra keys', () => {
   const slots = adSlotKinds()

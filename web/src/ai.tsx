@@ -399,47 +399,34 @@ export function groupAITools(tools: readonly AIToolItem[], allowStockTuning = tr
     .filter((group) => group.totalCount > 0)
 }
 
-function buildPatchFromDesiredMap(
+// A locked tool's effective state does not tell us whether the owner
+// explicitly disabled it. Start with the saved selection when available.
+function selectionPatch(
   tools: readonly AIToolItem[],
-  desired: Map<string, boolean>,
-  allowStockTuning = true,
-): AIPatch {
-  let anyWriteEnabled = false
-  const disabled: string[] = []
-  for (const item of tools) {
-    if (item.stock_tuning && !allowStockTuning) {
-      // Do not pollute disabled_tools with locked stock-tuning tools when stock tuning is disabled.
-      continue
-    }
-    const on = desired.get(item.name) ?? item.enabled
-    if (on) {
-      if (item.write) anyWriteEnabled = true
-    } else {
-      disabled.push(item.name)
-    }
-  }
-  disabled.sort()
-  return {
-    allow_write: anyWriteEnabled,
-    disabled_tools: disabled,
-  }
-}
-
-// A diagnostic toggle must not reissue either write grant or overwrite a
-// locked tool's saved preference with its current (unavailable) state.
-function stockDiagnosticPatch(
-  tools: readonly AIToolItem[],
-  disabled: readonly string[] | undefined,
+  matches: (item: AIToolItem) => boolean,
   nextEnabled: boolean,
-  targetName?: string,
+  allowStockTuning: boolean,
+  disabled?: readonly string[],
 ): AIPatch {
-  const off = new Set(disabled ?? tools.filter((item) => !item.enabled).map((item) => item.name))
-  for (const item of tools) {
-    if (resolveAIToolCategory(item) !== 'stock_diagnostics' || (targetName && item.name !== targetName)) continue
+  const available = tools.filter((item) => !item.stock_tuning || allowStockTuning)
+  const targets = available.filter(matches)
+  const off = new Set(disabled ?? available.filter((item) => !item.enabled).map((item) => item.name))
+  const changesWrite = targets.some((item) => item.write)
+  if (changesWrite && nextEnabled) {
+    // Enabling just one write from read-only mode must not enable its siblings.
+    for (const item of available) {
+      if (item.write && !item.enabled) off.add(item.name)
+    }
+  }
+  for (const item of targets) {
     if (nextEnabled) off.delete(item.name)
     else off.add(item.name)
   }
-  return { disabled_tools: [...off].sort() }
+  const patch: AIPatch = { disabled_tools: [...off].sort() }
+  if (changesWrite) {
+    patch.allow_write = available.some((item) => item.write && !off.has(item.name))
+  }
+  return patch
 }
 
 export function buildToolTogglePatch(
@@ -449,15 +436,7 @@ export function buildToolTogglePatch(
   allowStockTuning = true,
   disabled?: readonly string[],
 ): AIPatch {
-  const target = tools.find((item) => item.name === targetName)
-  if (target && resolveAIToolCategory(target) === 'stock_diagnostics') {
-    return stockDiagnosticPatch(tools, disabled, nextEnabled, targetName)
-  }
-  const desired = new Map<string, boolean>()
-  for (const item of tools) {
-    desired.set(item.name, item.name === targetName ? nextEnabled : item.enabled)
-  }
-  return buildPatchFromDesiredMap(tools, desired, allowStockTuning)
+  return selectionPatch(tools, (item) => item.name === targetName, nextEnabled, allowStockTuning, disabled)
 }
 
 export function buildCategoryTogglePatch(
@@ -467,54 +446,33 @@ export function buildCategoryTogglePatch(
   allowStockTuning = true,
   disabled?: readonly string[],
 ): AIPatch {
-  if (category === 'stock_diagnostics') return stockDiagnosticPatch(tools, disabled, nextEnabled)
-  const desired = new Map<string, boolean>()
-  for (const item of tools) {
-    desired.set(item.name, resolveAIToolCategory(item) === category ? nextEnabled : item.enabled)
-  }
-  return buildPatchFromDesiredMap(tools, desired, allowStockTuning)
+  return selectionPatch(tools, (item) => resolveAIToolCategory(item) === category, nextEnabled, allowStockTuning, disabled)
 }
 
-export function buildAllowWriteTogglePatch(tools: readonly AIToolItem[], nextAllowWrite: boolean): AIPatch {
-  if (tools.length === 0) {
-    return { allow_write: nextAllowWrite }
-  }
-  const desired = new Map<string, boolean>()
-  for (const item of tools) {
-    desired.set(item.name, item.write ? nextAllowWrite : item.enabled)
-  }
-  const disabled: string[] = []
-  for (const item of tools) {
-    if (!desired.get(item.name)) {
-      // Keep disabled read tools persisted; when disabling all writes, keep disabled_tools minimal so allow_write handles writes cleanly.
-      if (!item.write) disabled.push(item.name)
-    }
-  }
-  disabled.sort()
-  return {
-    allow_write: nextAllowWrite,
-    disabled_tools: disabled,
-  }
+export function buildAllowWriteTogglePatch(
+  tools: readonly AIToolItem[],
+  nextAllowWrite: boolean,
+  disabled: readonly string[] = [],
+): AIPatch {
+  if (tools.length === 0) return { allow_write: nextAllowWrite }
+  // The general write switch does not opt in to stock tuning.
+  const off = tools.filter((item) =>
+    item.stock_tuning ? disabled.includes(item.name) : !item.write && !item.enabled,
+  )
+  return { allow_write: nextAllowWrite, disabled_tools: off.map((item) => item.name).sort() }
 }
 
 export function buildToolPresetPatch(
   tools: readonly AIToolItem[],
   preset: 'all' | 'readonly' | 'none',
   allowStockTuning = true,
+  disabled: readonly string[] = [],
 ): AIPatch {
-  if (preset === 'all') {
-    return { allow_write: true, disabled_tools: [] }
-  }
-  if (preset === 'readonly') {
-    return { allow_write: false, disabled_tools: [] }
-  }
-  return {
-    allow_write: false,
-    disabled_tools: tools
-      .filter((item) => !item.stock_tuning || allowStockTuning)
-      .map((item) => item.name)
-      .sort(),
-  }
+  const off = tools.filter((item) => {
+    if (item.stock_tuning && !allowStockTuning) return disabled.includes(item.name)
+    return preset === 'none' || (preset === 'readonly' && item.stock_tuning && disabled.includes(item.name))
+  })
+  return { allow_write: preset === 'all', disabled_tools: off.map((item) => item.name).sort() }
 }
 
 function shellDoubleQuote(value: string): string {
@@ -965,7 +923,7 @@ export function AICard() {
   }
 
   function toggleAllowWrite(nextAllowWrite: boolean) {
-    const patch = buildAllowWriteTogglePatch(tools, nextAllowWrite)
+    const patch = buildAllowWriteTogglePatch(tools, nextAllowWrite, data?.disabled_tools)
     runOp(
       'allow_write',
       () => api<AIStatus>('/ai', 'PATCH', patch),
@@ -1069,7 +1027,7 @@ export function AICard() {
   }
 
   function applyPreset(preset: 'all' | 'readonly' | 'none') {
-    const patch = buildToolPresetPatch(tools, preset, allowStockTuning)
+    const patch = buildToolPresetPatch(tools, preset, allowStockTuning, data?.disabled_tools)
     const msg =
       preset === 'all'
         ? '已开放可用的内置工具'
