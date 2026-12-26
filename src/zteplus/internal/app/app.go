@@ -2633,48 +2633,52 @@ func (a *App) ManualRules() ([]string, []string) {
 }
 
 // Serialize list moves and publish to DNS only after the flash write succeeds.
-func (a *App) updateManual(domain string, apply func(string) error, edit func(*config.Config, string)) error {
-	norm, err := dnsguard.NormalizeDomain(domain)
+func (a *App) updateManual(domains []string, edit func(*config.Config, string)) error {
+	names, err := dnsguard.NormalizeDomains(domains)
 	if err != nil {
 		return err
 	}
 	a.manualMu.Lock()
 	defer a.manualMu.Unlock()
 	if err := a.store.Update(func(c *config.Config) error {
-		edit(c, norm)
+		for _, name := range names {
+			edit(c, name)
+		}
 		return nil
 	}); err != nil {
 		return err
 	}
-	return apply(norm)
+	saved := a.store.Get().Adblock
+	a.dns.SetManualRules(saved.Whitelist, saved.Blacklist)
+	return nil
 }
 
 // AddWhitelist implements server.Backend.
-func (a *App) AddWhitelist(domain string) error {
-	return a.updateManual(domain, a.dns.AddWhitelist, func(c *config.Config, norm string) {
+func (a *App) AddWhitelist(domains ...string) error {
+	return a.updateManual(domains, func(c *config.Config, norm string) {
 		c.Adblock.Whitelist = appendUnique(c.Adblock.Whitelist, norm)
 		c.Adblock.Blacklist = removeString(c.Adblock.Blacklist, norm)
 	})
 }
 
 // RemoveWhitelist implements server.Backend.
-func (a *App) RemoveWhitelist(domain string) error {
-	return a.updateManual(domain, a.dns.RemoveWhitelist, func(c *config.Config, norm string) {
+func (a *App) RemoveWhitelist(domains ...string) error {
+	return a.updateManual(domains, func(c *config.Config, norm string) {
 		c.Adblock.Whitelist = removeString(c.Adblock.Whitelist, norm)
 	})
 }
 
 // AddBlacklist implements server.Backend.
-func (a *App) AddBlacklist(domain string) error {
-	return a.updateManual(domain, a.dns.AddBlacklist, func(c *config.Config, norm string) {
+func (a *App) AddBlacklist(domains ...string) error {
+	return a.updateManual(domains, func(c *config.Config, norm string) {
 		c.Adblock.Blacklist = appendUnique(c.Adblock.Blacklist, norm)
 		c.Adblock.Whitelist = removeString(c.Adblock.Whitelist, norm)
 	})
 }
 
 // RemoveBlacklist implements server.Backend.
-func (a *App) RemoveBlacklist(domain string) error {
-	return a.updateManual(domain, a.dns.RemoveBlacklist, func(c *config.Config, norm string) {
+func (a *App) RemoveBlacklist(domains ...string) error {
+	return a.updateManual(domains, func(c *config.Config, norm string) {
 		c.Adblock.Blacklist = removeString(c.Adblock.Blacklist, norm)
 	})
 }

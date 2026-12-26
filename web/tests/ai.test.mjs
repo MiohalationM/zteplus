@@ -241,7 +241,6 @@ test('per-tool, category, write-master, and preset patch builders compute exact 
     disabled_tools: ['config_push'],
   })
   assert.deepEqual(buildToolTogglePatch(sampleTools, 'net_capture', false), {
-    allow_write: false,
     disabled_tools: ['config_push', 'dns_update', 'net_capture'],
   })
   assert.deepEqual(buildCategoryTogglePatch(sampleTools, 'dns_adblock', true), {
@@ -292,6 +291,62 @@ test('stock diagnostics never toggle Level-3 tools, including legacy mixed catal
   assert.deepEqual(buildToolPresetPatch(stockGroupTools, 'none', false), {
     allow_write: false,
     disabled_tools: ['router_status', 'stock_csp_inspect', 'stock_hardware_perf', 'stock_wifi_status'],
+  })
+})
+
+test('ordinary diagnostic toggles preserve saved exclusions while stock tuning is locked', async () => {
+  const { buildToolTogglePatch, buildCategoryTogglePatch } = await aiModPromise
+  const tools = [
+    { name: 'router_status', category: 'system', write: false, enabled: true },
+    { name: 'dns_logs', category: 'dns_adblock', write: false, enabled: true },
+    { name: 'dns_update', category: 'dns_adblock', write: true, enabled: true },
+    { name: 'stock_wifi_tune', category: 'stock_tuning', write: true, stock_tuning: true, enabled: false },
+    { name: 'stock_system_prefs', category: 'stock_tuning', write: true, stock_tuning: true, enabled: false },
+  ]
+  const saved = ['stock_wifi_tune']
+  assert.deepEqual(buildToolTogglePatch(tools, 'dns_logs', false, false, saved), {
+    disabled_tools: ['dns_logs', 'stock_wifi_tune'],
+  })
+  assert.deepEqual(buildCategoryTogglePatch(tools, 'system', false, false, saved), {
+    disabled_tools: ['router_status', 'stock_wifi_tune'],
+  })
+  // A disabled master is not a per-tool opt-out. Keep those two states distinct.
+  const readOnly = tools.map((item) => ({ ...item, enabled: !item.write }))
+  assert.deepEqual(buildToolTogglePatch(readOnly, 'router_status', false, false, saved), {
+    disabled_tools: ['router_status', 'stock_wifi_tune'],
+  })
+  assert.deepEqual(buildToolTogglePatch(readOnly, 'dns_update', true, false, saved), {
+    allow_write: true, disabled_tools: ['stock_wifi_tune'],
+  })
+  assert.deepEqual(buildCategoryTogglePatch(readOnly, 'dns_adblock', true, false, saved), {
+    allow_write: true, disabled_tools: ['stock_wifi_tune'],
+  })
+})
+
+test('write master and presets cannot clear an explicit exclusion on a locked stock tool', async () => {
+  const { buildAllowWriteTogglePatch, buildToolPresetPatch } = await aiModPromise
+  const tools = [
+    { name: 'router_status', category: 'system', write: false, enabled: false },
+    { name: 'dns_update', category: 'dns_adblock', write: true, enabled: true },
+    { name: 'stock_wifi_tune', category: 'stock_tuning', write: true, stock_tuning: true, enabled: false },
+    { name: 'stock_system_prefs', category: 'stock_tuning', write: true, stock_tuning: true, enabled: false },
+  ]
+  const saved = ['router_status', 'stock_wifi_tune']
+  for (const enabled of [false, true]) {
+    assert.deepEqual(buildAllowWriteTogglePatch(tools, enabled, saved), {
+      allow_write: enabled, disabled_tools: saved,
+    })
+  }
+  for (const preset of ['all', 'readonly']) {
+    assert.deepEqual(buildToolPresetPatch(tools, preset, false, saved), {
+      allow_write: preset === 'all', disabled_tools: ['stock_wifi_tune'],
+    })
+  }
+  assert.deepEqual(buildToolPresetPatch(tools, 'none', false, saved), {
+    allow_write: false, disabled_tools: ['dns_update', 'router_status', 'stock_wifi_tune'],
+  })
+  assert.deepEqual(buildToolPresetPatch(tools, 'all', true, saved), {
+    allow_write: true, disabled_tools: [],
   })
 })
 

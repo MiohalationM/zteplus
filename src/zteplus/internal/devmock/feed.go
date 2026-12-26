@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -165,7 +166,21 @@ func (b *Backend) Feed(_ context.Context, kind string, req server.FeedRequest) (
 		b.previousFeeds = nil
 		return b.decorateAdStatusLocked(b.feeds[kind]), nil
 	case "lookup":
-		return server.FeedStatus{Decision: "allowed"}, nil
+		name, err := dnsguard.NormalizeDomain(req.Domain)
+		if err != nil {
+			return st, err
+		}
+		if b.cfg.Adblock.Enabled && b.pausedLocked() != nil {
+			return server.FeedStatus{Decision: "paused", Reason: "global adblock pause"}, nil
+		}
+		// Use the same suffix and whitelist precedence as the real resolver.
+		resolver := dnsguard.New(dnsguard.Config{
+			Filtering: &b.cfg.Adblock.Enabled, RingSize: 1,
+			Whitelist: slices.Collect(maps.Keys(b.whitelist)),
+			Blacklist: slices.Collect(maps.Keys(b.blacklist)),
+		})
+		decision, reason, _ := resolver.Lookup(name)
+		return server.FeedStatus{Decision: decision, Reason: reason}, nil
 	case "install_batch":
 		if !ad {
 			return st, errors.New("仅过滤列表支持批量安装")

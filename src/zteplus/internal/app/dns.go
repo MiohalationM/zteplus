@@ -374,78 +374,6 @@ func dnsHostViews(list []config.DNSHost) []server.DNSHostView {
 	return out
 }
 
-// applyDNSPatch merges the patch onto a copy of the config.
-func applyDNSPatch(c *config.Config, patch server.DNSPatch) error {
-	d := &c.DNS
-	if patch.Strategy != nil {
-		d.Strategy = *patch.Strategy
-	}
-	if patch.StockFallback != nil {
-		d.StockFallback = *patch.StockFallback
-	}
-	if patch.CacheEnabled != nil {
-		d.CacheEnabled = *patch.CacheEnabled
-	}
-	if patch.CacheSize != nil {
-		d.CacheSize = *patch.CacheSize
-	}
-	if patch.MinTTL != nil {
-		d.MinTTL = *patch.MinTTL
-	}
-	if patch.MaxTTL != nil {
-		d.MaxTTL = *patch.MaxTTL
-	}
-	if patch.AntiPollution != nil {
-		d.AntiPollution = *patch.AntiPollution
-	}
-	if patch.AutoProbeHours != nil {
-		d.AutoProbeHours = *patch.AutoProbeHours
-	}
-	if patch.AutoApply != nil {
-		d.AutoApply = *patch.AutoApply
-	}
-	if patch.DualWANMode != nil {
-		d.DualWANMode = strings.ToLower(strings.TrimSpace(*patch.DualWANMode))
-	}
-	if patch.WAN2Upstreams != nil {
-		ups := make([]config.DNSUpstream, 0, len(*patch.WAN2Upstreams))
-		for _, u := range *patch.WAN2Upstreams {
-			ups = append(ups, config.DNSUpstream{
-				ID: strings.TrimSpace(u.ID), Name: strings.TrimSpace(u.Name),
-				Address: strings.TrimSpace(u.Address), Role: u.Role, Enabled: u.Enabled,
-			})
-		}
-		d.WAN2Upstreams = ups
-	}
-	if patch.Upstreams != nil {
-		ups := make([]config.DNSUpstream, 0, len(*patch.Upstreams))
-		for _, u := range *patch.Upstreams {
-			ups = append(ups, config.DNSUpstream{
-				ID: strings.TrimSpace(u.ID), Name: strings.TrimSpace(u.Name),
-				Address: strings.TrimSpace(u.Address), Role: u.Role, Enabled: u.Enabled,
-			})
-		}
-		d.Upstreams = ups
-	}
-	if patch.Hosts != nil {
-		hosts := make([]config.DNSHost, 0, len(*patch.Hosts))
-		for _, h := range *patch.Hosts {
-			hosts = append(hosts, config.DNSHost{
-				Domain: strings.TrimSpace(h.Domain), IP: strings.TrimSpace(h.IP),
-				Enabled: h.Enabled, Note: strings.TrimSpace(h.Note),
-			})
-		}
-		d.Hosts = hosts
-	}
-	if patch.AntiDOT != nil {
-		c.Dataplane.AntiDOT = *patch.AntiDOT
-	}
-	if patch.QuicReject != nil {
-		c.Dataplane.QuicReject = *patch.QuicReject
-	}
-	return nil
-}
-
 func equalUpstreams(a, b []config.DNSUpstream) bool {
 	if len(a) != len(b) {
 		return false
@@ -722,8 +650,12 @@ func (a *App) UpdateDNS(ctx context.Context, patch server.DNSPatch) (outcomeErr 
 	defer a.modeMu.Unlock()
 	before := a.store.Get()
 	next := before.Clone()
-	if err := applyDNSPatch(&next, patch); err != nil {
-		return err
+	patch.ApplySettings(&next.DNS)
+	if patch.AntiDOT != nil {
+		next.Dataplane.AntiDOT = *patch.AntiDOT
+	}
+	if patch.QuicReject != nil {
+		next.Dataplane.QuicReject = *patch.QuicReject
 	}
 	if err := next.DNS.Validate(); err != nil {
 		return err

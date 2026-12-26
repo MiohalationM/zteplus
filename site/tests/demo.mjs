@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
-import { extname, resolve } from 'node:path'
+import { extname, resolve, sep } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { chromium } from 'playwright'
 
@@ -68,7 +68,7 @@ const server = createServer(async (req, res) => {
   }
   const file = resolve('dist', '.' + url.pathname + (url.pathname.endsWith('/') ? 'index.html' : ''))
   try {
-    assert(file.startsWith(resolve('dist') + '/'))
+    assert(file.startsWith(resolve('dist') + sep))
     const data = await readFile(file)
     res.setHeader('content-type', mime[extname(file)] || 'text/plain')
     res.end(data)
@@ -235,6 +235,10 @@ try {
     }
     throw Error('DNS host not found')
   })
+  const tailRepo = 'MiohalationM/zteplus-plugin-tailscale'
+  const standalone = await api('/rpkg/market', { repo: tailRepo })
+  assert(!standalone.installed_runtimes?.includes('zteplus-box'))
+  assert.equal(standalone.assets.find((a) => a.id === standalone.recommended_package_id).variant, 'slim')
   await nav('/plugins')
   await button('探索市场').click()
   const card = f
@@ -335,9 +339,11 @@ try {
   assert((await api(path + '/logs')).logs.includes('模拟服务'))
   await api(path + '/remove', {})
   assert.equal(beforeThird, await free())
-  const tailRepo = 'MiohalationM/zteplus-plugin-tailscale'
   const tail = await api('/rpkg/market', { repo: tailRepo })
-  assert.equal(tail.assets.find((a) => a.id === tail.recommended_package_id).variant, 'slim')
+  // The recommended WireGuard install above also installs the shared runtime.
+  assert(tail.installed_runtimes.includes('zteplus-box'))
+  assert.equal(tail.recommended_package_id, tail.shared_package_id)
+  assert.equal(tail.assets.find((a) => a.id === tail.recommended_package_id).variant, 'shared')
   assert.equal(tail.assets.find((a) => a.variant === 'full').fits_storage, false)
   assert.equal(tail.shared_runtime_repo, 'MiohalationM/zteplus-plugin-box')
   assert(tail.shared_package_id > 0 && tail.standalone_package_id > 0)
@@ -363,11 +369,10 @@ try {
   assert.equal(beforeThird, await free())
   console.log('Schema UI, script editing, lifecycle, third-party, storage floor, rollback cleanup, ssh-tunnel v1.1.0 wizard and variant matching OK')
   await api('/rpkg/market', { repo: tailRepo, package: tail.recommended_package_id, install: true })
-  await body.evaluate(() => {
-    dispatchEvent(new Event('update-pending-readonly'))
-  })
-  await nav('/remote')
-  await f.locator('.remote-page [role="tab"]').filter({ hasText: 'Tailscale 组网' }).click()
+  // External API changes are picked up by the mounted page's 10 s inventory poll.
+  const remoteTabs = f.locator('.remote-page [role="tab"]')
+  await remoteTabs.filter({ hasText: 'Tailscale 组网' }).click({ timeout: 15000 })
+  assert.equal(await remoteTabs.filter({ hasText: 'SSH 内网穿透' }).count(), 0)
   await button('启用子网路由', plugin).click()
   await button('停用子网路由', plugin).waitFor()
   await nav('/ai')

@@ -3,6 +3,7 @@ import { BookOpenCheck, ChevronRight, ListChecks, MonitorSmartphone, Pause, Play
 import { lazy, Suspense } from 'preact/compat'
 import { api, useRemote, type Remote } from './api'
 import { ExtensionStrip } from './ext-strip'
+import { classifyEntry, dnsLogQuery, selectDNSLogEntries } from './dns-log'
 import { FeedCard, reasons } from './feed'
 import { t } from './i18n'
 import {
@@ -57,13 +58,6 @@ interface Entry {
   elapsed_ms?: number
   retried?: boolean
   reason?: string
-}
-
-function classifyEntry(entry: Entry): string {
-  if (entry.action === 'blocked' || entry.action === 'blacklisted') return entry.action
-  if (entry.rcode === 3) return 'nxdomain'
-  if (entry.action === 'error' || entry.rcode > 0) return 'error'
-  return entry.action
 }
 
 function QueryResult({ entry }: { entry: Entry }) {
@@ -283,7 +277,7 @@ function parseDomains(raw: string): string[] {
     new Set(
       raw
         .split(/[\s,，;；]+/)
-        .map((s) => s.trim().toLowerCase().replace(/\.+$/, ''))
+        .map((s) => s.trim().toLowerCase().replace(/([^.])\.$/, '$1'))
         .filter(Boolean),
     ),
   )
@@ -299,18 +293,10 @@ function RuleCard({ data, rules }: { data: AdStatus; rules: Remote<Manual> }) {
     if (!items.length) return
     void action.run(
       async () => {
-        const added = new Set<string>()
         try {
-          for (const item of items) {
-            await setRule(item, list, false)
-            added.add(item)
-          }
+          if (items.length === 1) await setRule(items[0], list)
+          else await api(`/adblock/${list}`, 'POST', { domains: items })
           change('')
-        } catch (err) {
-          if (added.size > 0) {
-            change(items.filter((item) => !added.has(item)).join('\n'))
-          }
-          throw err
         } finally {
           await rules.reload()
         }
@@ -424,7 +410,6 @@ const logFilters: [string, string][] = [
   ['nxdomain', '域名不存在'],
   ['error', t.actions.error],
 ]
-const clientSideFilters = new Set(['nxdomain', 'error', 'allowed'])
 
 function historicalPolicy(entry: Entry) {
   const policy = entry.policy
@@ -490,11 +475,8 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
   const [applied, setApplied] = useState<Record<string, List>>({})
   const [pendingKey, setPendingKey] = useState('')
   const [refreshing, setRefreshing] = useState(false)
-  const clientFilter = clientSideFilters.has(filter)
-  const logPath = clientFilter
-    ? '/adblock/logs?limit=500'
-    : `/adblock/logs?limit=${limit}&action=${filter}`
-  const source = useRemote<{ entries: Entry[] | null }>(logPath, livePoll && !interacting ? 5000 : 0)
+  const request = dnsLogQuery(filter, search, limit)
+  const source = useRemote<{ entries: Entry[] | null }>(request.path, livePoll && !interacting ? 5000 : 0)
   const devicesSource = useRemote<{ devices: Device[] | null }>('/devices', 30000)
   const action = useAction()
 
@@ -536,19 +518,7 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
     )
   }
 
-  const q = search.trim().toLowerCase()
-  const matched = (source.data?.entries || [])
-    .filter((row) => {
-      if (clientFilter && classifyEntry(row) !== filter) return false
-      if (!q) return true
-      const clientName = deviceByMAC.get(row.device_mac || '') || ''
-      return `${row.domain} ${row.client} ${clientName}`.toLowerCase().includes(q)
-    })
-    .sort((a, b) => Date.parse(b.time) - Date.parse(a.time))
-  const entries = clientFilter ? matched.slice(0, limit) : matched
-  const canLoadMore = clientFilter
-    ? matched.length > limit && limit < 500
-    : source.data?.entries?.length === limit && limit < 500
+  const { entries, canLoadMore } = selectDNSLogEntries(source.data?.entries || [], deviceByMAC, request)
 
   return (
     <Card
@@ -598,7 +568,10 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
             placeholder="搜索域名、设备名或客户端 IP"
             aria-label={t.logSearch}
             value={search}
-            onInput={(e) => query(e.currentTarget.value)}
+            onInput={(e) => {
+              query(e.currentTarget.value)
+              more(100)
+            }}
           />
         </div>
         <Select
@@ -633,7 +606,7 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
               }}
             >
               {entries.map((entry, index) => {
-                const clientName = deviceByMAC.get(entry.device_mac || '')
+                const clientName = deviceByMAC.get(entry.device_mac?.toLowerCase() || '')
                 const clean = normDomain(entry.domain)
                 const manualState: List | undefined =
                   applied[clean] ?? (whiteSet.has(clean) ? 'whitelist' : blackSet.has(clean) ? 'blacklist' : undefined)

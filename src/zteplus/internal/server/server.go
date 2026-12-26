@@ -1062,19 +1062,32 @@ func (s *Server) handleAdblockLogsClear(w http.ResponseWriter, r *http.Request) 
 }
 
 type domainRequest struct {
-	Domain string `json:"domain"`
+	Domain  *string  `json:"domain"`
+	Domains []string `json:"domains"`
 }
 
-func (s *Server) handleWhitelistAdd(w http.ResponseWriter, r *http.Request) {
+func (req domainRequest) names() []string {
+	// A present but empty single field fails validation with the entire batch.
+	if req.Domain != nil {
+		return append([]string{*req.Domain}, req.Domains...)
+	}
+	return req.Domains
+}
+
+func (s *Server) handleRuleAdd(w http.ResponseWriter, r *http.Request, add func(...string) error) {
 	var req domainRequest
-	if !decodeJSON(w, r, &req, 4096) {
+	if !decodeJSON(w, r, &req, 64<<10) {
 		return
 	}
-	if err := s.be.AddWhitelist(req.Domain); err != nil {
+	if err := add(req.names()...); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_domain", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, s.be.Adblock())
+}
+
+func (s *Server) handleWhitelistAdd(w http.ResponseWriter, r *http.Request) {
+	s.handleRuleAdd(w, r, s.be.AddWhitelist)
 }
 
 func (s *Server) handleWhitelistDelete(w http.ResponseWriter, r *http.Request) {
@@ -1086,15 +1099,7 @@ func (s *Server) handleWhitelistDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBlacklistAdd(w http.ResponseWriter, r *http.Request) {
-	var req domainRequest
-	if !decodeJSON(w, r, &req, 4096) {
-		return
-	}
-	if err := s.be.AddBlacklist(req.Domain); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_domain", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, s.be.Adblock())
+	s.handleRuleAdd(w, r, s.be.AddBlacklist)
 }
 
 func (s *Server) handleBlacklistDelete(w http.ResponseWriter, r *http.Request) {

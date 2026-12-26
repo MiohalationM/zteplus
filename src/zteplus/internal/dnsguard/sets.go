@@ -58,6 +58,27 @@ func NormalizeDomain(raw string) (string, error) {
 	return s, nil
 }
 
+// NormalizeDomains validates a whole manual edit and removes duplicate
+// spellings before either the real or simulated backend changes any rule.
+func NormalizeDomains(domains []string) ([]string, error) {
+	if len(domains) == 0 {
+		return nil, errors.New("domain or domains required")
+	}
+	out := make([]string, 0, len(domains))
+	seen := make(map[string]bool, len(domains))
+	for _, raw := range domains {
+		d, err := NormalizeDomain(raw)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[d] {
+			out = append(out, d)
+			seen[d] = true
+		}
+	}
+	return out, nil
+}
+
 // Add inserts d as a suffix (parent and all subdomains).
 func (s *DomainSet) Add(d string) error {
 	n, err := NormalizeDomain(d)

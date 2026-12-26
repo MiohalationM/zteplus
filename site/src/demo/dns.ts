@@ -301,9 +301,26 @@ export function dns({ path, method, query, body }: RequestData) {
   if (method === 'PATCH') enabled = body.enabled ?? enabled
   if (op === 'manual') return manual
   if (op === 'whitelist' || op === 'blacklist') {
-    const name = decodeURIComponent(domain || body.domain)
-    manual[op] = manual[op].filter((s) => s !== name)
-    if (method === 'POST') manual[op].push(name)
+    if (body.domains != null && !Array.isArray(body.domains)) throw new Error('域名列表无效')
+    const inputs: string[] = domain ? [decodeURIComponent(domain)] : [...(body.domains ?? [])]
+    if (!domain && body.domain != null) inputs.unshift(body.domain)
+    const names = new Set(inputs.map((value) => {
+      if (typeof value !== 'string') throw new Error('域名无效')
+      const name = value.trim().toLowerCase().replace(/^\|\|(.+)\^$/, '$1').replace(/\.$/, '').replace(/^[*+]\./, '')
+      if (name.length > 253 || name.split('.').some((label) =>
+        !/^[a-z0-9_-]{1,63}$/.test(label) || label.startsWith('-') || label.endsWith('-'),
+      )) {
+        throw new Error('域名无效')
+      }
+      return name
+    }))
+    if (!names.size) throw new Error('请输入域名')
+    manual[op] = manual[op].filter((s) => !names.has(s))
+    if (method === 'POST') {
+      const other = op === 'whitelist' ? 'blacklist' : 'whitelist'
+      manual[other] = manual[other].filter((s) => !names.has(s))
+      manual[op].push(...names)
+    }
     return manual
   }
   return adblock()

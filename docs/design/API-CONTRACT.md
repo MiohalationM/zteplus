@@ -144,7 +144,8 @@ type DNSConfig struct {
 * **`GET / PATCH /api/v1/adblock`**、`POST /api/v1/adblock/enable`、`POST /api/v1/adblock/disable`：查询与即时启停过滤总开关。
 * **`POST /api/v1/adblock/pause`**（`{ "minutes": 5 }`，`1..1440`）与 **`POST /api/v1/adblock/resume`**：临时暂停与恢复。
 * `GET /api/v1/adblock/logs` 读取内存日志。`limit` 默认 100，最多 500，可按 `action` 和单个 `device`（设备 MAC 地址）筛选。仅当查询前后两轮发现均有唯一且相同的 IP 与设备归属时，控制台才得到 `device_mac`。设备筛选还返回当时的 `policy`，包括过滤动作、原因和可用的列表版本。多源合并不推断命中某一槽。设备详情从最近 500 条中展示最新的 20 条。换租、发现中断或尚未确认时不按当前 IP 回填。`DELETE /api/v1/adblock/logs` 只接受无参数的全局清空，带筛选条件返回 400。
-* **`GET /api/v1/adblock/manual`**、**`POST / DELETE /api/v1/adblock/whitelist[/{domain}]`**、**`POST / DELETE /api/v1/adblock/blacklist[/{domain}]`**：手动黑白名单管理。
+* **`GET /api/v1/adblock/manual`** 查询手动名单。向 `/api/v1/adblock/whitelist` 或 `/api/v1/adblock/blacklist` 发送 `POST` 时，支持原有的 `{"domain":"one.example"}` 和批量 `{"domains":["one.example","two.example"]}`。两字段可合用，请求体最多 64 KiB。域名统一规范化、去重后整批提交，任一无效域名会取消本次修改。加入一侧时会移除另一侧的同名规则。`DELETE` 仍使用路径后缀 `/{domain}` 删除单条规则。
+* MCP 的 `adblock_control` 使用相同的名单校验和提交逻辑。`config_push` 的预览会列出跨名单移动造成的增删，同一个规范化域名同时出现在请求中的两份名单时，预览返回 `valid: false`，执行请求也会被拒绝。
 * **`GET / POST /api/v1/feeds/adblock`**（需 CSRF，并发返回 `409 feed_busy`）：支持 `action`：`preview` / `apply` / `install` / `install_batch` / `refresh` / `refresh_all` / `settings`（全局自动刷新计划 `auto_refresh`/`hours`）/ `undo` / `lookup` / `enable` / `disable` / `remove`。
 
 ---
@@ -192,7 +193,7 @@ type DNSConfig struct {
 |---|---|---|
 | `/api/v1/ai` | `GET` / `PATCH` | 查看/更新 `enabled`、`allow_write`、`allow_stock_tuning`、`disabled_tools`、30 工具目录、`stock_tuning` 凭证与审计环；关闭 `allow_stock_tuning` 立即熔断 |
 | `/api/v1/ai/skill` | `GET` | 导出内嵌的 [`skills/zteplus-router/SKILL.md`](../../skills/zteplus-router/SKILL.md)（支持 `?download=1`） |
-| `/api/v1/ai/token` | `POST` / `DELETE` | 生成/轮换独立 AI Bearer 令牌（明文仅返回一次）或吊销关闭 |
+| `/api/v1/ai/token` | `POST` / `DELETE` | 生成或轮换独立 AI Bearer 令牌，或吊销并关闭接入。已登录的管理面板也可通过 `GET /api/v1/ai` 读取当前令牌，请勿记录或分享完整响应。 |
 | `/api/v1/ai/stock-tuning` | `GET` | 查询 `stocktune.Status`（固件绑定凭证状态、能力探测、待确认事务与变更日志） |
 | `/api/v1/ai/stock-tuning/{confirm,cancel,rollback-all}` | `POST` | 确认落盘、立即撤回当前待确认事务或按首次基线一键全量还原 |
 
@@ -202,6 +203,7 @@ type DNSConfig struct {
 
 * **Level 1 · 18 个只读诊断与遥测工具**：`router_status`、`router_doctor`、`router_logs`、`router_iptables_stats`、`traffic_stats`、`dns_logs`、`adblock_status`、`adblock_lookup`、`net_capture`、`net_probe`、`dns_status`、`dns_probe`、`devices_list`、`config_export`、`config_backups_list`、`stock_wifi_status`、`stock_hardware_perf`、`stock_csp_inspect`。
 * **Level 2 · 6 个标准写工具**：`dns_update`、`adblock_control`、`device_update`、`utilities_manage`、`config_backup`、`config_push`（默认 `dry_run: true` + `auto_backup: true` fail-closed + 失败自动热回滚）。
+* `config_push` 预览按手动保存时的规则合并并校验 DNS 设置，包含双 WAN 的第二线路。标量变更返回前后值，列表变更只显示数量。校验通过且 `changes` 为空时，执行请求返回 `applied: false` 和空的 `applied_sections`，保留已有保护快照，写入计数不变。
 * **Level 3 · 6 个受控原厂底层调优工具**（默认锁定，须 `ZTEPlus-Tool` 核验同固件冷备签发 `stock-tuning-attestation.json` 且管理员二次确认）：`stock_runtime_tune`、`stock_wifi_tune`、`stock_dhcp_leases`、`stock_port_forward`、`stock_system_prefs`、`stock_tuning_control`。
 * **桌面转接**沿用 `zteplus-companion` 服务名。六个原 `companion_*` 标识仅用于兼容报错，既不发布，也不执行。路由器离线时请打开工具箱手动维护。
 * **3 个只读资源**：`zteplus://status`、`zteplus://config`、`zteplus://guide`。

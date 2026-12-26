@@ -140,6 +140,7 @@ func New() (*Backend, error) {
 		whitelist:     map[string]bool{},
 		blacklist:     map[string]bool{},
 		blocklists:    91_742,
+		dnsCache:      mockDNSCache{entries: 184, hits: 1_240, misses: 312},
 		devices:       map[string]*model.Device{},
 		deliveries:    util.NewRing[stewards.Delivery](100),
 		teleSubs:      map[chan model.TrafficSample]struct{}{},
@@ -813,55 +814,44 @@ func (b *Backend) ManualRules() ([]string, []string) {
 	return slices.Sorted(maps.Keys(b.whitelist)), slices.Sorted(maps.Keys(b.blacklist))
 }
 
-// AddWhitelist implements server.Backend.
-func (b *Backend) AddWhitelist(domain string) error {
-	d, err := dnsguard.NormalizeDomain(domain)
+func (b *Backend) editManual(domains []string, apply func(string)) error {
+	names, err := dnsguard.NormalizeDomains(domains)
 	if err != nil {
 		return err
 	}
 	b.mu.Lock()
-	b.whitelist[d] = true
-	delete(b.blacklist, d)
-	b.logs.Add(dnsguard.LogEntry{Time: b.now(), Domain: d, QType: 1, Client: "console", Action: "whitelisted", RCode: 0, Reason: "user whitelist"})
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	for _, d := range names {
+		apply(d)
+	}
 	return nil
+}
+
+// AddWhitelist implements server.Backend.
+func (b *Backend) AddWhitelist(domains ...string) error {
+	return b.editManual(domains, func(d string) {
+		b.whitelist[d] = true
+		delete(b.blacklist, d)
+		b.logs.Add(dnsguard.LogEntry{Time: b.now(), Domain: d, QType: 1, Client: "console", Action: "whitelisted", RCode: 0, Reason: "user whitelist"})
+	})
 }
 
 // RemoveWhitelist implements server.Backend.
-func (b *Backend) RemoveWhitelist(domain string) error {
-	d, err := dnsguard.NormalizeDomain(domain)
-	if err != nil {
-		return err
-	}
-	b.mu.Lock()
-	delete(b.whitelist, d)
-	b.mu.Unlock()
-	return nil
+func (b *Backend) RemoveWhitelist(domains ...string) error {
+	return b.editManual(domains, func(d string) { delete(b.whitelist, d) })
 }
 
 // AddBlacklist implements server.Backend.
-func (b *Backend) AddBlacklist(domain string) error {
-	d, err := dnsguard.NormalizeDomain(domain)
-	if err != nil {
-		return err
-	}
-	b.mu.Lock()
-	b.blacklist[d] = true
-	delete(b.whitelist, d)
-	b.mu.Unlock()
-	return nil
+func (b *Backend) AddBlacklist(domains ...string) error {
+	return b.editManual(domains, func(d string) {
+		b.blacklist[d] = true
+		delete(b.whitelist, d)
+	})
 }
 
 // RemoveBlacklist implements server.Backend.
-func (b *Backend) RemoveBlacklist(domain string) error {
-	d, err := dnsguard.NormalizeDomain(domain)
-	if err != nil {
-		return err
-	}
-	b.mu.Lock()
-	delete(b.blacklist, d)
-	b.mu.Unlock()
-	return nil
+func (b *Backend) RemoveBlacklist(domains ...string) error {
+	return b.editManual(domains, func(d string) { delete(b.blacklist, d) })
 }
 
 // Notifications implements server.Backend.

@@ -2,6 +2,9 @@ package server
 
 import (
 	"net/http"
+	"strings"
+
+	"zteplus/internal/config"
 )
 
 // DNSUpstreamView is one configured resolver as shown by the console.
@@ -140,6 +143,69 @@ type DNSPatch struct {
 	AutoApply      *bool              `json:"auto_apply,omitempty"`
 	DualWANMode    *string            `json:"dual_wan_mode,omitempty"`
 	WAN2Upstreams  *[]DNSUpstreamView `json:"wan2_upstreams,omitempty"`
+}
+
+// ApplySettings merges the DNS block into an isolated candidate. Preview,
+// manual updates and the demo backend must validate the same settings.
+// AntiDOT and QuicReject live in Dataplane and are handled by the caller.
+func (patch DNSPatch) ApplySettings(d *config.DNSConfig) {
+	if patch.Strategy != nil {
+		d.Strategy = *patch.Strategy
+	}
+	if patch.StockFallback != nil {
+		d.StockFallback = *patch.StockFallback
+	}
+	if patch.CacheEnabled != nil {
+		d.CacheEnabled = *patch.CacheEnabled
+	}
+	if patch.CacheSize != nil {
+		d.CacheSize = *patch.CacheSize
+	}
+	if patch.MinTTL != nil {
+		d.MinTTL = *patch.MinTTL
+	}
+	if patch.MaxTTL != nil {
+		d.MaxTTL = *patch.MaxTTL
+	}
+	if patch.AntiPollution != nil {
+		d.AntiPollution = *patch.AntiPollution
+	}
+	if patch.AutoProbeHours != nil {
+		d.AutoProbeHours = *patch.AutoProbeHours
+	}
+	if patch.AutoApply != nil {
+		d.AutoApply = *patch.AutoApply
+	}
+	if patch.DualWANMode != nil {
+		d.DualWANMode = strings.ToLower(strings.TrimSpace(*patch.DualWANMode))
+	}
+	if patch.WAN2Upstreams != nil {
+		d.WAN2Upstreams = dnsUpstreamConfigs(*patch.WAN2Upstreams)
+	}
+	if patch.Upstreams != nil {
+		d.Upstreams = dnsUpstreamConfigs(*patch.Upstreams)
+	}
+	if patch.Hosts != nil {
+		hosts := make([]config.DNSHost, 0, len(*patch.Hosts))
+		for _, h := range *patch.Hosts {
+			hosts = append(hosts, config.DNSHost{
+				Domain: strings.TrimSpace(h.Domain), IP: strings.TrimSpace(h.IP),
+				Enabled: h.Enabled, Note: strings.TrimSpace(h.Note),
+			})
+		}
+		d.Hosts = hosts
+	}
+}
+
+func dnsUpstreamConfigs(src []DNSUpstreamView) []config.DNSUpstream {
+	out := make([]config.DNSUpstream, 0, len(src))
+	for _, u := range src {
+		out = append(out, config.DNSUpstream{
+			ID: strings.TrimSpace(u.ID), Name: strings.TrimSpace(u.Name),
+			Address: strings.TrimSpace(u.Address), Role: u.Role, Enabled: u.Enabled,
+		})
+	}
+	return out
 }
 
 // DNSProbeRequest is the POST /api/v1/dns/probe body.

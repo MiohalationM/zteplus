@@ -441,7 +441,7 @@ export const t = {
   aiAllowWrite: '允许 AI 修改配置',
   aiEnabledToast: '已启用 AI / MCP 接入',
   aiDisabledToast: '已停用 AI / MCP 接入（令牌已保留）',
-  aiWriteOnToast: '已开放全部修改类工具',
+  aiWriteOnToast: '已允许 AI 修改面板配置，原厂设置需单独授权',
   aiWriteOffToast: '已关闭全部修改类工具（仅保留诊断权限）',
   aiRotateDone: '访问令牌已重置，请更新已接入的 AI 客户端',
   aiRevokeDone: '令牌已撤销并关闭 AI / MCP 接入',
