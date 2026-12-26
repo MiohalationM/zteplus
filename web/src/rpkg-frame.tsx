@@ -5,11 +5,13 @@ export function PluginFrame({
   src,
   title,
   standalone = false,
+  minHeight = 420,
   notify,
 }: {
   src: string
   title: string
   standalone?: boolean
+  minHeight?: number
   notify: (message: string, tone?: 'ok' | 'warn') => void
 }) {
   const iframeRef = useRef<HTMLIFrameElement>(null)
@@ -30,13 +32,13 @@ export function PluginFrame({
       }
       if (data.type !== 'zteplus-rpkg-height') return
       if (typeof data.height !== 'number' || !Number.isFinite(data.height)) return
-      const next = Math.max(420, Math.min(8000, Math.ceil(data.height)))
+      const next = Math.max(minHeight, Math.min(8000, Math.ceil(data.height)))
       setFrameHeight((prev) => (prev === next ? prev : next))
       setFrameReady(true)
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [notify])
+  }, [notify, minHeight])
 
   return (
     <div class="rpkg-frame-wrap">
