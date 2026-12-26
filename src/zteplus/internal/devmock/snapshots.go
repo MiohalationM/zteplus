@@ -51,6 +51,7 @@ func (b *Backend) captureMockPayloadLocked() devSnapshotPayload {
 	for mac, d := range b.devices {
 		devs[mac] = config.DeviceOverride{
 			Alias:         d.Alias,
+			Icon:          d.Icon,
 			Role:          d.Role,
 			AdblockBypass: d.AdblockBypass,
 			Known:         d.Known,
@@ -313,6 +314,7 @@ func (b *Backend) RestoreSnapshot(_ context.Context, id, _ string) (server.Snaps
 		for mac, ov := range s.payload.Devices {
 			if d, ok := b.devices[mac]; ok {
 				d.Alias = ov.Alias
+				d.Icon = ov.Icon
 				d.Role = ov.Role
 				d.AdblockBypass = ov.AdblockBypass
 				d.Known = ov.Known

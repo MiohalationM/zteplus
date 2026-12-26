@@ -2278,7 +2278,7 @@ func (a *App) syncAccess(ctx context.Context, startup bool) {
 
 func deviceOverride(cur model.Device) config.DeviceOverride {
 	return config.DeviceOverride{
-		Alias: cur.Alias, Role: cur.Role, AdblockBypass: cur.AdblockBypass,
+		Alias: cur.Alias, Icon: cur.Icon, Role: cur.Role, AdblockBypass: cur.AdblockBypass,
 		Known: cur.Known, UUCoexist: cur.UUCoexist,
 		SmartHome: cur.SmartHome, Paused: cur.Paused,
 	}
@@ -2358,6 +2358,9 @@ func (a *App) UpdateDevice(mac string, patch server.DevicePatch) (model.Device, 
 	}
 	if patch.Alias != nil {
 		ov.Alias = strings.TrimSpace(*patch.Alias)
+	}
+	if patch.Icon != nil {
+		ov.Icon = strings.ToLower(strings.TrimSpace(*patch.Icon))
 	}
 	if patch.Role != nil {
 		ov.Role = *patch.Role

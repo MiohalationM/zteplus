@@ -61,10 +61,32 @@ const isGameConsole = (device: Device) => {
   return !!(device.uu_coexist || /ps[345]|xbox|playstation|nintendo|switch|steam\s*deck|游戏机/i.test(hint))
 }
 
-function DeviceGlyph({ device }: { device: Device }) {
+const deviceIconOptions = [
+  { key: 'phone', label: '手机', Icon: Smartphone },
+  { key: 'laptop', label: '电脑', Icon: Laptop },
+  { key: 'tablet', label: '平板', Icon: Tablet },
+  { key: 'tv', label: '电视', Icon: Tv },
+  { key: 'gamepad', label: '游戏机', Icon: Gamepad2 },
+  { key: 'nas', label: 'NAS', Icon: HardDrive },
+  { key: 'speaker', label: '音箱', Icon: Speaker },
+  { key: 'watch', label: '手表', Icon: Watch },
+  { key: 'camera', label: '摄像头', Icon: Camera },
+  { key: 'light', label: '照明', Icon: Lightbulb },
+  { key: 'printer', label: '打印机', Icon: Printer },
+  { key: 'smarthome', label: '家居', Icon: House },
+  { key: 'iot', label: '传感器', Icon: Cpu },
+  { key: 'router', label: '网络', Icon: Network },
+  { key: 'wired', label: '有线', Icon: Cable },
+  { key: 'wifi', label: '无线', Icon: Wifi },
+] as const
+
+const deviceIconMap: Record<string, typeof Smartphone> = Object.fromEntries(
+  deviceIconOptions.map(({ key, Icon }) => [key, Icon]),
+)
+
+function inferDeviceIcon(device: Device) {
   const hint = `${device.alias || ''} ${device.hostname || ''} ${device.vendor || ''}`
-  const Icon =
-    device.internal ? Network : /ipad|tablet|matepad|平板/i.test(hint) ? Tablet :
+  return device.internal ? Network : /ipad|tablet|matepad|平板/i.test(hint) ? Tablet :
     /watch|手表/i.test(hint) ? Watch : /synology|qnap|diskstation|\bnas\b/i.test(hint) ? HardDrive :
     /printer|打印机/i.test(hint) ? Printer : /camera|摄像|ipc[-_]/i.test(hint) ? Camera :
     /yeelink|light|灯/i.test(hint) ? Lightbulb : /speaker|homepod|音箱/i.test(hint) ? Speaker :
@@ -79,6 +101,10 @@ function DeviceGlyph({ device }: { device: Device }) {
             : /pc|book|desktop|laptop|asustek|microsoft|windows/i.test(hint)
               ? Laptop
               : device.interface?.startsWith('eth') ? Cable : (device.interface?.startsWith('wlan') || /^wl\d+$/.test(device.interface || '')) ? Wifi : MonitorSmartphone
+}
+
+function DeviceGlyph({ device }: { device: Device }) {
+  const Icon = (device.icon && deviceIconMap[device.icon]) || inferDeviceIcon(device)
   return (
     <div class="device-glyph">
       <Icon />
@@ -190,6 +216,7 @@ function DeviceEditor({ device, close, reload }: Close & { device: Device; reloa
   const hooks = status?.plugins?.active_hooks ?? []
   const pHooks = device.internal ? [] : devicePluginBadges(device, hooks)
   const [alias, setAlias] = useState(device.alias || '')
+  const [icon, setIcon] = useState(device.icon || '')
   const [role, setRole] = useState<Role>(device.role)
   const [uu, setUU] = useState(device.uu_coexist)
   const [adblockBypass, setAdblockBypass] = useState(device.adblock_bypass)
@@ -209,10 +236,12 @@ function DeviceEditor({ device, close, reload }: Close & { device: Device; reloa
       message,
       close,
     )
+  const previewDevice: Device = { ...device, alias: alias.trim(), icon }
+  const AutoIcon = inferDeviceIcon({ ...device, alias: alias.trim(), icon: '' })
   return (
     <Modal title={deviceName(device)} close={close} busy={action.busy || pauseAction.busy}>
       <div class="device-identity">
-        <DeviceGlyph device={device} />
+        <DeviceGlyph device={previewDevice} />
         <div class="shrink">
           <div class="copy-wrap">
             <b>{device.ip || device.hostname || '—'}</b>
@@ -336,6 +365,7 @@ function DeviceEditor({ device, close, reload }: Close & { device: Device; reloa
           const values = {
             role,
             alias: alias.trim(),
+            icon,
             uu_coexist: role === 'direct_clean' ? uu : false,
             adblock_bypass: allowsBypassToggle ? adblockBypass : false,
           }
@@ -347,6 +377,40 @@ function DeviceEditor({ device, close, reload }: Close & { device: Device; reloa
           {t.alias}
           <input name="alias" value={alias} onInput={(e) => setAlias(e.currentTarget.value)} placeholder={device.hostname} />
         </label>
+        <div class="field-group">
+          <span class="field-label">设备图标</span>
+          <div class="icon-picker" role="radiogroup" aria-label="设备图标">
+            <button
+              type="button"
+              role="radio"
+              class="icon-pick"
+              aria-checked={icon === ''}
+              aria-pressed={icon === ''}
+              disabled={action.busy}
+              title="按名称自动识别"
+              onClick={() => setIcon('')}
+            >
+              <AutoIcon />
+              <span>自动</span>
+            </button>
+            {deviceIconOptions.map(({ key, label, Icon }) => (
+              <button
+                key={key}
+                type="button"
+                role="radio"
+                class="icon-pick"
+                aria-checked={icon === key}
+                aria-pressed={icon === key}
+                disabled={action.busy}
+                title={label}
+                onClick={() => setIcon(key)}
+              >
+                <Icon />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
         <div class="field-group">
           <span class="field-label">{t.role}</span>
           <div class="choices" role="radiogroup" aria-label={t.role}>

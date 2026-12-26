@@ -734,12 +734,26 @@ func (c PluginConfig) InstallFloor() int64 { return max(5<<20, c.FlashFloorBytes
 // DeviceOverride is the persisted per-MAC state.
 type DeviceOverride struct {
 	Alias         string     `json:"alias,omitempty"`
+	Icon          string     `json:"icon,omitempty"`
 	Role          model.Role `json:"role"`
 	AdblockBypass bool       `json:"adblock_bypass"`
 	Known         bool       `json:"known"`
 	UUCoexist     bool       `json:"uu_coexist"`
 	SmartHome     bool       `json:"smart_home,omitempty"`
 	Paused        bool       `json:"internet_paused,omitempty"`
+}
+
+// ValidDeviceIcon reports whether icon is empty (auto-detect) or one of the
+// supported console device glyph keys.
+func ValidDeviceIcon(icon string) bool {
+	switch icon {
+	case "", "phone", "laptop", "tablet", "tv", "gamepad", "nas",
+		"speaker", "watch", "camera", "light", "printer", "smarthome",
+		"iot", "router", "wired", "wifi":
+		return true
+	default:
+		return false
+	}
 }
 
 // WOLDevice is a saved Wake-on-LAN target.
@@ -945,6 +959,9 @@ func (c *Config) Validate() error {
 		}
 		if !dev.Role.Valid() {
 			return fmt.Errorf("config: device %s has invalid role %q", mac, dev.Role)
+		}
+		if !ValidDeviceIcon(dev.Icon) {
+			return fmt.Errorf("config: device %s has invalid icon %q", mac, dev.Icon)
 		}
 	}
 	for _, r := range c.IPv6 {

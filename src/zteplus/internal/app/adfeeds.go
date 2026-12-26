@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"zteplus/internal/config"
@@ -117,20 +119,70 @@ func publicFeedIP(ip netip.Addr) bool {
 // Ed25519). Literal 198.18.x.x URLs stay rejected by publicFeedIP.
 var feedFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
 
-// feedDialIPs keeps the resolved addresses that may be dialed, public ones
-// first and Fake-IP answers last.
+// feedDialIPs keeps the resolved addresses that may be dialed: public IPv4
+// first, public IPv6 second, and Fake-IP answers last. Putting IPv4 ahead of
+// IPv6 avoids stalling on broken ISP IPv6 routes to overseas CDNs.
 func feedDialIPs(ips []netip.Addr) []netip.Addr {
-	out := make([]netip.Addr, 0, len(ips))
-	var fake []netip.Addr
+	var v4, v6, fake []netip.Addr
 	for _, ip := range ips {
+		u := ip.Unmap()
 		switch {
-		case publicFeedIP(ip):
-			out = append(out, ip)
-		case ip.Unmap().Is4() && feedFakeIPPrefix.Contains(ip.Unmap()):
-			fake = append(fake, ip)
+		case publicFeedIP(u):
+			if u.Is4() {
+				v4 = append(v4, u)
+			} else {
+				v6 = append(v6, u)
+			}
+		case u.Is4() && feedFakeIPPrefix.Contains(u):
+			fake = append(fake, u)
 		}
 	}
+	out := make([]netip.Addr, 0, len(v4)+len(v6)+len(fake))
+	out = append(out, v4...)
+	out = append(out, v6...)
 	return append(out, fake...)
+}
+
+const maxFeedDialIPs = 4
+
+// capFeedDialIPs bounds serial dial attempts per host so dead edge IPs do not
+// burn the entire HTTP request timeout. When both IPv4 and IPv6 exist, keep up
+// to 2 from each family so dual-stack fallback still works.
+func capFeedDialIPs(ips []netip.Addr) []netip.Addr {
+	if len(ips) <= maxFeedDialIPs {
+		return ips
+	}
+	var v4, v6, fake []netip.Addr
+	for _, ip := range ips {
+		switch {
+		case ip.Is4() && feedFakeIPPrefix.Contains(ip):
+			fake = append(fake, ip)
+		case ip.Is4():
+			v4 = append(v4, ip)
+		default:
+			v6 = append(v6, ip)
+		}
+	}
+	out := make([]netip.Addr, 0, maxFeedDialIPs)
+	v4Cap := maxFeedDialIPs
+	if len(v6) > 0 && v4Cap > 2 {
+		v4Cap = 2
+	}
+	for i := 0; i < len(v4) && i < v4Cap; i++ {
+		out = append(out, v4[i])
+	}
+	for i := 0; i < len(v6) && len(out) < maxFeedDialIPs; i++ {
+		out = append(out, v6[i])
+	}
+	for i := 0; i < len(v4) && len(out) < maxFeedDialIPs; i++ {
+		if i >= v4Cap {
+			out = append(out, v4[i])
+		}
+	}
+	for i := 0; i < len(fake) && len(out) < maxFeedDialIPs; i++ {
+		out = append(out, fake[i])
+	}
+	return out
 }
 
 const (
@@ -151,7 +203,7 @@ var (
 	}
 	feedFallbackLookup = lookupFeedIPsLoopback
 	feedDialFunc       = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
+		return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, network, addr)
 	}
 )
 
@@ -269,11 +321,12 @@ func dialFeedWithLookup(ctx context.Context, network, addr string, lookup func(c
 	dialFn := feedDialFunc
 	feedLookupMu.RUnlock()
 	if dialFn == nil {
-		dialFn = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+		dialFn = (&net.Dialer{Timeout: 4 * time.Second}).DialContext
 	}
+	candidates := capFeedDialIPs(feedDialIPs(ips))
 	var publicCount int
 	var lastErr error
-	for _, ip := range feedDialIPs(ips) {
+	for _, ip := range candidates {
 		publicCount++
 		conn, err := dialFn(ctx, network, net.JoinHostPort(ip.String(), port))
 		if err == nil {
@@ -443,6 +496,45 @@ func (l *limitedFeedReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func formatFeedDownloadError(err error) string {
+	if err == nil {
+		return "下载失败，请检查路由器联网、DNS、时间及 HTTPS 证书，或导入本地文件"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "下载失败（域名解析失败），请检查路由器联网与 DNS，或导入本地文件"
+	}
+	var (
+		unkAuth x509.UnknownAuthorityError
+		certInv x509.CertificateInvalidError
+		hostErr x509.HostnameError
+		recErr  tls.RecordHeaderError
+	)
+	msg := strings.ToLower(err.Error())
+	if errors.As(err, &unkAuth) || errors.As(err, &certInv) || errors.As(err, &hostErr) || errors.As(err, &recErr) ||
+		strings.Contains(msg, "x509:") || strings.Contains(msg, "tls:") {
+		return "下载失败（HTTPS 证书或握手失败），请检查路由器时间及网络环境，或导入本地文件"
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) || strings.Contains(msg, "timeout") {
+		return "下载失败（连接或响应超时），请检查路由器联网或稍后重试，或导入本地文件"
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		strings.Contains(msg, "connection reset") || strings.Contains(msg, "connection refused") {
+		return "下载失败（连接被重置或拒绝），请检查路由器联网环境，或导入本地文件"
+	}
+	return "下载失败，请检查路由器联网、DNS、时间及 HTTPS 证书，或导入本地文件"
+}
+
+func feedURLHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return "<invalid>"
+	}
+	return u.Hostname()
+}
+
 func fetchFeedWithOpts(
 	ctx context.Context,
 	raw string,
@@ -476,8 +568,8 @@ func fetchFeedWithOpts(
 		DialContext:           dial,
 		DisableKeepAlives:     true,
 		TLSClientConfig:       tlsCfg,
-		TLSHandshakeTimeout:   8 * time.Second,
-		ResponseHeaderTimeout: 12 * time.Second,
+		TLSHandshakeTimeout:   6 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
 	}
 	defer directTr.CloseIdleConnections()
 	client := &http.Client{
@@ -501,7 +593,7 @@ func fetchFeedWithOpts(
 		if errors.Is(err, errFeedPolicy) {
 			return err
 		}
-		return errors.New("下载失败，请检查路由器联网、DNS、时间及 HTTPS 证书，或导入本地文件")
+		return errors.New(formatFeedDownloadError(err))
 	}
 	defer resp.Body.Close()
 	_, err = consume(resp)
@@ -542,7 +634,7 @@ func (a *App) fetchFeedWithTimeout(
 			if errors.Is(err, errFeedPolicy) {
 				return err
 			}
-			return errors.New("下载失败，请检查路由器联网、DNS、时间及 HTTPS 证书，或导入本地文件")
+			return errors.New(formatFeedDownloadError(err))
 		}
 		defer resp.Body.Close()
 		_, err = consume(resp)
@@ -610,13 +702,23 @@ func (a *App) downloadAdImportWithTimeout(ctx context.Context, raw string, limit
 	if !errors.As(err, &dlErr) || errors.Is(err, errFeedTooLarge) || errors.Is(err, errFeedPolicy) || ctx.Err() != nil {
 		return nil, err
 	}
-	for _, fallback := range server.AdPresetFallbackURLs(raw) {
+	fallbacks := server.AdPresetFallbackURLs(raw)
+	if a.log != nil {
+		a.log.Printf("adblock: primary fetch %s failed (%v); fallbacks=%d", feedURLHost(raw), err, len(fallbacks))
+	}
+	for _, fallback := range fallbacks {
 		if ctx.Err() != nil {
 			break
 		}
 		fbRules, fbErr := a.downloadAdImportOnce(ctx, fallback, limit, timeout, st)
 		if fbErr == nil {
+			if a.log != nil {
+				a.log.Printf("adblock: fetched %s via fallback mirror %s", feedURLHost(raw), feedURLHost(fallback))
+			}
 			return fbRules, nil
+		}
+		if a.log != nil {
+			a.log.Printf("adblock: fallback mirror %s failed (%v)", feedURLHost(fallback), fbErr)
 		}
 	}
 	return nil, err

@@ -1724,6 +1724,11 @@ dd { text-align: right; min-width: 0; }
 .device-glyph { width: 38px; height: 38px; border-radius: 12px; flex: none; display: grid; place-items: center; position: relative; background: var(--glyph-bg); color: var(--glyph-fg); }
 .device-glyph svg.lucide { width: 21px; height: 21px; }
 .device-glyph .dot { position: absolute; bottom: 0; right: 0; box-shadow: 0 0 0 3px var(--panel); }
+.icon-picker { display: grid; grid-template-columns: repeat(auto-fill, minmax(56px, 1fr)); gap: 6px; }
+.icon-pick { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; padding: 7px 4px; border-radius: 10px; border: 1px solid var(--border); background: var(--inset); color: var(--soft); font-size: 11px; line-height: 1.1; cursor: pointer; transition: border-color .15s, background .15s, color .15s; }
+.icon-pick svg.lucide { width: 17px; height: 17px; }
+.icon-pick:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text); }
+.icon-pick[aria-pressed="true"] { border-color: var(--blue); background: var(--primary-soft); color: var(--blue); font-weight: 600; }
 .role { color: var(--soft); }
 .device-row:not(.row-label):hover { background: var(--nav-hover); border-radius: 10px; }
 .device-row:hover > svg { color: var(--primary); }

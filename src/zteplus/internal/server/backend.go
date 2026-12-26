@@ -53,6 +53,7 @@ type IPv6RulePatch struct {
 type DevicePatch struct {
 	Route         *string     `json:"route,omitempty"`
 	Alias         *string     `json:"alias,omitempty"`
+	Icon          *string     `json:"icon,omitempty"`
 	Role          *model.Role `json:"role,omitempty"`
 	AdblockBypass *bool       `json:"adblock_bypass,omitempty"`
 	Known         *bool       `json:"known,omitempty"`

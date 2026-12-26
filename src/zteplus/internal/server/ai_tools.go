@@ -1409,6 +1409,7 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 				"mac":             map[string]any{"type": "string"},
 				"ip":              map[string]any{"type": "string", "description": "Alternative to mac; resolved against current LAN devices"},
 				"alias":           map[string]any{"type": "string"},
+				"icon":            map[string]any{"type": "string", "description": "Optional icon key (empty for auto, or phone/laptop/tablet/tv/gamepad/nas/speaker/watch/camera/light/printer/smarthome/iot/router/wired/wifi)"},
 				"role":            map[string]any{"type": "string", "enum": []string{"adblock_only", "direct_clean"}},
 				"adblock_bypass":  map[string]any{"type": "boolean"},
 				"uu_coexist":      map[string]any{"type": "boolean"},
@@ -2194,6 +2195,7 @@ type deviceUpdateInput struct {
 	MAC           string      `json:"mac"`
 	IP            string      `json:"ip"`
 	Alias         *string     `json:"alias"`
+	Icon          *string     `json:"icon"`
 	Role          *model.Role `json:"role"`
 	Route         *string     `json:"route"`
 	AdblockBypass *bool       `json:"adblock_bypass"`
@@ -2208,6 +2210,7 @@ func (in deviceUpdateInput) toPatch() DevicePatch {
 	return DevicePatch{
 		Route:         in.Route,
 		Alias:         in.Alias,
+		Icon:          in.Icon,
 		Role:          in.Role,
 		AdblockBypass: in.AdblockBypass,
 		Known:         in.Known,
@@ -2271,7 +2274,7 @@ func (s *Server) buildSecretFreeConfig(ctx context.Context) map[string]any {
 			continue
 		}
 		devList = append(devList, map[string]any{
-			"mac": d.MAC, "ip": d.IP, "hostname": d.Hostname, "alias": d.Alias,
+			"mac": d.MAC, "ip": d.IP, "hostname": d.Hostname, "alias": d.Alias, "icon": d.Icon,
 			"role": d.Role, "adblock_bypass": d.AdblockBypass,
 			"uu_coexist": d.UUCoexist, "smart_home": d.SmartHome, "known": d.Known,
 			"internet_paused": d.Paused,

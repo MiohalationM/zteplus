@@ -716,6 +716,13 @@ func (b *Backend) UpdateDevice(mac string, patch server.DevicePatch) (model.Devi
 	if patch.Alias != nil {
 		d.Alias = strings.TrimSpace(*patch.Alias)
 	}
+	if patch.Icon != nil {
+		icon := strings.ToLower(strings.TrimSpace(*patch.Icon))
+		if !config.ValidDeviceIcon(icon) {
+			return model.Device{}, errors.New("invalid device icon")
+		}
+		d.Icon = icon
+	}
 	if patch.Role != nil {
 		if !patch.Role.Valid() {
 			return model.Device{}, errors.New("invalid role")

@@ -54,7 +54,7 @@ func NewDeviceRegistry(arpPath, leasesPath string, overrides map[string]config.D
 		r.overrides[mac] = v
 		// Keep paused and labelled devices editable after a reboot, even while offline.
 		if v.Paused || v.SmartHome {
-			r.devices[mac] = &model.Device{MAC: mac, Alias: v.Alias, Known: v.Known, Role: v.Role,
+			r.devices[mac] = &model.Device{MAC: mac, Alias: v.Alias, Icon: v.Icon, Known: v.Known, Role: v.Role,
 				AdblockBypass: v.AdblockBypass, UUCoexist: v.UUCoexist, SmartHome: v.SmartHome, Paused: v.Paused}
 		}
 	}
@@ -252,7 +252,7 @@ const deviceRetention = 7 * 24 * time.Hour
 // customised reports whether the user (or a feature) attached any policy to a
 // device.  Such entries are never pruned: the user expects them back.
 func customised(d model.Device) bool {
-	return d.Role != model.RoleSmart || d.Alias != "" || d.AdblockBypass ||
+	return d.Role != model.RoleSmart || d.Alias != "" || d.Icon != "" || d.AdblockBypass ||
 		d.Known || d.UUCoexist || d.SmartHome || d.PauseUntil != 0 || d.Paused
 }
 
@@ -291,6 +291,7 @@ func (r *DeviceRegistry) mergeLocked(mac string, arp model.Device, meta dhcpInfo
 		dev.Role = model.RoleSmart
 	}
 	dev.Alias = ov.Alias
+	dev.Icon = ov.Icon
 	dev.AdblockBypass = ov.AdblockBypass
 	dev.Known = ov.Known
 	dev.UUCoexist = ov.UUCoexist
@@ -355,6 +356,7 @@ func (r *DeviceRegistry) Update(mac string, patch config.DeviceOverride) (config
 		r.devices[n] = dev
 	}
 	dev.Alias = patch.Alias
+	dev.Icon = patch.Icon
 	dev.Role = patch.Role
 	dev.AdblockBypass = patch.AdblockBypass
 	dev.Known = patch.Known
@@ -391,6 +393,7 @@ func (r *DeviceRegistry) ReplaceOverrides(overrides map[string]config.DeviceOver
 	for mac, dev := range r.devices {
 		if ov, ok := next[mac]; ok {
 			dev.Alias = ov.Alias
+			dev.Icon = ov.Icon
 			dev.Role = ov.Role
 			dev.AdblockBypass = ov.AdblockBypass
 			dev.Known = ov.Known
@@ -398,6 +401,7 @@ func (r *DeviceRegistry) ReplaceOverrides(overrides map[string]config.DeviceOver
 			dev.SmartHome, dev.Paused = ov.SmartHome, ov.Paused
 		} else {
 			dev.Alias = ""
+			dev.Icon = ""
 			dev.Role = model.RoleSmart
 			dev.AdblockBypass = false
 			dev.Known = false
@@ -413,6 +417,7 @@ func (r *DeviceRegistry) ReplaceOverrides(overrides map[string]config.DeviceOver
 			r.devices[mac] = &model.Device{
 				MAC:           mac,
 				Alias:         ov.Alias,
+				Icon:          ov.Icon,
 				Role:          ov.Role,
 				AdblockBypass: ov.AdblockBypass,
 				Known:         ov.Known,
@@ -798,6 +803,9 @@ func ValidateDevicePatch(p config.DeviceOverride) error {
 	}
 	if len(p.Alias) > 64 {
 		return errors.New("alias too long")
+	}
+	if !config.ValidDeviceIcon(p.Icon) {
+		return errors.New("invalid device icon")
 	}
 	return nil
 }

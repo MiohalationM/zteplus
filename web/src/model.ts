@@ -75,6 +75,7 @@ export interface Device {
   ip?: string
   hostname?: string
   alias?: string
+  icon?: string
   vendor?: string
   interface?: string
   role: Role

@@ -2,15 +2,20 @@ package app
 
 import (
 	"context"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -503,5 +508,119 @@ func TestCompactAdBundlesSerialInstallAndPresetFallback(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "AdGuard DNS Filter") {
 		t.Fatalf("install_batch error = %v, want preset display name included", err)
+	}
+}
+
+func TestAdPresetMultiMirrorFallbackDialPriorityAndErrorDiagnosis(t *testing.T) {
+	// 1. Every jsDelivr built-in preset must have official multi-mirror fallbacks,
+	// with Anti-AD preferring its official anti-ad.net origin first.
+	for _, p := range server.AdPresets() {
+		if !strings.HasPrefix(p.URL, "https://cdn.jsdelivr.net/gh/") {
+			continue
+		}
+		fb := server.AdPresetFallbackURLs(p.URL)
+		if len(fb) < 3 {
+			t.Fatalf("preset %s has too few fallbacks: %v", p.ID, fb)
+		}
+		for _, u := range fb {
+			if u == p.URL {
+				t.Fatalf("preset %s fallback duplicates primary URL: %v", p.ID, fb)
+			}
+			if strings.Contains(u, "raw.githubusercontent.com") && strings.Contains(u, "/latest/") {
+				t.Fatalf("preset %s raw.githubusercontent.com fallback must map @latest to main: %s", p.ID, u)
+			}
+		}
+		if p.ID == "anti_ad" && fb[0] != "https://anti-ad.net/adguard.txt" {
+			t.Fatalf("anti_ad first fallback = %q, want https://anti-ad.net/adguard.txt", fb[0])
+		}
+	}
+
+	// 2. End-to-end offline install of Anti-AD recovers cleanly when cdn.jsdelivr.net resets.
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	a := replayApp(t, hwprofile.TierStandard, &now, &atomic.Int32{})
+	var triedHosts []string
+	a.opts.UpdateHTTPClient.Transport = testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		triedHosts = append(triedHosts, r.URL.Host)
+		if r.URL.Host == "cdn.jsdelivr.net" {
+			return nil, syscall.ECONNRESET
+		}
+		if r.URL.Host == "anti-ad.net" {
+			return &http.Response{
+				StatusCode: 200,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("||track.example.com^\n||ads.example.com^\n")),
+			}, nil
+		}
+		return nil, errors.New("unexpected mirror host: " + r.URL.Host)
+	})
+	st, err := a.Feed(t.Context(), "adblock", server.FeedRequest{Action: "install", Preset: "anti_ad"})
+	if err != nil {
+		t.Fatalf("anti_ad fallback install failed: %v (hosts=%v)", err, triedHosts)
+	}
+	if st.Count != 2 || st.Preset != "anti_ad" {
+		t.Fatalf("anti_ad status = %+v, want count=2 preset=anti_ad", st)
+	}
+	if !slices.Equal(triedHosts, []string{"cdn.jsdelivr.net", "anti-ad.net"}) {
+		t.Fatalf("triedHosts = %v, want [cdn.jsdelivr.net anti-ad.net]", triedHosts)
+	}
+
+	// 3. Error classification gives clear stage hint while keeping fallback advice.
+	if got := formatFeedDownloadError(&net.DNSError{Err: "no such host", Name: "cdn.jsdelivr.net"}); !strings.Contains(got, "域名解析失败") {
+		t.Fatalf("DNS error classification = %q", got)
+	}
+	if got := formatFeedDownloadError(x509.UnknownAuthorityError{}); !strings.Contains(got, "HTTPS 证书或握手失败") {
+		t.Fatalf("TLS error classification = %q", got)
+	}
+	if got := formatFeedDownloadError(context.DeadlineExceeded); !strings.Contains(got, "连接或响应超时") {
+		t.Fatalf("timeout error classification = %q", got)
+	}
+	if got := formatFeedDownloadError(syscall.ECONNRESET); !strings.Contains(got, "连接被重置或拒绝") {
+		t.Fatalf("reset error classification = %q", got)
+	}
+
+	// 4. feedDialIPs + capFeedDialIPs put public IPv4 ahead of public IPv6 ahead of Fake-IP
+	// and cap dual-stack serial tries to 4 (2 IPv4 + 2 IPv6).
+	mixed := []netip.Addr{
+		netip.MustParseAddr("198.18.0.1"),
+		netip.MustParseAddr("2606:4700::1"),
+		netip.MustParseAddr("2606:4700::2"),
+		netip.MustParseAddr("2606:4700::3"),
+		netip.MustParseAddr("192.168.5.1"),
+		netip.MustParseAddr("1.1.1.1"),
+		netip.MustParseAddr("8.8.8.8"),
+		netip.MustParseAddr("9.9.9.9"),
+	}
+	ordered := feedDialIPs(mixed)
+	if len(ordered) != 7 || !ordered[0].Is4() || ordered[0].String() != "1.1.1.1" || ordered[len(ordered)-1].String() != "198.18.0.1" {
+		t.Fatalf("feedDialIPs order = %v", ordered)
+	}
+	capped := capFeedDialIPs(ordered)
+	wantCapped := []netip.Addr{
+		netip.MustParseAddr("1.1.1.1"),
+		netip.MustParseAddr("8.8.8.8"),
+		netip.MustParseAddr("2606:4700::1"),
+		netip.MustParseAddr("2606:4700::2"),
+	}
+	if !slices.Equal(capped, wantCapped) {
+		t.Fatalf("capFeedDialIPs = %v, want %v", capped, wantCapped)
+	}
+
+	// 5. UpdateDevice persists manual icon override, allows clearing to auto, and rejects unknown keys.
+	nas := "  NAS  "
+	dev, err := a.UpdateDevice("aa:bb:cc:dd:ee:42", server.DevicePatch{Icon: &nas})
+	if err != nil || dev.Icon != "nas" {
+		t.Fatalf("UpdateDevice(icon=nas) = (%+v, %v)", dev, err)
+	}
+	if saved := a.store.Get().Devices["aa:bb:cc:dd:ee:42"].Icon; saved != "nas" {
+		t.Fatalf("persisted device icon = %q, want nas", saved)
+	}
+	empty := ""
+	dev, err = a.UpdateDevice("aa:bb:cc:dd:ee:42", server.DevicePatch{Icon: &empty})
+	if err != nil || dev.Icon != "" {
+		t.Fatalf("UpdateDevice(icon='') = (%+v, %v)", dev, err)
+	}
+	bad := "rocket"
+	if _, err := a.UpdateDevice("aa:bb:cc:dd:ee:42", server.DevicePatch{Icon: &bad}); err == nil {
+		t.Fatal("UpdateDevice accepted invalid icon key")
 	}
 }

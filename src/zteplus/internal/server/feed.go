@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"slices"
+	"strings"
 )
 
 // MaxAdLists is the maximum number of adblock filter list slots.  Actual rule
@@ -127,17 +128,18 @@ var adPresets = []AdPreset{
 		Tags:        []string{"国内主力", "零误杀", "推荐"},
 	},
 	{
-		ID:          "anti_ad",
-		Name:        "Anti-AD（中文综合主力）",
-		Description: "高命中率中文及海外综合广告与追踪规则（约 10.1 万条），实测零功能误杀，与秋风规则高度互补。",
-		URL:         "https://cdn.jsdelivr.net/gh/privacy-protection-tools/anti-AD@master/anti-ad-adguard.txt",
-		Hours:       24,
-		Recommended: true,
-		Homepage:    "https://github.com/privacy-protection-tools/anti-AD",
-		Category:    "cn",
-		RuleHint:    101300,
-		SizeHintKB:  731,
-		Tags:        []string{"国内+海外", "零误杀", "推荐"},
+		ID:           "anti_ad",
+		Name:         "Anti-AD（中文综合主力）",
+		Description:  "高命中率中文及海外综合广告与追踪规则（约 10.1 万条），实测零功能误杀，与秋风规则高度互补。",
+		URL:          "https://cdn.jsdelivr.net/gh/privacy-protection-tools/anti-AD@master/anti-ad-adguard.txt",
+		FallbackURLs: []string{"https://anti-ad.net/adguard.txt"},
+		Hours:        24,
+		Recommended:  true,
+		Homepage:     "https://github.com/privacy-protection-tools/anti-AD",
+		Category:     "cn",
+		RuleHint:     101300,
+		SizeHintKB:   731,
+		Tags:         []string{"国内+海外", "零误杀", "推荐"},
 	},
 	{
 		ID:           "adguard_dns",
@@ -154,28 +156,30 @@ var adPresets = []AdPreset{
 		Tags:         []string{"全球综合", "零误杀", "推荐"},
 	},
 	{
-		ID:          "oisd_small",
-		Name:        "OISD Small（轻量综合）",
-		Description: "主打防误杀的海外轻量 DNS 过滤列表（约 6.9 万条），由 jsDelivr 镜像加速。",
-		URL:         "https://cdn.jsdelivr.net/gh/sjhgvr/oisd@main/abp_small.txt",
-		Hours:       24,
-		Homepage:    "https://oisd.nl/",
-		Category:    "global",
-		RuleHint:    68800,
-		SizeHintKB:  553,
-		Tags:        []string{"低误杀", "海外"},
+		ID:           "oisd_small",
+		Name:         "OISD Small（轻量综合）",
+		Description:  "主打防误杀的海外轻量 DNS 过滤列表（约 6.9 万条），由 jsDelivr 镜像加速。",
+		URL:          "https://cdn.jsdelivr.net/gh/sjhgvr/oisd@main/abp_small.txt",
+		FallbackURLs: []string{"https://small.oisd.nl/"},
+		Hours:        24,
+		Homepage:     "https://oisd.nl/",
+		Category:     "global",
+		RuleHint:     68800,
+		SizeHintKB:   553,
+		Tags:         []string{"低误杀", "海外"},
 	},
 	{
-		ID:          "oisd_big",
-		Name:        "OISD Big（大型防误杀）",
-		Description: "完整版 OISD 综合规则（约 21.7 万条），涵盖 OISD Small 全部规则，零功能误杀且与 Anti-AD 互补度高。",
-		URL:         "https://cdn.jsdelivr.net/gh/sjhgvr/oisd@main/abp_big.txt",
-		Hours:       24,
-		Homepage:    "https://oisd.nl/",
-		Category:    "global",
-		RuleHint:    217300,
-		SizeHintKB:  1539,
-		Tags:        []string{"大而全", "零误杀"},
+		ID:           "oisd_big",
+		Name:         "OISD Big（大型防误杀）",
+		Description:  "完整版 OISD 综合规则（约 21.7 万条），涵盖 OISD Small 全部规则，零功能误杀且与 Anti-AD 互补度高。",
+		URL:          "https://cdn.jsdelivr.net/gh/sjhgvr/oisd@main/abp_big.txt",
+		FallbackURLs: []string{"https://big.oisd.nl/"},
+		Hours:        24,
+		Homepage:     "https://oisd.nl/",
+		Category:     "global",
+		RuleHint:     217300,
+		SizeHintKB:   1539,
+		Tags:         []string{"大而全", "零误杀"},
 	},
 	{
 		ID:          "hagezi_normal",
@@ -242,16 +246,17 @@ var adPresets = []AdPreset{
 		Warning:     "包含部分站点接口与 CDN 域名，如遇访问异常请按需加入白名单",
 	},
 	{
-		ID:          "easylistchina",
-		Name:        "EasyList China",
-		Description: "经典中文网页广告规则（约 5,800 条），可与轻量国内 DNS 规则互补使用。",
-		URL:         "https://easylist-downloads.adblockplus.org/easylistchina.txt",
-		Hours:       24,
-		Homepage:    "https://github.com/easylist/easylistchina",
-		Category:    "cn",
-		RuleHint:    5800,
-		SizeHintKB:  40,
-		Tags:        []string{"中文网页"},
+		ID:           "easylistchina",
+		Name:         "EasyList China",
+		Description:  "经典中文网页广告规则（约 5,800 条），可与轻量国内 DNS 规则互补使用。",
+		URL:          "https://easylist-downloads.adblockplus.org/easylistchina.txt",
+		FallbackURLs: []string{"https://cdn.jsdelivr.net/gh/easylist/easylistchina@master/easylistchina.txt"},
+		Hours:        24,
+		Homepage:     "https://github.com/easylist/easylistchina",
+		Category:     "cn",
+		RuleHint:     5800,
+		SizeHintKB:   40,
+		Tags:         []string{"中文网页"},
 	},
 	{
 		ID:          "easyprivacy",
@@ -465,23 +470,87 @@ func AdPresetName(id string) string {
 	return id
 }
 
+const (
+	jsDelivrGHPrefix   = "https://cdn.jsdelivr.net/gh/"
+	maxAdPresetMirrors = 4
+)
+
+// jsDelivrAlternateMirrors derives official jsDelivr alternate CDN edges and
+// the upstream raw.githubusercontent.com origin for a built-in cdn.jsdelivr.net
+// GitHub preset URL. Only official CDN and GitHub origin hosts are used.
+func jsDelivrAlternateMirrors(cdnURL string, includeTestingCF bool) []string {
+	if !strings.HasPrefix(cdnURL, jsDelivrGHPrefix) {
+		return nil
+	}
+	rest := strings.TrimPrefix(cdnURL, jsDelivrGHPrefix)
+	out := []string{
+		"https://fastly.jsdelivr.net/gh/" + rest,
+		"https://gcore.jsdelivr.net/gh/" + rest,
+	}
+	if includeTestingCF {
+		out = append(out, "https://testingcf.jsdelivr.net/gh/"+rest)
+	}
+	if at := strings.IndexByte(rest, '@'); at > 0 {
+		repo := rest[:at]
+		afterAt := rest[at+1:]
+		if slash := strings.IndexByte(afterAt, '/'); slash > 0 {
+			ref := afterAt[:slash]
+			path := afterAt[slash+1:]
+			if ref == "latest" {
+				ref = "main"
+			}
+			if repo != "" && ref != "" && path != "" {
+				out = append(out, "https://raw.githubusercontent.com/"+repo+"/"+ref+"/"+path)
+			}
+		}
+	}
+	return out
+}
+
 // AdPresetFallbackURLs returns alternate official mirror URLs for a built-in
-// preset URL (supporting both primary->fallback and legacy->CDN fallback).
+// preset URL (supporting explicit official origins, jsDelivr multi-CDN edges,
+// and raw.githubusercontent.com fallback).
 func AdPresetFallbackURLs(raw string) []string {
 	for _, p := range adPresets {
-		if raw == p.URL {
-			return slices.Clone(p.FallbackURLs)
+		if raw != p.URL && !slices.Contains(p.FallbackURLs, raw) {
+			continue
 		}
-		if slices.Contains(p.FallbackURLs, raw) {
-			out := make([]string, 0, len(p.FallbackURLs))
-			out = append(out, p.URL)
+		var out []string
+		add := func(u string) {
+			if u == "" || u == raw || slices.Contains(out, u) || len(out) >= maxAdPresetMirrors {
+				return
+			}
+			out = append(out, u)
+		}
+		if raw == p.URL {
 			for _, u := range p.FallbackURLs {
-				if u != raw {
-					out = append(out, u)
+				add(u)
+			}
+		} else {
+			add(p.URL)
+			for _, u := range p.FallbackURLs {
+				add(u)
+			}
+		}
+		// Derive official jsDelivr alternate edges + GitHub origin from whichever
+		// canonical URL in this preset points to cdn.jsdelivr.net/gh/.
+		cdnSource := ""
+		if strings.HasPrefix(p.URL, jsDelivrGHPrefix) {
+			cdnSource = p.URL
+		} else {
+			for _, u := range p.FallbackURLs {
+				if strings.HasPrefix(u, jsDelivrGHPrefix) {
+					cdnSource = u
+					break
 				}
 			}
-			return out
 		}
+		if cdnSource != "" {
+			for _, u := range jsDelivrAlternateMirrors(cdnSource, len(out) == 0) {
+				add(u)
+			}
+		}
+		return out
 	}
 	return nil
 }

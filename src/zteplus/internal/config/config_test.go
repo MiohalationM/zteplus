@@ -65,6 +65,9 @@ func TestValidateRejectsRedlineViolations(t *testing.T) {
 		func(c *Config) {
 			c.Devices = map[string]DeviceOverride{"aa:bb:cc:dd:ee:01": {Role: "bogus"}}
 		},
+		func(c *Config) {
+			c.Devices = map[string]DeviceOverride{"aa:bb:cc:dd:ee:01": {Role: model.RoleSmart, Icon: "spaceship"}}
+		},
 		func(c *Config) { c.Dataplane.DefaultRole = "bogus" },
 		func(c *Config) { c.IPv6 = []IPv6Rule{{ID: "x", Suffix: "::1", Ports: []int{80}, Proto: "sctp"}} },
 	}

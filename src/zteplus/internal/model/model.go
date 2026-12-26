@@ -121,6 +121,7 @@ type Device struct {
 	IP            string    `json:"ip,omitempty"`
 	Hostname      string    `json:"hostname,omitempty"`
 	Alias         string    `json:"alias,omitempty"`
+	Icon          string    `json:"icon,omitempty"`
 	Role          Role      `json:"role"`
 	AdblockBypass bool      `json:"adblock_bypass"`
 	Known         bool      `json:"known"`

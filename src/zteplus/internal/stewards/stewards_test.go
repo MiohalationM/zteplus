@@ -170,11 +170,11 @@ func TestDeviceRegistryMergeUpdateAndNewDevice(t *testing.T) {
 	_ = os.WriteFile(arpPath, []byte("IP address HW type Flags HW address Mask Device\n192.168.5.10 0x1 0x2 aa:bb:cc:dd:ee:01 * br0\n"), 0o644)
 	_ = os.WriteFile(leasePath, []byte("1 aa:bb:cc:dd:ee:01 192.168.5.10 phone *\n"), 0o644)
 	overrides := map[string]config.DeviceOverride{
-		"aa:bb:cc:dd:ee:01": {Role: model.RoleAdblockOnly, Alias: "TV", Known: true},
+		"aa:bb:cc:dd:ee:01": {Role: model.RoleAdblockOnly, Alias: "TV", Icon: "tv", Known: true},
 	}
 	r := NewDeviceRegistry(arpPath, leasePath, overrides, time.Now)
 	list := r.Refresh()
-	if len(list) != 1 || list[0].Alias != "TV" || list[0].Role != model.RoleAdblockOnly || !list[0].Known || !list[0].Online {
+	if len(list) != 1 || list[0].Alias != "TV" || list[0].Icon != "tv" || list[0].Role != model.RoleAdblockOnly || !list[0].Known || !list[0].Online {
 		t.Fatalf("merge failed: %+v", list)
 	}
 	_ = os.WriteFile(arpPath, []byte("IP address HW type Flags HW address Mask Device\n192.168.5.10 0x1 0x2 aa:bb:cc:dd:ee:01 * br0\n192.168.5.99 0x1 0x2 02:bb:cc:dd:ee:99 * br0\n"), 0o644)
@@ -182,8 +182,8 @@ func TestDeviceRegistryMergeUpdateAndNewDevice(t *testing.T) {
 	if sum := r.Summary(); sum.Total != 2 || sum.Online != 2 || sum.Unknown != 0 {
 		t.Fatalf("new client not counted normally: %+v", sum)
 	}
-	override, dev, err := r.Update("02:bb:cc:dd:ee:99", config.DeviceOverride{Alias: "Guest", Role: model.RoleDirectClean, Known: true})
-	if err != nil || override.Known != true || dev.Role != model.RoleDirectClean {
+	override, dev, err := r.Update("02:bb:cc:dd:ee:99", config.DeviceOverride{Alias: "Guest", Icon: "nas", Role: model.RoleDirectClean, Known: true})
+	if err != nil || override.Known != true || override.Icon != "nas" || dev.Icon != "nas" || dev.Role != model.RoleDirectClean {
 		t.Fatalf("update: %+v %v", dev, err)
 	}
 	if len(r.Overrides()) != 2 {
@@ -191,6 +191,18 @@ func TestDeviceRegistryMergeUpdateAndNewDevice(t *testing.T) {
 	}
 	if r.Summary().Unknown != 0 {
 		t.Fatalf("summary=%+v", r.Summary())
+	}
+	if err := ValidateDevicePatch(config.DeviceOverride{Role: model.RoleSmart, Icon: "unknown_icon"}); err == nil {
+		t.Fatal("ValidateDevicePatch accepted unknown icon")
+	}
+	r.ReplaceOverrides(map[string]config.DeviceOverride{
+		"aa:bb:cc:dd:ee:01": {Role: model.RoleAdblockOnly, Alias: "TV", Icon: "gamepad", Known: true},
+	})
+	if got, ok := r.Get("aa:bb:cc:dd:ee:01"); !ok || got.Icon != "gamepad" {
+		t.Fatalf("ReplaceOverrides icon = (%+v, %v), want gamepad", got, ok)
+	}
+	if got, ok := r.Get("02:bb:cc:dd:ee:99"); !ok || got.Icon != "" {
+		t.Fatalf("ReplaceOverrides should clear removed override icon, got %+v", got)
 	}
 }
 
