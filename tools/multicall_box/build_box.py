@@ -91,18 +91,18 @@ OFFICIAL_APPLETS: tuple[AppletSpec, ...] = (
     AppletSpec("tailscale-ui", "tailscaleui", "zteplus-plugin-tailscale", "tailscale-ui", "applet_tailscale_ui", True, 9116, "/api/status"),
     AppletSpec("wg-panel", "wgpanel", "zteplus-plugin-wireguard", "wg-panel", "applet_wg_panel", False, 9114, "/api/status"),
     AppletSpec("ssh-tunnel", "sshtunnel", "zteplus-plugin-ssh-tunnel", "ssh-tunnel", "applet_ssh_tunnel", False, 0, "/api/health"),
+    AppletSpec("mcast-relay", "mcastrelay", "zteplus-plugin-mcast-relay", "mcast-relay", "applet_mcast_relay", True, 0, "/health"),
 )
 
 # Local applets are opt-in until their source repositories are published.
 # Keep --fetch --applets all reproducible with the released repositories.
-LOCAL_APPLETS = (
-    AppletSpec("mcast-relay", "mcastrelay", "zteplus-plugin-mcast-relay", "mcast-relay", "applet_mcast_relay", True, 0, "/health"),
-)
+LOCAL_APPLETS: tuple[AppletSpec, ...] = ()
 APPLET_BY_NAME = {a.name: a for a in (*OFFICIAL_APPLETS, *LOCAL_APPLETS)}
 
 PRESETS = {
     "stdlib-5": ["lan-speed", "ddns", "home-dns", "net-capture", "smart-qos"],
     "stdlib-6": ["lan-speed", "ddns", "home-dns", "net-capture", "smart-qos", "tailscale-ui"],
+    "stdlib-7": ["lan-speed", "ddns", "home-dns", "net-capture", "smart-qos", "tailscale-ui", "mcast-relay"],
     "all": [a.name for a in OFFICIAL_APPLETS],
 }
 
@@ -943,7 +943,7 @@ def run_benchmark(plugins_dir: Path, work_dir: Path) -> None:
         ("3-in-1 (net suite)", box_stdlib, parse_applets("lan-speed,net-capture,smart-qos")),
         ("5-in-1 (pure stdlib)", box_stdlib, parse_applets("stdlib-5")),
         ("6-in-1 (+tailscale-ui)", box_stdlib, parse_applets("stdlib-6")),
-        ("8-in-1 (all official)", box_all, parse_applets("all")),
+        ("9-in-1 (all official)", box_all, parse_applets("all")),
     ]
     for title, mod_dir, specs in combos:
         slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")

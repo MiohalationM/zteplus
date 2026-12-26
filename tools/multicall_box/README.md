@@ -33,18 +33,12 @@ python3 tools/multicall_box/build_box.py \
   --arch arm64 --xz \
   --out /tmp/zteplus-compact-arm64
 
-# 5. 复现全部 8 插件 ARM64 体积矩阵 + Linux 5 进程 smaps_rollup PSS 对比
+# 5. 复现全部 9 插件 ARM64 体积矩阵 + Linux 5 进程 smaps_rollup PSS 对比
 python3 tools/multicall_box/build_box.py --fetch --benchmark
-
-# 6. 从本地源码加入组播转单播，保留现有八个插件
-# 需要同级目录 zteplus-plugin-mcast-relay/applet/，不改变公开 all 预设
-python3 tools/multicall_box/build_box.py \
-  --plugins-dir /path/to/plugins --applets all,mcast-relay \
-  --arch arm64 --xz --out /tmp/zteplus-box-with-relay
 ```
 
 薄壳 `run.sh` 按以下顺序自动解析共享运行时：`RPKG_DEP_BIN` → `RPKG_SHARED_BOX` → `RPKG_BUILTIN_BOX --applet` → 独立运行提示。
 
-> `--applets all` 包含全部 8 个官方插件（含使用 Unix Socket Web UI 的 `ssh-tunnel`，`web_port=0`）；`stdlib-5` 与 `stdlib-6` 保持纯标准库组合。
+> `--applets all` 包含全部 9 个官方插件（含使用 Unix Socket Web UI 的 `ssh-tunnel` 与 `mcast-relay`，`web_port=0`）；`stdlib-5`、`stdlib-6` 与 `stdlib-7` 保持纯标准库组合。
 > 若已本地克隆各插件仓库（位于 `<dir>/zteplus-plugin-*`），传入 `--plugins-dir <dir>` 即可完全离线构建（不加 `--fetch`）。
 > 若包含非标准库插件（`wg-panel` WireGuard 或 `ssh-tunnel` SSH 内网穿透）且本机 Go 模块缓存未预热，可追加 `--online-go`；多个非标准库插件同时选中时会自动合并 `go.mod` / `go.sum`。`--compact-host-src` 仅允许零第三方依赖的纯标准库 applet。

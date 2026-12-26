@@ -53,12 +53,15 @@ func main() {{
         )
 
     def test_parse_applets_and_presets(self) -> None:
-        self.assertEqual(len(build_box.OFFICIAL_APPLETS), 8)
+        self.assertEqual(len(build_box.OFFICIAL_APPLETS), 9)
         self.assertEqual([a.name for a in build_box.parse_applets("stdlib-5")], build_box.PRESETS["stdlib-5"])
         self.assertEqual([a.name for a in build_box.parse_applets("stdlib-6")], build_box.PRESETS["stdlib-6"])
+        self.assertEqual([a.name for a in build_box.parse_applets("stdlib-7")], build_box.PRESETS["stdlib-7"])
         self.assertIn("ssh-tunnel", build_box.PRESETS["all"])
-        self.assertEqual(len(build_box.PRESETS["all"]), 8)
-        for preset in ("stdlib-5", "stdlib-6"):
+        self.assertIn("mcast-relay", build_box.PRESETS["all"])
+        self.assertIn("mcast-relay", build_box.PRESETS["stdlib-7"])
+        self.assertEqual(len(build_box.PRESETS["all"]), 9)
+        for preset in ("stdlib-5", "stdlib-6", "stdlib-7"):
             self.assertNotIn("ssh-tunnel", build_box.PRESETS[preset])
             self.assertTrue(all(build_box.APPLET_BY_NAME[n].pure_stdlib for n in build_box.PRESETS[preset]))
         ssh_spec = build_box.APPLET_BY_NAME["ssh-tunnel"]
@@ -73,14 +76,12 @@ func main() {{
         with self.assertRaises(ValueError):
             build_box.parse_applets("nonexistent-applet")
 
-    def test_local_multicast_applet(self) -> None:
-        specs = build_box.parse_applets("all,mcast-relay")
-        self.assertEqual(specs[:-1], build_box.parse_applets("all"))
-        relay = specs[-1]
-        self.assertEqual((relay.name, relay.web_port, relay.status_path), ("mcast-relay", 0, "/health"))
+    def test_official_multicast_applet(self) -> None:
+        specs = build_box.parse_applets("all")
+        relay = build_box.APPLET_BY_NAME["mcast-relay"]
+        self.assertIn(relay, specs)
+        self.assertEqual((relay.name, relay.repo, relay.web_port, relay.status_path), ("mcast-relay", "zteplus-plugin-mcast-relay", 0, "/health"))
         self.assertTrue(relay.pure_stdlib)
-        with self.assertRaisesRegex(FileNotFoundError, "local applet"):
-            build_box.fetch_repos(self.plugins_dir, [relay])
         self._write_stub_plugin(relay.repo, relay.cmd_subdir, "relay")
         mod = self.tmp / "relay-box"
         build_box.generate_box_module(mod, self.plugins_dir, [relay])
