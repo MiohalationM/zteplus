@@ -399,6 +399,7 @@ function PresetPickerModal({
   probeResult,
   probeBusy,
   probeError,
+  actionError,
   actionBusy,
   dirty,
   hasFastest,
@@ -417,6 +418,7 @@ function PresetPickerModal({
   probeResult?: ProbeResult
   probeBusy: boolean
   probeError: string
+  actionError: string
   actionBusy: boolean
   dirty: boolean
   hasFastest: boolean
@@ -583,6 +585,7 @@ function PresetPickerModal({
           />
         </div>
         <Failure error={probeError} />
+        <Failure error={actionError} />
       </div>
 
       {visibleGroups.length === 0 ? (
@@ -660,10 +663,12 @@ export function DNSOptimizer() {
   const data = source.data
   const config = draft || data?.config
   const dirty = !!draft
+  const editVersion = useRef(0)
 
   const numVal = (key: 'min_ttl' | 'max_ttl' | 'cache_size', cfgVal: number) =>
     numDraft[key] !== undefined ? numDraft[key]! : String(cfgVal)
   const onNumInput = (key: 'min_ttl' | 'max_ttl' | 'cache_size', raw: string) => {
+    editVersion.current++
     setNumDraft((prev) => ({ ...prev, [key]: raw }))
     const trimmed = raw.trim()
     if (trimmed !== '') {
@@ -681,6 +686,7 @@ export function DNSOptimizer() {
   }
 
   function applyDraft(next: DNSConfig) {
+    editVersion.current++
     if (data && sameConfig(next, data.config)) {
       setDraft(undefined)
     } else {
@@ -743,30 +749,6 @@ export function DNSOptimizer() {
       addWan2({ id: p.id, name: p.name, address: p.address, role: p.role, enabled: true })
     }
   }
-  async function runWan2Probe(autoApply = true) {
-    const result = await api<ProbeResult>('/dns/probe', 'POST', { wan: 'wan2' })
-    const map: Record<string, ProbeEntry> = {}
-    for (const entry of result.results) {
-      if (entry.id) map[entry.id] = entry
-      map[entry.address] = entry
-    }
-    setWan2ProbeResult(result)
-    setWan2Measured(map)
-    if (autoApply) {
-      const base = draft || data?.config
-      const picked = resolveProbeIDs(result, result.recommended_domestic || [], 'domestic')
-      if (base && picked.length > 0) {
-        const next: DNSConfig = { ...base, dual_wan_mode: 'custom', wan2_upstreams: picked }
-        await saveConfig(next, true)
-        notify('WAN2 测速完成，已自动应用最优组合')
-        return result
-      }
-      notify('WAN2 测速完成，未找到可用的推荐组合，请手动选择', 'warn')
-      return result
-    }
-    notify('WAN2 测速完成，已按 WAN2 实测延迟排序')
-    return result
-  }
   function toggleMaster(on: boolean) {
     if (!config || !data) return
     setCapNote('')
@@ -799,12 +781,16 @@ export function DNSOptimizer() {
     }
     void action.run(() => saveConfig(next), on ? '已开启 DNS 优选' : '已切换为原厂默认 DNS')
   }
-  async function saveConfig(next: DNSConfig, keepProbe = false) {
+  async function saveConfig(next: DNSConfig) {
+    if (next.dual_wan_mode === 'custom' && !next.wan2_upstreams?.some((u) => u.enabled)) {
+      throw new Error('WAN2 自定义模式下，请至少启用一个上游 DNS 服务器。')
+    }
+    editVersion.current++
     await api('/dns', 'PATCH', next)
     setDraft(undefined)
     setNumDraft({})
     setCapNote('')
-    if (!keepProbe) setProbeResult(undefined)
+    setProbeResult(undefined)
     await source.reload()
     void reload()
   }
@@ -812,45 +798,50 @@ export function DNSOptimizer() {
     if (!config) return
     await saveConfig(config)
   }
-  async function runProbe(autoApply = true) {
-    const presetAddrs = new Set((data?.presets || []).map((p) => p.address))
-    const savedAddrs = new Set((data?.config.upstreams || []).map((u) => u.address))
-    const unsavedCustom = (draft?.upstreams || []).filter(
-      (u) => u.address && u.address !== 'stock' && !presetAddrs.has(u.address) && !savedAddrs.has(u.address),
-    )
-    let body: { upstreams?: Upstream[] } = {}
-    if (unsavedCustom.length > 0 && data) {
-      const merged: Upstream[] = [...unsavedCustom]
-      const seen = new Set(merged.map((u) => u.address))
-      for (const p of data.presets) {
-        if (!seen.has(p.address) && merged.length < maxProbeTargets) {
-          seen.add(p.address)
-          merged.push({ id: p.id, name: p.name, address: p.address, role: p.role, enabled: true })
-        }
-      }
-      body = { upstreams: merged }
+  async function runProbe(probedWan: 'wan1' | 'wan2', autoApply: boolean) {
+    if (!data || !config) return
+    const wan2 = probedWan === 'wan2'
+    const version = editVersion.current
+    const snapshot = JSON.stringify(data.config)
+    const candidates = wan2 ? config.wan2_upstreams || [] : config.upstreams
+    const seen = new Set<string>()
+    const upstreams: Upstream[] = []
+    for (const { id, name, address, role } of [...candidates, ...data.presets]) {
+      if (!address || address === 'stock' || seen.has(address)) continue
+      seen.add(address)
+      upstreams.push({ id, name, address, role, enabled: true })
+      if (upstreams.length === maxProbeTargets) break
     }
+    const body = wan2 ? { wan: probedWan, upstreams } : draft ? { upstreams } : {}
     const result = await api<ProbeResult>('/dns/probe', 'POST', body)
     const map: Record<string, ProbeEntry> = {}
     for (const entry of result.results) {
       if (entry.id) map[entry.id] = entry
       map[entry.address] = entry
     }
-    setProbeResult(result)
-    setMeasured(map)
-    if (autoApply) {
-      const base = draft || data?.config
-      const optimal = base ? buildRecommendedConfig(base, result, result.recommended_domestic || []) : null
-      if (optimal) {
-        await saveConfig(optimal, true)
-        notify('测速完成，已自动应用推荐组合')
-      } else {
-        notify('测速完成，未找到可用的推荐组合，请检查网络或手动选择', 'warn')
-      }
-      return result
+    const showResult = wan2 ? setWan2ProbeResult : setProbeResult
+    const showMeasured = wan2 ? setWan2Measured : setMeasured
+    showResult(result)
+    showMeasured(map)
+    const label = wan2 ? 'WAN2 测速完成' : '测速完成'
+    if (!autoApply) return notify(label + '，已按实测延迟排序')
+    const picked = resolveProbeIDs(result, result.recommended_domestic || [], 'domestic').slice(0, maxUpstreams)
+    if (!picked.length) return notify(label + '，未找到可用的推荐组合，请手动选择', 'warn')
+    if (dirty || Object.keys(numDraft).length || version !== editVersion.current) {
+      return notify(label + '，已保留当前编辑，仅展示推荐组合')
     }
-    notify('测速完成，已按实测延迟排序')
-    return result
+    if (wan2 && config.dual_wan_mode !== 'custom') {
+      return notify(label + '，切换到自定义模式后可选择推荐组合')
+    }
+    // Polling pauses while editing. Recheck the server and local edits after the await.
+    const latest = await api<DNSView>('/dns')
+    if (version !== editVersion.current || JSON.stringify(latest.config) !== snapshot) {
+      return notify(label + '，设置已变化，仅展示推荐组合')
+    }
+    await api('/dns', 'PATCH', wan2 ? { wan2_upstreams: picked } : { upstreams: picked })
+    await source.reload()
+    void reload()
+    notify(label + '，已自动应用推荐组合')
   }
   function sortUpstreamsByRTT() {
     if (!config || !config.upstreams.length) return
@@ -895,8 +886,8 @@ export function DNSOptimizer() {
                 disabled={action.busy || (activeWanTab === 'wan2' && activeDwMode === 'stock')}
                 onClick={() =>
                   headerProbingWan2
-                    ? wan2Probe.run(() => runWan2Probe(true))
-                    : probe.run(() => runProbe(true))
+                    ? wan2Probe.run(() => runProbe('wan2', true))
+                    : probe.run(() => runProbe('wan1', true))
                 }
                 title={headerProbingWan2 ? '按 WAN2 出口测速并优选推荐组合' : undefined}
               >
@@ -947,7 +938,7 @@ export function DNSOptimizer() {
               probeCount++
             }
           }
-          const isTweaked = !!recommendedCfg && !sameUpstreams(cfg.upstreams, recommendedCfg.upstreams)
+          const isTweaked = !recommendedCfg || !sameUpstreams(cfg.upstreams, recommendedCfg.upstreams)
 
           const selectedKeys = new Set<string>()
           for (const u of rows) {
@@ -1077,7 +1068,7 @@ export function DNSOptimizer() {
                     icon={<Zap />}
                     busy={probe.busy}
                     disabled={action.busy}
-                    onClick={() => probe.run(() => runProbe(true))}
+                    onClick={() => probe.run(() => runProbe('wan1', true))}
                   >
                     开启并测速优选
                   </Button>
@@ -1234,7 +1225,7 @@ export function DNSOptimizer() {
                     <div class="row wrap">
                       <b>测速完成（共 {probeCount} 个候选）</b>
                       <Badge tone={dirty ? 'amber' : isTweaked ? 'teal' : 'blue'}>
-                        {dirty ? (isTweaked ? '待保存 · 已自定义' : '待保存 · 推荐组合') : isTweaked ? '已自定义组合' : '已自动应用最优组合'}
+                        {dirty ? (isTweaked ? '待保存 · 已自定义' : '待保存 · 推荐组合') : isTweaked ? '已自定义组合' : '当前组合与推荐一致'}
                       </Badge>
                     </div>
                     <small class="muted">
@@ -1242,7 +1233,7 @@ export function DNSOptimizer() {
                         ? isTweaked
                           ? '已按你的选择调整，保存后生效。'
                           : '已填入推荐组合，保存后生效。'
-                        : '已按实测延迟应用推荐组合，可随时调整。'}
+                        : '可查看实测结果，按需选择推荐组合。'}
                     </small>
                   </div>
                   <div class="actions">
@@ -1255,7 +1246,7 @@ export function DNSOptimizer() {
                         disabled={action.busy}
                         onClick={() => {
                           setCapNote('')
-                          setDraft(recommendedUdpCfg)
+                          applyDraft(recommendedUdpCfg)
                         }}
                       >
                         改选最快 UDP
@@ -1268,7 +1259,7 @@ export function DNSOptimizer() {
                         disabled={action.busy}
                         onClick={() => {
                           setCapNote('')
-                          setDraft(recommendedCfg)
+                          applyDraft(recommendedCfg)
                         }}
                       >
                         恢复推荐
@@ -1418,11 +1409,12 @@ export function DNSOptimizer() {
                             probeResult={wan2ProbeResult}
                             probeBusy={wan2Probe.busy}
                             probeError={wan2Probe.error}
+                            actionError={action.error}
                             actionBusy={action.busy}
                             dirty={dirty}
                             hasFastest={wan2RecUpstreams.length > 0}
                             hasFastestUdp={wan2RecUdpUpstreams.length > 0}
-                            onProbe={() => void wan2Probe.run(() => runWan2Probe(false))}
+                            onProbe={() => void wan2Probe.run(() => runProbe('wan2', false))}
                             onPickFastest={() => {
                               if (wan2RecUpstreams.length) edit({ dual_wan_mode: 'custom', wan2_upstreams: wan2RecUpstreams })
                             }}
@@ -1563,20 +1555,21 @@ export function DNSOptimizer() {
                   probeResult={probeResult}
                   probeBusy={probe.busy}
                   probeError={probe.error}
+                  actionError={action.error}
                   actionBusy={action.busy}
                   dirty={dirty}
                   hasFastest={!!recommendedCfg}
                   hasFastestUdp={!!recommendedUdpCfg}
-                  onProbe={() => void probe.run(() => runProbe(false))}
+                  onProbe={() => void probe.run(() => runProbe('wan1', false))}
                   onPickFastest={() => {
                     if (!recommendedCfg) return
                     setCapNote('')
-                    setDraft(recommendedCfg)
+                    applyDraft(recommendedCfg)
                   }}
                   onPickFastestUdp={() => {
                     if (!recommendedUdpCfg) return
                     setCapNote('')
-                    setDraft(recommendedUdpCfg)
+                    applyDraft(recommendedUdpCfg)
                   }}
                   onSaveAndClose={() =>
                     void action.run(save, t.dnsSaved, () => {

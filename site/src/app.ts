@@ -121,6 +121,8 @@ if (filter) {
   const models = all('[data-model]')
   const buttons = all('[data-tier]')
   const normalize = (s: string) => s.toLowerCase().replace(/\s+/g, '')
+  const statusEl = one('.results [role=status]')
+  const summary = statusEl.textContent
   let selected = ''
   function update() {
     let n = 0
@@ -135,9 +137,9 @@ if (filter) {
       }
     }
     buttons.forEach((b) => pressed(b, b.dataset.tier === selected))
-    const statusEl = one('.results [role=status]')
-    statusEl.textContent =
-      verified < n ? `共 ${n} 款支持机型（${verified} 款真机实测）` : `共 ${n} 款真机实测机型`
+    statusEl.textContent = !selected && !normalize(filter.value)
+      ? summary
+      : verified < n ? `共 ${n} 款支持机型（${verified} 款真机实测）` : `共 ${n} 款真机实测机型`
     one('#empty').hidden = n > 0
   }
   filter.oninput = update

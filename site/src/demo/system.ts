@@ -22,6 +22,7 @@ declare const DEMO_TOOLS: {
   write: boolean
   stock_tuning: boolean
 }[]
+const updateNotes = '### 新功能\n\n- 查看 EasyMesh 子路由的回程和终端数\n- 双 WAN 支持分出口配置 DNS 和独立测速\n\n### 体验优化\n\n- 进入「系统与维护」时自动检查新版本'
 const epoch = 'demo-session'
 const events: Body[] = []
 const automation: { rules: Body[]; history: Body[]; revision: number } = {
@@ -596,8 +597,7 @@ export function system(req: RequestData) {
         current_version: version,
         latest_version: version,
         manifest_url: update.manifest_url,
-        notes:
-          '### 新功能\n\n- 侧栏新增「远程访问」入口，集中管理 SSH 穿透、WireGuard 与 Tailscale\n- 安装轻量版插件支持一键顺带配好或升级官方公共组件\n- 安装空间不足时原位提供清理入口，可一键删除旧版备份与插件回滚包\n- SSH 穿透升级三步引导向导，新增单端口泛域名入口与连通性即时诊断',
+        notes: updateNotes,
         comparison: 0,
         has_update: false,
         checked_at: iso(),
@@ -608,8 +608,7 @@ export function system(req: RequestData) {
         source: 'demo',
         confirm: 'demo',
         version,
-        notes:
-          '### 新功能\n\n- 侧栏新增「远程访问」入口，集中管理 SSH 穿透、WireGuard 与 Tailscale\n- 安装轻量版插件支持一键顺带配好或升级官方公共组件\n- 安装空间不足时原位提供清理入口，可一键删除旧版备份与插件回滚包\n- SSH 穿透升级三步引导向导，新增单端口泛域名入口与连通性即时诊断',
+        notes: updateNotes,
         package_size: update.package_size,
         binary_size: update.package_size,
         plugin_free_after_bytes: storage().plugin_free_bytes,

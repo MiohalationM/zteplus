@@ -1015,6 +1015,9 @@ export default function System() {
   const userToggledAdv = useRef(false)
   const meshNodes = status.mesh?.nodes ?? []
   const activeMeshNode = activeMeshNodeId ? meshNodes.find((n) => n.id === activeMeshNodeId) : undefined
+  useEffect(() => {
+    if (activeMeshNodeId && !activeMeshNode) setActiveMeshNodeId('')
+  }, [activeMeshNodeId, activeMeshNode])
   const meshSummary = formatMeshSummary(status.mesh)
   const meshClients = meshNodes.reduce((sum, n) => sum + (n.online ? n.client_count : 0), 0)
   useEffect(() => {
@@ -1223,7 +1226,7 @@ export default function System() {
                         tabIndex={0}
                         onClick={() => setActiveMeshNodeId(node.id)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
+                          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                             e.preventDefault()
                             setActiveMeshNodeId(node.id)
                           }

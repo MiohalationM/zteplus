@@ -421,6 +421,7 @@ export function downloadPage() {
       <details><summary>查看文件名与 GitHub 源站</summary>${assets.map(([, file]) => `<code>ZTEPlus-Tool-${file}</code> <a href="${ghBase}ZTEPlus-Tool-${file}" data-github-asset="ZTEPlus-Tool-${file}">GitHub 源站</a>`).join('<br>')}</details></section>`,
       )
       .join('')}</div>
+    <aside class="notice">${icon('star')}<div><strong>开源免费，无广告无收费。</strong>装好用顺手的话，欢迎顺手去 <a href="${github}" target="_blank" rel="noopener noreferrer">GitHub 点个 Star 支持一下</a>。</div></aside>
     <details class="verify"><summary>${icon('shield-check')}如何校验下载文件？</summary><p>打开同一版本的 <a href="${dlBase}SHA256SUMS.txt" data-asset="SHA256SUMS.txt">SHA256SUMS.txt</a>（或直接核对 <a href="${ghBase}SHA256SUMS.txt" data-github-asset="SHA256SUMS.txt">GitHub 源站校验文件</a>），按文件名找到对应的 SHA256 值。用下方命令计算本地文件摘要，将「文件名」替换为下载文件的实际名称。Android 可使用本地文件校验工具。逐位核对，一致后再打开。</p>
     <dl><dt>Windows PowerShell</dt><dd><code>Get-FileHash -Algorithm SHA256 "文件名"</code></dd><dt>macOS</dt><dd><code>shasum -a 256 "文件名"</code></dd><dt>Linux</dt><dd><code>sha256sum "文件名"</code></dd></dl></details>
     <section class="quick"><h2>首次安装 · 约 3–5 分钟</h2>${steps()}

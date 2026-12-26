@@ -501,6 +501,9 @@ export function UpdateCard() {
 
   async function previewFetch() {
     if (fetchingUpdate || action.busy) return
+    bgCheckAbortRef.current?.abort()
+    bgCheckAbortRef.current = null
+    setBgChecking(false)
     const url = (data?.manifest_url || '').trim() || check?.manifest_url || ''
     const opId = newMarketOpId()
     const controller = new AbortController()

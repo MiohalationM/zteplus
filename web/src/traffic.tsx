@@ -664,6 +664,9 @@ function RouterCard() {
   const [activeNodeId, setActiveNodeId] = useState('')
   const meshNodes = mesh?.nodes ?? []
   const activeNode = activeNodeId ? meshNodes.find((n) => n.id === activeNodeId) : undefined
+  useEffect(() => {
+    if (activeNodeId && !activeNode) setActiveNodeId('')
+  }, [activeNodeId, activeNode])
   const meshSummary = formatMeshSummary(mesh)
   const cpu = sample?.cpu_percent
   const totalMemory = sample?.mem_total_bytes || 0
