@@ -1473,7 +1473,7 @@ jobs:
               f"<summary>构建校验与支持平台（提交 <code>{short_sha}</code> · <code>SHA256SUMS.txt</code>）</summary>\n\n"
               f"- **构建提交**：`{sha}`（全套 CI 离线门禁通过后构建，统一校验见 `SHA256SUMS.txt`）\n"
               f"- **包含产物**：ARM64 控制面 `zteplus.xz`、ARMv5/ARM64 轻量守护 `zteplus-lite-arm5.xz` / `zteplus-lite-arm64.xz`（{lite_label}）及四端工具箱 `ZTEPlus-Tool`\n"
-              "- **实机验证**：巡天 BE3600 Pro（256M）/ BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ / 星云 MAX / 巡天 AX3000 & AX3000 Pro+（Lite）/ 巡天 AX3000T & AX1500（工具箱），"
+              "- **实机验证**：巡天 BE3600 Pro（256M）/ BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ / 星云 MAX / 巡天 AX3000 & AX3000 Pro+ & AX5400 Pro+（Lite）/ 巡天 AX3000T & AX1500（工具箱），"
               "以及 Windows (`amd64`) / macOS (`arm64`) / Android (`arm64`) 工具箱已实机验证；macOS (`amd64`) / Linux 已通过 CI 构建与单测。\n"
               f"- **相关文档**：[安装与还原]({blob_base}/docs/INSTALL-AND-RESTORE.md) · [支持机型]({blob_base}/docs/COMPATIBILITY.md) · [第三方声明]({blob_base}/THIRD_PARTY_NOTICES.md)\n\n"
               "</details>\n"

@@ -109,7 +109,7 @@ export const devices = hardware.map((row) => {
   const board = row.match(/\]\((\w+)\.md\)/)![1]
   const profile = profiles.find((p) => [p.board, ...p.aliases].includes(board))
   if (!profile) throw new Error('Missing profile for ' + board)
-  const name = model.match(/\*\*中兴(.+?)\*\*/)![1]
+  const name = model.match(/\*\*中兴(.+?)\*\*/)![1].trim()
   const tier =
     profile.support_tier === 'lite_beta'
       ? 'Lite (Beta)'
