@@ -692,7 +692,7 @@ jobs:
   companion-ios:
     needs: [changes]
     if: ${{ needs.changes.outputs.companion_ios == 'true' }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with:

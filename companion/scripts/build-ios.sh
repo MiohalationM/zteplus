@@ -109,8 +109,8 @@ else
     cd "$COMPANION_DIR" || exit 1
     CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
       CC="${CC_DEV}" \
-      CGO_CFLAGS="-isysroot ${SDK_DEV} -mios-version-min=${IOS_MIN_VERSION}" \
-      CGO_LDFLAGS="-isysroot ${SDK_DEV} -mios-version-min=${IOS_MIN_VERSION}" \
+      CGO_CFLAGS="-isysroot ${SDK_DEV} -arch arm64 -mios-version-min=${IOS_MIN_VERSION}" \
+      CGO_LDFLAGS="-isysroot ${SDK_DEV} -arch arm64 -mios-version-min=${IOS_MIN_VERSION}" \
       go build -buildmode=c-archive -trimpath -ldflags "${GO_LDFLAGS}" \
       -o "${DEV_DIR}/libztepluscore.a" ./cmd/zteplus-ios-core
   )
