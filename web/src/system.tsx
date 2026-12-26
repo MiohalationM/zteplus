@@ -22,6 +22,8 @@ import {
 import { lazy, Suspense } from 'preact/compat'
 import { api, useRemote, waitAndReload } from './api'
 import { cpuAllowance, cpuList } from './cpu'
+import { formatMeshBackhaul, formatMeshSummary, meshAdminURL } from './mesh'
+import { MeshNodeModal } from './mesh-modal'
 import {
   formatSnapshotRestoreWarnings,
   resolveSecGuardState,
@@ -38,6 +40,7 @@ import {
   bytes,
   Card,
   Confirm,
+  count,
   Failure,
   Facts,
   Loader,
@@ -1008,7 +1011,12 @@ export default function System() {
   const { status, sample, reload, openOnboarding, tab: contextTab, setTab } = useConsole()
   const [local, setLocal] = useState<Tab>(() => resolveSystemTab(contextTab))
   const [advOpen, setAdvOpen] = useState(() => location.hash === '#health-center')
+  const [activeMeshNodeId, setActiveMeshNodeId] = useState('')
   const userToggledAdv = useRef(false)
+  const meshNodes = status.mesh?.nodes ?? []
+  const activeMeshNode = activeMeshNodeId ? meshNodes.find((n) => n.id === activeMeshNodeId) : undefined
+  const meshSummary = formatMeshSummary(status.mesh)
+  const meshClients = meshNodes.reduce((sum, n) => sum + (n.online ? n.client_count : 0), 0)
   useEffect(() => {
     // /notifications deep-links straight to the notifications tab; /system resets.
     setLocal(resolveSystemTab(contextTab))
@@ -1184,7 +1192,77 @@ export default function System() {
                 </dd>
               </div>
             </dl>
+            {meshNodes.length > 0 && (
+              <div class="system-mesh" aria-label="Mesh 子路由状态">
+                <div class="system-mesh-head">
+                  <div class="system-mesh-title">
+                    <Network />
+                    <span>Mesh 子路由</span>
+                    <Badge tone={meshSummary.tone === 'warn' ? 'amber' : 'muted'}>{meshSummary.text}</Badge>
+                  </div>
+                  <small class="muted">
+                    {status.mesh?.main_clients != null
+                      ? `主路由直连 ${count(status.mesh.main_clients)} 台 · 子路由挂载 ${count(meshClients)} 台`
+                      : `子路由挂载 ${count(meshClients)} 台`}
+                  </small>
+                </div>
+                <div class="system-mesh-grid">
+                  {meshNodes.map((node) => {
+                    const adminURL = node.online ? meshAdminURL(node.ip) : ''
+                    const meta = [
+                      formatMeshBackhaul(node),
+                      node.online ? `${count(node.client_count)} 台终端` : '',
+                      node.online && (node.uptime_seconds ?? 0) > 0 ? `在线 ${uptime(node.uptime_seconds!)}` : '',
+                      node.parent_name && (node.hops ?? 1) > 1 ? `经由 ${node.parent_name}` : '',
+                    ].filter(Boolean)
+                    return (
+                      <div
+                        key={node.id}
+                        class={`system-mesh-card ${node.online ? '' : 'offline'}`}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setActiveMeshNodeId(node.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            setActiveMeshNodeId(node.id)
+                          }
+                        }}
+                      >
+                        <div class="system-mesh-card-top">
+                          <i class={`mesh-dot ${node.online ? 'on' : 'off'}`} />
+                          <div class="system-mesh-card-id">
+                            <b class="truncate">{node.name}</b>
+                            {node.model && node.model !== node.name && <small class="truncate">{node.model}</small>}
+                          </div>
+                          {adminURL ? (
+                            <a
+                              href={adminURL}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              class="system-mesh-link"
+                              onClick={(e) => e.stopPropagation()}
+                              title={`打开 ${node.name} 管理页 (${node.ip})`}
+                            >
+                              后台
+                              <ArrowUpRight />
+                            </a>
+                          ) : !node.online ? (
+                            <span class="mesh-off-pill">离线</span>
+                          ) : null}
+                        </div>
+                        <div class="system-mesh-meta">
+                          <span>{meta.join(' · ')}</span>
+                          {node.ip && <span class="mono">{node.ip}</span>}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
           </section>
+          {activeMeshNode && <MeshNodeModal node={activeMeshNode} close={() => setActiveMeshNodeId('')} />}
           <UpdateCard />
           <BackupCard />
           <DiagnosticsCard />

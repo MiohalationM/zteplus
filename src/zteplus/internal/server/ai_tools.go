@@ -111,7 +111,7 @@ func (s *Server) registerReadTools(srv *mcp.Server) {
 	srv.RegisterTool(mcp.ToolDef{
 		Name:        "router_status",
 		Title:       "Router Status",
-		Description: "Get live ZTEPlus router status (WAN traffic, DNS/adblock, devices summary, storage, alerts, clock, update_pending), optionally including security, UU/Wanchen vendor coexistence status, v2.1 plugin diagnostics (health_state, sanitized runtime_summary, storage_location, dependencies, schedule, active dynamic ports), USB external storage (Beta) status, and pending backup plugin recipe count.",
+		Description: "Get live ZTEPlus router status (WAN traffic, EasyMesh sub-router nodes when paired, DNS/adblock, devices summary, storage, alerts, clock, update_pending), optionally including security, UU/Wanchen vendor coexistence status, v2.1 plugin diagnostics (health_state, sanitized runtime_summary, storage_location, dependencies, schedule, active dynamic ports), USB external storage (Beta) status, and pending backup plugin recipe count.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

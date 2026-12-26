@@ -17,6 +17,7 @@ type HAState struct {
 		MACs   []string `json:"macs"`
 	} `json:"presence"`
 	WAN       model.WANStatus     `json:"wan"`
+	Mesh      *model.MeshTopology `json:"mesh,omitempty"`
 	ProxyMode model.Mode          `json:"proxy_mode"`
 	Adblock   model.AdblockStatus `json:"adblock"`
 	Core      model.CoreStatus    `json:"core"`

@@ -143,6 +143,7 @@ type App struct {
 	wol            *stewards.WOLPro
 	ip6            *stewards.IPv6Guard
 	sidestore      *stewards.SideStoreReflector
+	mesh           *stewards.MeshObserver
 	pluginHost     pluginHost
 	stock          *stocktune.Engine
 
@@ -471,6 +472,7 @@ func New(opts Options) (*App, error) {
 	if opts.Plane == nil {
 		a.mon.SetIfaceIPChecker(stewards.DefaultIfaceHasIP)
 		a.mon.SetDualWANProvider(stewards.NewZTEStockDualWANProvider())
+		a.mesh = stewards.NewMeshObserver(stewards.NewZTEStockMeshProvider(), time.Now)
 	}
 	a.mon.SetPCDN(stewards.PCDNConfig{
 		Enabled: cfg.PCDN.Enabled, RatioThreshold: cfg.PCDN.RatioThreshold,
@@ -1916,6 +1918,7 @@ func (a *App) Status() model.Status {
 			SafeMode: safe,
 		},
 		WAN:     a.mon.WAN(),
+		Mesh:    a.mesh.Snapshot(),
 		Adblock: a.adblockStatus(cfg),
 		Devices: a.devs.Summary(),
 		Plugins: a.pluginSummary(),
@@ -2755,6 +2758,7 @@ func (a *App) HAState() stewards.HAState {
 		SafeMode:  a.safeMode.Load(),
 		Core:      model.CoreStatus{Running: false, State: "disabled"},
 		WAN:       a.mon.WAN(),
+		Mesh:      a.mesh.Snapshot(),
 	}
 	for _, d := range devs {
 		if d.Online {

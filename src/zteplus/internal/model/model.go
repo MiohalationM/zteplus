@@ -366,6 +366,38 @@ type CPUStatus struct {
 	MaxProcs    int    `json:"max_procs"`
 }
 
+// MeshNode describes one EasyMesh / 1905 sub-router node attached to the main router.
+type MeshNode struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Model         string `json:"model,omitempty"`
+	MAC           string `json:"mac,omitempty"`
+	IP            string `json:"ip,omitempty"`
+	Online        bool   `json:"online"`
+	Backhaul      string `json:"backhaul,omitempty"` // "wired" | "wireless" | "unknown"
+	Interface     string `json:"interface,omitempty"`
+	PortLabel     string `json:"port_label,omitempty"`
+	Band          string `json:"band,omitempty"`
+	RSSI          int    `json:"rssi_dbm,omitempty"`
+	LinkMbps      int    `json:"link_mbps,omitempty"`
+	ClientCount   int    `json:"client_count"`
+	UptimeSeconds int64  `json:"uptime_seconds,omitempty"`
+	ParentName    string `json:"parent_name,omitempty"`
+	ParentMAC     string `json:"parent_mac,omitempty"`
+	Hops          int    `json:"hops,omitempty"`
+}
+
+// MeshTopology summarizes stock EasyMesh / 1905 sub-router nodes when detected.
+type MeshTopology struct {
+	Enabled     bool       `json:"enabled"`
+	Role        string     `json:"role,omitempty"` // "master" | "slave" | "auto"
+	OnlineCount int        `json:"online_count"`
+	TotalCount  int        `json:"total_count"`
+	MainClients int        `json:"main_clients,omitempty"`
+	Nodes       []MeshNode `json:"nodes,omitempty"`
+	UpdatedAt   time.Time  `json:"updated_at,omitempty"`
+}
+
 // Status is the aggregate polling fallback response.
 type Status struct {
 	Time          time.Time        `json:"time"`
@@ -381,6 +413,7 @@ type Status struct {
 	Core          CoreStatus       `json:"core"`
 	Recovery      RecoveryStatus   `json:"recovery"`
 	WAN           WANStatus        `json:"wan"`
+	Mesh          *MeshTopology    `json:"mesh,omitempty"`
 	Adblock       AdblockStatus    `json:"adblock"`
 	Devices       DeviceSummary    `json:"devices"`
 	Plugins       PluginSummary    `json:"plugins"`

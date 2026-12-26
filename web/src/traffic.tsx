@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
 import {
   Activity,
   ArrowDown,
@@ -10,6 +10,7 @@ import {
   Cpu,
   HardDrive,
   MemoryStick,
+  Network,
   Router,
   TrendingUp,
 } from 'lucide-preact'
@@ -20,6 +21,8 @@ import { ExtensionStrip } from './ext-strip'
 import { GuardQuick } from './adblock'
 import { t } from './i18n'
 import { dualWanModeLabel, projectLiveWanPoints, wanSharePercent } from './dualwan'
+import { computeMiniDeviceLimit, formatMeshBackhaul, formatMeshSummary } from './mesh'
+import { MeshNodeModal } from './mesh-modal'
 import type { Rate, WANInterface } from './model'
 import {
   Badge,
@@ -657,7 +660,11 @@ function PluginsQuick() {
 
 function RouterCard() {
   const { status, sample, live } = useConsole()
-  const { storage } = status
+  const { storage, mesh } = status
+  const [activeNodeId, setActiveNodeId] = useState('')
+  const meshNodes = mesh?.nodes ?? []
+  const activeNode = activeNodeId ? meshNodes.find((n) => n.id === activeNodeId) : undefined
+  const meshSummary = formatMeshSummary(mesh)
   const cpu = sample?.cpu_percent
   const totalMemory = sample?.mem_total_bytes || 0
   const usedMemory = sample && totalMemory ? Math.max(0, totalMemory - sample.mem_available_bytes) : undefined
@@ -737,6 +744,43 @@ function RouterCard() {
           </small>
         </div>
       </div>
+      {meshNodes.length > 0 && (
+        <div class="mesh-section" aria-label="Mesh 子路由状态">
+          <div class="mesh-head">
+            <span>
+              <Network />
+              Mesh 子路由
+            </span>
+            <b class={meshSummary.tone === 'warn' ? 'amber' : 'muted'}>{meshSummary.text}</b>
+          </div>
+          <div class="mesh-nodes">
+            {meshNodes.map((node) => (
+              <div key={node.id} class={`mesh-node ${node.online ? '' : 'offline'}`}>
+                <button
+                  type="button"
+                  class="mesh-node-btn"
+                  onClick={() => setActiveNodeId(node.id)}
+                >
+                  <i class={`mesh-dot ${node.online ? 'on' : 'off'}`} />
+                  <span class="mesh-node-main">
+                    <b class="truncate">{node.name}</b>
+                    <small class="truncate">{formatMeshBackhaul(node)}</small>
+                  </span>
+                  <span class="mesh-node-right">
+                    {node.online ? (
+                      <span class="mesh-clients">{count(node.client_count)} 台</span>
+                    ) : (
+                      <span class="mesh-off-pill">离线</span>
+                    )}
+                    <ChevronRight class="mesh-chevron" />
+                  </span>
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {activeNode && <MeshNodeModal node={activeNode} close={() => setActiveNodeId('')} />}
       <div class="router-links">
         <div class="router-stat">
           <Cable />
@@ -778,13 +822,60 @@ function WANStats() {
 }
 
 export function Overview() {
+  const { status } = useConsole()
+  const overviewRef = useRef<HTMLDivElement>(null)
+  const [miniLimit, setMiniLimit] = useState(5)
+  const meshCount = status.mesh?.nodes?.length ?? 0
+
+  useEffect(() => {
+    const root = overviewRef.current
+    if (!root) return
+    const measure = () => {
+      const router = root.querySelector<HTMLElement>('.router')
+      const list = root.querySelector<HTMLElement>('.list-mini')
+      if (!router || !list) return
+      // Only adapt row count when side-by-side in 2-column desktop layout.
+      if (router.getBoundingClientRect().left <= list.getBoundingClientRect().left + 20) {
+        setMiniLimit(5)
+        return
+      }
+      const rStyle = getComputedStyle(router)
+      const rPad = (parseFloat(rStyle.paddingTop) || 0) + (parseFloat(rStyle.paddingBottom) || 0)
+      const rGap = parseFloat(rStyle.rowGap) || 0
+      const rChildren = Array.from(router.children) as HTMLElement[]
+      const rNatural =
+        rPad +
+        rChildren.reduce((sum, el) => sum + el.getBoundingClientRect().height, 0) +
+        rGap * Math.max(0, rChildren.length - 1)
+
+      const lStyle = getComputedStyle(list)
+      const lPad = (parseFloat(lStyle.paddingTop) || 0) + (parseFloat(lStyle.paddingBottom) || 0)
+      const lGap = parseFloat(lStyle.rowGap) || 0
+      const headH = list.querySelector<HTMLElement>('.card-head')?.getBoundingClientRect().height ?? 32
+      const labelH = list.querySelector<HTMLElement>('.row-label')?.getBoundingClientRect().height ?? 26
+      const footH = list.querySelector<HTMLElement>('.device-foot')?.getBoundingClientRect().height ?? 32
+      const firstRow = list.querySelector<HTMLElement>('.device-row:not(.row-label)')
+      const rowH = firstRow?.getBoundingClientRect().height || 65
+      const fixedChrome = lPad + headH + lGap + labelH + footH
+      setMiniLimit(computeMiniDeviceLimit(rNatural, fixedChrome, rowH))
+    }
+    const ro = new ResizeObserver(measure)
+    ro.observe(root)
+    const router = root.querySelector<HTMLElement>('.router')
+    if (router) ro.observe(router)
+    const list = root.querySelector<HTMLElement>('.list-mini')
+    if (list) ro.observe(list)
+    measure()
+    return () => ro.disconnect()
+  }, [meshCount])
+
   return (
     <div class="stack">
-      <div class="overview">
+      <div class="overview" ref={overviewRef}>
         <Plot compact />
         <GuardQuick />
         <PluginsQuick />
-        <DeviceList view="mini" />
+        <DeviceList view="mini" maxRows={miniLimit} />
         <RouterCard />
       </div>
     </div>
