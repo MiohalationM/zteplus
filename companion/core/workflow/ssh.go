@@ -521,19 +521,37 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 				ErrFlashFloor, humanBytes(exactPeak), humanBytes(free), humanBytes(free-exactPeak), humanBytes(FlashFloorBytes))
 		}
 
-		// 5) Back up an existing tree into tmpfs so a failed probe is recoverable, then deploy.
+		// 5) Back up an existing tree into tmpfs so any mid-deploy failure is recoverable, then deploy.
 		if res.PreExistingDir {
 			if _, _, code, err := write.Run(ctx, "rm -rf /tmp/zteplus-ssh32.prev && cp -a "+SSH32Dir+" /tmp/zteplus-ssh32.prev"); err != nil || code != 0 {
 				return nil, fmt.Errorf("workflow: 无法备份已存在的 %s，拒绝覆盖", SSH32Dir)
 			}
 		}
+		rollbackPreExisting := func() error {
+			if !res.PreExistingDir {
+				return nil
+			}
+			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer rbCancel()
+			if _, _, rbCode, rbErr := write.Run(rbCtx, "rm -rf "+SSH32Dir+" && mv /tmp/zteplus-ssh32.prev "+SSH32Dir); rbErr != nil || rbCode != 0 {
+				return fmt.Errorf("回滚原 %s 失败（rc=%d, err=%v）", SSH32Dir, rbCode, rbErr)
+			}
+			_, _, _, _ = write.Run(rbCtx, "/bin/sh "+SSH32Dir+"/start.sh 2>/dev/null || true")
+			return nil
+		}
+		failWithRollback := func(err error) (*SSHResult, error) {
+			if rbErr := rollbackPreExisting(); rbErr != nil {
+				return nil, fmt.Errorf("%w（%v）", err, rbErr)
+			}
+			return nil, err
+		}
 
 		Emit(emit, StepUpload, TotalSteps, "正在上传 dropbear 运行时", "首次通过 Telnet 传输约需 15-30 秒", LevelInfo, 45)
 		if err := uploadSSH32Tree(ctx, write, dropbear, authorizedLine, opts.ReplaceAllKeys); err != nil {
-			return nil, err
+			return failWithRollback(err)
 		}
 		if err := startup.deploy(ctx, write, req.HostOrDefault()); err != nil {
-			return nil, err
+			return failWithRollback(err)
 		}
 		Emit(emit, StepUpload, TotalSteps, "已部署 dropbear 运行时", SSH32Dir, LevelInfo, 55)
 
@@ -563,9 +581,9 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 			}
 		}
 		if startErr != nil {
-			return nil, startErr
+			return failWithRollback(startErr)
 		} else if code != 0 {
-			return nil, fmt.Errorf("workflow: dropbear 启动脚本失败（rc=%d）", code)
+			return failWithRollback(fmt.Errorf("workflow: dropbear 启动脚本失败（rc=%d）", code))
 		}
 		// First launch generates host_ed25519 and binds :22 asynchronously, so retry
 		// briefly before declaring failure.
@@ -586,12 +604,13 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		}
 		if probeErr != nil || verify == nil {
 			diagSuffix := diagnoseSSHVerifyFailure(ctx, write, probeErr, emit)
-			// Roll back a pre-existing tree so a previously working rescue service
-			// cannot be left broken by our attempt.
-			if res.PreExistingDir {
-				_, _, _, _ = write.Run(ctx, "rm -rf "+SSH32Dir+" && mv /tmp/zteplus-ssh32.prev "+SSH32Dir)
+			if rbErr := rollbackPreExisting(); rbErr != nil {
+				return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录且恢复原状失败（%v）: %v%s", ErrSSHNotVerified, rbErr, probeErr, diagSuffix)
 			}
 			return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v%s", ErrSSHNotVerified, probeErr, diagSuffix)
+		}
+		if res.PreExistingDir {
+			_, _, _, _ = write.Run(ctx, "rm -rf /tmp/zteplus-ssh32.prev")
 		}
 	}
 	verifyToClose = verify
@@ -1234,6 +1253,17 @@ func readDropbearHostKeyFingerprint(ctx context.Context, tr Transport) (string, 
 
 // uploadSSH32Tree deploys the dynamic Dropbear runtime.
 func uploadSSH32Tree(ctx context.Context, tr Transport, files []dropbearFile, authorizedLine string, replaceAllKeys bool) error {
+	authPath := SSH32Dir + "/dbd/authorized_keys"
+	var authData []byte
+	if replaceAllKeys {
+		authData = []byte(strings.TrimSpace(authorizedLine) + "\n")
+	} else {
+		existing, _, readErr := readRemoteAuthorizedKeysFailClosed(ctx, tr, authPath)
+		if readErr != nil {
+			return readErr
+		}
+		authData = mergeAuthorizedKeys(existing, authorizedLine)
+	}
 	dirs := []string{SSH32Dir, SSH32Dir + "/dbd"}
 	for _, dir := range dirs {
 		if _, _, code, err := tr.Run(ctx, "mkdir -p "+dir); err != nil {
@@ -1253,17 +1283,6 @@ func uploadSSH32Tree(ctx context.Context, tr Transport, files []dropbearFile, au
 		if err := tr.UploadBytes(ctx, remote, f.Data, perm); err != nil {
 			return fmt.Errorf("workflow: 上传 %s 失败: %w", remote, err)
 		}
-	}
-	authPath := SSH32Dir + "/dbd/authorized_keys"
-	var authData []byte
-	if replaceAllKeys {
-		authData = []byte(strings.TrimSpace(authorizedLine) + "\n")
-	} else {
-		existing, _, readErr := readRemoteAuthorizedKeysFailClosed(ctx, tr, authPath)
-		if readErr != nil {
-			return readErr
-		}
-		authData = mergeAuthorizedKeys(existing, authorizedLine)
 	}
 	if err := tr.UploadBytes(ctx, authPath, authData, 0o600); err != nil {
 		return fmt.Errorf("workflow: 写入 authorized_keys 失败: %w", err)

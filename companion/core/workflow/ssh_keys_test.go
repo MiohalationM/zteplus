@@ -285,6 +285,62 @@ func TestSetupSSHFastPathSkippedOnLegacyDevtmpfsScript(t *testing.T) {
 	if len(authLines) < 1 || authLines[0] != firstLine {
 		t.Fatalf("authorized_keys lost existing key: %q", authLines)
 	}
+	if !env.shell.wroteCommand("rm -rf /tmp/zteplus-ssh32.prev") {
+		t.Fatalf("expected backup tree cleanup after verified upgrade: %v", env.shell.seen)
+	}
+}
+
+type failUploadTransport struct {
+	*fakeShell
+	failSuffix string
+}
+
+func (f *failUploadTransport) UploadBytes(ctx context.Context, remotePath string, data []byte, perm uint32) error {
+	if strings.HasSuffix(remotePath, f.failSuffix) {
+		return errors.New("simulated mid-deploy upload error")
+	}
+	return f.fakeShell.UploadBytes(ctx, remotePath, data, perm)
+}
+
+func TestSetupSSHLegacyRedeployRollsBackOnMidUploadFailure(t *testing.T) {
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	env := newTestEnv(t)
+	firstKP, err := sshclient.GenerateEd25519Keypair("device-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstLine, err := sshclient.AuthorizedKeysLine(firstKP.PublicKeyLine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedPreExistingHealthySSH32(t, env.shell, firstLine)
+	env.shell.files[SSH32Dir+"/start.sh"] = []byte("#!/bin/sh\nmount -t devtmpfs devtmpfs /dev\n")
+	env.shell.commands[fastPathProbeCmd] = fakeResult{stdout: "missing\n", code: 0}
+
+	// Fail upload of /Plugin/apps/ssh32/start.sh after /Plugin/ssh32 files were already replaced.
+	failing := &failUploadTransport{fakeShell: env.shell, failSuffix: "/apps/ssh32/start.sh"}
+	env.deps.OpenSSH = func(context.Context, Request) (Transport, error) {
+		return failing, nil
+	}
+
+	_, err = SetupSSH(context.Background(), env.req(), env.deps, SetupSSHOptions{LockUpgrade: true}, env.emit())
+	if err == nil {
+		t.Fatal("expected SetupSSH to fail on mid-deploy upload error")
+	}
+	if !env.shell.wroteCommand("rm -rf " + SSH32Dir + " && mv /tmp/zteplus-ssh32.prev " + SSH32Dir) {
+		t.Fatalf("expected rollback of pre-existing ssh32 tree, seen=%v", env.shell.seen)
+	}
+	if !env.shell.wroteCommand("/bin/sh " + SSH32Dir + "/start.sh 2>/dev/null || true") {
+		t.Fatalf("expected rollback to restart restored start.sh, seen=%v", env.shell.seen)
+	}
 }
 
 func TestSetupSSHFastPathFailClosedAndHostKeyChanged(t *testing.T) {

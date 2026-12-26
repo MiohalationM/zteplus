@@ -1475,35 +1475,53 @@ func setupStaticARM64SSH(
 				return nil, fmt.Errorf("workflow: 无法备份已存在的 %s，拒绝覆盖", SSH32Dir)
 			}
 		}
+		rollbackPreExisting := func() error {
+			if !res.PreExistingDir {
+				return nil
+			}
+			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer rbCancel()
+			if _, _, rbCode, rbErr := write.Run(rbCtx, "rm -rf "+SSH32Dir+" && mv "+QDUUSSHPrevDir+" "+SSH32Dir); rbErr != nil || rbCode != 0 {
+				return fmt.Errorf("回滚原 %s 失败（rc=%d, err=%v）", SSH32Dir, rbCode, rbErr)
+			}
+			_, _, _, _ = write.Run(rbCtx, "/bin/sh "+SSH32Dir+"/start.sh 2>/dev/null || true")
+			return nil
+		}
+		failWithRollback := func(err error) (*SSHResult, error) {
+			if rbErr := rollbackPreExisting(); rbErr != nil {
+				return nil, fmt.Errorf("%w（%v）", err, rbErr)
+			}
+			return nil, err
+		}
 		Emit(emit, StepUpload, TotalSteps, "正在上传静态 ARM64 dropbear 运行时", "BusyBox v1.17.2 免 base64 传输", LevelInfo, 45)
 		if _, _, code, err := write.Run(ctx, "mkdir -p "+SSH32Dir+" "+SSH32Dir+"/dbd "+QDUUStageDir); err != nil || code != 0 {
-			return nil, fmt.Errorf("workflow: 无法创建 %s 或暂存目录", SSH32Dir)
+			return failWithRollback(fmt.Errorf("workflow: 无法创建 %s 或暂存目录", SSH32Dir))
 		}
 		stageDropbearXZ := QDUUStageDir + "/dropbear-arm64.xz"
 		defer func() { _, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(stageDropbearXZ)) }()
 		if err := uploadFileQDUU(ctx, write, host, stageDropbearXZ, dropbearXZ, 0o644); err != nil {
-			return nil, fmt.Errorf("workflow: 上传 %s 失败: %w", stageDropbearXZ, err)
+			return failWithRollback(fmt.Errorf("workflow: 上传 %s 失败: %w", stageDropbearXZ, err))
 		}
 		targetBin := SSH32Dir + "/dropbear"
 		tmpBin := targetBin + ".new"
 		if _, errOut, code, err := write.Run(ctx, fmt.Sprintf("xzcat %s > %s", shellQuote(stageDropbearXZ), shellQuote(tmpBin))); err != nil || code != 0 {
 			_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
-			return nil, fmt.Errorf("workflow: 解压 dropbear-arm64.xz 失败（rc=%d）: %s", code, truncate(strings.TrimSpace(errOut), 160))
+			return failWithRollback(fmt.Errorf("workflow: 解压 dropbear-arm64.xz 失败（rc=%d）: %s", code, truncate(strings.TrimSpace(errOut), 160)))
 		}
 		if err := verifyRemoteARM64ELF(ctx, write, tmpBin); err != nil {
 			_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
-			return nil, err
+			return failWithRollback(err)
 		}
 		if _, _, code, err := write.Run(ctx, fmt.Sprintf("chmod 0755 %s && mv -f %s %s && ln -sf dropbear %s/dropbearkey",
 			shellQuote(tmpBin), shellQuote(tmpBin), shellQuote(targetBin), SSH32Dir)); err != nil || code != 0 {
 			_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(tmpBin))
-			return nil, fmt.Errorf("workflow: 安装 ARM64 dropbear 二进制失败")
+			return failWithRollback(fmt.Errorf("workflow: 安装 ARM64 dropbear 二进制失败"))
 		}
 		if err := uploadFileQDUU(ctx, write, host, SSH32Dir+"/start.sh", []byte(ssh32StartScriptARM64), 0o755); err != nil {
-			return nil, fmt.Errorf("workflow: 上传 %s/start.sh 失败: %w", SSH32Dir, err)
+			return failWithRollback(fmt.Errorf("workflow: 上传 %s/start.sh 失败: %w", SSH32Dir, err))
 		}
 		if err := uploadFileQDUU(ctx, write, host, SSH32Dir+"/stop.sh", []byte(ssh32StopScriptARM64), 0o755); err != nil {
-			return nil, fmt.Errorf("workflow: 上传 %s/stop.sh 失败: %w", SSH32Dir, err)
+			return failWithRollback(fmt.Errorf("workflow: 上传 %s/stop.sh 失败: %w", SSH32Dir, err))
 		}
 		authPath := SSH32Dir + "/dbd/authorized_keys"
 		var authData []byte
@@ -1512,20 +1530,20 @@ func setupStaticARM64SSH(
 		} else {
 			existing, _, readErr := readRemoteAuthorizedKeysQDUU(ctx, write, authPath)
 			if readErr != nil {
-				return nil, readErr
+				return failWithRollback(readErr)
 			}
 			authData = mergeAuthorizedKeys(existing, authorizedLine)
 		}
 		if err := uploadFileQDUU(ctx, write, host, authPath, authData, 0o600); err != nil {
-			return nil, fmt.Errorf("workflow: 写入 authorized_keys 失败: %w", err)
+			return failWithRollback(fmt.Errorf("workflow: 写入 authorized_keys 失败: %w", err))
 		}
 		if _, _, code, err := write.Run(ctx, fmt.Sprintf(
 			"chmod 0700 %s %s/dbd; chmod 0600 %s; chmod 0755 %s/dropbear %s/*.sh",
 			SSH32Dir, SSH32Dir, authPath, SSH32Dir, SSH32Dir)); err != nil || code != 0 {
-			return nil, fmt.Errorf("workflow: 设置 ssh32 权限失败")
+			return failWithRollback(fmt.Errorf("workflow: 设置 ssh32 权限失败"))
 		}
 		if err := startup.deploy(ctx, write, host); err != nil {
-			return nil, err
+			return failWithRollback(err)
 		}
 		Emit(emit, StepUpload, TotalSteps, "已部署静态 ARM64 Dropbear", SSH32Dir, LevelInfo, 55)
 
@@ -1558,9 +1576,9 @@ func setupStaticARM64SSH(
 			}
 		}
 		if startErr != nil {
-			return nil, startErr
+			return failWithRollback(startErr)
 		} else if code != 0 {
-			return nil, fmt.Errorf("workflow: dropbear 启动脚本失败（rc=%d）", code)
+			return failWithRollback(fmt.Errorf("workflow: dropbear 启动脚本失败（rc=%d）", code))
 		}
 		for attempt := 0; attempt < 12; attempt++ {
 			verify, probeErr = deps.openSSH(ctx, probeReq)
@@ -1579,10 +1597,13 @@ func setupStaticARM64SSH(
 		}
 		if probeErr != nil || verify == nil {
 			diagSuffix := diagnoseSSHVerifyFailure(ctx, write, probeErr, emit)
-			if res.PreExistingDir {
-				_, _, _, _ = write.Run(ctx, "rm -rf "+SSH32Dir+" && mv "+QDUUSSHPrevDir+" "+SSH32Dir)
+			if rbErr := rollbackPreExisting(); rbErr != nil {
+				return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录且恢复原状失败（%v）: %v%s", ErrSSHNotVerified, rbErr, probeErr, diagSuffix)
 			}
 			return nil, fmt.Errorf("%w: 新的 SSH 密钥无法登录，已保留原状: %v%s", ErrSSHNotVerified, probeErr, diagSuffix)
+		}
+		if res.PreExistingDir {
+			_, _, _, _ = write.Run(ctx, "rm -rf "+QDUUSSHPrevDir)
 		}
 	}
 	verifyToClose = verify

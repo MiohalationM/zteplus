@@ -456,6 +456,34 @@ body, header, h1, h2, h3, button, label > span, .hint, .badge, .timeline, .tag, 
   border: 1px solid var(--border);
 }
 .guide-text { margin: 0; font-size: 12.5px; color: var(--text); }
+.guide-star-link {
+  align-self: flex-start;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+  text-decoration: none;
+}
+.guide-star-link:hover { color: var(--accent); text-decoration: underline; }
+
+.install-done-card {
+  margin: 10px 0 6px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+  background: var(--ok-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.install-done-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.install-done-card p { margin: 0; font-size: 12.5px; line-height: 1.5; }
+.install-done-actions { flex-wrap: wrap; }
 
 /* Calm reconnect verification banner with collapsible details */
 #reconnect {

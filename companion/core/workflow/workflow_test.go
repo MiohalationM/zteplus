@@ -374,7 +374,9 @@ func (f *fakeShell) Run(ctx context.Context, command string) (string, string, in
 
 	case strings.HasPrefix(command, "rm -rf "):
 		rest := strings.TrimPrefix(command, "rm -rf ")
+		after := ""
 		if idx := strings.Index(rest, " && "); idx >= 0 {
+			after = strings.TrimSpace(rest[idx+4:])
 			rest = rest[:idx]
 		}
 		for _, arg := range shellArgs(rest) {
@@ -383,6 +385,43 @@ func (f *fakeShell) Run(ctx context.Context, command string) (string, string, in
 			for k := range f.files {
 				if strings.HasPrefix(k, prefix) {
 					delete(f.files, k)
+				}
+			}
+		}
+		if strings.HasPrefix(after, "cp -a ") {
+			args := shellArgs(strings.TrimPrefix(after, "cp -a "))
+			if len(args) == 2 {
+				src, dst := strings.TrimRight(args[0], "/"), strings.TrimRight(args[1], "/")
+				srcPrefix := src + "/"
+				copied := map[string][]byte{}
+				for k, v := range f.files {
+					if k == src {
+						copied[dst] = append([]byte(nil), v...)
+					} else if strings.HasPrefix(k, srcPrefix) {
+						copied[dst+"/"+strings.TrimPrefix(k, srcPrefix)] = append([]byte(nil), v...)
+					}
+				}
+				for k, v := range copied {
+					f.files[k] = v
+				}
+			}
+		} else if strings.HasPrefix(after, "mv ") {
+			args := shellArgs(strings.TrimPrefix(after, "mv "))
+			if len(args) == 2 {
+				src, dst := strings.TrimRight(args[0], "/"), strings.TrimRight(args[1], "/")
+				srcPrefix := src + "/"
+				moved := map[string][]byte{}
+				for k, v := range f.files {
+					if k == src {
+						moved[dst] = append([]byte(nil), v...)
+						delete(f.files, k)
+					} else if strings.HasPrefix(k, srcPrefix) {
+						moved[dst+"/"+strings.TrimPrefix(k, srcPrefix)] = append([]byte(nil), v...)
+						delete(f.files, k)
+					}
+				}
+				for k, v := range moved {
+					f.files[k] = v
 				}
 			}
 		}

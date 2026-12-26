@@ -335,8 +335,32 @@
     syncMobileProgress({ tone: "warn", title: title || "执行失败" });
   }
 
+  function setInstallSuccessCard(spec) {
+    var card = $("install-success-card");
+    if (!card) { return; }
+    if (!spec) {
+      card.hidden = true;
+      return;
+    }
+    if ($("install-success-title")) { $("install-success-title").textContent = spec.title || "安装完成"; }
+    if ($("install-success-text")) { $("install-success-text").textContent = spec.text || ""; }
+    var openEl = $("btn-install-success-console");
+    if (openEl) {
+      openEl.hidden = !spec.consoleURL;
+      if (spec.consoleURL) { openEl.href = spec.consoleURL; }
+    }
+    var starEl = $("btn-install-success-star");
+    if (starEl) {
+      var ghUrl = (state.about && state.about.github_url) || "";
+      starEl.hidden = !ghUrl;
+      if (ghUrl) { starEl.href = ghUrl; }
+    }
+    card.hidden = false;
+  }
+
   function resetRun() {
     clearMobDockTimer();
+    setInstallSuccessCard(null);
     state.timeline = Object.create(null);
     state.lastRunActive = false;
     state.dockDismissed = false;
@@ -1440,6 +1464,12 @@
     if (presetConsole) {
       presetConsole.hidden = !zteRunning;
       if (zteRunning) { presetConsole.href = consoleURL(host); }
+    }
+    var guideStar = $("guide-star-link");
+    if (guideStar) {
+      var guideGhUrl = (state.about && state.about.github_url) || "";
+      guideStar.hidden = !(guideGhUrl && zteRunning && sshAuthed && !tier1ConfigOnly && data.web_ok !== false);
+      if (guideGhUrl) { guideStar.href = guideGhUrl; }
     }
 
     if (data.web_ok === false && !sshAuthed) {
@@ -2988,6 +3018,20 @@
             res.data.warnings.forEach(function (w) { appendLog("提示: " + w); });
           }
           appendLog("操作完成");
+          if (kind === "quick-full" || kind === "install" || kind === "upgrade-router") {
+            var doneConsole = (res.data && res.data.console_url) || consoleURL($("gateHost") ? $("gateHost").value.trim() : "");
+            setInstallSuccessCard({
+              title: kind === "upgrade-router" ? "路由器端升级完成" : "ZTEPlus 安装完成",
+              text: "现在可以打开控制台开始使用。项目完全开源免费，用得顺手欢迎给仓库点个 Star。",
+              consoleURL: doneConsole,
+            });
+          } else if (kind === "quick-ssh" || kind === "ssh") {
+            setInstallSuccessCard({
+              title: "永久 SSH 已就绪",
+              text: "局域网公钥 SSH 已固化并验证通过。项目完全开源免费，用得顺手欢迎点个 Star。",
+              consoleURL: "",
+            });
+          }
         }
         var after = [refreshFiles(), refreshBackups(), discoverLocal(false)];
         if (shouldRefreshInspect && !res._noop) {
@@ -3801,6 +3845,16 @@
       ["link-about-releases", about.releases_url],
       ["link-about-issues", about.issues_url],
     ];
+    if (about.github_url) {
+      if ($("btn-install-success-star")) {
+        $("btn-install-success-star").href = about.github_url;
+        $("btn-install-success-star").hidden = false;
+      }
+      if ($("guide-star-link")) {
+        $("guide-star-link").href = about.github_url;
+        if (state.lastInspect) { renderGuide(state.lastInspect); }
+      }
+    }
     links.forEach(function (pair) {
       var el = $(pair[0]);
       if (!el) { return; }
@@ -4863,6 +4917,11 @@
       $("btn-toggle-panel-pw").textContent = show ? "隐藏" : "显示";
     });
 
+    if ($("btn-install-success-close")) {
+      $("btn-install-success-close").addEventListener("click", function () {
+        setInstallSuccessCard(null);
+      });
+    }
     $("btn-quick-panel-pw").addEventListener("click", openPanelPasswordDialog);
     $("panel-pw-form").addEventListener("submit", submitPanelPassword);
     var pwRadios = document.querySelectorAll('input[name="pwMode"]');
