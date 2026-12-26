@@ -1251,6 +1251,25 @@ dd { text-align: right; min-width: 0; }
   background: var(--inset);
   border: 1px solid var(--line);
 }
+.dns-wan-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  min-height: 36px;
+}
+.dns-wan-bar .tabs button { display: inline-flex; align-items: center; gap: 6px; }
+.dns-wan-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+.dns-wan-bar-meta { display: inline-flex; align-items: center; gap: 8px; }
+.dns-wan-bar-meta .select-trigger { min-height: 32px; padding: 4px 10px; font-size: 12.5px; }
 .dns-autoprobe-meta {
   display: flex;
   flex-direction: column;

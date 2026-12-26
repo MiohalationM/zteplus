@@ -14,6 +14,7 @@ import {
 import { Badge, Button, Card, Confirm, Failure, Metric, Modal, Read, Select, Selection, Toggle, count, percent, time, useAction, useConsole } from './ui'
 
 type Strategy = 'fastest' | 'race' | 'failover'
+type DualWANMode = 'auto' | 'custom' | 'stock'
 type Role = 'domestic'
 type Protocol = 'doh' | 'dot' | 'udp'
 type PresetGroup = 'domestic_encrypted' | 'domestic_udp'
@@ -99,6 +100,21 @@ interface DNSConfig {
   quic_reject: boolean
   auto_probe_hours: number
   auto_apply: boolean
+  dual_wan_mode?: DualWANMode
+  wan2_upstreams?: Upstream[]
+}
+interface DualWANDNSView {
+  active: boolean
+  mode: DualWANMode
+  wan1_iface?: string
+  wan2_iface?: string
+  wan2_mark?: number
+  wan2_bound_count: number
+  wan2_bound_ips?: string[]
+  wan2_stock_dns?: string[]
+  wan2_active: boolean
+  upstreams_health?: Health[]
+  cache?: CacheView
 }
 interface DNSView {
   config: DNSConfig
@@ -119,6 +135,7 @@ interface DNSView {
   last_auto_apply_status?: DNSAutoApplyStatus
   last_auto_apply_summary?: string
   auto_probe_running?: boolean
+  dual_wan_dns?: DualWANDNSView
 }
 interface ProbeEntry {
   id?: string
@@ -157,6 +174,17 @@ const strategies: { id: Strategy; label: string; hint: string }[] = [
   { id: 'race', label: '双路竞速', hint: '前两个国内上游同时查询，取最快结果' },
   { id: 'failover', label: '主备顺序', hint: '严格按顺序使用，故障上游自动跳过' },
 ]
+
+const dualWanModes: { id: DualWANMode; label: string; hint: string }[] = [
+  { id: 'auto', label: '同上游 · 分口出站', hint: '共用上方 DNS 列表，WAN2 绑定设备自动经 WAN2 出口查询并独立缓存，避免跨运营商 CDN 偏移。' },
+  { id: 'custom', label: 'WAN2 独立上游', hint: '为 WAN2 单独指定上游服务器，按 WAN2 出口独立测速与缓存。' },
+  { id: 'stock', label: 'WAN2 原厂直连', hint: '绑定 WAN2 的设备保持原厂分口 DNS，不经过本机 DNS 优选与域名过滤。' },
+]
+
+export function normalizeDualWANMode(mode?: string): DualWANMode {
+  if (mode === 'custom' || mode === 'stock') return mode
+  return 'auto'
+}
 
 const groupMeta: Record<PresetGroup, { title: string; short: string }> = {
   domestic_encrypted: { title: '国内加密 DNS（DoH / DoT · 更安全）', short: '国内加密' },
@@ -277,7 +305,9 @@ function sameConfig(a: DNSConfig, b: DNSConfig): boolean {
     a.quic_reject === b.quic_reject &&
     (a.auto_probe_hours || 0) === (b.auto_probe_hours || 0) &&
     !!a.auto_apply === !!b.auto_apply &&
-    sameUpstreams(a.upstreams, b.upstreams)
+    normalizeDualWANMode(a.dual_wan_mode) === normalizeDualWANMode(b.dual_wan_mode) &&
+    sameUpstreams(a.upstreams, b.upstreams) &&
+    sameUpstreams(a.wan2_upstreams || [], b.wan2_upstreams || [])
   )
 }
 
@@ -613,13 +643,19 @@ export function DNSOptimizer() {
   const source = useRemote<DNSView>('/dns', draft ? 0 : 30000)
   const action = useAction()
   const probe = useAction()
+  const wan2Probe = useAction()
+  const [wanTab, setWanTab] = useState<'wan1' | 'wan2'>('wan1')
   const [adding, setAdding] = useState(false)
   const [picking, setPicking] = useState(false)
+  const [addingWan2, setAddingWan2] = useState(false)
+  const [pickingWan2, setPickingWan2] = useState(false)
   const [advOpen, setAdvOpen] = useState(false)
   const [capNote, setCapNote] = useState('')
   const [numDraft, setNumDraft] = useState<{ min_ttl?: string; max_ttl?: string; cache_size?: string }>({})
   const [probeResult, setProbeResult] = useState<ProbeResult>()
   const [measured, setMeasured] = useState<Record<string, ProbeEntry>>({})
+  const [wan2ProbeResult, setWan2ProbeResult] = useState<ProbeResult>()
+  const [wan2Measured, setWan2Measured] = useState<Record<string, ProbeEntry>>({})
   const rememberedDomesticRef = useRef<Upstream[]>([])
   const data = source.data
   const config = draft || data?.config
@@ -686,6 +722,50 @@ export function DNSOptimizer() {
     } else {
       add({ id: p.id, name: p.name, address: p.address, role: p.role, enabled: true })
     }
+  }
+  function updateWan2(list: Upstream[]) {
+    edit({ wan2_upstreams: list })
+  }
+  function addWan2(u: Upstream) {
+    if (!config) return
+    const cur = config.wan2_upstreams || []
+    const rest = cur.filter((x) => x.id !== u.id && x.address !== u.address)
+    if (rest.length >= maxUpstreams) return
+    edit({ wan2_upstreams: [...rest, u] })
+  }
+  function toggleWan2Preset(p: Preset) {
+    if (!config) return
+    const cur = config.wan2_upstreams || []
+    const exists = cur.some((u) => u.id === p.id || u.address === p.address)
+    if (exists) {
+      updateWan2(cur.filter((u) => u.id !== p.id && u.address !== p.address))
+    } else {
+      addWan2({ id: p.id, name: p.name, address: p.address, role: p.role, enabled: true })
+    }
+  }
+  async function runWan2Probe(autoApply = true) {
+    const result = await api<ProbeResult>('/dns/probe', 'POST', { wan: 'wan2' })
+    const map: Record<string, ProbeEntry> = {}
+    for (const entry of result.results) {
+      if (entry.id) map[entry.id] = entry
+      map[entry.address] = entry
+    }
+    setWan2ProbeResult(result)
+    setWan2Measured(map)
+    if (autoApply) {
+      const base = draft || data?.config
+      const picked = resolveProbeIDs(result, result.recommended_domestic || [], 'domestic')
+      if (base && picked.length > 0) {
+        const next: DNSConfig = { ...base, dual_wan_mode: 'custom', wan2_upstreams: picked }
+        await saveConfig(next, true)
+        notify('WAN2 测速完成，已自动应用最优组合')
+        return result
+      }
+      notify('WAN2 测速完成，未找到可用的推荐组合，请手动选择', 'warn')
+      return result
+    }
+    notify('WAN2 测速完成，已按 WAN2 实测延迟排序')
+    return result
   }
   function toggleMaster(on: boolean) {
     if (!config || !data) return
@@ -785,6 +865,10 @@ export function DNSOptimizer() {
   }
 
   const optimizerOn = !!config && config.upstreams.length > 0
+  const hasDualWan = !!data?.dual_wan_dns?.active
+  const activeWanTab: 'wan1' | 'wan2' = hasDualWan ? wanTab : 'wan1'
+  const activeDwMode = normalizeDualWANMode(config?.dual_wan_mode || data?.dual_wan_dns?.mode)
+  const headerProbingWan2 = activeWanTab === 'wan2' && activeDwMode !== 'stock'
 
   return (
     <Card
@@ -801,11 +885,21 @@ export function DNSOptimizer() {
               label={optimizerOn ? '已开启' : '原厂默认'}
               aria-label="开启或关闭 DNS 优选"
               checked={optimizerOn}
-              disabled={action.busy || probe.busy}
+              disabled={action.busy || probe.busy || wan2Probe.busy}
               onChange={(e) => toggleMaster(e.currentTarget.checked)}
             />
             {optimizerOn && (
-              <Button icon={<Zap />} busy={probe.busy} disabled={action.busy} onClick={() => probe.run(() => runProbe(true))}>
+              <Button
+                icon={<Zap />}
+                busy={headerProbingWan2 ? wan2Probe.busy : probe.busy}
+                disabled={action.busy || (activeWanTab === 'wan2' && activeDwMode === 'stock')}
+                onClick={() =>
+                  headerProbingWan2
+                    ? wan2Probe.run(() => runWan2Probe(true))
+                    : probe.run(() => runProbe(true))
+                }
+                title={headerProbingWan2 ? '按 WAN2 出口测速并优选推荐组合' : undefined}
+              >
                 {t.dnsProbe}
               </Button>
             )}
@@ -827,7 +921,6 @@ export function DNSOptimizer() {
           const atLimit = rows.length >= maxUpstreams
           const safe = status.safe_mode || status.recovery.safe_mode
           const activeScope = resolveDNSActiveScope(view, status)
-          const cacheTotal = view.cache.hits + view.cache.misses
           const stockAddr = resolveStockDNSAddr(
             view.effective_stock,
             typeof window !== 'undefined' ? window.location?.hostname : undefined,
@@ -872,6 +965,64 @@ export function DNSOptimizer() {
                 ? { tone: 'muted', label: '启用本地 DNS 后生效' }
                 : { tone: 'muted', label: '已关闭' }
           const switchingToStock = view.config.upstreams.length > 0
+          const dw = view.dual_wan_dns
+          const dwMode = normalizeDualWANMode(cfg.dual_wan_mode || dw?.mode)
+          const wan2Rows = cfg.wan2_upstreams || []
+          const wan2Health = new Map((dw?.upstreams_health || []).map((h) => [h.id, h]))
+          const wan2StockAddr = dw?.wan2_stock_dns?.[0] || stockAddr
+          const wan2StockHealth = wan2Health.get('stock') || dw?.upstreams_health?.find((h) => h.stock)
+          const wan2SelectedKeys = new Set<string>()
+          for (const u of wan2Rows) {
+            wan2SelectedKeys.add(u.id)
+            wan2SelectedKeys.add(u.address)
+          }
+          const wan2RecUpstreams = wan2ProbeResult
+            ? resolveProbeIDs(wan2ProbeResult, wan2ProbeResult.recommended_domestic || [], 'domestic')
+            : []
+          const wan2RecUdpUpstreams = wan2ProbeResult
+            ? resolveProbeIDs(wan2ProbeResult, wan2ProbeResult.recommended_domestic_udp || [], 'domestic')
+            : []
+          const displayCache = activeWanTab === 'wan2' && dw?.cache ? dw.cache : view.cache
+          const displayCacheTotal = displayCache.hits + displayCache.misses
+          const wan2StatusTone =
+            dwMode === 'stock'
+              ? 'muted'
+              : dirty && dwMode !== dw?.mode
+                ? 'amber'
+                : dw?.wan2_active
+                  ? dwMode === 'custom'
+                    ? 'teal'
+                    : 'green'
+                  : 'muted'
+          const wan2StatusLabel =
+            dwMode === 'stock'
+              ? 'WAN2 原厂直连'
+              : dirty && dwMode !== dw?.mode
+                ? '待保存生效'
+                : dw?.wan2_active
+                  ? dwMode === 'custom'
+                    ? 'WAN2 独立上游'
+                    : 'WAN2 分口出站'
+                  : '等待本地 DNS'
+          const switchWan2Mode = (nextMode: DualWANMode) => {
+            if (nextMode === 'custom' && !wan2Rows.length) {
+              const seed = rows.length ? rows.map((u) => ({ ...u })) : defaultDomesticPresets(view.presets)
+              edit({ dual_wan_mode: 'custom', wan2_upstreams: seed })
+            } else {
+              edit({ dual_wan_mode: nextMode })
+            }
+          }
+          const sortWan2ByRTT = () => {
+            if (!wan2Rows.length) return
+            const sorted = [...wan2Rows].sort((a, b) => {
+              const ma = wan2Measured[a.id] || wan2Measured[a.address]
+              const mb = wan2Measured[b.id] || wan2Measured[b.address]
+              const ra = ma?.ok ? ma.rtt_ms : Number.MAX_SAFE_INTEGER
+              const rb = mb?.ok ? mb.rtt_ms : Number.MAX_SAFE_INTEGER
+              return ra - rb
+            })
+            updateWan2(sorted)
+          }
           const antiBypassSection = (
             <div class="inset dns-guard-box">
               <div class="dns-guard-head">
@@ -931,6 +1082,24 @@ export function DNSOptimizer() {
                     开启并测速优选
                   </Button>
                 </div>
+                {dw?.active && (
+                  <div class="inset dns-guard-box">
+                    <div class="dns-guard-head">
+                      <b>双 WAN 第二出口（{dw.wan2_iface || 'WAN2'}）</b>
+                      <Badge tone={wan2StatusTone}>{wan2StatusLabel}</Badge>
+                    </div>
+                    <label class="scene-row">
+                      WAN2 绑定设备（{count(dw.wan2_bound_count)} 台）
+                      <Select
+                        aria-label="双 WAN DNS 策略"
+                        value={dwMode}
+                        disabled={action.busy}
+                        options={dualWanModes.map((m) => ({ value: m.id, label: m.label }))}
+                        onChange={(v) => switchWan2Mode(normalizeDualWANMode(v))}
+                      />
+                    </label>
+                  </div>
+                )}
                 {antiBypassSection}
                 <AutoProbeHistory view={view} dirty={dirty} />
                 <Failure error={probe.error} />
@@ -979,22 +1148,22 @@ export function DNSOptimizer() {
                   value={strategies.find((s) => s.id === cfg.strategy)?.label || cfg.strategy}
                 />
                 <Metric
-                  label={t.dnsCacheHit}
+                  label={activeWanTab === 'wan2' ? 'WAN2 缓存命中率' : t.dnsCacheHit}
                   value={
                     !cfg.cache_enabled ? (
                       '已关闭'
-                    ) : cacheTotal === 0 ? (
+                    ) : displayCacheTotal === 0 ? (
                       <>
                         等待查询
                         <small class="muted">
-                          {count(view.cache.entries)} / {count(view.cache.capacity)}
+                          {count(displayCache.entries)} / {count(displayCache.capacity)}
                         </small>
                       </>
                     ) : (
                       <>
-                        {okRate(view.cache.hit_rate)}
+                        {okRate(displayCache.hit_rate)}
                         <small class="muted">
-                          {count(view.cache.entries)} / {count(view.cache.capacity)}
+                          {count(displayCache.entries)} / {count(displayCache.capacity)}
                         </small>
                       </>
                     )
@@ -1010,14 +1179,56 @@ export function DNSOptimizer() {
                 </Button>
               </div>
               <small class="muted">
-                {activeScope === 'local_resolver'
-                  ? `日常上网保持原厂硬件直连；加密 DNS、缓存与内网域名由本地 DNS 独立处理（原厂备用 ${stockAddr}）。`
-                  : '当前使用原厂默认 DNS；开启 DNS 优选、域名过滤或内网域名后自动启用本地 DNS。'}
+                {activeWanTab === 'wan2' && dw?.active
+                  ? dwMode === 'stock'
+                    ? `绑定到 ${dw.wan2_iface || 'WAN2'} 的 ${count(dw.wan2_bound_count)} 台设备直通原厂分口 DNS（${wan2StockAddr}），不经过本地过滤。`
+                    : dwMode === 'custom'
+                      ? `${count(dw.wan2_bound_count)} 台 WAN2 绑定设备使用下方独立上游，经 ${dw.wan2_iface || 'WAN2'} 出站解析并独立缓存。`
+                      : `共用 WAN1 上游列表，${count(dw.wan2_bound_count)} 台 WAN2 绑定设备自动经 ${dw.wan2_iface || 'WAN2'} 出站解析并独立缓存。`
+                  : activeScope === 'local_resolver'
+                    ? `日常上网保持原厂硬件直连；加密 DNS、缓存与内网域名由本地 DNS 独立处理（原厂备用 ${stockAddr}）。`
+                    : '当前使用原厂默认 DNS；开启 DNS 优选、域名过滤或内网域名后自动启用本地 DNS。'}
               </small>
               {capNote && <small class="amber">{capNote}</small>}
-              <Failure error={probe.error} />
+              <Failure error={activeWanTab === 'wan2' ? wan2Probe.error : probe.error} />
 
-              {probeResult && (
+              {dw?.active && (
+                <div class="dns-wan-bar">
+                  <div class="tabs" role="tablist" aria-label="双 WAN 出口">
+                    <Selection value={activeWanTab} />
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeWanTab === 'wan1'}
+                      aria-pressed={activeWanTab === 'wan1'}
+                      onClick={() => setWanTab('wan1')}
+                    >
+                      WAN1 · {dw.wan1_iface || '主出口'}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeWanTab === 'wan2'}
+                      aria-pressed={activeWanTab === 'wan2'}
+                      onClick={() => setWanTab('wan2')}
+                    >
+                      WAN2 · {dw.wan2_iface || '第二出口'}
+                      {dw.wan2_bound_count > 0 && <span class="dns-wan-count">{count(dw.wan2_bound_count)}</span>}
+                    </button>
+                  </div>
+                  <div class="dns-wan-bar-meta">
+                    <Select
+                      aria-label="WAN2 DNS 策略"
+                      value={dwMode}
+                      disabled={action.busy}
+                      options={dualWanModes.map((m) => ({ value: m.id, label: m.label }))}
+                      onChange={(v) => switchWan2Mode(normalizeDualWANMode(v))}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {activeWanTab === 'wan1' && probeResult && (
                 <div class="inset dns-probe-bar" role="status">
                   <div class="stack tight">
                     <div class="row wrap">
@@ -1083,7 +1294,163 @@ export function DNSOptimizer() {
                 </div>
               )}
 
-              <div class="dns-table" role="table" aria-label={t.dnsUpstreams}>
+              {activeWanTab === 'wan2' && dw?.active ? (
+                dwMode === 'stock' ? (
+                  <div class="inset dns-off-card">
+                    <div class="stack tight">
+                      <div class="row wrap">
+                        <b>WAN2 原厂直连</b>
+                        <Badge tone="muted">{count(dw.wan2_bound_count)} 台绑定设备</Badge>
+                      </div>
+                      <small class="muted">
+                        绑定到 {dw.wan2_iface || 'WAN2'} 的设备直接沿用原厂分口 DNS（{wan2StockAddr}），不经过本地 DNS 优选与域名过滤。
+                      </small>
+                    </div>
+                    <Button kind="primary" disabled={action.busy} onClick={() => switchWan2Mode('auto')}>
+                      启用分口出站
+                    </Button>
+                  </div>
+                ) : (
+                  <>
+                    <div class="dns-table" role="table" aria-label="WAN2 上游服务器">
+                      <div class="dns-row dns-row-head" role="row">
+                        <span role="columnheader">{t.dnsUpstreams}</span>
+                        <span role="columnheader">{t.dnsRole}</span>
+                        <span role="columnheader">{t.dnsLatency}</span>
+                        <span role="columnheader">{t.dnsSuccess}</span>
+                        <span role="columnheader">{t.operation}</span>
+                      </div>
+                      {(dwMode === 'custom' ? wan2Rows : rows).map((u) => {
+                        const live = wan2Health.get(u.id)
+                        const h = live?.address === u.address ? live : undefined
+                        const m = wan2Measured[u.address] || (wan2Measured[u.id]?.address === u.address ? wan2Measured[u.id] : undefined)
+                        const preset = presetByKey.get(u.id) || presetByKey.get(u.address)
+                        const proto = inferProtocol(u.address, preset?.protocol)
+                        const st = upstreamStatus(u.enabled, h, m?.ok)
+                        const rtt = m?.ok ? m.rtt_ms : h?.ewma_ms
+                        return (
+                          <div class="dns-row" role="row" key={u.id}>
+                            <div class="shrink dns-main">
+                              <b>{u.name || u.id}</b>
+                              <small class="truncate">{u.address}</small>
+                              {u.enabled && <RuntimeIssue health={h} />}
+                            </div>
+                            <div class="dns-meta">
+                              <Badge tone={proto === 'udp' ? 'blue' : 'teal'}>
+                                {`WAN2 · ${protoLabel(proto)}`}
+                              </Badge>
+                              <span class="dns-latency">{latency(rtt)}</span>
+                              <span class="dns-success">
+                                <Badge tone={st.tone}>{st.label}</Badge>
+                                {h && h.queries > 0 && <small class="muted">{okRate(h.success_rate)}</small>}
+                              </span>
+                            </div>
+                            <span class="dns-actions">
+                              {dwMode === 'custom' ? (
+                                <>
+                                  <Toggle
+                                    label=""
+                                    aria-label={`启用或停用 WAN2 上游 ${u.name}`}
+                                    checked={u.enabled}
+                                    onChange={() =>
+                                      updateWan2(wan2Rows.map((x) => (x.id === u.id ? { ...x, enabled: !x.enabled } : x)))
+                                    }
+                                  />
+                                  <Button
+                                    kind="ghost"
+                                    class="square red"
+                                    icon={<Trash2 />}
+                                    aria-label={`移除 WAN2 上游 ${u.name}`}
+                                    onClick={() => updateWan2(wan2Rows.filter((x) => x.id !== u.id))}
+                                  />
+                                </>
+                              ) : (
+                                <small class="muted dns-stock-tag">跟随 WAN1</small>
+                              )}
+                            </span>
+                          </div>
+                        )
+                      })}
+                      {cfg.stock_fallback && (
+                        <div class="dns-row dns-row-stock" role="row">
+                          <div class="shrink dns-main">
+                            <b>原厂 WAN2 运营商 DNS</b>
+                            <small class="truncate">{wan2StockAddr}</small>
+                          </div>
+                          <div class="dns-meta">
+                            <Badge tone="muted">WAN2 备用</Badge>
+                            <span class="dns-latency">{latency(wan2StockHealth?.ewma_ms)}</span>
+                            <span class="dns-success">
+                              <Badge tone="teal">自动备用</Badge>
+                            </span>
+                          </div>
+                          <span class="dns-actions">
+                            <small class="muted dns-stock-tag">自动备用</small>
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                    {dwMode === 'custom' ? (
+                      <>
+                        <div class="row wrap">
+                          <Button kind="primary" icon={<ListFilter />} onClick={() => setPickingWan2(true)}>
+                            选择 DNS 服务器（{pickerPresetCount}）
+                          </Button>
+                          <Button icon={<Plus />} disabled={wan2Rows.length >= maxUpstreams} onClick={() => setAddingWan2((v) => !v)}>
+                            {t.dnsAddUpstream}
+                          </Button>
+                          <Button
+                            kind="ghost"
+                            icon={<RefreshCw />}
+                            disabled={!wan2Rows.length || !wan2ProbeResult}
+                            onClick={sortWan2ByRTT}
+                          >
+                            {t.dnsSortByRTT}
+                          </Button>
+                        </div>
+                        {addingWan2 && <AddUpstream close={() => setAddingWan2(false)} save={addWan2} />}
+                        {pickingWan2 && (
+                          <PresetPickerModal
+                            presets={view.presets}
+                            selected={wan2SelectedKeys}
+                            totalCount={wan2Rows.length}
+                            measured={wan2Measured}
+                            probeResult={wan2ProbeResult}
+                            probeBusy={wan2Probe.busy}
+                            probeError={wan2Probe.error}
+                            actionBusy={action.busy}
+                            dirty={dirty}
+                            hasFastest={wan2RecUpstreams.length > 0}
+                            hasFastestUdp={wan2RecUdpUpstreams.length > 0}
+                            onProbe={() => void wan2Probe.run(() => runWan2Probe(false))}
+                            onPickFastest={() => {
+                              if (wan2RecUpstreams.length) edit({ dual_wan_mode: 'custom', wan2_upstreams: wan2RecUpstreams })
+                            }}
+                            onPickFastestUdp={() => {
+                              if (wan2RecUdpUpstreams.length) edit({ dual_wan_mode: 'custom', wan2_upstreams: wan2RecUdpUpstreams })
+                            }}
+                            onSaveAndClose={() =>
+                              void action.run(save, t.dnsSaved, () => {
+                                setPickingWan2(false)
+                              })
+                            }
+                            onToggle={toggleWan2Preset}
+                            close={() => setPickingWan2(false)}
+                          />
+                        )}
+                      </>
+                    ) : (
+                      <div class="row wrap">
+                        <Button icon={<Pencil />} disabled={action.busy} onClick={() => switchWan2Mode('custom')}>
+                          改用 WAN2 独立上游
+                        </Button>
+                      </div>
+                    )}
+                  </>
+                )
+              ) : (
+                <>
+                  <div class="dns-table" role="table" aria-label={t.dnsUpstreams}>
                 <div class="dns-row dns-row-head" role="row">
                   <span role="columnheader">{t.dnsUpstreams}</span>
                   <span role="columnheader">{t.dnsRole}</span>
@@ -1219,6 +1586,8 @@ export function DNSOptimizer() {
                   onToggle={togglePreset}
                   close={() => setPicking(false)}
                 />
+              )}
+                </>
               )}
 
               {(() => {

@@ -82,8 +82,9 @@ type DeviceRule struct {
 type Policy struct {
 	Devices          []DeviceRule
 	DefaultRole      model.Role
-	StandaloneDNS    bool // true in ModeBypass/ModeExplicit when :1054 should capture LAN DNS
-	AdblockFiltering bool // true when Adblock filtering is enabled (gates AdblockBypass in StandaloneDNS)
+	StandaloneDNS    bool     // true in ModeBypass/ModeExplicit when :1054 should capture LAN DNS
+	AdblockFiltering bool     // true when Adblock filtering is enabled (gates AdblockBypass in StandaloneDNS)
+	DualWANMarks     []uint32 // optional stock dual-WAN policy fwmarks (e.g. 2, 3) allowed into local DNS
 }
 
 // Options are immutable wiring parameters.
@@ -437,10 +438,50 @@ func standaloneDeviceExempt(d DeviceRule, p Policy) bool {
 	return d.AdblockBypass && p.AdblockFiltering
 }
 
-func buildStandaloneDNSRules(o Options, p Policy) [][]string {
-	rules := [][]string{
-		{"-m", "mark", "!", "--mark", "0/0xffffffff", "-j", "RETURN"},
+// buildMarkGuardRules returns the leading mark-bypass rules for standalone DNS
+// and guard chains.  When no dual-WAN policy marks are supplied, it emits the
+// exact legacy `mark != 0/0xffffffff -> RETURN` rule so single-WAN routers keep
+// byte-identical iptables rules.  When dual-WAN marks (e.g. 2, 3) are allowed,
+// it uses a power-of-two mask plus explicit RETURN rules for excluded small
+// marks so only mark 0 and the listed WAN marks pass while stock 0xfe prohibit
+// and plugin/accelerator marks continue to bypass untouched.
+func buildMarkGuardRules(allowed []uint32) [][]string {
+	var clean []uint32
+	seen := make(map[uint32]bool, len(allowed))
+	var maxMark uint32
+	for _, m := range allowed {
+		if m == 0 || m == 0xfe || m > 15 || seen[m] {
+			continue
+		}
+		seen[m] = true
+		clean = append(clean, m)
+		if m > maxMark {
+			maxMark = m
+		}
 	}
+	if len(clean) == 0 {
+		return [][]string{
+			{"-m", "mark", "!", "--mark", "0/0xffffffff", "-j", "RETURN"},
+		}
+	}
+	cover := uint32(1)
+	for cover < maxMark {
+		cover = (cover << 1) | 1
+	}
+	mask := ^cover
+	rules := [][]string{
+		{"-m", "mark", "!", "--mark", fmt.Sprintf("0x0/0x%08x", mask), "-j", "RETURN"},
+	}
+	for m := uint32(1); m <= cover; m++ {
+		if !seen[m] {
+			rules = append(rules, []string{"-m", "mark", "--mark", fmt.Sprintf("0x%x/0xffffffff", m), "-j", "RETURN"})
+		}
+	}
+	return rules
+}
+
+func buildStandaloneDNSRules(o Options, p Policy) [][]string {
+	rules := buildMarkGuardRules(p.DualWANMarks)
 	for _, d := range p.Devices {
 		if standaloneDeviceExempt(d, p) {
 			rules = append(rules, macReturn(d.MAC))
@@ -559,9 +600,7 @@ func pluginQuicRejectRules(o Options, p Policy, plugins map[string]*pluginRedire
 }
 
 func buildStandaloneFwdGuardRules(o Options, p Policy, plugins map[string]*pluginRedirectState) [][]string {
-	rules := [][]string{
-		{"-m", "mark", "!", "--mark", "0/0xffffffff", "-j", "RETURN"},
-	}
+	rules := buildMarkGuardRules(p.DualWANMarks)
 	for _, cidr := range PrivateCIDRs {
 		rules = append(rules, []string{"-d", cidr, "-j", "RETURN"})
 	}
@@ -716,9 +755,7 @@ func macReturn(mac string) []string {
 // making LAN clients immediately fall back from the router's RA/DHCPv6 DNS
 // (e.g. fe80::5) to IPv4 :53 where ZTEPlus enforces local DNS and adblock.
 func buildDNS6GuardRules(o Options, p Policy) (rules [][]string, needGuard bool) {
-	rules = [][]string{
-		{"-m", "mark", "!", "--mark", "0/0xffffffff", "-j", "RETURN"},
-	}
+	rules = buildMarkGuardRules(p.DualWANMarks)
 	hasReject := false
 	for _, d := range p.Devices {
 		if standaloneDeviceExempt(d, p) {
@@ -783,8 +820,8 @@ func canonicalFilterRule(toks []string, defaultReject string) string {
 			i++
 			continue
 		}
-		if tok == "--mark" && i+1 < len(toks) && (toks[i+1] == "0x0" || toks[i+1] == "0x0/0xffffffff") {
-			out = append(out, tok, "0/0xffffffff")
+		if tok == "--mark" && i+1 < len(toks) {
+			out = append(out, tok, canonicalMarkSpec(toks[i+1]))
 			i++
 			continue
 		}
@@ -796,6 +833,26 @@ func canonicalFilterRule(toks []string, defaultReject string) string {
 		out = append(out, tok)
 	}
 	return strings.Join(out, " ")
+}
+
+func canonicalMarkSpec(raw string) string {
+	valStr, maskStr, hasMask := strings.Cut(strings.TrimSpace(raw), "/")
+	val, err := strconv.ParseUint(valStr, 0, 32)
+	if err != nil {
+		return raw
+	}
+	mask := uint64(0xffffffff)
+	if hasMask {
+		m, merr := strconv.ParseUint(maskStr, 0, 32)
+		if merr != nil {
+			return raw
+		}
+		mask = m
+	}
+	if val == 0 && mask == 0xffffffff {
+		return "0/0xffffffff"
+	}
+	return fmt.Sprintf("0x%x/0x%08x", val, mask)
 }
 
 func canonicalDNS6Rule(toks []string) string {

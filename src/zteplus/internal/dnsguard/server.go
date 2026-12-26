@@ -151,8 +151,10 @@ type Server struct {
 
 	// resolver is nil on the Smart (:1055) path so it can never read or write
 	// the real-IP cache or bypass the external upstream.
-	resolver *resolver
-	resMu    sync.RWMutex
+	resolver    *resolver
+	wan2        *resolver
+	wan2Clients map[string]struct{}
+	resMu       sync.RWMutex
 }
 
 // Running reports whether both DNS listeners are bound.
@@ -815,6 +817,18 @@ func (s *Server) Process(msg []byte, client, network string) []byte {
 	}
 	if resp != nil {
 		upstreamName = "plugin"
+	} else if resolver == s && s.isWAN2Client(client) {
+		if r2 := s.getWAN2Resolver(); r2 != nil {
+			resp, retried, upstreamName, cached, ferr = r2.resolve(msg, q, network)
+			if upstreamName != "" {
+				upstreamName = "wan2:" + upstreamName
+			}
+		} else if r := resolver.getResolver(); r != nil {
+			resp, retried, upstreamName, cached, ferr = r.resolve(msg, q, network)
+		} else {
+			resp, retried, ferr = resolver.forward(msg, network)
+			upstreamName = resolver.upstream
+		}
 	} else if r := resolver.getResolver(); r != nil {
 		resp, retried, upstreamName, cached, ferr = r.resolve(msg, q, network)
 	} else {
@@ -896,6 +910,125 @@ func (s *Server) getResolver() *resolver {
 	return s.resolver
 }
 
+func (s *Server) getWAN2Resolver() *resolver {
+	s.resMu.RLock()
+	defer s.resMu.RUnlock()
+	return s.wan2
+}
+
+func (s *Server) isWAN2Client(client string) bool {
+	if client == "" {
+		return false
+	}
+	s.resMu.RLock()
+	_, ok := s.wan2Clients[client]
+	s.resMu.RUnlock()
+	return ok
+}
+
+// ApplyWAN2ResolverConfig installs or disables the optional secondary-WAN
+// resolver (with its own SO_MARK-pinned transport and isolated cache) along
+// with the set of LAN client IPv4s routed through WAN2.
+func (s *Server) ApplyWAN2ResolverConfig(cfg *ResolverConfig, clients []string) error {
+	clientSet := make(map[string]struct{}, len(clients))
+	for _, ip := range clients {
+		if ip = strings.TrimSpace(ip); ip != "" {
+			clientSet[ip] = struct{}{}
+		}
+	}
+	if cfg == nil {
+		s.resMu.Lock()
+		old := s.wan2
+		s.wan2 = nil
+		s.wan2Clients = nil
+		s.resMu.Unlock()
+		if old != nil {
+			old.Close()
+		}
+		return nil
+	}
+	r, err := newResolver(*cfg, s.now)
+	if err != nil {
+		return err
+	}
+	s.resMu.RLock()
+	prev := s.wan2
+	primary := s.resolver
+	s.resMu.RUnlock()
+	if prev != nil {
+		r.roots = prev.roots
+		r.inheritMetrics(prev)
+	} else if primary != nil {
+		r.roots = primary.roots
+	} else {
+		r.roots = s.cfg.RootCAs
+	}
+	if r.roots == nil {
+		r.caFile = s.cfg.CAFile
+		r.loadRoots()
+	}
+	if s.cfg.HTTPClient != nil {
+		r.http = s.cfg.HTTPClient
+	}
+	if s.cfg.Dialer != nil {
+		r.dialer = s.cfg.Dialer
+	} else if cfg.OutboundMark != 0 {
+		r.dialer = NewMarkedDialer(cfg.OutboundMark, upstreamTimeout)
+	}
+	if s.cfg.Bootstrap != nil {
+		r.bootstrap = s.cfg.Bootstrap
+	} else {
+		bootAddr := cfg.StockAddress
+		if bootAddr == "" {
+			bootAddr = s.upstream
+		}
+		r.bootstrap = BootstrapA(bootAddr, r.dialer)
+	}
+	r.setup()
+	s.resMu.Lock()
+	old := s.wan2
+	s.wan2 = r
+	s.wan2Clients = clientSet
+	s.resMu.Unlock()
+	if old != nil && old.http != r.http {
+		old.Close()
+	}
+	return nil
+}
+
+// UpdateWAN2Clients refreshes the LAN IPv4 set routed through the WAN2 resolver
+// without dropping the WAN2 cache or idle HTTP/2 connections.
+func (s *Server) UpdateWAN2Clients(clients []string) {
+	clientSet := make(map[string]struct{}, len(clients))
+	for _, ip := range clients {
+		if ip = strings.TrimSpace(ip); ip != "" {
+			clientSet[ip] = struct{}{}
+		}
+	}
+	s.resMu.Lock()
+	s.wan2Clients = clientSet
+	s.resMu.Unlock()
+}
+
+// WAN2CacheStats reports the secondary-WAN LRU cache counters.
+func (s *Server) WAN2CacheStats() CacheStats {
+	if r := s.getWAN2Resolver(); r != nil && r.cache != nil {
+		return r.cache.Stats()
+	}
+	return CacheStats{}
+}
+
+// WAN2UpstreamHealth reports per-upstream health metrics for the WAN2 resolver.
+func (s *Server) WAN2UpstreamHealth() []Health {
+	if r := s.getWAN2Resolver(); r != nil {
+		return r.Health()
+	}
+	return nil
+}
+
+// WAN2ResolverEnabled reports whether a dedicated WAN2 resolver is active.
+func (s *Server) WAN2ResolverEnabled() bool { return s.getWAN2Resolver() != nil }
+
 // Smart shares all decisions, counters and the log ring with the real-IP
 // listener, but forwards allowed queries to the local Fake-IP resolver.  It
 // never receives a resolver config, so :1055 can neither read nor write the
@@ -976,12 +1109,17 @@ func (s *Server) CacheStats() CacheStats {
 	return CacheStats{}
 }
 
-// ClearCache drops the real-IP cache and reports how many entries were freed.
+// ClearCache drops the real-IP cache (both primary and optional WAN2) and
+// reports how many entries were freed.
 func (s *Server) ClearCache() int {
+	cleared := 0
 	if r := s.getResolver(); r != nil && r.cache != nil {
-		return r.cache.Clear()
+		cleared += r.cache.Clear()
 	}
-	return 0
+	if r2 := s.getWAN2Resolver(); r2 != nil && r2.cache != nil {
+		cleared += r2.cache.Clear()
+	}
+	return cleared
 }
 
 // UpstreamHealth reports per-upstream metrics for the DNS panel.

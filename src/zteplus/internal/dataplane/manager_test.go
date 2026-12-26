@@ -670,3 +670,30 @@ func TestCanonicalFwdGuardRuleAndPrivateCIDRs(t *testing.T) {
 		t.Fatalf("reject canon = %q, want %q", got, want)
 	}
 }
+
+func TestBuildMarkGuardRulesDualWAN(t *testing.T) {
+	// Empty / invalid marks keep exact legacy single rule.
+	if got := buildMarkGuardRules([]uint32{0, 0xfe, 100}); !reflect.DeepEqual(got, [][]string{
+		{"-m", "mark", "!", "--mark", "0/0xffffffff", "-j", "RETURN"},
+	}) {
+		t.Fatalf("fallback rules = %v", got)
+	}
+
+	// Marks 2 & 3 (SR1010 WAN1/WAN2) allow only {0, 2, 3}, returning 1 and >=4 (incl. 0xfe).
+	got := buildMarkGuardRules([]uint32{2, 3, 0xfe})
+	want := [][]string{
+		{"-m", "mark", "!", "--mark", "0x0/0xfffffffc", "-j", "RETURN"},
+		{"-m", "mark", "--mark", "0x1/0xffffffff", "-j", "RETURN"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("dual-WAN mark rules = %v, want %v", got, want)
+	}
+
+	// Canonicalizer aligns iptables v1.4.13 -S output with our spec.
+	if c := canonicalFwdGuardRule([]string{"-m", "mark", "!", "--mark", "0x0/0xfffffffc", "-j", "RETURN"}); c != "-m mark ! --mark 0x0/0xfffffffc -j RETURN" {
+		t.Fatalf("canon mask = %q", c)
+	}
+	if c := canonicalFwdGuardRule([]string{"-m", "mark", "--mark", "0x1", "-j", "RETURN"}); c != "-m mark --mark 0x1/0xffffffff -j RETURN" {
+		t.Fatalf("canon exact = %q", c)
+	}
+}
