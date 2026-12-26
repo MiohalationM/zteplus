@@ -517,6 +517,104 @@ class ReleaseDryRunTests(unittest.TestCase):
                     expected = f"sha={candidate.lower()}\n" if allowed else ""
                     self.assertEqual(output.read_text(encoding="utf-8"), expected)
 
+    @unittest.skipUnless(shutil.which("bash"), "Bash required")
+    def test_publish_guard_deletes_stale_drafts_and_blocks_published_or_api_errors(self):
+        step = RELEASE.split(
+            "name: Verify tag still targets pinned commit and refuse overwriting published release\n", 1
+        )[1].split("      - name: Download signed release bundle", 1)[0]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        self.assertNotIn("${{", script)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deleted_log = root / "deleted.log"
+            harness = textwrap.dedent("""\
+                set -euo pipefail
+                git() {
+                  if [ "$1" = "fetch" ]; then
+                    return 0
+                  fi
+                  if [ "$1" = "rev-parse" ]; then
+                    printf '%s\\n' "${FAKE_LIVE_SHA}"
+                    return 0
+                  fi
+                  return 1
+                }
+                gh() {
+                  if [ "$1" = "release" ] && [ "$2" = "view" ]; then
+                    case "${FAKE_VIEW_MODE}" in
+                      not_found)
+                        echo "release not found" >&2
+                        return 1
+                        ;;
+                      api_error)
+                        echo "HTTP 502 Bad Gateway" >&2
+                        return 1
+                        ;;
+                      published)
+                        echo '{"isDraft":false}'
+                        return 0
+                        ;;
+                      draft)
+                        echo '{"isDraft":true}'
+                        return 0
+                        ;;
+                    esac
+                  fi
+                  if [ "$1" = "api" ] && [ "$2" = "--paginate" ]; then
+                    if [ "${FAKE_API_LIST_FAIL:-0}" = "1" ]; then
+                      echo "HTTP 500" >&2
+                      return 1
+                    fi
+                    printf '%s' "${FAKE_RELEASES_TSV}"
+                    return 0
+                  fi
+                  if [ "$1" = "api" ] && [ "$2" = "-X" ] && [ "$3" = "DELETE" ]; then
+                    printf '%s\\n' "$4" >> "${DELETED_LOG}"
+                    return 0
+                  fi
+                  return 1
+                }
+            """) + script
+
+            base_env = {
+                "PATH": os.environ["PATH"],
+                "HOME": str(root),
+                "TAG": "v2.3.2",
+                "TARGET_SHA": "2f157550e0ebb855faa299d405a7321855d2c7a7",
+                "FAKE_LIVE_SHA": "2f157550e0ebb855faa299d405a7321855d2c7a7",
+                "REPO": "fixture/fixture",
+                "DELETED_LOG": str(deleted_log),
+            }
+
+            cases = [
+                ("clean_new_release", {"FAKE_VIEW_MODE": "not_found", "FAKE_RELEASES_TSV": "101\tfalse\tv2.3.1\n"}, True, []),
+                ("reject_published_via_view", {"FAKE_VIEW_MODE": "published", "FAKE_RELEASES_TSV": "102\tfalse\tv2.3.2\n"}, False, []),
+                ("reject_published_via_list", {"FAKE_VIEW_MODE": "draft", "FAKE_RELEASES_TSV": "102\tfalse\tv2.3.2\n103\ttrue\tv2.3.2\n"}, False, []),
+                ("reject_view_api_error", {"FAKE_VIEW_MODE": "api_error", "FAKE_RELEASES_TSV": ""}, False, []),
+                ("reject_list_api_error", {"FAKE_VIEW_MODE": "not_found", "FAKE_API_LIST_FAIL": "1", "FAKE_RELEASES_TSV": ""}, False, []),
+                (
+                    "delete_orphan_drafts_only",
+                    {
+                        "FAKE_VIEW_MODE": "draft",
+                        "FAKE_RELEASES_TSV": "101\tfalse\tv2.3.1\n498119292\ttrue\tv2.3.2\n498149446\ttrue\tv2.3.2\n",
+                    },
+                    True,
+                    ["repos/fixture/fixture/releases/498119292", "repos/fixture/fixture/releases/498149446"],
+                ),
+            ]
+            for name, extra, should_pass, want_deleted in cases:
+                with self.subTest(case=name):
+                    if deleted_log.exists():
+                        deleted_log.unlink()
+                    res = subprocess.run(
+                        ["bash", "-c", harness], cwd=root, env={**base_env, **extra},
+                        text=True, capture_output=True, timeout=10,
+                    )
+                    self.assertEqual(res.returncode == 0, should_pass, res.stderr + res.stdout)
+                    got_deleted = deleted_log.read_text(encoding="utf-8").splitlines() if deleted_log.exists() else []
+                    self.assertEqual(got_deleted, want_deleted)
+
 
 if __name__ == "__main__":
     unittest.main()

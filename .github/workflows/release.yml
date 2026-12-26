@@ -1473,7 +1473,7 @@ jobs:
               f"<summary>构建校验与支持平台（提交 <code>{short_sha}</code> · <code>SHA256SUMS.txt</code>）</summary>\n\n"
               f"- **构建提交**：`{sha}`（全套 CI 离线门禁通过后构建，统一校验见 `SHA256SUMS.txt`）\n"
               f"- **包含产物**：ARM64 控制面 `zteplus.xz`、ARMv5/ARM64 轻量守护 `zteplus-lite-arm5.xz` / `zteplus-lite-arm64.xz`（{lite_label}）及四端工具箱 `ZTEPlus-Tool`\n"
-              "- **实机验证**：巡天 BE3600 Pro（256M）/ BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ / AX3000 E2631 Lite，"
+              "- **实机验证**：巡天 BE3600 Pro（256M）/ BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ / 星云 MAX / 巡天 AX3000 & AX3000 Pro+（Lite）/ 巡天 AX3000T & AX1500（工具箱），"
               "以及 Windows (`amd64`) / macOS (`arm64`) / Android (`arm64`) 工具箱已实机验证；macOS (`amd64`) / Linux 已通过 CI 构建与单测。\n"
               f"- **相关文档**：[安装与还原]({blob_base}/docs/INSTALL-AND-RESTORE.md) · [支持机型]({blob_base}/docs/COMPATIBILITY.md) · [第三方声明]({blob_base}/THIRD_PARTY_NOTICES.md)\n\n"
               "</details>\n"
@@ -1545,7 +1545,6 @@ jobs:
               echo "::error::Release ${TAG} is already published (non-draft); refusing to overwrite existing release assets."
               exit 1
             fi
-            echo "Found existing draft release ${TAG}; allowed to update draft."
           else
             status=$?
             if ! grep -Eiq 'release not found|HTTP 404([^0-9]|$)' "$VIEW_ERR"; then
@@ -1553,6 +1552,42 @@ jobs:
               cat "$VIEW_ERR" >&2
               exit 1
             fi
+          fi
+          # Remove any stale orphan draft release(s) for this tag (e.g. from an earlier
+          # cancelled run) so softprops/action-gh-release always creates a fresh release
+          # with the current commit's release notes and generated PR list.
+          RELEASES_TSV="$(gh api --paginate "repos/${REPO}/releases?per_page=100" --jq '.[] | [(.id|tostring), (.draft|tostring), .tag_name] | @tsv')"
+          STALE_DRAFT_IDS="$(TAG_FILTER="${TAG}" RELEASES_TSV="${RELEASES_TSV}" python3 - <<'PY'
+          import os
+
+          want_tag = os.environ["TAG_FILTER"]
+          draft_ids = []
+          for raw in os.environ.get("RELEASES_TSV", "").splitlines():
+              line = raw.rstrip("\r\n")
+              if not line:
+                  continue
+              parts = line.split("\t", 2)
+              if len(parts) != 3:
+                  raise SystemExit(f"unexpected release record: {line!r}")
+              rel_id, is_draft, rel_tag = parts
+              if rel_tag != want_tag:
+                  continue
+              if is_draft.lower() != "true":
+                  raise SystemExit(f"Release {want_tag} (id={rel_id}) is already published (non-draft); refusing to overwrite existing release assets.")
+              if not rel_id.isdigit():
+                  raise SystemExit(f"unexpected non-numeric draft release id: {rel_id!r}")
+              draft_ids.append(rel_id)
+          for rel_id in draft_ids:
+              print(rel_id)
+          PY
+          )"
+          if [ -n "${STALE_DRAFT_IDS}" ]; then
+            while IFS= read -r draft_id; do
+              [ -n "${draft_id}" ] || continue
+              echo "Deleting stale orphan draft release ${draft_id} for ${TAG} before publishing fresh release..."
+              gh api -X DELETE "repos/${REPO}/releases/${draft_id}"
+            done <<< "${STALE_DRAFT_IDS}"
+          else
             echo "No existing GitHub Release for ${TAG}; ready to create."
           fi
 
