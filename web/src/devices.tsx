@@ -412,7 +412,7 @@ function DeviceEditor({ device, close, reload }: Close & { device: Device; reloa
   )
 }
 
-export function DeviceList({ view = 'full' }: { view?: 'full' | 'mini' | 'rank' }) {
+export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mini' | 'rank'; maxRows?: number }) {
   const source = useRemote<{ devices: Device[] | null }>('/devices', 6000)
   const [search, query] = useState('')
   const [filter, select] = useState('all')
@@ -454,7 +454,7 @@ export function DeviceList({ view = 'full' }: { view?: 'full' | 'mini' | 'rank' 
   }
   if (view === 'mini') {
     rows.sort((a, b) => totalRate(b) - totalRate(a))
-    rows.splice(5)
+    rows.splice(Math.max(1, maxRows))
   }
   const titles = { rank: t.ranking, full: t.clients, mini: t.onlineDevices }
   const total = view === 'mini' && !filtered ? filterCounts.online : rows.length
@@ -528,7 +528,7 @@ export function DeviceList({ view = 'full' }: { view?: 'full' | 'mini' | 'rank' 
               {view === 'mini' && <Link page="devices">{t.seeAll}</Link>}
             </div>
           ) : (
-            <div>
+            <div class="device-list-body">
               <div class="device-row row-label">
                 <span>{t.device}</span>
                 <span>{t.role}</span>

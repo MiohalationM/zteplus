@@ -249,6 +249,34 @@ export type UnreadAlertsSummary = {
   severity: 'red' | 'amber' | ''
   latest: SeenAlertCursor
 }
+export interface MeshNode {
+  id: string
+  name: string
+  model?: string
+  mac?: string
+  ip?: string
+  online: boolean
+  backhaul?: 'wired' | 'wireless' | 'unknown' | string
+  interface?: string
+  port_label?: string
+  band?: string
+  rssi_dbm?: number
+  link_mbps?: number
+  client_count: number
+  uptime_seconds?: number
+  parent_name?: string
+  parent_mac?: string
+  hops?: number
+}
+export interface MeshTopology {
+  enabled: boolean
+  role?: string
+  online_count: number
+  total_count: number
+  main_clients?: number
+  nodes?: MeshNode[]
+  updated_at?: string
+}
 export interface Status {
   mode: Mode
   cpu?: { online?: string; host_allowed?: string; max_procs: number }
@@ -266,6 +294,7 @@ export interface Status {
   uptime_seconds: number
   time: string
   wan: WAN
+  mesh?: MeshTopology
   adblock: Adblock
   clock?: ClockStatus
   devices: { online: number; total: number; unknown: number }
