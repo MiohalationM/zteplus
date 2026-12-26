@@ -2,9 +2,7 @@ package app
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +10,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"zteplus/internal/rpkghost"
@@ -37,7 +34,7 @@ const (
 type USBBackupEntry = server.USBBackupEntry
 
 func (a *App) verifyActiveUSBVolume() (usbstore.Volume, *os.Root, error) {
-	boundID := strings.TrimSpace(a.store.Get().Plugins.USBVolumeID)
+	boundID := strings.TrimSpace(a.store.Plugins().USBVolumeID)
 	if boundID == "" {
 		return usbstore.Volume{}, nil, rpkghost.ErrUSBUnavailable
 	}
@@ -54,41 +51,6 @@ func (a *App) verifyActiveUSBVolume() (usbstore.Volume, *os.Root, error) {
 		return usbstore.Volume{}, nil, rpkghost.ErrUSBUnavailable
 	}
 	return vol, metaRoot, nil
-}
-
-func openUSBBackupsRoot(metaRoot *os.Root, create bool) (*os.Root, error) {
-	info, err := metaRoot.Lstat(usbBackupsDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && !create {
-			return nil, os.ErrNotExist
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("检查 USB 备份目录失败: %w", err)
-		}
-		if mkErr := metaRoot.Mkdir(usbBackupsDir, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return nil, fmt.Errorf("无法创建 USB 备份目录: %w", mkErr)
-		}
-		info, err = metaRoot.Lstat(usbBackupsDir)
-		if err != nil {
-			return nil, fmt.Errorf("检查 USB 备份目录失败: %w", err)
-		}
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return nil, fmt.Errorf("%w: .zteplus/backups 不是普通目录或为符号链接", rpkghost.ErrUSBIntegrity)
-	}
-	backupsRoot, err := metaRoot.OpenRoot(usbBackupsDir)
-	if err != nil {
-		return nil, fmt.Errorf("%w: 打开 .zteplus/backups 失败: %v", rpkghost.ErrUSBIntegrity, err)
-	}
-	openedInfo, err := backupsRoot.Stat(".")
-	if err != nil || !openedInfo.IsDir() || !os.SameFile(info, openedInfo) {
-		_ = backupsRoot.Close()
-		if err != nil {
-			return nil, fmt.Errorf("校验 USB 备份目录失败: %w", err)
-		}
-		return nil, fmt.Errorf("%w: .zteplus/backups 在打开期间发生变化", rpkghost.ErrUSBIntegrity)
-	}
-	return backupsRoot, nil
 }
 
 // parseUSBBackupSeq extracts ("YYYYMMDD-HHMMSS", seq, ok) from generated backup
@@ -224,53 +186,6 @@ func nextUSBBackupFilename(backupsRoot *os.Root, ts string) (string, error) {
 	return "", errors.New("同秒内 USB 备份数量过多，请稍后重试")
 }
 
-func writeUSBBackupFileRoot(root *os.Root, name string, data []byte) error {
-	var (
-		f   *os.File
-		tmp string
-		err error
-	)
-	for i := 0; i < 16; i++ {
-		var rnd [8]byte
-		if _, err = rand.Read(rnd[:]); err != nil {
-			return err
-		}
-		tmp = ".zteplus-backup.tmp-" + hex.EncodeToString(rnd[:])
-		f, err = root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return err
-		}
-	}
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = root.Remove(tmp)
-	}()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := root.Rename(tmp, name); err != nil {
-		return err
-	}
-	if d, err := root.Open("."); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
-}
-
 // USBBackupStatus reports whether a bound writable USB volume is ready for
 // backups along with its mount point and stored backup list.
 func (a *App) USBBackupStatus() (server.USBBackupStatus, error) {
@@ -286,7 +201,7 @@ func (a *App) USBBackupStatus() (server.USBBackupStatus, error) {
 	}
 	defer metaRoot.Close()
 
-	backupsRoot, err := openUSBBackupsRoot(metaRoot, false)
+	backupsRoot, err := rpkghost.OpenStorageDir(metaRoot, usbBackupsDir, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return server.USBBackupStatus{
@@ -319,7 +234,7 @@ func (a *App) ListUSBBackups() ([]USBBackupEntry, error) {
 	}
 	defer metaRoot.Close()
 
-	backupsRoot, err := openUSBBackupsRoot(metaRoot, false)
+	backupsRoot, err := rpkghost.OpenStorageDir(metaRoot, usbBackupsDir, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return []USBBackupEntry{}, nil
@@ -377,7 +292,7 @@ func (a *App) SyncBackupToUSB(ctx context.Context, includeSecrets bool) (USBBack
 		return USBBackupEntry{}, fmt.Errorf("%w（写入后需至少保留 64 MiB 可用空间）", usbstore.ErrInsufficientSpace)
 	}
 
-	backupsRoot, err := openUSBBackupsRoot(metaRoot, true)
+	backupsRoot, err := rpkghost.OpenStorageDir(metaRoot, usbBackupsDir, true)
 	if err != nil {
 		return USBBackupEntry{}, err
 	}
@@ -388,7 +303,7 @@ func (a *App) SyncBackupToUSB(ctx context.Context, includeSecrets bool) (USBBack
 	if err != nil {
 		return USBBackupEntry{}, err
 	}
-	if err := writeUSBBackupFileRoot(backupsRoot, name, payload); err != nil {
+	if err := usbstore.WriteFile(backupsRoot, name, payload, 0600); err != nil {
 		return USBBackupEntry{}, fmt.Errorf("写入 USB 备份失败: %w", err)
 	}
 
@@ -428,7 +343,7 @@ func (a *App) ReadUSBBackup(name string) ([]byte, error) {
 	}
 	defer metaRoot.Close()
 
-	backupsRoot, err := openUSBBackupsRoot(metaRoot, false)
+	backupsRoot, err := rpkghost.OpenStorageDir(metaRoot, usbBackupsDir, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, server.ErrUSBBackupNotFound
@@ -488,7 +403,7 @@ func (a *App) DeleteUSBBackup(name string) error {
 	}
 	defer metaRoot.Close()
 
-	backupsRoot, err := openUSBBackupsRoot(metaRoot, false)
+	backupsRoot, err := rpkghost.OpenStorageDir(metaRoot, usbBackupsDir, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return server.ErrUSBBackupNotFound

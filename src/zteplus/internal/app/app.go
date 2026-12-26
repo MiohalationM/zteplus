@@ -135,6 +135,7 @@ type App struct {
 	builtinBoxPath string
 	builtinApplets []string
 	usbProbe       usbProbeCacheEntry
+	usbLog         usbLogState
 	log            *log.Logger
 	store          *config.Store
 	dp             Plane
@@ -797,6 +798,9 @@ func (a *App) Close(ctx context.Context) error {
 			_ = m.Close()
 		}
 		a.pluginHost.mu.Unlock()
+		if m := a.pluginHost.signed.Load(); m != nil {
+			a.flushUSBLogs(m)
+		}
 		if a.sidestore != nil && !a.dpBlocked() {
 			_ = a.sidestore.Stop(ctx)
 		}

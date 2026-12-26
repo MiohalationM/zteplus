@@ -726,6 +726,8 @@ type PluginConfig struct {
 	RequireSignature bool   `json:"require_signature"`
 	PublicKeyPath    string `json:"public_key_path,omitempty"`
 	USBVolumeID      string `json:"usb_volume_id,omitempty"`
+	USBEvents        bool   `json:"usb_events,omitempty"`
+	USBPluginLogs    bool   `json:"usb_plugin_logs,omitempty"`
 }
 
 // Leave room for a second daemon image during a firmware-independent upgrade.
@@ -1312,6 +1314,14 @@ func (s *Store) Path() string { return s.path }
 
 func (s *Store) ValidateFile() (Config, error) {
 	return s.options.ValidateFile(s.path)
+}
+
+// Plugins contains only scalar fields. Polling USB state must not clone
+// the full device table or DNS rules on each supervisor tick.
+func (s *Store) Plugins() PluginConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.Plugins
 }
 
 // Get returns a deep copy of the current config.

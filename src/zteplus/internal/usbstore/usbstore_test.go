@@ -350,3 +350,20 @@ server:/share /mnt/net nfs rw,relatime 0 0
 		}
 	}
 }
+
+func TestAliasesPreferWritableAndDuplicateMarkersFailClosed(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	f := &fakeFS{files: map[string][]byte{procMountsPath: []byte("/dev/sda1 /mnt/a ext4 ro 0 0\n/dev/sda1 /mnt/b ext4 rw 0 0\n/dev/sda2 /mnt/c ext4 rw 0 0\n")}}
+	st := &fakeStat{spaces: map[string][2]int64{}}
+	for _, name := range []string{"/mnt/a", "/mnt/b", "/mnt/c"} {
+		f.files[name+"/.zteplus/volume-id"] = []byte(id)
+		st.spaces[name] = [2]int64{1 << 30, 1 << 29}
+	}
+	v, err := DiscoverVolumes(f, st)
+	if err != nil || len(v) != 2 || v[0].MountPoint != "/mnt/b" {
+		t.Fatalf("aliases: %+v %v", v, err)
+	}
+	if _, ok := ResolveBoundVolume(v, id); ok {
+		t.Fatal("two partitions with the same marker must not receive writes")
+	}
+}

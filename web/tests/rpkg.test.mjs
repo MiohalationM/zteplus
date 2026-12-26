@@ -3812,3 +3812,39 @@ test('v2.3.1 UX regressions: update failure near buttons, non-flickering sidebar
     else globalThis.window = origWin
   }
 })
+
+
+test('USB panel binds log settings and stopped migrations to the displayed disk and plugin revision', async () => {
+  const { USBStorageModal } = await loadPluginsHarness()
+  const runner = createHookRunner(USBStorageModal)
+  const calls = []
+  const before = globalThis.__pluginsApi
+  const original = globalThis.__pmHarness
+  globalThis.__pluginsApi = { api: async (...args) => { calls.push(args) }, notify() {} }
+  const volume = { mount_point: '/mnt/demo', volume_id: 'selected', bound: true, free_bytes: 1 << 28, total_bytes: 1 << 29 }
+  const item = { id: 'runner', manifest: { name: 'Runner' }, etag: 'rev', state: 'stopped', storage_location: 'internal' }
+  const usb = { active_volume: volume, bound_volume_id: 'selected', volumes: [volume], events: true, plugin_logs: false }
+  const props = { usb, items: [item], close() {}, reload: async () => {} }
+  const nodes = (type) => collectNodes(runner.getTree(), n => typeof n.type === 'function' && n.type(n.props)?.type === type)
+  try {
+    runner.render(props)
+    assert.equal(flattenText(runner.getTree()).split('/mnt/demo').length, 2)
+    const logs = nodes('Toggle').find(n => n.props.label === '归档插件输出')
+    logs.props.onChange({ currentTarget: { checked: true } })
+    await Promise.resolve()
+    assert.deepEqual(calls[0].slice(0, 3), ['/rpkg/usb/logs', 'PUT', { volume_id: 'selected', events: true, plugin_logs: true }])
+    const move = () => nodes('Button').find(n => flattenText(n).includes('移至 USB'))
+    move().props.onClick()
+    runner.render()
+    await nodes('Confirm')[0].props.task()
+    assert.deepEqual(calls[1].slice(0,3), ['/rpkg/runner/storage', 'PUT', { volume_id: 'selected', storage: 'usb', etag: 'rev' }])
+    for (const override of [{ active_volume: null }, { ejected: true }, { active_volume: { ...volume, read_only: true } }]) {
+      runner.render({ ...props, usb: { ...usb, ...override } })
+      assert.ok(!move() || move().props.disabled)
+    }
+  } finally {
+    runner.unmount()
+    globalThis.__pluginsApi = before
+    globalThis.__pmHarness = original
+  }
+})

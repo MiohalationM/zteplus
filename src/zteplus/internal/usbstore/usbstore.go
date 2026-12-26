@@ -157,8 +157,17 @@ func DiscoverVolumes(fs FSReader, stat StatFS) ([]Volume, error) {
 		byMount[mountPoint] = v
 	}
 
-	vols := make([]Volume, 0, len(byMount))
+	// Firmware can export the same partition through several mount paths.
+	// Prefer a writable/executable alias, with a stable lexical tie-break.
+	devices := make(map[string]Volume)
 	for _, v := range byMount {
+		old, ok := devices[v.Device]
+		if !ok || scoreVolume(v) > scoreVolume(old) || (scoreVolume(v) == scoreVolume(old) && v.MountPoint < old.MountPoint) {
+			devices[v.Device] = v
+		}
+	}
+	vols := make([]Volume, 0, len(devices))
+	for _, v := range devices {
 		vols = append(vols, v)
 	}
 	sort.Slice(vols, func(i, j int) bool {
@@ -186,52 +195,58 @@ func openMetaRoot(mountPoint string, create bool) (*os.Root, error) {
 	}
 	defer mountRoot.Close()
 
-	mountInfo, err := mountRoot.Stat(".")
+	return OpenDir(mountRoot, MetaDir, create)
+}
+
+// OpenDir pins a directory below an already verified root. Refuse links,
+// device crossings and replacements between the check and open.
+func OpenDir(parent *os.Root, name string, create bool) (*os.Root, error) {
+	parentInfo, err := parent.Stat(".")
 	if err != nil {
 		return nil, err
 	}
-	if !mountInfo.IsDir() {
-		return nil, fmt.Errorf("%w: %q 不是目录", ErrInvalidMountPoint, clean)
-	}
-
-	metaInfo, err := mountRoot.Lstat(MetaDir)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) || !create {
+	info, err := parent.Lstat(name)
+	if create && errors.Is(err, os.ErrNotExist) {
+		if e := parent.Mkdir(name, 0755); e != nil && !errors.Is(e, os.ErrExist) {
+			return nil, wrapWriteErr(e)
+		}
+		if err = SyncDir(parent, "."); err != nil {
 			return nil, err
 		}
-		if mkErr := mountRoot.Mkdir(MetaDir, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return nil, wrapWriteErr(mkErr)
-		}
-		metaInfo, err = mountRoot.Lstat(MetaDir)
-		if err != nil {
-			return nil, err
-		}
+		info, err = parent.Lstat(name)
 	}
-	if metaInfo.Mode()&os.ModeSymlink != 0 || !metaInfo.IsDir() {
-		return nil, fmt.Errorf("%w: %s 不是普通目录或为符号链接", ErrInvalidMountPoint, MetaDir)
+	if err != nil {
+		return nil, err
 	}
-	if same, known := sameDevice(mountInfo, metaInfo); known && !same {
-		return nil, fmt.Errorf("%w: %s 跨文件系统", ErrInvalidMountPoint, MetaDir)
+	if !info.IsDir() {
+		return nil, ErrInvalidMountPoint
 	}
+	if same, known := sameDevice(parentInfo, info); known && !same {
+		return nil, ErrInvalidMountPoint
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := dir.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		dir.Close()
+		return nil, ErrInvalidMountPoint
+	}
+	return dir, nil
+}
 
-	metaRoot, err := mountRoot.OpenRoot(MetaDir)
+// SyncDir tolerates filesystems without directory fsync.
+func SyncDir(root *os.Root, name string) error {
+	d, err := root.Open(name)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	openedInfo, err := metaRoot.Stat(".")
-	if err != nil {
-		_ = metaRoot.Close()
-		return nil, err
+	defer d.Close()
+	if err = d.Sync(); errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) {
+		return nil
 	}
-	if !openedInfo.IsDir() || !os.SameFile(metaInfo, openedInfo) {
-		_ = metaRoot.Close()
-		return nil, fmt.Errorf("%w: %s 在打开期间发生变化", ErrInvalidMountPoint, MetaDir)
-	}
-	if same, known := sameDevice(mountInfo, openedInfo); known && !same {
-		_ = metaRoot.Close()
-		return nil, fmt.Errorf("%w: %s 跨文件系统", ErrInvalidMountPoint, MetaDir)
-	}
-	return metaRoot, nil
+	return err
 }
 
 // OpenMetaRoot validates mountPoint, rejects symlinked or cross-filesystem
@@ -379,7 +394,7 @@ func BindVolume(mountPoint string, stat StatFS) (string, error) {
 		return "", err
 	}
 	id := hex.EncodeToString(buf[:])
-	if err := writeFilePortableRoot(metaRoot, VolumeIDFile, []byte(id+"\n")); err != nil {
+	if err := WriteFile(metaRoot, VolumeIDFile, []byte(id+"\n"), 0644); err != nil {
 		return "", wrapWriteErr(err)
 	}
 	return id, nil
@@ -403,6 +418,9 @@ func ResolveBoundVolume(vols []Volume, volumeID string) (Volume, bool) {
 			found = true
 			continue
 		}
+		if v.Device != best.Device {
+			return Volume{}, false
+		}
 		if scoreVolume(v) > scoreVolume(best) {
 			best = v
 		}
@@ -421,14 +439,14 @@ func scoreVolume(v Volume) int {
 	return score
 }
 
-func createTempInRoot(root *os.Root, prefix string) (*os.File, string, error) {
+func createTempInRoot(root *os.Root, prefix string, perm os.FileMode) (*os.File, string, error) {
 	for i := 0; i < 16; i++ {
 		var rnd [8]byte
 		if _, err := rand.Read(rnd[:]); err != nil {
 			return nil, "", err
 		}
 		name := prefix + hex.EncodeToString(rnd[:])
-		f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 		if err == nil {
 			return f, name, nil
 		}
@@ -440,7 +458,7 @@ func createTempInRoot(root *os.Root, prefix string) (*os.File, string, error) {
 }
 
 func probeWritableRoot(root *os.Root) error {
-	f, name, err := createTempInRoot(root, ".write-probe-")
+	f, name, err := createTempInRoot(root, ".write-probe-", 0600)
 	if err != nil {
 		return err
 	}
@@ -449,18 +467,18 @@ func probeWritableRoot(root *os.Root) error {
 	return errors.Join(closeErr, rmErr)
 }
 
-// writeFilePortableRoot writes data via temp file + fsync + rename inside root
+// WriteFile writes data via temp file + fsync + rename inside root
 // without failing when non-POSIX USB filesystems (exFAT/FAT32/NTFS) reject
 // chmod or directory fsync.
-func writeFilePortableRoot(root *os.Root, name string, data []byte) error {
-	f, tmp, err := createTempInRoot(root, "."+filepath.Base(name)+".tmp-")
+func WriteFile(root *os.Root, name string, data []byte, perm os.FileMode) error {
+	f, tmp, err := createTempInRoot(root, "."+filepath.Base(name)+".tmp-", perm)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		_ = root.Remove(tmp)
 	}()
-	_ = f.Chmod(0o644)
+	_ = f.Chmod(perm)
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		return err
@@ -475,11 +493,7 @@ func writeFilePortableRoot(root *os.Root, name string, data []byte) error {
 	if err := root.Rename(tmp, name); err != nil {
 		return err
 	}
-	if d, err := root.Open("."); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
+	return SyncDir(root, ".")
 }
 
 func wrapWriteErr(err error) error {

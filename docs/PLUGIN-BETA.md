@@ -23,6 +23,15 @@
 
 ---
 
+### USB 迁移与日志归档
+
+1. 完整版打开 **插件中心 → USB 存储**，选择原厂已经挂载的可写分区并绑定。弹窗每 2 秒刷新，同一设备的重复挂载只显示一次。
+2. 先在已安装列表停止插件，再选 **移至 USB** 或 **迁回机内**。当前包、回退版本和可写数据一起迁移，配置留在机内。核验、登记成功后才清理原件。迁移时保持供电和连接，完成后按需重新启动。声明必须使用 USB 的插件不能迁回，在线脚本请先迁回再编辑。
+3. **归档系统操作事件** 和 **归档插件输出** 分别开启，默认都关闭。文件位于 `.zteplus/logs/log-*.json`。同一段内，同一插件相同的脱敏消息合并并记录次数，系统事件保留各自序号。日志轮转保留最近 8 段，每段至多 1 MiB。输出可能含隐私信息，请勿通过共享目录公开。
+4. 拔盘前先点 **安全弹出**，再从原厂管理页弹出。意外拔盘后，重新接入原盘可补写内存中还保留的日志。超出缓冲容量、断电或重启可能丢失未写入的记录。
+
+相同来源、签名状态和内容的 USB 插件重复安装时，会先核验现有文件。核验成功后直接复用，保留旧版回退槽和正在运行的服务。可写数据库各自独立。
+
 ## 2. 原生网络接入与故障兜底
 
 - **可同时开启、重启自动恢复**：声明了 `network.dns_port` 与 `network.redirect_tcp_port` / `redirect_udp_port` 的插件可同时启用 DNS 上游转发和原生内核 `REDIRECT` 转发，且勾选「开机自启」后冷重启自动恢复，不再需要每次手动重连。
@@ -59,7 +68,7 @@
 ## 5. 管理接口概览
 
 - 完整版（`/api/v1`）：`GET /rpkg`、`GET /rpkg/placements`、`POST /rpkg/inspect`、`POST /rpkg/install`、`POST /rpkg/script`、`GET /rpkg/{id}/config`、`PUT /rpkg/{id}/config`、`GET/PUT/DELETE /rpkg/{id}/icon`、`POST /rpkg/{id}/{start|stop|restart|rollback|remove}`、`GET /rpkg/{id}/logs`、`POST /rpkg/{id}/action/{action}`、`ANY /rpkg-ui/{id}/{rest...}`；
-  - USB 外置存储（`v2.1` Beta）：`GET /rpkg/usb`、`POST /rpkg/usb/{bind|eject|unbind}`；
+  - USB 外置存储（Beta）支持 `GET /rpkg/usb`、`POST /rpkg/usb/{bind|eject|unbind}`、`PUT /rpkg/usb/logs` 和 `PUT /rpkg/{id}/storage`。
   - SDK 与环境上下文：`GET /rpkg-sdk/{theme.css|bridge.js|context}`；
   - 备份插件配方（`v2.1+`）：`GET /system/backup/plugin-recipes`、`POST /system/backup/plugin-recipes/{id}/apply`、`DELETE /system/backup/plugin-recipes`；
   - 社区市场：`POST /rpkg/market`、`GET /rpkg/market/progress` 与 `POST /rpkg/market/cancel`。

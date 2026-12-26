@@ -190,6 +190,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/rpkg", s.authRead(s.handleRPKGList))
 	mux.HandleFunc("GET /api/v1/rpkg/placements", s.authRead(s.handlePlacements))
 	mux.HandleFunc("GET /api/v1/rpkg/usb", s.authRead(s.handleRPKGUSBStatus))
+	mux.HandleFunc("PUT /api/v1/rpkg/usb/logs", s.authMutate(s.handleUSBLogs))
+	mux.HandleFunc("PUT /api/v1/rpkg/{id}/storage", s.authMutate(s.handleMoveStorage))
 	mux.HandleFunc("POST /api/v1/rpkg/usb/bind", s.authMutate(s.handleRPKGUSBBind))
 	mux.HandleFunc("POST /api/v1/rpkg/usb/eject", s.authMutate(s.handleRPKGUSBEject))
 	mux.HandleFunc("POST /api/v1/rpkg/usb/unbind", s.authMutate(s.handleRPKGUSBUnbind))
@@ -400,6 +402,10 @@ func (s *Server) sessionFrom(r *http.Request) (auth.Session, string, bool) {
 	return sess, c.Value, true
 }
 
+// Share each wrapper across routes. Inlining these registration helpers
+// duplicates their entire handler closures at every mux.HandleFunc call.
+//
+//go:noinline
 func (s *Server) authRead(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, token, ok := s.sessionFrom(r)
@@ -412,6 +418,7 @@ func (s *Server) authRead(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+//go:noinline
 func (s *Server) authMutate(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, token, ok := s.sessionFrom(r)

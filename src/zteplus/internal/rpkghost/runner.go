@@ -22,9 +22,10 @@ const logBufferBytes = 64 << 10 // 64 KiB stdout+stderr ring per plugin
 
 // logRing keeps the last N bytes of combined stdout/stderr in RAM.
 type logRing struct {
-	mu  sync.Mutex
-	buf []byte
-	max int
+	written, archived uint64
+	mu                sync.Mutex
+	buf               []byte
+	max               int
 }
 
 func newLogRing(max int) *logRing {
@@ -35,6 +36,7 @@ func (l *logRing) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n := len(p)
+	l.written += uint64(n)
 	if n >= l.max {
 		l.buf = append(l.buf[:0], p[n-l.max:]...)
 		return n, nil
@@ -56,6 +58,7 @@ func (l *logRing) String() string {
 func (l *logRing) Reset() {
 	l.mu.Lock()
 	l.buf = l.buf[:0]
+	l.archived = l.written
 	l.mu.Unlock()
 }
 

@@ -359,6 +359,13 @@ export type USBVolume = {
 }
 
 export type USBStorageStatus = {
+  ejected?: boolean
+  events?: boolean
+  plugin_logs?: boolean
+  log_error?: string
+  archived?: number
+  merged?: number
+  dropped_bytes?: number
   bound_volume_id?: string
   active_volume?: USBVolume
   volumes: USBVolume[]

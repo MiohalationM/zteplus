@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,6 +19,13 @@ import (
 // USBStorageStatus reports discovered external USB volumes and the currently
 // bound ZTEPlus extension volume (if any).
 type USBStorageStatus struct {
+	Events        bool              `json:"events"`
+	PluginLogs    bool              `json:"plugin_logs"`
+	Ejected       bool              `json:"ejected,omitempty"`
+	LogError      string            `json:"log_error,omitempty"`
+	Archived      uint64            `json:"archived,omitempty"`
+	Merged        uint64            `json:"merged,omitempty"`
+	DroppedBytes  uint64            `json:"dropped_bytes,omitempty"`
 	BoundVolumeID string            `json:"bound_volume_id,omitempty"`
 	ActiveVolume  *usbstore.Volume  `json:"active_volume,omitempty"`
 	Volumes       []usbstore.Volume `json:"volumes"`
@@ -84,7 +90,7 @@ func (a *App) invalidateUSBCache() {
 // ActiveUSBFreeSpace returns the free space in bytes of the currently bound
 // writable USB volume (using the 2s cached probe).
 func (a *App) ActiveUSBFreeSpace() (int64, bool) {
-	boundID := strings.TrimSpace(a.store.Get().Plugins.USBVolumeID)
+	boundID := strings.TrimSpace(a.store.Plugins().USBVolumeID)
 	if boundID == "" {
 		return 0, false
 	}
@@ -97,7 +103,7 @@ func (a *App) ActiveUSBFreeSpace() (int64, bool) {
 }
 
 func (a *App) activeUSBVolume() (mountPoint, volumeID string, execCapable bool) {
-	boundID := strings.TrimSpace(a.store.Get().Plugins.USBVolumeID)
+	boundID := strings.TrimSpace(a.store.Plugins().USBVolumeID)
 	if boundID == "" {
 		return "", "", false
 	}
@@ -111,17 +117,25 @@ func (a *App) activeUSBVolume() (mountPoint, volumeID string, execCapable bool) 
 
 // USBStorageStatus returns discovered external USB mounts and active binding state.
 func (a *App) USBStorageStatus() USBStorageStatus {
-	boundID := strings.TrimSpace(a.store.Get().Plugins.USBVolumeID)
+	settings := a.store.Plugins()
+	boundID := strings.TrimSpace(settings.USBVolumeID)
 	vols := a.discoverUSBVolumes(true)
 	if vols == nil {
 		vols = []usbstore.Volume{}
 	}
 	st := USBStorageStatus{
+		Events: settings.USBEvents, PluginLogs: settings.USBPluginLogs,
 		BoundVolumeID: boundID,
 		Volumes:       vols,
 		Beta:          true,
 	}
 	if boundID != "" {
+		a.usbBackupMu.Lock()
+		st.LogError, st.Archived, st.Merged, st.DroppedBytes = a.usbLog.problem, a.usbLog.archived, a.usbLog.merged, a.usbLog.lost
+		a.usbBackupMu.Unlock()
+		if m := a.pluginHost.signed.Load(); m != nil {
+			st.Ejected = m.IsVolumeEjected(boundID)
+		}
 		if vol, ok := usbstore.ResolveBoundVolume(vols, boundID); ok {
 			cp := vol
 			st.ActiveVolume = &cp
@@ -135,39 +149,16 @@ func (a *App) USBStorageStatus() USBStorageStatus {
 // and returns the confined *os.Root handle together with its path. Callers
 // must close the returned *os.Root.
 func (a *App) OpenUSBStageRoot() (*os.Root, string, error) {
-	boundID := strings.TrimSpace(a.store.Get().Plugins.USBVolumeID)
-	if boundID == "" {
-		return nil, "", rpkghost.ErrUSBUnavailable
-	}
-	if m := a.pluginHost.signed.Load(); m != nil && m.IsVolumeEjected(boundID) {
-		return nil, "", rpkghost.ErrUSBUnavailable
-	}
-	vols := a.discoverUSBVolumes(true)
-	vol, ok := usbstore.ResolveBoundVolume(vols, boundID)
-	if !ok || vol.ReadOnly {
-		return nil, "", rpkghost.ErrUSBUnavailable
-	}
-	metaRoot, err := usbstore.VerifyVolumeAt(vol.MountPoint, boundID)
+	vol, meta, err := a.verifyActiveUSBVolume()
 	if err != nil {
-		return nil, "", rpkghost.ErrUSBUnavailable
+		return nil, "", err
 	}
-	defer metaRoot.Close()
-	if fi, err := metaRoot.Lstat(".stage"); err == nil {
-		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-			return nil, "", errors.New("USB 暂存目录异常，拒绝写入符号链接或非目录")
-		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		if err := metaRoot.Mkdir(".stage", 0o755); err != nil {
-			return nil, "", fmt.Errorf("无法创建 USB 暂存目录: %w", err)
-		}
-	} else {
-		return nil, "", fmt.Errorf("检查 USB 暂存目录失败: %w", err)
-	}
-	stageRoot, err := metaRoot.OpenRoot(".stage")
+	defer meta.Close()
+	stage, err := rpkghost.OpenStorageDir(meta, ".stage", true)
 	if err != nil {
-		return nil, "", errors.New("USB 暂存目录异常，拒绝写入符号链接或非目录")
+		return nil, "", err
 	}
-	return stageRoot, filepath.Join(vol.MountPoint, usbstore.MetaDir, ".stage"), nil
+	return stage, filepath.Join(vol.MountPoint, usbstore.MetaDir, ".stage"), nil
 }
 
 // ActiveUSBStageDir re-probes and verifies the bound USB volume live, ensures
@@ -229,7 +220,7 @@ func (a *App) BindUSBVolume(mountPoint string) (USBStorageStatus, error) {
 	if matched.ReadOnly {
 		return USBStorageStatus{}, usbstore.ErrReadOnly
 	}
-	if prevID := strings.TrimSpace(a.store.Get().Plugins.USBVolumeID); prevID != "" && prevID != matched.VolumeID {
+	if prevID := strings.TrimSpace(a.store.Plugins().USBVolumeID); prevID != "" && prevID != matched.VolumeID {
 		if _, prevActive := usbstore.ResolveBoundVolume(vols, prevID); prevActive {
 			return USBStorageStatus{}, errors.New("请先解除当前 USB 扩展盘绑定后再更换新卷")
 		}
@@ -244,6 +235,9 @@ func (a *App) BindUSBVolume(mountPoint string) (USBStorageStatus, error) {
 		return USBStorageStatus{}, err
 	}
 	if err := a.store.Update(func(c *config.Config) error {
+		if c.Plugins.USBVolumeID != volID {
+			c.Plugins.USBEvents, c.Plugins.USBPluginLogs = false, false
+		}
 		c.Plugins.USBVolumeID = volID
 		return nil
 	}); err != nil {
@@ -254,6 +248,8 @@ func (a *App) BindUSBVolume(mountPoint string) (USBStorageStatus, error) {
 }
 
 func (a *App) ejectUSBVolumeWithWork(ctx context.Context, emitDetached bool) error {
+	a.usbBackupMu.Lock()
+	defer a.usbBackupMu.Unlock()
 	h := &a.pluginHost
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -263,7 +259,18 @@ func (a *App) ejectUSBVolumeWithWork(ctx context.Context, emitDetached bool) err
 	}
 	_, volID, _ := a.activeUSBVolume()
 	alreadyEjected := volID != "" && m.IsVolumeEjected(volID)
+	var vol usbstore.Volume
+	var meta *os.Root
+	if p := a.store.Plugins(); !alreadyEjected && volID != "" && (p.USBEvents || p.USBPluginLogs) {
+		vol, meta, _ = a.verifyActiveUSBVolume()
+	}
 	err := m.EjectUSB(ctx)
+	if meta != nil {
+		if write := a.pendingUSBLogs(m); write != nil {
+			write(vol, meta)
+		}
+		meta.Close()
+	}
 	if err == nil {
 		a.hostEvents.mu.Lock()
 		a.hostEvents.lastPublishedUSBID = ""
@@ -306,6 +313,7 @@ func (a *App) UnbindUSBVolume(ctx context.Context) (USBStorageStatus, error) {
 	}
 	if err := a.store.Update(func(c *config.Config) error {
 		c.Plugins.USBVolumeID = ""
+		c.Plugins.USBEvents, c.Plugins.USBPluginLogs = false, false
 		return nil
 	}); err != nil {
 		return USBStorageStatus{}, err
@@ -338,4 +346,28 @@ func (a *App) RPKGInstallWithOptions(ctx context.Context, r io.ReaderAt, size in
 	item, err := m.InstallWithOptions(ctx, r, size, key, repo, assetID, opts)
 	a.recordOutcome("plugin.install", err)
 	return item, err
+}
+
+// RPKGMoveStorage serializes copies with uploads, USB backups, logs and eject.
+func (a *App) RPKGMoveStorage(ctx context.Context, id, etag, target, volume string) (rpkghost.Item, error) {
+	release, ok := a.TryPackageWork()
+	if !ok {
+		return rpkghost.Item{}, rpkghost.ErrBusy
+	}
+	defer release()
+	a.usbBackupMu.Lock()
+	defer a.usbBackupMu.Unlock()
+	h := &a.pluginHost
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m := h.signed.Load()
+	if m == nil {
+		return rpkghost.Item{}, rpkghost.ErrUnavailable
+	}
+	if volume == "" || volume != a.store.Plugins().USBVolumeID {
+		return rpkghost.Item{}, rpkghost.ErrUSBUnavailable
+	}
+	a.invalidateUSBCache()
+	defer a.invalidateStorage()
+	return m.MoveStorage(ctx, id, etag, target)
 }

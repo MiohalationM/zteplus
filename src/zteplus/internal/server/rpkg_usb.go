@@ -159,3 +159,55 @@ func (s *Server) handleBackupPluginRecipesClear(w http.ResponseWriter, _ *http.R
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
+
+func (s *Server) handleUSBLogs(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.be.(interface {
+		SetUSBLogs(string, bool, bool) error
+	})
+	if !ok {
+		writeError(w, 501, "not_supported", "当前环境不支持 USB 日志")
+		return
+	}
+	var req struct {
+		Volume  string `json:"volume_id"`
+		Events  bool   `json:"events"`
+		Plugins bool   `json:"plugin_logs"`
+	}
+	if !decodeJSON(w, r, &req, 1024) {
+		return
+	}
+	if err := b.SetUSBLogs(req.Volume, req.Events, req.Plugins); err != nil {
+		writeError(w, 409, "usb_logs", err.Error())
+		return
+	}
+	s.handleRPKGUSBStatus(w, r)
+}
+
+func (s *Server) handleMoveStorage(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.be.(interface {
+		RPKGMoveStorage(context.Context, string, string, string, string) (rpkghost.Item, error)
+	})
+	if !ok {
+		writeError(w, 501, "not_supported", "当前环境不支持迁移")
+		return
+	}
+	var req struct {
+		Volume  string `json:"volume_id"`
+		Storage string `json:"storage"`
+		ETag    string `json:"etag"`
+	}
+	if !decodeJSON(w, r, &req, 1024) {
+		return
+	}
+	if !s.rpkgGate.TryLock() {
+		writeError(w, 409, "busy", rpkghost.ErrBusy.Error())
+		return
+	}
+	defer s.rpkgGate.Unlock()
+	item, err := b.RPKGMoveStorage(r.Context(), r.PathValue("id"), req.ETag, req.Storage, req.Volume)
+	if err != nil {
+		writeError(w, 409, "usb_move", err.Error())
+		return
+	}
+	writeJSON(w, 200, item)
+}

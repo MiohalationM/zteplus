@@ -59,16 +59,19 @@ type FileEntry struct {
 
 // Report is the result of inspecting, packing, or extracting an .rpkg file.
 type Report struct {
-	Manifest           Manifest    `json:"manifest"`
-	Schema             *UISchema   `json:"schema,omitempty"`
-	Files              []FileEntry `json:"files"`
-	PackageBytes       int64       `json:"package_bytes"`
-	ExpandedBytes      int64       `json:"expanded_bytes"`
-	EstimatedDiskBytes int64       `json:"estimated_disk_bytes,omitempty"`
-	SHA256             string      `json:"package_sha256"`
-	SignatureStatus    string      `json:"signature_status"` // verified | signed_unverified | unsigned
-	Publisher          string      `json:"publisher,omitempty"`
-	Warnings           []string    `json:"warnings,omitempty"`
+	// Reuse the hashes already computed during inspection to recognize
+	// identical payloads independent of tar order and gzip metadata.
+	FileDigests        map[string]string `json:"-"`
+	Manifest           Manifest          `json:"manifest"`
+	Schema             *UISchema         `json:"schema,omitempty"`
+	Files              []FileEntry       `json:"files"`
+	PackageBytes       int64             `json:"package_bytes"`
+	ExpandedBytes      int64             `json:"expanded_bytes"`
+	EstimatedDiskBytes int64             `json:"estimated_disk_bytes,omitempty"`
+	SHA256             string            `json:"package_sha256"`
+	SignatureStatus    string            `json:"signature_status"` // verified | signed_unverified | unsigned
+	Publisher          string            `json:"publisher,omitempty"`
+	Warnings           []string          `json:"warnings,omitempty"`
 }
 
 // PackOptions controls deterministic .rpkg creation.
@@ -536,7 +539,16 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 		warnings = append(warnings, "该插件需要外接 USB 扩展存储，请先挂载可用 USB 卷后再安装")
 	}
 
+	if dstDir == "" {
+		digests["manifest.json"] = Digest(manifestRaw)
+		if fileSet["signature.sig"] {
+			digests["signature.sig"] = Digest(sigRaw)
+		}
+	} else {
+		digests = nil
+	}
 	return &Report{
+		FileDigests:        digests,
 		Manifest:           m,
 		Schema:             schema,
 		Files:              files,
