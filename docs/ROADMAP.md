@@ -2,7 +2,7 @@
 
 **ZTEPlus 是面向自有中兴零售路由器的零刷机本地管理与扩展平台。** 家庭用户在不替换原厂固件的前提下，完整保留原厂 Wi-Fi 驱动与 FFE/NPU 硬件加速，获得严格可逆的安装与恢复、全屋加密 DNS（DoT/DoH）与本地隐私/恶意/追踪域名过滤、设备管控、`.rpkg` 常驻插件生态与 AI MCP 运维能力。
 
-> **当前版本与机型基线**：线上公开发行基线为 **`v2.3.1`**（主程序正式版，插件生态与 USB 外置存储标注 Beta），已完成 **11 款**中兴零售机型登记（其中 **10 款**完成全链路真机闭环验收）与 `ZTEPlus-Lite 0.2.0-beta` ARM64/ARMv5 双架构演进。
+> **当前版本与机型基线**：线上公开发行基线为 **`v2.3.2`**（主程序正式版，插件生态与 USB 外置存储标注 Beta），已完成 **11 款**中兴零售机型登记（其中 **10 款**完成全链路真机闭环验收）与 `ZTEPlus-Lite 0.2.0-beta` ARM64/ARMv5 双架构演进。
 
 | 阅读目的 | 入口 |
 | :--- | :--- |
@@ -10,7 +10,7 @@
 | 安装、卸载与紧急救援 | [安装与恢复指南](INSTALL-AND-RESTORE.md) · [ZTEPlus 工具箱](../companion/README.md) |
 | 了解控制面与工具箱设计 | [总体架构设计](design/ARCHITECTURE-DESIGN.md) · [四端工具箱架构](design/COMPANION-ARCHITECTURE.md) |
 | 查阅插件包格式、权限与救援 | [插件 Beta 操作手册](PLUGIN-BETA.md) · [RPKG v1/v1.1/v1.2](design/RPKG-V1.md) · [插件生态与长期兼容](design/PLUGIN-ECOSYSTEM.md) |
-| 查阅历史版本变更与验收记录 | [发行说明（v2.0.0–v2.3.1）](versions/README.md) · [机主复验回执](design/DEVICE-VALIDATION.md) |
+| 查阅历史版本变更与验收记录 | [发行说明（v2.0.0–v2.3.2）](versions/README.md) · [机主复验回执](design/DEVICE-VALIDATION.md) |
 | 本机诊断、自动化与 AI 运维 | [健康中心与自动化](AUTOMATION.md) · [面板、事件时间线与 MCP](design/CONSOLE-AND-TIMELINE.md) |
 
 ---
@@ -81,7 +81,7 @@
 
 ## 5. 当前控制面、工具箱与已发布里程碑
 
-### 5.1 已发布版本演进（`v2.0.0` → `v2.3.1`）
+### 5.1 已发布版本演进（`v2.0.0` → `v2.3.2`）
 
 | 里程碑 | 核心交付 | 状态 |
 | :--- | :--- | :---: |
