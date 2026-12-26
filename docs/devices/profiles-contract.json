@@ -91,6 +91,18 @@
       "autostart": "owdpts"
     },
     {
+      "id": "sr6211",
+      "board": "SR6211",
+      "aliases": [
+        "AX5400Pro+",
+        "AX5400 Pro+",
+        "中兴AX5400Pro+"
+      ],
+      "min_firmware": "V1.0.0.7B6.8000",
+      "support_tier": "lite_beta",
+      "autostart": "owdpts"
+    },
+    {
       "id": "sr6001t",
       "board": "SR6001T",
       "aliases": [

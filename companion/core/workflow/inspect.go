@@ -415,7 +415,7 @@ func appendPluginPlatformNotice(res *InspectResult, profile ztecfg.DeviceProfile
 		}
 		if profile.StaticDropbearARM64 {
 			res.Warnings = append(res.Warnings,
-				fmt.Sprintf("%s为 Beta 轻量增强模式（ARM64）：支持持久公钥 SSH 与 ZTEPlus-Lite 轻量面板（加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU）；无 /Plugin 分区且受 /status 与 256 MiB 内存限制，不含 AI MCP 与原厂底层调优", name))
+				fmt.Sprintf("%s为 Beta 轻量增强模式（ARM64）：支持持久公钥 SSH 与 ZTEPlus-Lite 轻量面板（加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU）；无 /Plugin 分区且受 /status 与可用内存限制，不含 AI MCP 与原厂底层调优", name))
 			return
 		}
 		res.Warnings = append(res.Warnings,

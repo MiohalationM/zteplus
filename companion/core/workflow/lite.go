@@ -179,9 +179,6 @@ RUN=/tmp/zteplus-lite/bin
 LOG=/var/log/zteplus-lite-ssh.log
 PIDFILE=/var/run/dropbear-lite.pid
 
-[ -d /var/log ] || mkdir -p /var/log
-mkdir -p "$RUN"
-
 rotate_log() {
     _target="$1"
     if [ -f "$_target" ]; then
@@ -193,7 +190,6 @@ rotate_log() {
         esac
     fi
 }
-rotate_log "$LOG"
 
 md5_of() {
     line=$(md5sum "$1" 2>/dev/null || /lxc/lxclower/bin/busybox md5sum "$1" 2>/dev/null) || return 1
@@ -223,6 +219,53 @@ running() {
     done
     return 1
 }
+
+detect_lan_ip() {
+    _ip=$(ifconfig br0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
+    [ -n "$_ip" ] || _ip=$(ifconfig br0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p')
+    [ -n "$_ip" ] || _ip=$(ip -4 addr show br0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p')
+    printf '%s' "$_ip"
+}
+
+start_dropbear() {
+    _lip="$1"
+    running && return 0
+    rm -f "$PIDFILE"
+    HOME=/root setsid /bin/sh -c 'echo "$$" > "$1"; shift; exec "$@"' _ "$PIDFILE" "$RUN/dropbear" \
+        -r "$BASE/host_ed25519" \
+        -D "$BASE" \
+        -p "$_lip:22" -p 127.0.0.1:22 \
+        -P "$PIDFILE" \
+        -s </dev/null >/dev/null 2>&1 &
+    echo "dropbear: start requested on $_lip:22 (pid $!)"
+}
+
+if [ "$1" = "--wait-lan" ]; then
+    {
+        WAIT=0
+        LANIP=""
+        while [ "$WAIT" -lt 90 ]; do
+            [ -x "$RUN/dropbear" ] && [ -s "$BASE/authorized_keys" ] || exit 0
+            running && exit 0
+            LANIP=$(detect_lan_ip)
+            [ -n "$LANIP" ] && break
+            WAIT=$((WAIT + 1))
+            sleep 2
+        done
+        [ -x "$RUN/dropbear" ] && [ -s "$BASE/authorized_keys" ] || exit 0
+        running && exit 0
+        if [ -z "$LANIP" ]; then
+            LANIP=192.168.5.1
+            echo "dropbear: br0 IPv4 still absent after deferred wait; falling back to $LANIP"
+        fi
+        start_dropbear "$LANIP"
+    } >>"$LOG" 2>&1
+    exit 0
+fi
+
+[ -d /var/log ] || mkdir -p /var/log
+mkdir -p "$RUN"
+rotate_log "$LOG"
 
 sync_dev_nodes() (
     src_dir="$1"
@@ -296,21 +339,20 @@ sync_dev_nodes() (
         WAIT=0
         LANIP=""
         while [ "$WAIT" -lt 60 ]; do
-            LANIP=$(ifconfig br0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
-            [ -n "$LANIP" ] || LANIP=$(ifconfig br0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p')
+            LANIP=$(detect_lan_ip)
             [ -n "$LANIP" ] && break
             WAIT=$((WAIT + 1))
             sleep 1
         done
-        [ -n "$LANIP" ] || LANIP=192.168.5.1
-        rm -f "$PIDFILE"
-        HOME=/root setsid /bin/sh -c 'echo "$$" > "$1"; shift; exec "$@"' _ "$PIDFILE" "$RUN/dropbear" \
-            -r "$BASE/host_ed25519" \
-            -D "$BASE" \
-            -p "$LANIP:22" -p 127.0.0.1:22 \
-            -P "$PIDFILE" \
-            -s </dev/null >/dev/null 2>&1 &
-        echo "dropbear: start requested on $LANIP:22 (pid $!)"
+        if [ -n "$LANIP" ]; then
+            start_dropbear "$LANIP"
+        else
+            # Some models (e.g. ZXSLC SR6211) invoke owdplugind before br0 receives
+            # its IPv4 address. Detach a LAN-only waiter via setsid so start.sh
+            # does not block zteplus-lite and Dropbear never binds wildcard :22.
+            echo "dropbear: br0 IPv4 not ready after 60s; deferring LAN-only start"
+            setsid /bin/sh "$BASE/start.sh" --wait-lan </dev/null >>"$LOG" 2>&1 &
+        fi
     fi
 } >>"$LOG" 2>&1
 `

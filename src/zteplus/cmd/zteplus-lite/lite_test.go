@@ -3608,6 +3608,9 @@ func TestSR6110IdentityTempMemUUAndUI(t *testing.T) {
 	}{
 		{"sr6110_devinfo_only", "ZXSLC SR6110", "", "", "AX3000 Pro+ / ZXSLC SR6110"},
 		{"sr6110_boardtype_only", "", "ZTE 133", "SR6110", "AX3000 Pro+ / ZXSLC SR6110"},
+		{"sr6211_devinfo_with_shared_board", "ZXSLC SR6211", "", "E3630V10a", "AX5400 Pro+ / ZXSLC SR6211"},
+		{"sr6211_boardtype_only", "", "ZTE ZX279132", "SR6211", "AX5400 Pro+ / ZXSLC SR6211"},
+		{"shared_e3630_board_not_sr6211", "", "ZTE ZX279132", "E3630V10a", "E3630V10a"},
 		{"e2631_devinfo_and_board", "ZXHN E2631", "ZTE ZX279128S", "E1630", "AX3000 / ZXHN E2631"},
 		{"e2631_boardtype_only", "", "ZTE ZX279128S", "E1630", "AX3000 / ZXHN E2631"},
 		{"unknown_devinfo", "ZXHN-TEST", "", "", "ZXHN-TEST"},
@@ -3619,13 +3622,13 @@ func TestSR6110IdentityTempMemUUAndUI(t *testing.T) {
 		}
 	}
 
-	// 4. UI copy covers both E2631 and SR6110 without 32-bit-only or hardcoded armv5 wording.
+	// 4. UI copy covers E2631, SR6110, and SR6211 without 32-bit-only or hardcoded armv5 wording.
 	htmlStr := string(uiHTML)
 	if strings.Contains(htmlStr, "32 位 ARM") {
 		t.Fatal("ui.html still contains 32-bit-only wording")
 	}
-	if !strings.Contains(htmlStr, "ZXHN E2631") || !strings.Contains(htmlStr, "ZXSLC SR6110") {
-		t.Fatalf("ui.html subtitle should cover both ZXHN E2631 and ZXSLC SR6110")
+	if !strings.Contains(htmlStr, "ZXHN E2631") || !strings.Contains(htmlStr, "ZXSLC SR6110") || !strings.Contains(htmlStr, "ZXSLC SR6211") {
+		t.Fatalf("ui.html subtitle should cover ZXHN E2631, ZXSLC SR6110, and ZXSLC SR6211")
 	}
 	if strings.Contains(string(appJS), "可上传 armv5 / any") {
 		t.Fatal("app.js still hardcodes armv5 in empty slot prompt")
