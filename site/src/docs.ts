@@ -65,7 +65,7 @@ const groups: DocGroup[] = [
       { file: 'docs/PLUGIN-BETA.md', title: '插件安装与救援', summary: '通过市场或本地包安装插件，含 USB 外置存储、配置配方恢复与一键救援' },
       { file: 'skills/zteplus-router/SKILL.md', title: 'AI 运维与 MCP 接入', summary: '3 步接入 AI 客户端，只读诊断与授权调优路由器' },
       { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '8 款 MIT 官方插件源码、官方公共组件与社区市场发布指南' },
-      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.3.2 / v2.3.1 / v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
+      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.3.3 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
     ],
   },
   {
@@ -112,6 +112,7 @@ const groups: DocGroup[] = [
       { file: 'docs/design/COMPANION-ARCHITECTURE.md', title: '工具箱架构', summary: '四端统一核心、冷备校验与离线恢复流程' },
       { file: 'web/README.md', title: 'Web 控制台', summary: 'Preact + Vite 离线构建与体积预算规范' },
       { file: 'tools/README.md', title: '离线核验与只读巡检', summary: '零 pip 依赖 Python 校验脚本与静态 Dropbear 构建' },
+      { file: 'docs/versions/v2.3.3.md', title: 'v2.3.3 发行说明', summary: 'AX5400 Pro+ 轻量版 ARM64 适配、设备手动选图标、内置过滤规则多线回退与错误诊断、ZTEPlus-Lite 0.2.1-beta' },
       { file: 'docs/versions/v2.3.2.md', title: 'v2.3.2 发行说明', summary: 'EasyMesh 子路由状态展示、双 WAN 分出口 DNS 与独立测速、系统页自动检查更新、升级内存临时放宽、兼容 Fake-IP 与旧版 SSH 红灯修复' },
       { file: 'docs/versions/v2.3.1.md', title: 'v2.3.1 发行说明', summary: '在线升级空间预检与醒目报错、远程访问加载过渡与资源缓存、侧边栏零闪烁、插件根证书注入与官方插件加速' },
       { file: 'docs/versions/v2.3.0.md', title: 'v2.3.0 发行说明', summary: '新增星云 MAX、AX3000 Pro+、AX3000T 与 AX1500 适配、双 WAN 实时流量、USB 配置同步、256M 过滤门槛优化与全栈稳定性修复' },

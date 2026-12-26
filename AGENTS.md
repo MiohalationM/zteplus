@@ -40,7 +40,7 @@ docs/             # 文档中心（docs/README.md、安装恢复、兼容矩阵�
 修改任何文件前，先阅读：
 - `skills/zteplus-device-adapt/SKILL.md`（AI 新机型适配标准工作流与三层架构分诊清单）
 - `docs/DEVICE-ADAPTATION.md`（完整 Tier 1 / Tier 2 适配规范与采集命令）
-- `docs/devices/CASE-STUDY-SR7410.md`（BE7200 Pro+ 真机双阶段适配与三层多机型架构实战案例）与 `docs/devices/README.md`（11 款已登记机型真机硬件档案索引）
+- `docs/devices/CASE-STUDY-SR7410.md`（BE7200 Pro+ 真机双阶段适配与三层多机型架构实战案例）与 `docs/devices/README.md`（12 款已登记机型真机硬件档案索引）
 - `docs/COMPATIBILITY.md`（现有兼容性矩阵）
 - `companion/core/ztecfg/profile.go`、`keys.go`、`telnet.go`、`container.go`
 - `companion/core/workflow/device.go`、`backup.go`、`ssh.go`、`restore.go`

@@ -4,7 +4,7 @@ export const MiB = 1024 * 1024
 export const iso = (offset = 0) => new Date(Date.now() + offset * 1000).toISOString()
 export const now = () => Math.floor(Date.now() / 1000)
 export const model = '巡天 BE5100 · ZXSLC SR7100'
-export const version = '2.3.2'
+export const version = '2.3.3'
 export const boot = now() - 319206
 export type Body = Record<string, any>
 export type RequestData = { path: string; method: string; body: Body; query: URLSearchParams }
@@ -21,6 +21,7 @@ const names = [
 const loads = [6, 18, 28, 7, 5, 3, 0.4, 0]
 export const devices: (Device & { limit?: number })[] = names.map((alias, i) => ({
   alias,
+  icon: i === 7 ? 'smarthome' : undefined,
   mac: '02:00:00:00:00:' + String(i + 10),
   ip: '192.168.5.' + (21 + i),
   hostname: 'home-' + (i + 1),
