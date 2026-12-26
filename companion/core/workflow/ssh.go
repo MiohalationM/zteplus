@@ -344,10 +344,11 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 	if res.PreExistingDir && startup.ready &&
 		opts.DropbearPath == "" && opts.DropbearURL == "" &&
 		!opts.ReplaceAllKeys && !opts.ForceReinstall {
-		probeCmd := fmt.Sprintf("test -x %s/dropbear && test -x %s/start.sh && test -x %s/start.sh && echo ready || echo missing",
-			SSH32Dir, SSH32Dir, SSH32AppDir)
+		probeCmd := fmt.Sprintf("test -x %s/dropbear && test -x %s/start.sh && grep 'sync_dev_nodes' %s/start.sh >/dev/null 2>&1 && test -x %s/start.sh && echo ready || echo missing",
+			SSH32Dir, SSH32Dir, SSH32Dir, SSH32AppDir)
 		if startup.qduu {
-			probeCmd = "test -x " + SSH32Dir + "/dropbear && test -x " + SSH32Dir + "/start.sh && echo ready || echo missing"
+			probeCmd = fmt.Sprintf("test -x %s/dropbear && test -x %s/start.sh && grep 'sync_dev_nodes' %s/start.sh >/dev/null 2>&1 && echo ready || echo missing",
+				SSH32Dir, SSH32Dir, SSH32Dir)
 		}
 		if probeOut, _, probeCode, probeErr := write.Run(ctx, probeCmd); probeErr == nil && probeCode == 0 && strings.TrimSpace(probeOut) == "ready" {
 			fastPathReady = true

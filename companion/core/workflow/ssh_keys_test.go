@@ -13,7 +13,7 @@ import (
 	"zteplus-companion/core/sshclient"
 )
 
-const fastPathProbeCmd = "test -x " + SSH32Dir + "/dropbear && test -x " + SSH32Dir + "/start.sh && test -x " + SSH32AppDir + "/start.sh && echo ready || echo missing"
+const fastPathProbeCmd = "test -x " + SSH32Dir + "/dropbear && test -x " + SSH32Dir + "/start.sh && grep 'sync_dev_nodes' " + SSH32Dir + "/start.sh >/dev/null 2>&1 && test -x " + SSH32AppDir + "/start.sh && echo ready || echo missing"
 
 func seedPreExistingHealthySSH32(t *testing.T, sh *fakeShell, existingKeyLine string) {
 	t.Helper()
@@ -239,6 +239,51 @@ func TestSetupSSHFastPathSkippedOnForceReinstallOrReplaceAllKeys(t *testing.T) {
 				t.Fatalf("%s did not re-upload dropbear", tc.name)
 			}
 		})
+	}
+}
+
+func TestSetupSSHFastPathSkippedOnLegacyDevtmpfsScript(t *testing.T) {
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	env := newTestEnv(t)
+	firstKP, err := sshclient.GenerateEd25519Keypair("device-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstLine, err := sshclient.AuthorizedKeysLine(firstKP.PublicKeyLine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedPreExistingHealthySSH32(t, env.shell, firstLine)
+	// Simulate pre-v2.2.0 SSH-only install whose start.sh mounts devtmpfs
+	// without sync_dev_nodes (causing red LED / missing /dev/boardcfg).
+	env.shell.files[SSH32Dir+"/start.sh"] = []byte("#!/bin/sh\nmount -t devtmpfs devtmpfs /dev\n")
+	env.shell.commands[fastPathProbeCmd] = fakeResult{stdout: "missing\n", code: 0}
+
+	res, err := SetupSSH(context.Background(), env.req(), env.deps, SetupSSHOptions{LockUpgrade: true}, env.emit())
+	if err != nil {
+		t.Fatalf("SetupSSH legacy script upgrade: %v", err)
+	}
+	if res.FastPathUsed {
+		t.Fatal("legacy start.sh without sync_dev_nodes must bypass fast-path and redeploy")
+	}
+	if !strings.Contains(string(env.shell.files[SSH32Dir+"/start.sh"]), "sync_dev_nodes") {
+		t.Fatalf("upgraded start.sh missing sync_dev_nodes: %q", string(env.shell.files[SSH32Dir+"/start.sh"]))
+	}
+	if !env.shell.wroteCommand("/bin/sh " + SSH32Dir + "/start.sh") {
+		t.Fatalf("expected upgraded start.sh to be executed to heal shadowed /dev: %v", env.shell.seen)
+	}
+	// Existing key must still be preserved.
+	authLines := nonEmptyLines(string(env.shell.files[SSH32Dir+"/dbd/authorized_keys"]))
+	if len(authLines) < 1 || authLines[0] != firstLine {
+		t.Fatalf("authorized_keys lost existing key: %q", authLines)
 	}
 }
 

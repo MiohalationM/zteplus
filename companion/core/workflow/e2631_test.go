@@ -356,7 +356,8 @@ func (s *liteFakeShell) Run(_ context.Context, cmd string) (string, string, int,
 		}
 		return "absent\n", "", 0, nil
 	case strings.Contains(cmd, "test -s ") && strings.Contains(cmd, "echo ready || echo missing"):
-		if len(s.files[liteDropbearXZPath]) > 0 && len(s.files[liteSSHStartPath]) > 0 && len(s.files[LiteHookDir+"/start.sh"]) > 0 {
+		if len(s.files[liteDropbearXZPath]) > 0 && len(s.files[liteSSHStartPath]) > 0 && len(s.files[LiteHookDir+"/start.sh"]) > 0 &&
+			(!strings.Contains(cmd, "sync_dev_nodes") || strings.Contains(string(s.files[liteSSHStartPath]), "sync_dev_nodes")) {
 			return "ready\n", "", 0, nil
 		}
 		return "missing\n", "", 0, nil

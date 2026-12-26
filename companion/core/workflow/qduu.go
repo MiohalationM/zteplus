@@ -1306,8 +1306,8 @@ func setupStaticARM64SSH(
 	if res.PreExistingDir && startup.ready &&
 		opts.DropbearPath == "" && opts.DropbearURL == "" &&
 		!opts.ReplaceAllKeys && !opts.ForceReinstall {
-		probeCmd := fmt.Sprintf("test -x %s/dropbear && test -x %s/start.sh && echo ready || echo missing",
-			SSH32Dir, SSH32Dir)
+		probeCmd := fmt.Sprintf("test -x %s/dropbear && test -x %s/start.sh && grep 'sync_dev_nodes' %s/start.sh >/dev/null 2>&1 && echo ready || echo missing",
+			SSH32Dir, SSH32Dir, SSH32Dir)
 		if !profile.UsesQDUUAutostart() {
 			probeCmd = "test -x " + SSH32AppDir + "/start.sh && " + probeCmd
 		}

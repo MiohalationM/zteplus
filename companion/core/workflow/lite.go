@@ -1542,8 +1542,8 @@ func setupSSHLiteCore(
 	if res.PreExistingDir && hookExists &&
 		opts.DropbearPath == "" && opts.DropbearURL == "" &&
 		!opts.ReplaceAllKeys && !opts.ForceReinstall {
-		probeCmd := fmt.Sprintf("test -s %s && test -x %s && test -x %s && echo ready || echo missing",
-			shellQuote(liteDropbearXZPath), shellQuote(liteSSHStartPath), shellQuote(LiteHookDir+"/start.sh"))
+		probeCmd := fmt.Sprintf("test -s %s && test -x %s && grep 'sync_dev_nodes' %s >/dev/null 2>&1 && test -x %s && echo ready || echo missing",
+			shellQuote(liteDropbearXZPath), shellQuote(liteSSHStartPath), shellQuote(liteSSHStartPath), shellQuote(LiteHookDir+"/start.sh"))
 		if probeOut, _, probeCode, probeErr := write.Run(ctx, probeCmd); probeErr == nil && probeCode == 0 && strings.TrimSpace(probeOut) == "ready" {
 			fastPathReady = true
 		}
