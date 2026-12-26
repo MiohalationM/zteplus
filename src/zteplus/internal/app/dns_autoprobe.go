@@ -284,7 +284,7 @@ func (a *App) runDNSAutoProbe(ctx context.Context, scheduled bool) {
 	}
 
 	// Step 1: Full probe + WAN-offline guard.
-	targets, err := a.probeTargets(cfg, nil)
+	targets, err := a.probeTargets(cfg, server.DNSProbeRequest{})
 	if err != nil || len(targets) == 0 {
 		record("failed", "没有可测速的上游", now, time.Time{}, now.Add(interval))
 		return

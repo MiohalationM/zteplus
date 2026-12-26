@@ -271,7 +271,7 @@ func (a *App) checkUpdateTmpfsSpace(runtimeDir string, need int64) error {
 		}
 	}
 	if free < totalNeed {
-		if grown, ok := a.growRuntimeTmpfs(runtimeDir, totalNeed-free); ok {
+		if grown, ok := a.growRuntimeTmpfs(runtimeDir, totalNeed-free, need); ok {
 			if refreshed, rerr := a.runtimeFree(runtimeDir); rerr == nil {
 				free = refreshed
 			}
@@ -292,7 +292,10 @@ func (a *App) checkUpdateTmpfsSpace(runtimeDir string, need int64) error {
 // growRuntimeTmpfs raises the runtime tmpfs cap by the shortfall (plus slack)
 // when MemAvailable stays above updateTmpfsGrowMemFloor afterwards. Compact
 // 256M routers never qualify. Returns the new cap on success.
-func (a *App) growRuntimeTmpfs(runtimeDir string, shortfall int64) (int64, bool) {
+func (a *App) growRuntimeTmpfs(runtimeDir string, shortfall, need int64) (int64, bool) {
+	if a.compactTier() {
+		return 0, false
+	}
 	grow := a.opts.RuntimeTmpfsGrow
 	if grow == nil {
 		if a.opts.RuntimeFreeSpace != nil {
@@ -310,7 +313,7 @@ func (a *App) growRuntimeTmpfs(runtimeDir string, shortfall int64) (int64, bool)
 		return 0, false
 	}
 	avail, err := memAvail()
-	if err != nil || avail-extra < updateTmpfsGrowMemFloor {
+	if err != nil || avail-max(extra, need) < updateTmpfsGrowMemFloor {
 		return 0, false
 	}
 	newSize, err := grow(runtimeDir, extra)
@@ -2295,7 +2298,8 @@ func (a *App) CheckUpdate(ctx context.Context, manifestURL string) (server.Updat
 	man, _, err := a.fetchVerifiedUpdateManifest(checkCtx, rawURL, a.updatePublicKeyPath(cfg))
 	if err != nil {
 		a.updateMu.Lock()
-		if a.updateCheckGen == gen && a.store.Get().Update.OnlineEnabledOrDefault() {
+		if !errors.Is(err, context.Canceled) && checkCtx.Err() != context.Canceled &&
+			a.updateCheckGen == gen && a.store.Get().Update.OnlineEnabledOrDefault() {
 			a.updateLastCheckErr = err.Error()
 		}
 		a.updateMu.Unlock()

@@ -483,7 +483,9 @@ func New(opts Options) (*App, error) {
 		a.mesh = stewards.NewMeshObserver(stewards.NewZTEStockMeshProvider(), time.Now)
 		a.dualWANDNS = stewards.NewDualWANDNSObserver(stewards.NewZTEStockDualWANDNSProvider(), time.Now)
 	}
-	_ = a.syncDualWANDNSResolver(cfg)
+	if err := a.refreshDualWANDNSLocked(context.Background(), cfg); err != nil {
+		a.log.Printf("dual WAN DNS startup: %v", err)
+	}
 	a.mon.SetPCDN(stewards.PCDNConfig{
 		Enabled: cfg.PCDN.Enabled, RatioThreshold: cfg.PCDN.RatioThreshold,
 		MinUploadMiB: cfg.PCDN.MinUploadMiB, WindowMinutes: cfg.PCDN.WindowMinutes,
@@ -1206,7 +1208,7 @@ func hasActiveLANHosts(cfg config.Config) bool {
 }
 
 func hasDNSOptimizer(cfg config.Config) bool {
-	return len(cfg.DNS.Upstreams) > 0
+	return len(cfg.DNS.EnabledUpstreams()) > 0
 }
 
 func (a *App) localDNSNeeded(cfg config.Config) bool {
@@ -1229,9 +1231,13 @@ func (a *App) buildDevicePolicy(cfg config.Config, standaloneDNS bool) dataplane
 		StandaloneDNS:    standaloneDNS,
 		AdblockFiltering: cfg.Adblock.Enabled,
 	}
-	if standaloneDNS && cfg.DNS.EffectiveDualWANMode() != "stock" {
-		if route := a.dualWANDNSRoute(); route.Active && len(route.PolicyMarks) > 0 {
-			p.DualWANMarks = append([]uint32(nil), route.PolicyMarks...)
+	if standaloneDNS {
+		if route := a.dualWANDNSRoute(); route.Active {
+			if cfg.DNS.EffectiveDualWANMode() != "stock" {
+				p.DualWANMarks = append([]uint32(nil), route.PolicyMarks...)
+			} else if route.WAN1Mark != 0 {
+				p.DualWANMarks = []uint32{route.WAN1Mark}
+			}
 		}
 	}
 	for mac, d := range cfg.Devices {
@@ -1412,7 +1418,10 @@ func (a *App) reconcileDataplane(ctx context.Context) error {
 		return a.dp.EnsureSecGuard(ctx)
 	}
 	if a.dualWANDNS != nil && !a.safeMode.Load() {
-		a.refreshDualWANDNSLocked(ctx, cfg)
+		if err := a.refreshDualWANDNSLocked(ctx, cfg); err != nil {
+			a.log.Printf("dual WAN DNS refresh: %v", err)
+			return err
+		}
 	}
 	return a.dp.Reconcile(ctx)
 }

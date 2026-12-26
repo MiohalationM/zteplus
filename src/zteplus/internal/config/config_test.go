@@ -337,3 +337,23 @@ func TestAdblockRefreshConfigDefaultsValidateAndClone(t *testing.T) {
 		t.Fatal("cloning Adblock.AutoRefresh mutated original")
 	}
 }
+
+func TestCustomWAN2RequiresRunnableDomestic(t *testing.T) {
+	d := DefaultDNS()
+	d.DualWANMode = "custom"
+	if err := d.Validate(); err == nil {
+		t.Fatal("empty custom list accepted")
+	}
+	for _, tc := range []struct {
+		addr, role     string
+		enabled, valid bool
+	}{
+		{"stock", "domestic", true, false}, {"", "domestic", true, false}, {"bad", "domestic", true, false},
+		{"tls://dns.example:853", "overseas", true, false}, {"tls://dns.example:853", "domestic", false, false}, {"tls://dns.example:853", "domestic", true, true},
+	} {
+		d.WAN2Upstreams = []DNSUpstream{{ID: "test", Name: "test", Address: tc.addr, Role: tc.role, Enabled: tc.enabled}}
+		if err := d.Validate(); (err == nil) != tc.valid || (len(d.EnabledWAN2Upstreams()) > 0) != tc.valid {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}

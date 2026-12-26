@@ -229,7 +229,7 @@ func DefaultDNS() DNSConfig {
 func (d *DNSConfig) Normalize() {
 	def := DefaultDNS()
 	// An entirely zero block means the file predates the optimiser.
-	if d.Strategy == "" && len(d.Upstreams) == 0 && len(d.Hosts) == 0 && d.CacheSize == 0 && d.MinTTL == 0 && d.MaxTTL == 0 &&
+	if d.Strategy == "" && d.DualWANMode == "" && len(d.WAN2Upstreams) == 0 && len(d.Upstreams) == 0 && len(d.Hosts) == 0 && d.CacheSize == 0 && d.MinTTL == 0 && d.MaxTTL == 0 &&
 		!d.StockFallback && !d.CacheEnabled && !d.AntiPollution && d.AutoProbeHours == 0 && !d.AutoApply {
 		*d = def
 		return
@@ -270,7 +270,7 @@ func (d DNSConfig) EffectiveDualWANMode() string {
 func (d DNSConfig) EnabledWAN2Upstreams() []DNSUpstream {
 	out := make([]DNSUpstream, 0, len(d.WAN2Upstreams))
 	for _, u := range d.WAN2Upstreams {
-		if u.Enabled {
+		if u.Enabled && u.Role == "domestic" && strings.TrimSpace(u.Address) != "stock" && ValidateDNSAddress(u.Address) == nil {
 			out = append(out, u)
 		}
 	}
@@ -380,7 +380,7 @@ func (d *DNSConfig) Validate() error {
 			return fmt.Errorf("WAN2 DNS 上游 %q 的分组类型 %q 无效", u.ID, u.Role)
 		}
 		if err := ValidateDNSAddress(u.Address); err != nil {
-			return err
+			return fmt.Errorf("WAN2 DNS 上游 %q 地址无效：%w", u.ID, err)
 		}
 		if u.Role == "overseas" {
 			addr := strings.TrimSpace(u.Address)
@@ -388,6 +388,9 @@ func (d *DNSConfig) Validate() error {
 				return fmt.Errorf("海外 WAN2 DNS 上游 %q 必须使用加密协议 DoH（https://）或 DoT（tls://）", u.ID)
 			}
 		}
+	}
+	if d.EffectiveDualWANMode() == "custom" && len(d.EnabledWAN2Upstreams()) == 0 {
+		return errors.New("自定义 WAN2 DNS 请至少启用一个非原厂的国内上游")
 	}
 	if err := d.validateHosts(); err != nil {
 		return err

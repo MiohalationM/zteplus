@@ -122,6 +122,9 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 			req.Header.Set("Origin", target.String())
 		}
 		proxy.ModifyResponse = func(res *http.Response) error {
+			if len(res.Header.Values("Set-Cookie")) > 0 {
+				res.Header.Set("Cache-Control", "no-store")
+			}
 			res.Header.Del("Set-Cookie")
 			if loc := res.Header.Get("Location"); strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") {
 				if prefix := strings.TrimSuffix(ui.Path, "/"); prefix != "" && strings.HasPrefix(loc, prefix+"/") {

@@ -11,6 +11,7 @@ import (
 	"zteplus/internal/config"
 	"zteplus/internal/dataplane"
 	"zteplus/internal/dnsguard"
+	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
 	"zteplus/internal/server"
 	"zteplus/internal/stewards"
@@ -228,7 +229,7 @@ func TestProbeTargetsIncludesPresets(t *testing.T) {
 	cfg.DNS.Upstreams = append(cfg.DNS.Upstreams, config.DNSUpstream{
 		ID: "local-stock", Name: "本地", Address: stockAddr, Role: "domestic", Enabled: true,
 	})
-	targets, err := a.probeTargets(cfg, nil)
+	targets, err := a.probeTargets(cfg, server.DNSProbeRequest{})
 	if err != nil {
 		t.Fatalf("probeTargets: %v", err)
 	}
@@ -311,9 +312,9 @@ func TestProbeDNSRejectsSSRFAndTooManyTargets(t *testing.T) {
 		t.Fatal("ProbeDNS accepted overseas plaintext UDP")
 	}
 	// Public domestic UDP :53 is accepted by probeTargets.
-	udpTargets, err := a.probeTargets(a.Store().Get(), []server.DNSUpstreamView{
+	udpTargets, err := a.probeTargets(a.Store().Get(), server.DNSProbeRequest{Upstreams: []server.DNSUpstreamView{
 		{ID: "114dns-udp", Name: "114DNS", Address: "114.114.114.114:53", Role: "domestic"},
-	})
+	}})
 	if err != nil || len(udpTargets) != 1 || udpTargets[0].Protocol != "udp" || udpTargets[0].Group != "domestic_udp" {
 		t.Fatalf("public domestic UDP :53 rejected or mistyped: %+v err=%v", udpTargets, err)
 	}
@@ -321,7 +322,7 @@ func TestProbeDNSRejectsSSRFAndTooManyTargets(t *testing.T) {
 	for i := range ok64 {
 		ok64[i] = server.DNSUpstreamView{ID: "u", Name: "u", Address: "https://223.5.5.5/dns-query", Role: "domestic"}
 	}
-	if _, err := a.probeTargets(a.Store().Get(), ok64); err != nil {
+	if _, err := a.probeTargets(a.Store().Get(), server.DNSProbeRequest{Upstreams: ok64}); err != nil {
 		t.Fatalf("probeTargets rejected 64 targets: %v", err)
 	}
 	many := make([]server.DNSUpstreamView, 65)
@@ -332,9 +333,9 @@ func TestProbeDNSRejectsSSRFAndTooManyTargets(t *testing.T) {
 		t.Fatal("ProbeDNS accepted more than 64 targets")
 	}
 	// Caller cannot spoof Stock flag via requested upstreams.
-	custom, err := a.probeTargets(a.Store().Get(), []server.DNSUpstreamView{
+	custom, err := a.probeTargets(a.Store().Get(), server.DNSProbeRequest{Upstreams: []server.DNSUpstreamView{
 		{ID: "stock", Name: "spoof", Address: "https://223.5.5.5/dns-query", Role: "domestic"},
-	})
+	}})
 	if err != nil || len(custom) != 1 || custom[0].Stock {
 		t.Fatalf("caller spoofed stock flag: %+v err=%v", custom, err)
 	}
@@ -612,5 +613,114 @@ func TestPluginOnlyDNSListener(t *testing.T) {
 	h.DetachPluginDNS("test")
 	if a.dns.Running() || a.localDNSNeeded(a.store.Get()) {
 		t.Fatal("last route did not release listener")
+	}
+}
+
+func TestWAN2CustomFallbackAndMasterSwitch(t *testing.T) {
+	a := newTestApp(t)
+	mode := "custom"
+	if err := a.UpdateDNS(t.Context(), server.DNSPatch{DualWANMode: &mode}); err == nil || !strings.Contains(err.Error(), "WAN2") || a.Store().Get().DNS.DualWANMode == mode {
+		t.Fatalf("invalid custom update: %v", err)
+	}
+	cfg := a.Store().Get()
+	cfg.DNS = dnsTestConfig()
+	cfg.DNS.DualWANMode = mode
+	cfg.DNS.StockFallback = false
+	route := stewards.DualWANDNSRoute{Active: true, WAN2Mark: 3, WAN2StockDNS: []string{"192.0.2.1:53"}}
+	cfg.DNS.WAN2Upstreams = []config.DNSUpstream{{Enabled: true, Role: "domestic", Address: "stock"}}
+	if rc := a.wan2ResolverConfig(cfg, route); rc != nil {
+		t.Fatalf("unexpected fallback: %+v", rc)
+	}
+	cfg.DNS.WAN2Upstreams[0].Address = "tls://dns.example:853"
+	if rc := a.wan2ResolverConfig(cfg, route); rc == nil || rc.StockAddress != "" || len(rc.Upstreams) != 1 {
+		t.Fatalf("custom: %+v", rc)
+	}
+	cfg.DNS.StockFallback = true
+	cfg.DNS.Upstreams[0].Enabled = false
+	cfg.Adblock.Enabled = true
+	if a.wan2ResolverConfig(cfg, route) != nil || hasDNSOptimizer(cfg) || a.resolverConfig(cfg).StockAddress == "" {
+		t.Fatal("master switch did not restore stock")
+	}
+}
+
+func TestWAN2RefreshRetryAndCacheBudget(t *testing.T) {
+	a := newTestApp(t)
+	cfg := a.Store().Get()
+	cfg.DNS = dnsTestConfig()
+	cfg.DNS.CacheSize = 513
+	route := stewards.DualWANDNSRoute{Active: true, WAN1Mark: 2, WAN2Mark: 3, PolicyMarks: []uint32{2, 3}}
+	a.dualWANDNS = stewards.NewDualWANDNSObserver(func(context.Context, []string) stewards.DualWANDNSRoute { return route }, nil)
+	cfg.DNS.DualWANMode = "stock"
+	if marks := a.buildDevicePolicy(cfg, true).DualWANMarks; len(marks) != 1 || marks[0] != 2 {
+		t.Fatal(marks)
+	}
+	cfg.DNS.DualWANMode = "auto"
+	if marks := a.buildDevicePolicy(cfg, true).DualWANMarks; len(marks) != 2 || marks[1] != 3 {
+		t.Fatal(marks)
+	}
+	for _, tier := range []hwprofile.Tier{hwprofile.TierCompact, hwprofile.TierStandard} {
+		a.hwLimits = hwprofile.LimitsForTier(tier)
+		primary, secondary := a.resolverConfig(cfg), a.wan2ResolverConfig(cfg, route)
+		if secondary == nil || secondary.CacheSize != 256 || primary.CacheSize != 257 || primary.CacheMaxBytes != a.hwLimits.DNSCacheMaxBytes/2 || secondary.CacheMaxBytes != primary.CacheMaxBytes {
+			t.Fatalf("%v: %+v %+v", tier, primary, secondary)
+		}
+	}
+	if err := a.dns.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a.dns = dnsguard.New(dnsguard.Config{Listen: "127.0.0.1:0", Upstream: "127.0.0.1:53"})
+	if err := a.dns.Start(); err != nil {
+		t.Fatal(err)
+	}
+	dp := a.dp.(*fakePlane)
+	dp.err = errors.New("policy failed")
+	if err := a.refreshDualWANDNSLocked(t.Context(), cfg); !errors.Is(err, dp.err) || a.dualWANRoute.Active {
+		t.Fatalf("policy failure committed: %v", err)
+	}
+	dp.err = nil
+	bad := cfg
+	bad.DNS.Strategy = "invalid"
+	if err := a.refreshDualWANDNSLocked(t.Context(), bad); err == nil || a.dualWANRoute.Active {
+		t.Fatalf("resolver failure committed: %v", err)
+	}
+	if err := a.refreshDualWANDNSLocked(t.Context(), cfg); err != nil || !a.dualWANRoute.Equal(route) || dp.applied != 1 {
+		t.Fatalf("retry failed: %v", err)
+	}
+	if !a.DNS().DualWANDNS.WAN2Active || a.dns.CacheStats().Capacity != 257 || a.dns.WAN2CacheStats().Capacity != 256 {
+		t.Fatal("dual WAN runtime state")
+	}
+	if err := a.dns.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if a.DNS().DualWANDNS.WAN2Active {
+		t.Fatal("stopped listener advertised active WAN2")
+	}
+	a.dualWANDNS = nil
+	if err := a.refreshDualWANDNSLocked(t.Context(), cfg); err != nil || a.dns.CacheStats().Capacity != 513 || a.dns.WAN2ResolverEnabled() {
+		t.Fatalf("single WAN budget not restored: %v", err)
+	}
+}
+
+func TestWAN2ProbeTargets(t *testing.T) {
+	a := newTestApp(t)
+	cfg := a.Store().Get()
+	cfg.DNS = dnsTestConfig()
+	cfg.DNS.Upstreams[0].Address = "tls://primary.example:853"
+	cfg.DNS.WAN2Upstreams = []config.DNSUpstream{{ID: "secondary", Enabled: true, Address: "tls://secondary.example:853"}, {Enabled: false, Address: "tls://disabled.example:853"}, {Enabled: true, Address: dnsPresets()[0].Address}}
+	req := server.DNSProbeRequest{WAN: "wan2"}
+	for _, mode := range []string{"auto", "custom"} {
+		cfg.DNS.DualWANMode = mode
+		got, err := a.probeTargets(cfg, req)
+		want := cfg.DNS.Upstreams[0].Address
+		if mode == "custom" {
+			want = cfg.DNS.WAN2Upstreams[0].Address
+		}
+		if err != nil || len(got) != len(dnsPresets())+1 || got[0].Address != want {
+			t.Fatalf("%s: %v %v", mode, got, err)
+		}
+	}
+	req.Upstreams = []server.DNSUpstreamView{{Address: "tls://explicit.example:853"}}
+	if got, err := a.probeTargets(cfg, req); err != nil || len(got) != 1 || got[0].Address != req.Upstreams[0].Address {
+		t.Fatalf("explicit: %v %v", got, err)
 	}
 }

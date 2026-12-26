@@ -1977,6 +1977,24 @@ func (m *Manager) Check(ctx context.Context) CheckResult {
 		}
 		if out, err := m.iptCtx(ctx, "nat", "-S", ChainDNSRedir); err != nil || !hasChainRules(out, ChainDNSRedir) {
 			res.Issues = append(res.Issues, "empty or missing "+ChainDNSRedir)
+		} else {
+			guards := buildMarkGuardRules(m.policy.DualWANMarks)
+			for _, line := range splitRules(out) {
+				toks := strings.Fields(line)
+				if len(toks) < 3 || toks[0] != "-A" || toks[1] != ChainDNSRedir {
+					continue
+				}
+				if canonicalFilterRule(toks[2:], "") != canonicalFilterRule(guards[0], "") {
+					break
+				}
+				guards = guards[1:]
+				if len(guards) == 0 {
+					break
+				}
+			}
+			if len(guards) > 0 {
+				res.Issues = append(res.Issues, "drifted mark guard "+ChainDNSRedir)
+			}
 		}
 		if !m.fwdGuardHealthyLocked(ctx) {
 			if needFwd {

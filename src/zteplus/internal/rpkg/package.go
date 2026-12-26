@@ -526,7 +526,7 @@ func readArchive(ctx context.Context, r io.ReaderAt, size int64, dstDir string, 
 		}
 	}
 	if m.RequiresPkg != nil && !m.RequiresPkg.Optional {
-		msg := "该插件依赖共享运行时 " + m.RequiresPkg.ID
+		msg := "该插件依赖公共组件 " + m.RequiresPkg.ID
 		if m.RequiresPkg.MinVersion != "" {
 			msg += "（>= " + m.RequiresPkg.MinVersion + "）"
 		}

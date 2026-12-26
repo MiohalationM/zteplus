@@ -529,7 +529,7 @@ func (m *Manager) checkDependencyErrLocked(manifest rpkg.Manifest) (dep *managed
 	}
 	candVer := cand.rec.Manifest.Version
 	if cand.rec.Manifest.Kind != rpkg.KindRuntime {
-		return miss(candVer, "missing", fmt.Sprintf("%s (非共享运行时)", req.ID))
+		return miss(candVer, "missing", fmt.Sprintf("%s (非公共组件)", req.ID))
 	}
 	if req.MinVersion != "" {
 		if cmp, ok := rpkg.CompareSemver(candVer, req.MinVersion); ok {
@@ -655,7 +655,7 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 			if manifest.RequiresPkg.Optional {
 				return "", "", nil
 			}
-			return "", "", fmt.Errorf("准备共享运行时 %s 失败: %w", dep.rec.ID, ErrUSBIntegrity)
+			return "", "", fmt.Errorf("准备公共组件 %s 失败: %w", dep.rec.ID, ErrUSBIntegrity)
 		}
 		dep.usbQuarantined = false
 	}
@@ -690,7 +690,7 @@ func (m *Manager) resolveDependencyVarsLocked(ctx context.Context, manifest rpkg
 			if manifest.RequiresPkg.Optional {
 				return "", "", nil
 			}
-			return "", "", fmt.Errorf("准备共享运行时 %s 失败: %w", dep.rec.ID, err)
+			return "", "", fmt.Errorf("准备公共组件 %s 失败: %w", dep.rec.ID, err)
 		}
 	}
 	return depDir, depBin, nil

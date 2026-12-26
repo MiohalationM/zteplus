@@ -2660,7 +2660,7 @@ func (m *Manager) Start(ctx context.Context, id string) (Item, error) {
 		return Item{}, ErrNotFound
 	}
 	if p.rec.Manifest.Kind == rpkg.KindRuntime {
-		return m.itemLocked(p), errors.New("共享运行时包无需单独启动，由依赖它的插件自动调用")
+		return m.itemLocked(p), errors.New("公共组件无需单独启动，由依赖它的插件自动调用")
 	}
 	if p.stopping || p.reloading {
 		return m.itemLocked(p), ErrBusy
@@ -2697,7 +2697,7 @@ func (m *Manager) Start(ctx context.Context, id string) (Item, error) {
 
 func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 	if p.rec.Manifest.Kind == rpkg.KindRuntime {
-		return errors.New("共享运行时包无需单独启动")
+		return errors.New("公共组件无需单独启动")
 	}
 	if p.stopping || p.reloading {
 		return ErrBusy

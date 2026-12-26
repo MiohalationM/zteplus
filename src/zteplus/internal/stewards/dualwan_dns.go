@@ -206,6 +206,11 @@ func parseRuleMarkValue(raw string) (uint32, bool) {
 
 func isLANBridgeIface(iface string) bool {
 	s := strings.ToLower(strings.TrimSpace(iface))
+	for _, prefix := range []string{"tun", "tap", "wg", "utun", "tailscale", "docker", "veth"} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
 	return s == "" || s == "lo" || s == "br0" || strings.HasPrefix(s, "br-") || strings.HasPrefix(s, "sidestore")
 }
 
@@ -410,13 +415,9 @@ func ParseDualWANDNSRoute(ipRuleText, specialResolvText, resolvText string, extr
 	}
 	sort.Strings(clients)
 
-	markSet := map[uint32]struct{}{}
-	for _, w := range wans {
-		markSet[w.Mark] = struct{}{}
-	}
-	marks := make([]uint32, 0, len(markSet))
-	for m := range markSet {
-		marks = append(marks, m)
+	marks := []uint32{wan1.Mark}
+	if wan2.Mark != wan1.Mark {
+		marks = append(marks, wan2.Mark)
 	}
 	sort.Slice(marks, func(i, j int) bool { return marks[i] < marks[j] })
 

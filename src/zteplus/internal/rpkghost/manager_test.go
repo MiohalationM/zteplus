@@ -523,7 +523,7 @@ func TestUIProxyHeaders(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer test")
 	w := httptest.NewRecorder()
 	m.ServeUI(w, r, "demo", "page")
-	if w.Code != 302 || w.Header().Get("Location") != "/api/v1/rpkg-ui/demo/login" || w.Header().Get("Set-Cookie") != "" {
+	if w.Code != 302 || w.Header().Get("Location") != "/api/v1/rpkg-ui/demo/login" || w.Header().Get("Set-Cookie") != "" || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("incorrect response %d %v", w.Code, w.Header())
 	}
 }

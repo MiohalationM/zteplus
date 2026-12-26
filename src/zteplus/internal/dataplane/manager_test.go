@@ -697,3 +697,21 @@ func TestBuildMarkGuardRulesDualWAN(t *testing.T) {
 		t.Fatalf("canon exact = %q", c)
 	}
 }
+
+func TestCheckDualWANMarkGuardDrift(t *testing.T) {
+	m, k := newTestManager(t)
+	p := testPolicy()
+	p.DualWANMarks = []uint32{2, 3}
+	if err := m.Apply(t.Context(), model.ModeBypass, p); err != nil {
+		t.Fatal(err)
+	}
+	rules := k.tables["nat"][ChainDNSRedir]
+	rules[1][3] = "1"
+	if got := m.Check(t.Context()); !got.OK {
+		t.Fatal(got.Issues)
+	}
+	rules[0] = buildMarkGuardRules(nil)[0]
+	if got := m.Check(t.Context()); got.OK || !strings.Contains(strings.Join(got.Issues, " "), "mark guard") {
+		t.Fatal(got.Issues)
+	}
+}

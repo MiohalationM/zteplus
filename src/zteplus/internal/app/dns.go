@@ -85,6 +85,10 @@ func (a *App) resolverConfig(cfg config.Config) dnsguard.ResolverConfig {
 	rc := buildResolverConfig(cfg, a.effectiveStock(cfg))
 	rc.CacheSize = a.clampDNSCacheSize(rc.CacheSize)
 	rc.CacheMaxBytes = a.hwLimits.DNSCacheMaxBytes
+	if w2 := a.wan2ResolverConfig(cfg, a.dualWANDNSRoute()); w2 != nil {
+		rc.CacheSize -= w2.CacheSize
+		rc.CacheMaxBytes -= w2.CacheMaxBytes
+	}
 	return rc
 }
 
@@ -106,38 +110,32 @@ func (a *App) wan2ResolverConfig(cfg config.Config, route stewards.DualWANDNSRou
 		return nil
 	}
 	d := cfg.DNS
-	mode := d.EffectiveDualWANMode()
-	var selected []config.DNSUpstream
-	if mode == "custom" {
+	selected := d.EnabledUpstreams()
+	if len(selected) == 0 {
+		return nil
+	}
+	if d.EffectiveDualWANMode() == "custom" {
 		selected = d.EnabledWAN2Upstreams()
 	}
-	if len(selected) == 0 {
-		selected = d.EnabledUpstreams()
-	}
-	cacheSize := a.clampDNSCacheSize(d.CacheSize) / 2
-	if cacheSize < 256 {
-		cacheSize = 256
-	}
-	cacheMaxBytes := a.hwLimits.DNSCacheMaxBytes / 2
 	rc := dnsguard.ResolverConfig{
 		Strategy:      d.Strategy,
 		StockFallback: d.StockFallback,
 		CacheEnabled:  d.CacheEnabled,
-		CacheSize:     cacheSize,
-		CacheMaxBytes: cacheMaxBytes,
+		CacheSize:     a.clampDNSCacheSize(d.CacheSize) / 2,
+		CacheMaxBytes: a.hwLimits.DNSCacheMaxBytes / 2,
 		MinTTL:        d.MinTTL,
 		MaxTTL:        d.MaxTTL,
 		OutboundMark:  route.WAN2Mark,
 	}
 	for _, u := range selected {
-		if u.Role != "domestic" {
+		if u.Role != "domestic" || strings.TrimSpace(u.Address) == "stock" {
 			continue
 		}
 		rc.Upstreams = append(rc.Upstreams, dnsguard.ResolverUpstream{
 			ID: u.ID, Name: u.Name, Address: u.Address, Role: u.Role,
 		})
 	}
-	if d.StockFallback || len(rc.Upstreams) == 0 {
+	if d.StockFallback {
 		if len(route.WAN2StockDNS) > 0 {
 			rc.StockAddress = route.WAN2StockDNS[0]
 		} else {
@@ -150,60 +148,66 @@ func (a *App) wan2ResolverConfig(cfg config.Config, route stewards.DualWANDNSRou
 	return &rc
 }
 
-func (a *App) syncDualWANDNSResolver(cfg config.Config) error {
-	if a.dns == nil {
-		return nil
+func (a *App) syncDualWANDNSResolver(cfg config.Config, route stewards.DualWANDNSRoute, forcePrimary bool) error {
+	w2 := a.wan2ResolverConfig(cfg, route)
+	resize := (w2 != nil) != a.dns.WAN2ResolverEnabled()
+	// Release WAN2's budget before expanding the primary cache.
+	if w2 == nil && resize {
+		if err := a.dns.ApplyWAN2ResolverConfig(nil, nil); err != nil {
+			return err
+		}
 	}
-	route := a.dualWANDNSRoute()
-	a.dualWANRouteMu.Lock()
-	a.dualWANRoute = route
-	a.dualWANRouteMu.Unlock()
-	rc := a.wan2ResolverConfig(cfg, route)
-	return a.dns.ApplyWAN2ResolverConfig(rc, route.WAN2Clients)
+	if forcePrimary || resize {
+		rc := a.resolverConfig(cfg)
+		if len(rc.Upstreams) == 0 && rc.StockAddress == "" {
+			return errors.New("请至少启用一个 DNS 上游，或开启原厂 DNS 备用")
+		}
+		if err := a.dns.ApplyResolverConfig(rc); err != nil {
+			return err
+		}
+	}
+	if w2 != nil {
+		return a.dns.ApplyWAN2ResolverConfig(w2, route.WAN2Clients)
+	}
+	return nil
 }
 
-func (a *App) refreshDualWANDNSLocked(ctx context.Context, cfg config.Config) {
+func (a *App) refreshDualWANDNSLocked(ctx context.Context, cfg config.Config) error {
 	route := a.dualWANDNSRoute()
 	a.dualWANRouteMu.Lock()
+	defer a.dualWANRouteMu.Unlock()
 	prev := a.dualWANRoute
-	changed := !prev.Equal(route)
-	if changed {
-		a.dualWANRoute = route
-	}
-	a.dualWANRouteMu.Unlock()
-	if !changed {
-		return
+	if prev.Equal(route) {
+		return nil
 	}
 	// If only bound clients changed, update in place without dropping cache.
-	if prev.Active == route.Active &&
-		prev.WAN2Mark == route.WAN2Mark &&
-		prev.WAN2Iface == route.WAN2Iface &&
-		strings.Join(prev.WAN2StockDNS, ",") == strings.Join(route.WAN2StockDNS, ",") &&
-		fmt.Sprint(prev.PolicyMarks) == fmt.Sprint(route.PolicyMarks) {
+	prev.WAN2Clients = route.WAN2Clients
+	if prev.Equal(route) {
 		a.dns.UpdateWAN2Clients(route.WAN2Clients)
-		return
+	} else {
+		if err := a.syncDualWANDNSResolver(cfg, route, false); err != nil {
+			return fmt.Errorf("apply resolver: %w", err)
+		}
+		if a.localDNSNeeded(cfg) && a.dns.Running() {
+			p := a.buildDevicePolicy(cfg, true)
+			if err := a.dp.Apply(ctx, model.ModeBypass, p); err != nil {
+				return fmt.Errorf("apply policy: %w", err)
+			}
+		}
 	}
-	_ = a.dns.ApplyWAN2ResolverConfig(a.wan2ResolverConfig(cfg, route), route.WAN2Clients)
-	if a.localDNSNeeded(cfg) && a.dns.Running() {
-		p := a.buildDevicePolicy(cfg, true)
-		_ = a.dp.Apply(ctx, model.ModeBypass, p)
-	}
+	a.dualWANRoute = route
+	return nil
 }
 
 // applyDNS pushes the persisted DNS block into the running :1054 resolver.
-// A configuration with no usable upstream is refused so the resolver can never
-// be left without an answer path.
 func (a *App) applyDNS(cfg config.Config) error {
-	rc := a.resolverConfig(cfg)
-	if len(rc.Upstreams) == 0 && rc.StockAddress == "" {
-		return errors.New("请至少启用一个 DNS 上游，或开启原厂 DNS 备用")
-	}
-	if err := a.dns.ApplyResolverConfig(rc); err != nil {
+	route := a.dualWANDNSRoute()
+	if err := a.syncDualWANDNSResolver(cfg, route, true); err != nil {
 		return err
 	}
-	if err := a.syncDualWANDNSResolver(cfg); err != nil {
-		return err
-	}
+	a.dualWANRouteMu.Lock()
+	a.dualWANRoute = route
+	a.dualWANRouteMu.Unlock()
 	a.applyDNSHosts(cfg)
 	return nil
 }
@@ -286,7 +290,7 @@ func (a *App) DNS() server.DNSStatus {
 			WAN2BoundCount:  len(route.WAN2Clients),
 			WAN2BoundIPs:    append([]string(nil), route.WAN2Clients...),
 			WAN2StockDNS:    append([]string(nil), route.WAN2StockDNS...),
-			WAN2Active:      a.dns.WAN2ResolverEnabled(),
+			WAN2Active:      a.dns.WAN2ResolverEnabled() && a.dns.Running(),
 			UpstreamsHealth: dnsHealthViews(a.dns.WAN2UpstreamHealth()),
 			Cache:           &w2Cache,
 		}
@@ -457,7 +461,7 @@ func equalUpstreams(a, b []config.DNSUpstream) bool {
 // ProbeDNS implements server.Backend.
 func (a *App) ProbeDNS(ctx context.Context, req server.DNSProbeRequest) (server.DNSProbeResult, error) {
 	cfg := a.store.Get()
-	targets, err := a.probeTargets(cfg, req.Upstreams)
+	targets, err := a.probeTargets(cfg, req)
 	if err != nil {
 		return server.DNSProbeResult{}, err
 	}
@@ -633,7 +637,8 @@ func recommendDomesticUDP(results []dnsguard.ProbeResult) []string {
 // presets, excluding the local stock dnsmasq to avoid meaningless 0 ms cache
 // results). Caller-supplied addresses are validated against SSRF and bounded
 // to prevent probe amplification.
-func (a *App) probeTargets(cfg config.Config, requested []server.DNSUpstreamView) ([]dnsguard.ProbeTarget, error) {
+func (a *App) probeTargets(cfg config.Config, req server.DNSProbeRequest) ([]dnsguard.ProbeTarget, error) {
+	requested := req.Upstreams
 	const maxProbeTargets = 64
 	var targets []dnsguard.ProbeTarget
 	seen := make(map[string]bool)
@@ -677,7 +682,14 @@ func (a *App) probeTargets(cfg config.Config, requested []server.DNSUpstreamView
 		return targets, nil
 	}
 	stockAddr := strings.TrimSpace(a.effectiveStock(cfg))
-	for _, u := range cfg.DNS.EnabledUpstreams() {
+	upstreams := cfg.DNS.Upstreams
+	if strings.EqualFold(strings.TrimSpace(req.WAN), "wan2") && cfg.DNS.EffectiveDualWANMode() == "custom" && len(cfg.DNS.WAN2Upstreams) > 0 {
+		upstreams = cfg.DNS.WAN2Upstreams
+	}
+	for _, u := range upstreams {
+		if !u.Enabled {
+			continue
+		}
 		if stockAddr != "" && strings.TrimSpace(u.Address) == stockAddr {
 			continue
 		}

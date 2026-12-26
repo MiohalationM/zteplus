@@ -663,7 +663,7 @@ func decompressLiteXZ(xzPath, outPath string) error {
 
 func rejectLiteUnsupportedV11(obj map[string]jVal, kind string) error {
 	if kind == "runtime" {
-		return errors.New("Lite 单槽宿主不支持共享运行时包 (kind=runtime)")
+		return errors.New("Lite 单槽宿主不支持公共组件包 (kind=runtime)")
 	}
 	if rp, ok := obj["requires_pkg"]; ok && rp.t != 'n' {
 		if rp.t != 'o' {
@@ -674,7 +674,7 @@ func rejectLiteUnsupportedV11(obj map[string]jVal, kind string) error {
 			return errSlotFormat
 		}
 		if !optional {
-			return errors.New("Lite 单槽宿主不支持必需的共享运行时依赖 (requires_pkg)")
+			return errors.New("Lite 单槽宿主不支持必需的公共组件依赖 (requires_pkg)")
 		}
 	}
 	if sched, ok, err := jStr(obj, "schedule"); err != nil {

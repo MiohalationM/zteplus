@@ -95,3 +95,20 @@ func TestDualWANDNSObserverCacheAndBackoff(t *testing.T) {
 		t.Fatalf("expected refresh after 60s, calls=%d", calls)
 	}
 }
+
+func TestDualWANIgnoresVirtualAndUnselectedMarks(t *testing.T) {
+	const first = "10020: from all oif ppp0 lookup table.DEV.IP.IF2\n10022: from all fwmark 0x2/0xff lookup table.DEV.IP.IF2\n"
+	second := func(iface string) string {
+		return "10030: from all oif " + iface + " lookup table.DEV.IP.IF3\n10032: from all fwmark 0x3/0xff lookup table.DEV.IP.IF3\n"
+	}
+	for _, iface := range []string{"tun0", "tap1", "wg0", "utun1", "tailscale0", "docker0", "veth123", "lo"} {
+		if ParseDualWANDNSRoute(first+second(iface), "", "", nil).Active {
+			t.Errorf("accepted %s", iface)
+		}
+	}
+	third := "10040: from all oif nbif2 lookup table.DEV.IP.IF4\n10042: from all fwmark 0x1/0xff lookup table.DEV.IP.IF4\n"
+	got := ParseDualWANDNSRoute(first+second("nbif1")+third, "ifname nbif2\n", "", nil)
+	if len(got.PolicyMarks) != 2 || got.PolicyMarks[0] != 1 || got.PolicyMarks[1] != 2 {
+		t.Fatal(got)
+	}
+}

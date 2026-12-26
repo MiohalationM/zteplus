@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"zteplus/internal/config"
+	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
 	"zteplus/internal/rpkghost"
 	"zteplus/internal/server"
@@ -591,6 +592,14 @@ func TestSelfUpdateManifestCheckAndFetch(t *testing.T) {
 	}
 	if st := b.UpdateStatus(); st.LastCheck == nil || st.LastCheck.SHA256 != newSUM || st.Pending {
 		t.Fatalf("status after check=%+v", st)
+	}
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	if _, err := b.CheckUpdate(canceled, srv.URL+"/release.json"); err == nil {
+		t.Fatal("canceled check succeeded")
+	}
+	if st := b.UpdateStatus(); st.LastCheckError != "" || st.LastCheck == nil || st.LastCheck.SHA256 != newSUM {
+		t.Fatalf("cancellation damaged previous check: %+v", st)
 	}
 	if _, err := b.CheckUpdate(t.Context(), srv.URL+"/bad.json"); err == nil {
 		t.Fatal("invalid manifest accepted")
@@ -4016,4 +4025,20 @@ func TestSelfUpdateOfficialCDNPreferredFirst(t *testing.T) {
 			t.Fatalf("direct unknown-size fetch failed with 14 MiB free: prev=%+v err=%v", prev, err)
 		}
 	})
+}
+
+func TestTmpfsGrowthReservesActualNeed(t *testing.T) {
+	a := newTestApp(t)
+	avail := int64(1 << 30)
+	a.opts.MemAvailable = func() (int64, error) { return avail, nil }
+	a.opts.RuntimeTmpfsGrow = func(string, int64) (int64, error) { t.Fatal("unexpected remount"); return 0, nil }
+	a.hw.Tier = hwprofile.TierCompact
+	if _, ok := a.growRuntimeTmpfs(t.TempDir(), 1<<20, 16<<20); ok {
+		t.Fatal("compact grew")
+	}
+	a.hw.Tier = hwprofile.TierStandard
+	avail = updateTmpfsGrowMemFloor + (8 << 20)
+	if _, ok := a.growRuntimeTmpfs(t.TempDir(), 1<<20, 16<<20); ok {
+		t.Fatal("growth ignored actual need")
+	}
 }

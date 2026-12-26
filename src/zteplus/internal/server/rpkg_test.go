@@ -929,6 +929,11 @@ func TestRPKGUIStaticAssetCacheControl(t *testing.T) {
 				w.Header().Set("Cache-Control", "no-cache")
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("// revalidate"))
+			case "short.js", "zero.js", "strict.js", "private.js", "fresh.js":
+				w.Header().Set("Content-Type", "application/javascript")
+				w.Header().Add("Cache-Control", "public, max-age=120")
+				w.Header().Add("Cache-Control", map[string]string{"short.js": "Max-Age = 45", "zero.js": "max-age=0", "strict.js": "must-revalidate", "private.js": "no-store", "fresh.js": "no-cache"}[rest])
+				w.WriteHeader(http.StatusOK)
 			case "public.js":
 				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 				w.Header().Set("Cache-Control", "public, max-age=86400")
@@ -979,6 +984,11 @@ func TestRPKGUIStaticAssetCacheControl(t *testing.T) {
 		{"/api/v1/rpkg-ui/ssh-tunnel/style.css", http.StatusOK, "private, max-age=300"},
 		{"/api/v1/rpkg-ui/ssh-tunnel/app.js", http.StatusOK, "private, max-age=300"},
 		{"/api/v1/rpkg-ui/ssh-tunnel/assets/icon.svg", http.StatusOK, "private, max-age=300"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/short.js", http.StatusOK, "private, max-age=45"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/zero.js", http.StatusOK, "no-store"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/strict.js", http.StatusOK, "no-store"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/private.js", http.StatusOK, "no-store"},
+		{"/api/v1/rpkg-ui/ssh-tunnel/fresh.js", http.StatusOK, "no-store"},
 		{"/api/v1/rpkg-ui/ssh-tunnel/public.js", http.StatusOK, "private, max-age=300"},
 		{"/api/v1/rpkg-ui/ssh-tunnel/notmod.css", http.StatusNotModified, "private, max-age=300"},
 		{"/api/v1/rpkg-ui/ssh-tunnel/", http.StatusOK, "no-store"},

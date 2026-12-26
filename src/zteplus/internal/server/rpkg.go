@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -955,12 +956,27 @@ func (w *rpkgUICacheWriter) WriteHeader(code int) {
 	if !w.wroteHeader {
 		w.wroteHeader = true
 		h := w.Header()
-		upCC := strings.ToLower(h.Get("Cache-Control"))
-		strictUpstream := strings.Contains(upCC, "no-store") || strings.Contains(upCC, "no-cache")
+		maxAge := 300
+		for _, line := range h.Values("Cache-Control") {
+			for directive := range strings.SplitSeq(strings.ToLower(line), ",") {
+				key, value, _ := strings.Cut(directive, "=")
+				switch strings.TrimSpace(key) {
+				case "no-store", "no-cache", "must-revalidate":
+					maxAge = 0
+				case "max-age":
+					age, err := strconv.Atoi(strings.Trim(strings.TrimSpace(value), "\""))
+					if err != nil {
+						maxAge = 0
+					} else {
+						maxAge = min(maxAge, age)
+					}
+				}
+			}
+		}
 		hasCookie := len(h.Values("Set-Cookie")) > 0
-		if (code == http.StatusOK || code == http.StatusNotModified) && !strictUpstream && !hasCookie &&
+		if (code == http.StatusOK || code == http.StatusNotModified) && maxAge > 0 && !hasCookie &&
 			(code == http.StatusNotModified || isCacheableRPKGUIMIME(h.Get("Content-Type"))) {
-			h.Set("Cache-Control", "private, max-age=300")
+			h.Set("Cache-Control", "private, max-age="+strconv.Itoa(maxAge))
 		} else {
 			h.Set("Cache-Control", "no-store")
 		}
