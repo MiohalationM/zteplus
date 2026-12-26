@@ -145,6 +145,7 @@ func TestStatusExposesWorkflowProfileOptionsWithCapabilities(t *testing.T) {
 	var (
 		foundLite   bool
 		foundSR6110 bool
+		foundSR6211 bool
 		foundSR7011 bool
 	)
 	for _, p := range resp.Profiles {
@@ -168,6 +169,17 @@ func TestStatusExposesWorkflowProfileOptionsWithCapabilities(t *testing.T) {
 				t.Fatalf("unexpected sr6110 capabilities: %+v", p)
 			}
 		}
+		if p.ID == "sr6211" {
+			foundSR6211 = true
+			c := p.Capabilities
+			if c.Tier != "lite_beta" || c.InstallProduct != "zteplus-lite-arm64" || c.LiteArtifactName != "zteplus-lite-arm64.xz" ||
+				p.LiteArtifactName != "zteplus-lite-arm64.xz" ||
+				!c.CanSSH || !c.CanManageSSHKeys || !c.CanInstall || !c.CanLockUpgrade || !c.CanRestoreStandard ||
+				c.CanResetPanelPassword || c.CanStockTuning ||
+				c.SSHAuthorizedKeysPath != "/status/zteplus-lite/ssh/authorized_keys" {
+				t.Fatalf("unexpected sr6211 capabilities: %+v", p)
+			}
+		}
 		if p.ID == "sr7011" {
 			foundSR7011 = true
 			c := p.Capabilities
@@ -184,6 +196,9 @@ func TestStatusExposesWorkflowProfileOptionsWithCapabilities(t *testing.T) {
 	}
 	if !foundSR6110 {
 		t.Fatalf("sr6110 missing from /api/status profiles: %+v", resp.Profiles)
+	}
+	if !foundSR6211 {
+		t.Fatalf("sr6211 missing from /api/status profiles: %+v", resp.Profiles)
 	}
 	if !foundSR7011 {
 		t.Fatalf("sr7011 missing from /api/status profiles: %+v", resp.Profiles)
@@ -292,14 +307,22 @@ func TestUpdatesCheckPassesRouterProductForLiteAndFull(t *testing.T) {
 	if got := (&server{}).activeRouterProduct(&workflow.InspectResult{ProfileID: "sr6110", SupportTier: "lite_beta"}); got != "zteplus-lite-arm64" {
 		t.Fatalf("activeRouterProduct(last=sr6110) = %q, want zteplus-lite-arm64", got)
 	}
-	// sr6110 with arm5-only manifest must NOT falsely report a router update.
-	res = check(bumpedLiteManifest, &workflow.InspectResult{
-		ProfileID:   "sr6110",
-		SupportTier: "lite_beta",
-		ZTEPlus:     workflow.PluginFact{Installed: true, Version: "0.1.0-beta"},
-	}, "sr6110", true)
-	if res.RouterUpdateAvailable {
-		t.Fatalf("sr6110 with arm5-only manifest = %+v, want router_update_available=false", res)
+	if got := (&server{cfg: serverConfig{ProfileID: "sr6211", ProfilePinned: true}}).activeRouterProduct(nil); got != "zteplus-lite-arm64" {
+		t.Fatalf("activeRouterProduct(nil, cfg=sr6211) = %q, want zteplus-lite-arm64", got)
+	}
+	if got := (&server{}).activeRouterProduct(&workflow.InspectResult{ProfileID: "sr6211", SupportTier: "lite_beta"}); got != "zteplus-lite-arm64" {
+		t.Fatalf("activeRouterProduct(last=sr6211) = %q, want zteplus-lite-arm64", got)
+	}
+	// sr6110 and sr6211 with arm5-only manifest must NOT falsely report a router update.
+	for _, arm64LiteID := range []string{"sr6110", "sr6211"} {
+		res = check(bumpedLiteManifest, &workflow.InspectResult{
+			ProfileID:   arm64LiteID,
+			SupportTier: "lite_beta",
+			ZTEPlus:     workflow.PluginFact{Installed: true, Version: "0.1.0-beta"},
+		}, arm64LiteID, true)
+		if res.RouterUpdateAvailable {
+			t.Fatalf("%s with arm5-only manifest = %+v, want router_update_available=false", arm64LiteID, res)
+		}
 	}
 
 	// 3. lite_beta with Lite asset present (legacy manifest) -> reports router_update_available=true.
@@ -409,8 +432,8 @@ func TestUnsupportedPlatformEndpointsReturnHTTP400(t *testing.T) {
 		}
 	}
 
-	// Lite (e2631 and sr6110) also maps panel-password to HTTP 400.
-	for _, liteID := range []string{"e2631", "sr6110"} {
+	// Lite (e2631, sr6110, sr6211) also maps panel-password to HTTP 400.
+	for _, liteID := range []string{"e2631", "sr6110", "sr6211"} {
 		srv.mu.Lock()
 		srv.cfg.ProfileID = liteID
 		srv.mu.Unlock()
@@ -451,6 +474,7 @@ func TestAppJSCapabilityDrivenAndCrossArchGuards(t *testing.T) {
 		`id="btn-wizard-pick-pkg"`,
 		`value="sr7011"`,
 		`value="sr6110"`,
+		`value="sr6211"`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("index.html missing %s", want)
@@ -502,8 +526,15 @@ func TestAppJSCapabilityDrivenAndCrossArchGuards(t *testing.T) {
 		}
 	}
 
+	if strings.Contains(js, "已适配 SR6110 轻量版") {
+		t.Fatal("app.js must not hardcode SR6110 in shared ARM64 Lite banner copy")
+	}
+	if !strings.Contains(js, "已适配 ARM64 轻量版") {
+		t.Fatal("app.js missing model-neutral ARM64 Lite banner copy")
+	}
+
 	if nodeBin, lookErr := exec.LookPath("node"); lookErr == nil {
-		// Verify shortModelLabel renders "AX3000 Pro+" cleanly for SR6110.
+		// Verify shortModelLabel renders clean short names for Lite models.
 		startIdx := strings.Index(js, "function shortModelLabel(p)")
 		endIdx := strings.Index(js, "function populateProfileSelect(")
 		if startIdx < 0 || endIdx <= startIdx {
@@ -512,6 +543,8 @@ func TestAppJSCapabilityDrivenAndCrossArchGuards(t *testing.T) {
 		script := js[startIdx:endIdx] + `
 const got = shortModelLabel({ id: "sr6110", display_name: "中兴巡天 AX3000 Pro+（ZXSLC SR6110）", board_type: "SR6110" });
 if (got !== "AX3000 Pro+") { console.error("got:", got); process.exit(1); }
+const got6211 = shortModelLabel({ id: "sr6211", display_name: "中兴 AX5400 Pro+（ZXSLC SR6211）", board_type: "SR6211" });
+if (got6211 !== "AX5400 Pro+") { console.error("got6211:", got6211); process.exit(1); }
 const gotE = shortModelLabel({ id: "e2631", display_name: "中兴巡天 AX3000（ZXHN E2631）", board_type: "E1630" });
 if (gotE !== "AX3000") { console.error("gotE:", gotE); process.exit(1); }
 `

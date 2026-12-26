@@ -235,7 +235,7 @@ func usageError() error {
   zteplus-tool                       打开本地图形界面（独立应用窗口）
   zteplus-tool --browser             使用默认浏览器标签页打开本地界面
   zteplus-tool --cli inspect         只读体检
-  zteplus-tool --cli plugins-status       通过已有 SSH 查询插件和停用标记（Lite 加 --profile e2631 / sr6110）
+  zteplus-tool --cli plugins-status       通过已有 SSH 查询插件和停用标记（Lite 加 --profile e2631 / sr6110 / sr6211）
   zteplus-tool --cli plugins-disable-all  停用全部插件，主程序失联时禁止下次自启（需 --host）
   zteplus-tool --cli plugins-recover      仅恢复插件管理，需主程序在线（需 --host）
   zteplus-tool --cli backup          冷备原厂 config.bin
@@ -250,7 +250,7 @@ func usageError() error {
   zteplus-tool --cli unlock-stock-tuning   核验冷备与 SSH 通道，签发原厂底层联合调优解锁凭证
   zteplus-tool --cli rollback-stock-tuning 通过 SSH 救援回滚全部原厂底层调优至出厂基线（支持 --dry-run）
   zteplus-tool --cli keygen                只生成一对新的 Ed25519 密钥
-  zteplus-tool --cli profiles              列出支持的机型档案（注：e2631 / sr6110 为 Beta 轻量增强模式）
+  zteplus-tool --cli profiles              列出支持的机型档案（注：e2631 / sr6110 / sr6211 为 Beta 轻量增强模式）
   zteplus-tool mcp [--url URL] [--token T] 启动 Stdio MCP 桥接（供 AI 客户端调用）
   zteplus-tool ctl <子命令> [参数]         通过 MCP 接口远程诊断与控制路由器（ctl --help 查看子命令）`)
 }

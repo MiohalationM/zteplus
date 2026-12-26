@@ -198,6 +198,8 @@ func formatLiteModel(devModel, dtModel, boardType string) string {
 	switch {
 	case upBoard == "SR6110" || strings.Contains(upDev, "SR6110"):
 		return "AX3000 Pro+ / ZXSLC SR6110"
+	case upBoard == "SR6211" || strings.Contains(upDev, "SR6211"):
+		return "AX5400 Pro+ / ZXSLC SR6211"
 	case upBoard == "E1630" || strings.Contains(upDev, "E2631"):
 		return "AX3000 / ZXHN E2631"
 	}

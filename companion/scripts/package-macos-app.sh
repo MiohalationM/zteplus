@@ -131,7 +131,7 @@ cat >"${BUNDLE_DIR}/${README_NAME}" <<EOF
 ZTEPlus 工具箱 ${CLEAN_VERSION}（macOS — ${ARCH_LABEL}）
 ============================================================
 系统要求：macOS 12 (Monterey) 及以上（含 macOS 13–15 / 26 / 27）
-适用路由器：中兴巡天 BE5100（ZXSLC SR7100，固件 V1.0.0.4B8.8000+）、巡天 BE5100 Pro+（ZXSLC SR7110，固件 V1.0.0.4B8.8000+）、问天 BE6800 Pro+（ZXSLC SR7310，固件 V1.0.0.4B8.8000+）、问天 BE7200 Pro+（ZXSLC SR7410，固件 V1.0.0.7B4.8000+）、中兴星云 MAX（ZXSLC SR1010，固件 V1.0.0.2B7.8000+）、巡天 AX3000（ZXHN E2631，固件 V1.0.0.7B6.8000 / V1.0.0.8B8.8000，ZTEPlus-Lite (Beta)）、巡天 AX3000 Pro+（ZXSLC SR6110，固件 V1.0.0.5B7.8000+，ZTEPlus-Lite ARM64 Beta）、巡天 BE3600 Pro（ZXSLC SR7011，固件 V1.0.0.2B4.8000+，Tier 2 紧凑档 · 256M）、巡天青春版 AX1500（ZXSLC SR6001_T，固件 V1.0.0.4B3.8000+，Tier 1 仅基础工具箱），以及中兴巡天 AX3000T（ZXHN E2631_T，固件 V1.0.0.8B6.8000+，Tier 1 仅基础工具箱）等
+适用路由器：中兴巡天 BE5100（ZXSLC SR7100，固件 V1.0.0.4B8.8000+）、巡天 BE5100 Pro+（ZXSLC SR7110，固件 V1.0.0.4B8.8000+）、问天 BE6800 Pro+（ZXSLC SR7310，固件 V1.0.0.4B8.8000+）、问天 BE7200 Pro+（ZXSLC SR7410，固件 V1.0.0.7B4.8000+）、中兴星云 MAX（ZXSLC SR1010，固件 V1.0.0.2B7.8000+）、巡天 AX3000（ZXHN E2631，固件 V1.0.0.7B6.8000 / V1.0.0.8B8.8000，ZTEPlus-Lite (Beta)）、巡天 AX3000 Pro+（ZXSLC SR6110，固件 V1.0.0.5B7.8000+，ZTEPlus-Lite ARM64 Beta）、巡天 BE3600 Pro（ZXSLC SR7011，固件 V1.0.0.2B4.8000+，Tier 2 紧凑档 · 256M）、巡天青春版 AX1500（ZXSLC SR6001_T，固件 V1.0.0.4B3.8000+，Tier 1 仅基础工具箱）、中兴巡天 AX3000T（ZXHN E2631_T，固件 V1.0.0.8B6.8000+，Tier 1 仅基础工具箱），以及中兴 AX5400 Pro+（ZXSLC SR6211，固件 V1.0.0.7B6.8000+，ZTEPlus-Lite ARM64 Beta）等
 问天 BE7200 Max（ZXSLC SR7420，实测固件 V1.0.0.2B4.8000）请选择自动识别或 sr7420，勿选 BE7200 Pro+。
 项目主页：https://github.com/MiohalationM/zteplus
 

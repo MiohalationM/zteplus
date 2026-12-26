@@ -369,6 +369,22 @@ var defaultProfiles = []DeviceProfile{
 		StaticDropbearARM64: true,
 	},
 	{
+		ID:          "sr6211",
+		DisplayName: "中兴 AX5400 Pro+（ZXSLC SR6211）",
+		Model:       "AX5400 Pro+ / ZXSLC SR6211",
+		BoardType:   "SR6211",
+		Aliases:     []string{"AX5400Pro+", "AX5400 Pro+", "中兴AX5400Pro+"},
+		Keys: []KeyPair{
+			{Key: "SR6211Key18416211", IV: "SR6211Iv18416211"},
+		},
+		ChunkSize:           64 * 1024,
+		FirmwareMin:         "V1.0.0.7B6.8000",
+		NoPluginPlatform:    true,
+		LitePlatform:        true,
+		AutostartMode:       "owdpts",
+		StaticDropbearARM64: true,
+	},
+	{
 		ID:          "sr6001t",
 		DisplayName: "中兴巡天青春版 AX1500（ZXSLC SR6001_T）",
 		Model:       "巡天青春版 AX1500 / ZXSLC SR6001_T",

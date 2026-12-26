@@ -776,6 +776,61 @@ class SR6110ContainerRoundTripTests(unittest.TestCase):
         )
 
 
+class SR6211ContainerRoundTripTests(unittest.TestCase):
+    def test_sr6211_profile_lookup_and_key_isolation(self):
+        p = zte_cfg.profile_by_id("sr6211")
+        self.assertIsNotNone(p)
+        self.assertEqual(p["board_type"], "SR6211")
+        self.assertEqual(p["aliases"], ["AX5400Pro+", "AX5400 Pro+", "中兴AX5400Pro+"])
+        self.assertEqual(p["firmware_min"], "V1.0.0.7B6.8000")
+        self.assertEqual(p["chunk_size"], 65536)
+        self.assertEqual(p["keys"], [("SR6211Key18416211", "SR6211Iv18416211")])
+        self.assertEqual(zte_cfg._support_tier(p), "lite_beta")
+        self.assertEqual(zte_cfg._autostart_mode(p), "owdpts")
+        self.assertTrue(p.get("no_plugin_platform"))
+        self.assertTrue(p.get("lite_platform"))
+
+        self.assertEqual(zte_cfg.profile_by_board_or_model("ZXSLC SR6211", "")["id"], "sr6211")
+        self.assertIsNone(zte_cfg.profile_by_board_or_model("", "type       : E3630V10a\n"))
+        self.assertNotEqual((zte_cfg.profile_by_board_or_model("AX5400", "") or {}).get("id"), "sr6211")
+        self.assertEqual(zte_cfg.profile_by_key("SR6211Key18416211")["id"], "sr6211")
+        sr6110 = zte_cfg.profile_by_id("sr6110")
+        self.assertFalse(zte_cfg.profile_accepts_key(p, sr6110["keys"][0][0]))
+        self.assertFalse(zte_cfg.profile_accepts_key(sr6110, p["keys"][0][0]))
+
+    def test_sr6211_roundtrip_and_telnet_patch(self):
+        xml = SYNTHETIC_STOCK_XML
+        blob = zte_cfg.encode(xml, "SR6211Key18416211", "SR6211Iv18416211", 65536)
+        report, decoded = zte_cfg.roundtrip_report(blob)
+        self.assertEqual(decoded, xml)
+        self.assertTrue(report["byte_identical"])
+        self.assertEqual(report["profile_id"], "sr6211")
+        self.assertEqual(report["support_tier"], "lite_beta")
+        self.assertEqual(report["autostart_mode"], "owdpts")
+        self.assertEqual(decoded, xml)
+
+        pinned, _ = zte_cfg.roundtrip_report(blob, profile_id="sr6211")
+        self.assertTrue(pinned["byte_identical"])
+        with self.assertRaises(ValueError):
+            zte_cfg.discover_key(blob, profile_id="sr6110")
+
+        edited = xml.replace(b'name="TS_Enable" val="0"', b'name="TS_Enable" val="1"')
+        self.assertIn(b'name="TS_Enable" val="1"', edited)
+        rt_blob = zte_cfg.encode(edited, "SR6211Key18416211", "SR6211Iv18416211", 65536)
+        rt_report, rt_xml = zte_cfg.roundtrip_report(rt_blob, profile_id="sr6211")
+        self.assertTrue(rt_report["byte_identical"])
+        self.assertEqual(rt_xml, edited)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = zte_cfg.main(["--list-profiles"])
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            "sr6211\tSR6211\tV1.0.0.7B6.8000\tAX5400 Pro+ / ZXSLC SR6211\tlite_beta",
+            buf.getvalue(),
+        )
+
+
 class SR6001TContainerRoundTripTests(unittest.TestCase):
     def test_sr6001t_profile_lookup_and_key_isolation(self):
         sr6001t = zte_cfg.profile_by_id("sr6001t")

@@ -460,7 +460,7 @@
     });
     autoOpt.textContent = autoModels.length
       ? "自动识别（推荐 · 支持 " + autoModels.join(" / ") + "）"
-      : "自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000 / AX3000 Pro+ / 巡天青春版 AX1500 / 巡天 AX3000T）";
+      : "自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000 / AX3000 Pro+ / AX5400 Pro+ / 巡天青春版 AX1500 / 巡天 AX3000T）";
     sel.appendChild(autoOpt);
     (Array.isArray(profiles) ? profiles : []).forEach(function (p) {
       if (!p || !p.id) { return; }
@@ -980,7 +980,7 @@
 
   function defaultCapabilitiesForTier(tier, profileId) {
     if (tier === "lite_beta") {
-      var isArm64Lite = String(profileId || "").toLowerCase() === "sr6110";
+      var isArm64Lite = String(profileId || "").toLowerCase() === "sr6110" || String(profileId || "").toLowerCase() === "sr6211";
       return {
         tier: "lite_beta",
         can_plugin_rescue: true,
@@ -1124,7 +1124,7 @@
       if (rawSel === "sr6001t" || rawSel === "e2631t") {
         return defaultCapabilitiesForTier("tier1_config", rawSel);
       }
-      if (rawSel === "e2631" || rawSel === "sr6110") {
+      if (rawSel === "e2631" || rawSel === "sr6110" || rawSel === "sr6211") {
         return defaultCapabilitiesForTier("lite_beta", rawSel);
       }
       if (rawSel === "be5100" || rawSel === "sr7011" || rawSel === "sr7110" || rawSel === "sr7310" || rawSel === "sr7410" || rawSel === "sr7420" || rawSel === "sr1010") {
@@ -1499,7 +1499,7 @@
         ? "ZTEPlus-Lite（Beta）运行中，SSH 已就绪"
         : (sshAuthed ? "Lite SSH 已就绪（可选安装轻量面板）" : "支持 ZTEPlus-Lite（Beta）轻量增强");
       text.textContent = isLiteARM64Product(liteCaps)
-        ? "已适配 SR6110 轻量版（ARM64 Beta）：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存与 /status 空间限制，不含 AI 原厂调优。"
+        ? "已适配 ARM64 轻量版（ZTEPlus-Lite ARM64 Beta）：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存与 /status 空间限制，不含 AI 原厂调优。"
         : "已适配 E2631 轻量版：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存限制，不含 AI 原厂调优。";
       if (!zteRunning) {
         $("preset-full").classList.add("recommended");

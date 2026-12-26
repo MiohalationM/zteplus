@@ -94,7 +94,7 @@ func TestCLIProfiles(t *testing.T) {
 	for _, p := range env.Data {
 		byID[p.ID] = profileSnap{p.Model, p.BoardType, p.NoPluginPlatform, p.LitePlatform, p.SupportTier, p.Capabilities}
 	}
-	for _, id := range []string{"be5100", "sr7410", "sr7310", "sr7110", "e2631", "sr7011", "sr7420", "sr1010", "sr6110", "sr6001t", "e2631t"} {
+	for _, id := range []string{"be5100", "sr7410", "sr7310", "sr7110", "e2631", "sr7011", "sr7420", "sr1010", "sr6110", "sr6211", "sr6001t", "e2631t"} {
 		if _, ok := byID[id]; !ok {
 			t.Fatalf("missing profile %q in %s", id, out.String())
 		}
@@ -122,6 +122,12 @@ func TestCLIProfiles(t *testing.T) {
 	}
 	if caps := byID["sr6110"].Capabilities; caps.Tier != "lite_beta" || caps.InstallProduct != "zteplus-lite-arm64" || caps.LiteArtifactName != "zteplus-lite-arm64.xz" || caps.CanStockTuning || caps.CanResetPanelPassword || caps.SSHAuthorizedKeysPath != "/status/zteplus-lite/ssh/authorized_keys" {
 		t.Fatalf("sr6110 capabilities = %+v", caps)
+	}
+	if got := byID["sr6211"]; got.BoardType != "SR6211" || !got.NoPluginPlatform || !got.LitePlatform || got.SupportTier != "lite_beta" || got.Model != "AX5400 Pro+ / ZXSLC SR6211" {
+		t.Fatalf("sr6211 profile = %+v", got)
+	}
+	if caps := byID["sr6211"].Capabilities; caps.Tier != "lite_beta" || !caps.CanSSH || !caps.CanInstall || caps.InstallProduct != "zteplus-lite-arm64" || caps.LiteArtifactName != "zteplus-lite-arm64.xz" {
+		t.Fatalf("sr6211 capabilities = %+v", caps)
 	}
 	if got := byID["e2631"]; got.BoardType != "E1630" || !got.NoPluginPlatform || !got.LitePlatform || got.SupportTier != "lite_beta" || got.Model == "" {
 		t.Fatalf("e2631 profile = %+v, want board_type=E1630 no_plugin_platform=true lite_platform=true support_tier=lite_beta", got)
@@ -436,7 +442,7 @@ func TestCLIFlagsAfterSubcommandHelpAndExplicitHostGuard(t *testing.T) {
 	if err := run([]string{"--cli", "profiles", "--json"}, &out, &errOut); err != nil {
 		t.Fatalf("--cli profiles --json: %v", err)
 	}
-	if !strings.Contains(out.String(), `"ok": true`) || !strings.Contains(out.String(), "sr7310") || !strings.Contains(out.String(), "sr7110") || !strings.Contains(out.String(), "e2631") || !strings.Contains(out.String(), "sr1010") || !strings.Contains(out.String(), "sr6110") || !strings.Contains(out.String(), "sr6001t") || !strings.Contains(out.String(), "e2631t") {
+	if !strings.Contains(out.String(), `"ok": true`) || !strings.Contains(out.String(), "sr7310") || !strings.Contains(out.String(), "sr7110") || !strings.Contains(out.String(), "e2631") || !strings.Contains(out.String(), "sr1010") || !strings.Contains(out.String(), "sr6110") || !strings.Contains(out.String(), "sr6211") || !strings.Contains(out.String(), "sr6001t") || !strings.Contains(out.String(), "e2631t") {
 		t.Fatalf("unexpected --cli profiles --json output: %s", out.String())
 	}
 	var profEnv struct {

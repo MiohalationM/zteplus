@@ -866,6 +866,10 @@ func TestUIContainsSR7310FallbackProfileOptions(t *testing.T) {
 	if got := strings.Count(html, wantOpt6110); got != 1 {
 		t.Fatalf("expected 1 sr6110 fallback option in index.html, got %d", got)
 	}
+	const wantOpt6211 = `<option value="sr6211">中兴 AX5400 Pro+（ZXSLC SR6211 · Beta 轻量增强）</option>`
+	if got := strings.Count(html, wantOpt6211); got != 1 {
+		t.Fatalf("expected 1 sr6211 fallback option in index.html, got %d", got)
+	}
 	const wantOpt6001T = `<option value="sr6001t">中兴巡天青春版 AX1500（ZXSLC SR6001_T · 仅基础工具箱）</option>`
 	if got := strings.Count(html, wantOpt6001T); got != 1 {
 		t.Fatalf("expected 1 sr6001t fallback option in index.html, got %d", got)
@@ -874,7 +878,7 @@ func TestUIContainsSR7310FallbackProfileOptions(t *testing.T) {
 	if got := strings.Count(html, wantOptE2631T); got != 1 {
 		t.Fatalf("expected 1 e2631t fallback option in index.html, got %d", got)
 	}
-	const wantAuto = `<option value="auto">自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000 / AX3000 Pro+ / 巡天青春版 AX1500 / 巡天 AX3000T）</option>`
+	const wantAuto = `<option value="auto">自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000 / AX3000 Pro+ / AX5400 Pro+ / 巡天青春版 AX1500 / 巡天 AX3000T）</option>`
 	if got := strings.Count(html, wantAuto); got != 1 {
 		t.Fatalf("expected 1 updated auto option in index.html, got %d", got)
 	}
@@ -1210,8 +1214,8 @@ func TestTier1ConfigOnlyUIAndAPIContract(t *testing.T) {
 	srv.mu.Unlock()
 	h := srv.routes()
 	hdrs := map[string]string{"X-ZTEPlus-Token": srv.token}
-	// Stock tuning remains strictly blocked (HTTP 400) on Lite-Beta e2631/sr6110 and tier1_config sr6001t/e2631t.
-	for _, blockedID := range []string{"e2631", "sr6110", "sr6001t", "e2631t"} {
+	// Stock tuning remains strictly blocked (HTTP 400) on Lite-Beta e2631/sr6110/sr6211 and tier1_config sr6001t/e2631t.
+	for _, blockedID := range []string{"e2631", "sr6110", "sr6211", "sr6001t", "e2631t"} {
 		srv.mu.Lock()
 		srv.cfg.ProfileID = blockedID
 		srv.mu.Unlock()
