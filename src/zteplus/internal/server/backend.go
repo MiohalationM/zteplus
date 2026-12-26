@@ -130,10 +130,11 @@ type Backend interface {
 	PauseAdblock(minutes int) (time.Time, error)
 	ResumeAdblock() error
 	AdblockLogs(n int) []dnsguard.LogEntry
-	AddWhitelist(domain string) error
-	RemoveWhitelist(domain string) error
-	AddBlacklist(domain string) error
-	RemoveBlacklist(domain string) error
+	// A multi-domain edit either updates all rules or leaves both lists intact.
+	AddWhitelist(domains ...string) error
+	RemoveWhitelist(domains ...string) error
+	AddBlacklist(domains ...string) error
+	RemoveBlacklist(domains ...string) error
 
 	// DNS optimiser
 	DNS() DNSStatus

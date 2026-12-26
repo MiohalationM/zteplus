@@ -1143,12 +1143,13 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 				}
 				parts = append(parts, "updated dns config")
 			}
-			out := map[string]any{"dns": s.be.DNS()}
+			out := map[string]any{}
 			if args.ClearCache {
 				cleared := s.be.ClearDNSCache()
 				out["cache_cleared"] = cleared
 				parts = append(parts, fmt.Sprintf("cleared %d cache entries", cleared))
 			}
+			out["dns"] = s.be.DNS()
 			return mcp.JSONResult(out, strings.Join(parts, ", ")), nil
 		},
 	})
@@ -1187,17 +1188,16 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 		ReadOnly: false,
 		Handler: func(ctx context.Context, raw json.RawMessage) (mcp.ToolResult, error) {
 			args, err := mcp.DecodeArgs[struct {
-				Action       string   `json:"action"`
-				Slot         string   `json:"slot"`
-				Preset       string   `json:"preset"`
-				Presets      []string `json:"presets"`
-				URL          string   `json:"url"`
-				Domain       string   `json:"domain"`
-				Domains      []string `json:"domains"`
-				Minutes      int      `json:"minutes"`
-				Bundle       string   `json:"bundle"`
-				AutoRefresh  *bool    `json:"auto_refresh"`
-				RefreshHours int      `json:"refresh_hours"`
+				Action  string   `json:"action"`
+				Slot    string   `json:"slot"`
+				Preset  string   `json:"preset"`
+				Presets []string `json:"presets"`
+				URL     string   `json:"url"`
+				domainRequest
+				Minutes      int    `json:"minutes"`
+				Bundle       string `json:"bundle"`
+				AutoRefresh  *bool  `json:"auto_refresh"`
+				RefreshHours int    `json:"refresh_hours"`
 			}](raw)
 			if err != nil {
 				return mcp.ErrorResult(err.Error()), nil
@@ -1228,8 +1228,22 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 				}
 				return "", errors.New("16 个 DNS 过滤规则槽位已满，请先使用 remove_slot 移除不需要的列表或指定覆盖的 slot")
 			}
-			domains := collectStrings(args.Domain, args.Domains)
-			switch strings.TrimSpace(args.Action) {
+			action := strings.TrimSpace(args.Action)
+			manual := map[string]func(...string) error{
+				"whitelist_add":    s.be.AddWhitelist,
+				"whitelist_remove": s.be.RemoveWhitelist,
+				"blacklist_add":    s.be.AddBlacklist,
+				"blacklist_remove": s.be.RemoveBlacklist,
+			}
+			if edit := manual[action]; edit != nil {
+				if err := edit(args.names()...); err != nil {
+					return mcp.ErrorResult(err.Error()), nil
+				}
+				w, b := s.be.ManualRules()
+				return mcp.JSONResult(map[string]any{"whitelist": w, "blacklist": b, "adblock": s.be.Adblock()},
+					fmt.Sprintf("%s (whitelist=%d blacklist=%d)", action, len(w), len(b))), nil
+			}
+			switch action {
 			case "enable":
 				st, err := s.be.SetAdblockEnabled(ctx, true)
 				if err != nil {
@@ -1262,50 +1276,6 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 					return mcp.ErrorResult(err.Error()), nil
 				}
 				return mcp.JSONResult(map[string]any{"paused": false, "adblock": s.be.Adblock()}, "resumed adblock"), nil
-			case "whitelist_add":
-				if len(domains) == 0 {
-					return mcp.ErrorResult("domain or domains required"), nil
-				}
-				for _, d := range domains {
-					if err := s.be.AddWhitelist(d); err != nil {
-						return mcp.ErrorResult(err.Error()), nil
-					}
-				}
-				w, b := s.be.ManualRules()
-				return mcp.JSONResult(map[string]any{"whitelist": w, "blacklist": b, "adblock": s.be.Adblock()}, fmt.Sprintf("whitelist +%d (%s)", len(domains), strings.Join(domains, ","))), nil
-			case "whitelist_remove":
-				if len(domains) == 0 {
-					return mcp.ErrorResult("domain or domains required"), nil
-				}
-				for _, d := range domains {
-					if err := s.be.RemoveWhitelist(d); err != nil {
-						return mcp.ErrorResult(err.Error()), nil
-					}
-				}
-				w, b := s.be.ManualRules()
-				return mcp.JSONResult(map[string]any{"whitelist": w, "blacklist": b, "adblock": s.be.Adblock()}, fmt.Sprintf("whitelist -%d", len(domains))), nil
-			case "blacklist_add":
-				if len(domains) == 0 {
-					return mcp.ErrorResult("domain or domains required"), nil
-				}
-				for _, d := range domains {
-					if err := s.be.AddBlacklist(d); err != nil {
-						return mcp.ErrorResult(err.Error()), nil
-					}
-				}
-				w, b := s.be.ManualRules()
-				return mcp.JSONResult(map[string]any{"whitelist": w, "blacklist": b, "adblock": s.be.Adblock()}, fmt.Sprintf("blacklist +%d (%s)", len(domains), strings.Join(domains, ","))), nil
-			case "blacklist_remove":
-				if len(domains) == 0 {
-					return mcp.ErrorResult("domain or domains required"), nil
-				}
-				for _, d := range domains {
-					if err := s.be.RemoveBlacklist(d); err != nil {
-						return mcp.ErrorResult(err.Error()), nil
-					}
-				}
-				w, b := s.be.ManualRules()
-				return mcp.JSONResult(map[string]any{"whitelist": w, "blacklist": b, "adblock": s.be.Adblock()}, fmt.Sprintf("blacklist -%d", len(domains))), nil
 			case "apply_bundle":
 				bundleID := strings.TrimSpace(args.Bundle)
 				chosen, ok := AdBundleByID(bundleID)
@@ -1565,7 +1535,7 @@ func (s *Server) registerWriteTools(srv *mcp.Server) {
 	srv.RegisterTool(mcp.ToolDef{
 		Name:        "config_push",
 		Title:       "Declarative Config Preview & Push",
-		Description: "Validate and preview (dry_run=true by default!) or apply declarative multi-section configuration updates across dns, adblock, devices, ipv6_rules, wol_devices, and sidestore. Automatically creates a rolling 'auto-before-push' protection snapshot when dry_run=false (auto_backup=true by default). Never touches admin auth, AI/HA tokens, or self-update.",
+		Description: "Validate and preview (dry_run=true by default!) or apply declarative multi-section configuration updates across dns, adblock, devices, ipv6_rules, wol_devices, and sidestore. Automatically creates a rolling 'auto-before-push' protection snapshot before applying changes when dry_run=false (auto_backup=true by default). Never touches admin auth, AI/HA tokens, or self-update.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -2301,6 +2271,81 @@ func (s *Server) buildSecretFreeConfig(ctx context.Context) map[string]any {
 	}
 }
 
+// A move to the other list removes the old entry in the same backend
+// transaction. Include that removal in the preview, but don't write it twice.
+type manualRuleStep struct {
+	section string
+	names   []string
+	apply   func(...string) error
+}
+
+func (s *Server) planManualRules(white, black *[]string, merge bool) ([]manualRuleStep, []string, error) {
+	normalize := func(raw *[]string) ([]string, error) {
+		if raw == nil || len(*raw) == 0 {
+			return nil, nil
+		}
+		return dnsguard.NormalizeDomains(*raw)
+	}
+	w, err := normalize(white)
+	if err != nil {
+		return nil, nil, fmt.Errorf("adblock.whitelist: %w", err)
+	}
+	b, err := normalize(black)
+	if err != nil {
+		return nil, nil, fmt.Errorf("adblock.blacklist: %w", err)
+	}
+	target := make(map[string]string, len(w)+len(b))
+	for _, name := range w {
+		target[name] = "adblock.whitelist"
+	}
+	for _, name := range b {
+		if target[name] != "" {
+			return nil, nil, errors.New("adblock: the same domain cannot be requested in both whitelist and blacklist")
+		}
+		target[name] = "adblock.blacklist"
+	}
+
+	var steps []manualRuleStep
+	var changes []string
+	curWhite, curBlack := s.be.ManualRules()
+	for _, list := range []struct {
+		section         string
+		current, wanted []string
+		replace         bool
+		add, remove     func(...string) error
+	}{
+		{"adblock.whitelist", curWhite, w, !merge && white != nil, s.be.AddWhitelist, s.be.RemoveWhitelist},
+		{"adblock.blacklist", curBlack, b, !merge && black != nil, s.be.AddBlacklist, s.be.RemoveBlacklist},
+	} {
+		present := make(map[string]bool, len(list.current))
+		var additions, removals []string
+		moved := 0
+		for _, name := range list.current {
+			present[name] = true
+			if dst := target[name]; dst != "" && dst != list.section {
+				moved++
+			} else if dst == "" && list.replace {
+				removals = append(removals, name)
+			}
+		}
+		for _, name := range list.wanted {
+			if !present[name] {
+				additions = append(additions, name)
+			}
+		}
+		if len(additions) > 0 {
+			steps = append(steps, manualRuleStep{list.section, additions, list.add})
+		}
+		if len(removals) > 0 {
+			steps = append(steps, manualRuleStep{list.section, removals, list.remove})
+		}
+		if len(additions)+len(removals)+moved > 0 {
+			changes = append(changes, fmt.Sprintf("%s: +%d -%d", list.section, len(additions), len(removals)+moved))
+		}
+	}
+	return steps, changes, nil
+}
+
 type configPushArgs struct {
 	DryRun     *bool `json:"dry_run"`
 	Merge      *bool `json:"merge"`
@@ -2350,45 +2395,9 @@ func (s *Server) handleConfigPushTool(ctx context.Context, raw json.RawMessage) 
 		sections = append(sections, "dns")
 		curDNSStatus := s.be.DNS()
 		curDNS := curDNSStatus.Config
-		candidate := dnsViewToConfig(curDNS)
+		before := dnsViewToConfig(curDNS)
+		candidate := before
 		p := *args.DNS
-		if p.Strategy != nil {
-			candidate.Strategy = *p.Strategy
-		}
-		if p.StockFallback != nil {
-			candidate.StockFallback = *p.StockFallback
-		}
-		if p.CacheEnabled != nil {
-			candidate.CacheEnabled = *p.CacheEnabled
-		}
-		if p.CacheSize != nil {
-			candidate.CacheSize = *p.CacheSize
-		}
-		if p.MinTTL != nil {
-			candidate.MinTTL = *p.MinTTL
-		}
-		if p.MaxTTL != nil {
-			candidate.MaxTTL = *p.MaxTTL
-		}
-		if p.AntiPollution != nil {
-			candidate.AntiPollution = *p.AntiPollution
-		}
-		if p.AutoProbeHours != nil {
-			candidate.AutoProbeHours = *p.AutoProbeHours
-		}
-		if p.AutoApply != nil {
-			candidate.AutoApply = *p.AutoApply
-		}
-		if p.Upstreams != nil {
-			ups := make([]config.DNSUpstream, 0, len(*p.Upstreams))
-			for _, u := range *p.Upstreams {
-				ups = append(ups, config.DNSUpstream{
-					ID: strings.TrimSpace(u.ID), Name: strings.TrimSpace(u.Name),
-					Address: strings.TrimSpace(u.Address), Role: u.Role, Enabled: u.Enabled,
-				})
-			}
-			candidate.Upstreams = ups
-		}
 		if p.Hosts != nil {
 			var finalHosts []DNSHostView
 			if merge {
@@ -2410,34 +2419,23 @@ func (s *Server) handleConfigPushTool(ctx context.Context, raw json.RawMessage) 
 				finalHosts = slices.Clone(*p.Hosts)
 			}
 			p.Hosts = &finalHosts
-			cfgHosts := make([]config.DNSHost, 0, len(finalHosts))
-			for _, h := range finalHosts {
-				cfgHosts = append(cfgHosts, config.DNSHost{
-					Domain: strings.TrimSpace(h.Domain), IP: strings.TrimSpace(h.IP),
-					Enabled: h.Enabled, Note: strings.TrimSpace(h.Note),
-				})
-			}
-			candidate.Hosts = cfgHosts
 		}
+		p.ApplySettings(&candidate)
 		if vErr := candidate.Validate(); vErr != nil {
 			validationErrors = append(validationErrors, "dns: "+vErr.Error())
 		} else if ceiling := curDNSStatus.CacheCeiling; ceiling > 0 && candidate.CacheSize > ceiling && p.CacheSize != nil && *p.CacheSize != curDNS.CacheSize {
 			validationErrors = append(validationErrors, fmt.Sprintf("dns: 当前设备 DNS 缓存条数上限为 %d", ceiling))
-		} else {
+		} else if diff := describeDNSDiff(before, candidate, curDNS, p); diff != "" {
 			plannedDNSPatch = &p
-			changes = append(changes, describeDNSDiff(curDNS, p))
+			changes = append(changes, diff)
 		}
 	}
 
 	// 2. Validate Adblock section upfront
-	var (
-		adWhiteAdd, adWhiteRem []string
-		adBlackAdd, adBlackRem []string
-	)
+	var manualSteps []manualRuleStep
 	if args.Adblock != nil {
 		sections = append(sections, "adblock")
 		curAd := s.be.Adblock()
-		curWhite, curBlack := s.be.ManualRules()
 		if args.Adblock.Enabled != nil && *args.Adblock.Enabled != curAd.Enabled {
 			changes = append(changes, fmt.Sprintf("adblock.enabled: %v -> %v", curAd.Enabled, *args.Adblock.Enabled))
 		}
@@ -2446,53 +2444,12 @@ func (s *Server) handleConfigPushTool(ctx context.Context, raw json.RawMessage) 
 		} else if args.Adblock.AutoRefresh != nil || args.Adblock.RefreshHours != 0 {
 			changes = append(changes, "adblock.schedule updated")
 		}
-		if args.Adblock.Whitelist != nil {
-			want := map[string]bool{}
-			for _, d := range *args.Adblock.Whitelist {
-				norm, nErr := dnsguard.NormalizeDomain(d)
-				if nErr != nil {
-					validationErrors = append(validationErrors, "adblock.whitelist: "+nErr.Error())
-					continue
-				}
-				want[norm] = true
-				if !slices.Contains(curWhite, norm) {
-					adWhiteAdd = append(adWhiteAdd, norm)
-				}
-			}
-			if !merge {
-				for _, d := range curWhite {
-					if !want[d] {
-						adWhiteRem = append(adWhiteRem, d)
-					}
-				}
-			}
-			if len(adWhiteAdd) > 0 || len(adWhiteRem) > 0 {
-				changes = append(changes, fmt.Sprintf("adblock.whitelist: +%d -%d", len(adWhiteAdd), len(adWhiteRem)))
-			}
-		}
-		if args.Adblock.Blacklist != nil {
-			want := map[string]bool{}
-			for _, d := range *args.Adblock.Blacklist {
-				norm, nErr := dnsguard.NormalizeDomain(d)
-				if nErr != nil {
-					validationErrors = append(validationErrors, "adblock.blacklist: "+nErr.Error())
-					continue
-				}
-				want[norm] = true
-				if !slices.Contains(curBlack, norm) {
-					adBlackAdd = append(adBlackAdd, norm)
-				}
-			}
-			if !merge {
-				for _, d := range curBlack {
-					if !want[d] {
-						adBlackRem = append(adBlackRem, d)
-					}
-				}
-			}
-			if len(adBlackAdd) > 0 || len(adBlackRem) > 0 {
-				changes = append(changes, fmt.Sprintf("adblock.blacklist: +%d -%d", len(adBlackAdd), len(adBlackRem)))
-			}
+		steps, diff, err := s.planManualRules(args.Adblock.Whitelist, args.Adblock.Blacklist, merge)
+		if err != nil {
+			validationErrors = append(validationErrors, err.Error())
+		} else {
+			manualSteps = steps
+			changes = append(changes, diff...)
 		}
 	}
 
@@ -2633,6 +2590,23 @@ func (s *Server) handleConfigPushTool(ctx context.Context, raw json.RawMessage) 
 		}, nil
 	}
 
+	// Replaying an unchanged plan must not rotate the previous recovery point.
+	if len(changes) == 0 {
+		return mcp.ToolResult{
+			Data: map[string]any{
+				"dry_run":           false,
+				"valid":             true,
+				"applied":           false,
+				"applied_sections":  []string{},
+				"changes":           changes,
+				"warnings":          warnings,
+				"validation_errors": validationErrors,
+			},
+			Summary:    "no configuration changes",
+			NoMutation: true,
+		}, nil
+	}
+
 	// Create rolling auto-before-push snapshot before applying live changes (default true).
 	// Fail closed: if creating the protection snapshot fails, abort immediately without
 	// mutating any live configuration.
@@ -2755,29 +2729,11 @@ func (s *Server) handleConfigPushTool(ctx context.Context, raw json.RawMessage) 
 			}
 			markStep("adblock.schedule")
 		}
-		for _, d := range adWhiteAdd {
-			if err := s.be.AddWhitelist(d); err != nil {
-				return fail("adblock.whitelist", err), nil
+		for _, step := range manualSteps {
+			if err := step.apply(step.names...); err != nil {
+				return fail(step.section, err), nil
 			}
-			markStep("adblock.whitelist")
-		}
-		for _, d := range adWhiteRem {
-			if err := s.be.RemoveWhitelist(d); err != nil {
-				return fail("adblock.whitelist", err), nil
-			}
-			markStep("adblock.whitelist")
-		}
-		for _, d := range adBlackAdd {
-			if err := s.be.AddBlacklist(d); err != nil {
-				return fail("adblock.blacklist", err), nil
-			}
-			markStep("adblock.blacklist")
-		}
-		for _, d := range adBlackRem {
-			if err := s.be.RemoveBlacklist(d); err != nil {
-				return fail("adblock.blacklist", err), nil
-			}
-			markStep("adblock.blacklist")
+			markStep(step.section)
 		}
 		applied = append(applied, "adblock")
 	}
@@ -2871,11 +2827,9 @@ func dnsViewToConfig(v DNSView) config.DNSConfig {
 		AntiPollution:  v.AntiPollution,
 		AutoProbeHours: v.AutoProbeHours,
 		AutoApply:      v.AutoApply,
-	}
-	for _, u := range v.Upstreams {
-		out.Upstreams = append(out.Upstreams, config.DNSUpstream{
-			ID: u.ID, Name: u.Name, Address: u.Address, Role: u.Role, Enabled: u.Enabled,
-		})
+		DualWANMode:    v.DualWANMode,
+		Upstreams:      dnsUpstreamConfigs(v.Upstreams),
+		WAN2Upstreams:  dnsUpstreamConfigs(v.WAN2Upstreams),
 	}
 	for _, h := range v.Hosts {
 		out.Hosts = append(out.Hosts, config.DNSHost{
@@ -2885,31 +2839,42 @@ func dnsViewToConfig(v DNSView) config.DNSConfig {
 	return out
 }
 
-func describeDNSDiff(cur DNSView, p DNSPatch) string {
+// Compare the validated settings, including defaults applied by DNSConfig.Validate.
+// Collection contents can include private addresses, so report counts only.
+func describeDNSDiff(before, after config.DNSConfig, view DNSView, patch DNSPatch) string {
 	var parts []string
-	if p.Strategy != nil && *p.Strategy != cur.Strategy {
-		parts = append(parts, fmt.Sprintf("strategy=%s->%s", cur.Strategy, *p.Strategy))
+	scalar := func(key string, from, to any) {
+		if from != to {
+			parts = append(parts, fmt.Sprintf("%s=%v->%v", key, from, to))
+		}
 	}
-	if p.Upstreams != nil {
-		parts = append(parts, fmt.Sprintf("upstreams=%d", len(*p.Upstreams)))
+	scalar("strategy", before.Strategy, after.Strategy)
+	scalar("stock_fallback", before.StockFallback, after.StockFallback)
+	scalar("cache_enabled", before.CacheEnabled, after.CacheEnabled)
+	scalar("cache_size", before.CacheSize, after.CacheSize)
+	scalar("min_ttl", before.MinTTL, after.MinTTL)
+	scalar("max_ttl", before.MaxTTL, after.MaxTTL)
+	scalar("anti_pollution", before.AntiPollution, after.AntiPollution)
+	scalar("auto_probe_hours", before.AutoProbeHours, after.AutoProbeHours)
+	scalar("auto_apply", before.AutoApply, after.AutoApply)
+	if patch.AntiDOT != nil {
+		scalar("anti_dot", view.AntiDOT, *patch.AntiDOT)
 	}
-	if p.Hosts != nil {
-		parts = append(parts, fmt.Sprintf("hosts=%d", len(*p.Hosts)))
+	if patch.QuicReject != nil {
+		scalar("quic_reject", view.QuicReject, *patch.QuicReject)
 	}
-	if p.AntiPollution != nil && *p.AntiPollution != cur.AntiPollution {
-		parts = append(parts, fmt.Sprintf("anti_pollution=%v", *p.AntiPollution))
+	if !slices.Equal(before.Upstreams, after.Upstreams) {
+		parts = append(parts, fmt.Sprintf("upstreams=%d", len(after.Upstreams)))
 	}
-	if p.AntiDOT != nil && *p.AntiDOT != cur.AntiDOT {
-		parts = append(parts, fmt.Sprintf("anti_dot=%v", *p.AntiDOT))
+	if !slices.Equal(before.Hosts, after.Hosts) {
+		parts = append(parts, fmt.Sprintf("hosts=%d", len(after.Hosts)))
 	}
-	if p.QuicReject != nil && *p.QuicReject != cur.QuicReject {
-		parts = append(parts, fmt.Sprintf("quic_reject=%v", *p.QuicReject))
-	}
-	if p.CacheSize != nil && *p.CacheSize != cur.CacheSize {
-		parts = append(parts, fmt.Sprintf("cache_size=%d", *p.CacheSize))
+	scalar("dual_wan_mode", before.EffectiveDualWANMode(), after.EffectiveDualWANMode())
+	if !slices.Equal(before.WAN2Upstreams, after.WAN2Upstreams) {
+		parts = append(parts, fmt.Sprintf("wan2_upstreams=%d", len(after.WAN2Upstreams)))
 	}
 	if len(parts) == 0 {
-		return "dns settings updated"
+		return ""
 	}
 	return "dns: " + strings.Join(parts, ", ")
 }
@@ -2966,19 +2931,6 @@ func clampInt(v, def, minV, maxV int) int {
 		return maxV
 	}
 	return v
-}
-
-func collectStrings(single string, list []string) []string {
-	var out []string
-	if t := strings.TrimSpace(single); t != "" {
-		out = append(out, t)
-	}
-	for _, s := range list {
-		if t := strings.TrimSpace(s); t != "" && !slices.Contains(out, t) {
-			out = append(out, t)
-		}
-	}
-	return out
 }
 
 func derefString(p *string) string {

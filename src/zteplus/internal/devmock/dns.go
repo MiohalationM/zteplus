@@ -58,6 +58,8 @@ func (b *Backend) dnsStatusLocked(proxyReady bool) server.DNSStatus {
 			QuicReject:     b.cfg.Dataplane.QuicReject,
 			AutoProbeHours: cfg.AutoProbeHours,
 			AutoApply:      cfg.AutoApply,
+			DualWANMode:    cfg.EffectiveDualWANMode(),
+			WAN2Upstreams:  mockDNSUpstreamViews(cfg.WAN2Upstreams),
 		},
 		Presets:              mockDNSPresets(),
 		UpstreamsHealth:      b.dnsHealthLocked(),
@@ -178,14 +180,12 @@ func (b *Backend) dnsCacheLocked() server.DNSCacheStatus {
 	if !b.cfg.DNS.CacheEnabled {
 		return server.DNSCacheStatus{Capacity: capacity}
 	}
-	entries := b.dnsCache.entries
-	if entries == 0 {
-		entries = min(capacity, 137+b.rng.Intn(60))
-		b.dnsCache.entries = entries
+	entries := min(capacity, b.dnsCache.entries)
+	hits, misses := b.dnsCache.hits, b.dnsCache.misses
+	var rate float64
+	if hits+misses > 0 {
+		rate = float64(hits) / float64(hits+misses)
 	}
-	hits := b.dnsCache.hits + 1_240
-	misses := b.dnsCache.misses + 312
-	rate := float64(hits) / float64(hits+misses)
 	return server.DNSCacheStatus{Entries: entries, Capacity: capacity, Hits: hits, Misses: misses, HitRate: rate}
 }
 
@@ -194,53 +194,7 @@ func (b *Backend) UpdateDNS(_ context.Context, patch server.DNSPatch) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	next := b.cfg.DNS
-	if patch.Strategy != nil {
-		next.Strategy = *patch.Strategy
-	}
-	if patch.StockFallback != nil {
-		next.StockFallback = *patch.StockFallback
-	}
-	if patch.CacheEnabled != nil {
-		next.CacheEnabled = *patch.CacheEnabled
-	}
-	if patch.CacheSize != nil {
-		next.CacheSize = *patch.CacheSize
-	}
-	if patch.MinTTL != nil {
-		next.MinTTL = *patch.MinTTL
-	}
-	if patch.MaxTTL != nil {
-		next.MaxTTL = *patch.MaxTTL
-	}
-	if patch.AntiPollution != nil {
-		next.AntiPollution = *patch.AntiPollution
-	}
-	if patch.AutoProbeHours != nil {
-		next.AutoProbeHours = *patch.AutoProbeHours
-	}
-	if patch.AutoApply != nil {
-		next.AutoApply = *patch.AutoApply
-	}
-	if patch.Upstreams != nil {
-		ups := make([]config.DNSUpstream, 0, len(*patch.Upstreams))
-		for _, u := range *patch.Upstreams {
-			ups = append(ups, config.DNSUpstream{
-				ID: strings.TrimSpace(u.ID), Name: strings.TrimSpace(u.Name),
-				Address: strings.TrimSpace(u.Address), Role: u.Role, Enabled: u.Enabled,
-			})
-		}
-		next.Upstreams = ups
-	}
-	if patch.Hosts != nil {
-		hosts := make([]config.DNSHost, 0, len(*patch.Hosts))
-		for _, h := range *patch.Hosts {
-			hosts = append(hosts, config.DNSHost{
-				Domain: strings.TrimSpace(h.Domain), IP: strings.TrimSpace(h.IP),
-				Enabled: h.Enabled, Note: strings.TrimSpace(h.Note),
-			})
-		}
-		next.Hosts = hosts
-	}
+	patch.ApplySettings(&next)
 	if err := next.Validate(); err != nil {
 		return err
 	}
@@ -529,8 +483,6 @@ func (b *Backend) ClearDNSCache() int {
 	defer b.mu.Unlock()
 	n := b.dnsCache.entries
 	b.dnsCache.entries = 0
-	b.dnsCache.hits = 0
-	b.dnsCache.misses = 0
 	return n
 }
 

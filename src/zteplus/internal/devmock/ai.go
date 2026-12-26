@@ -100,39 +100,43 @@ func (b *Backend) UpdateAI(patch server.AIPatch) (server.AIStatus, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// Match Store.Update: reject a conflicting patch without partially
+	// changing the permissions shown by the console or tools/list.
+	next := b.cfg.AI
 	if patch.AllowWrite != nil {
 		v := *patch.AllowWrite
-		b.cfg.AI.AllowWrite = &v
+		next.AllowWrite = &v
 		if !v {
-			b.cfg.AI.AllowStockTuning = false
+			next.AllowStockTuning = false
 		}
 	}
 	if patch.AllowStockTuning != nil {
 		if *patch.AllowStockTuning {
-			if !b.cfg.AI.AllowWriteEnabled() {
+			if !next.AllowWriteEnabled() {
 				return server.AIStatus{}, errors.New("请先开启「允许 AI 修改配置」，再启用原厂底层联合调优")
 			}
 			if b.stock == nil {
 				return server.AIStatus{}, errors.New("原厂底层调优引擎未初始化")
 			}
-			b.cfg.AI.AllowStockTuning = true
+			next.AllowStockTuning = true
 		} else {
-			b.cfg.AI.AllowStockTuning = false
+			next.AllowStockTuning = false
 		}
 	}
 	if patch.DisabledTools != nil {
-		b.cfg.AI.DisabledTools = slices.Clone(normalizedDisabled)
+		next.DisabledTools = slices.Clone(normalizedDisabled)
 	}
 	if patch.Enabled != nil {
-		b.cfg.AI.Enabled = *patch.Enabled
-		if b.cfg.AI.Enabled && b.cfg.AI.Token == "" {
+		next.Enabled = *patch.Enabled
+		if next.Enabled && next.Token == "" {
 			tok, err := util.RandomToken(32)
 			if err != nil {
 				return server.AIStatus{}, err
 			}
-			b.cfg.AI.Token = tok
+			next.Token = tok
 		}
 	}
+	b.cfg.AI = next
 	return b.aiStatusLocked(), nil
 }
 
