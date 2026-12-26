@@ -1517,14 +1517,25 @@ export function USBStorageModal({
   close,
   usb,
   usbInfo,
+  items = [],
   reload,
-}: Close & { usb?: USBStorageStatus; usbInfo?: USBInfo; reload: () => Promise<void> }) {
+}: Close & { usb?: USBStorageStatus; usbInfo?: USBInfo; items?: PluginItem[]; reload: () => Promise<void> }) {
   const action = useAction()
   const [busyOp, setBusyOp] = useState('')
   const [confirmUnbind, setConfirmUnbind] = useState(false)
-  const volumes = usb?.volumes ?? []
+  const [move, setMove] = useState<{ item: PluginItem; volume: string }>()
   const active = usb?.active_volume
+  const volumes = (usb?.volumes ?? []).filter((v) => v.mount_point !== active?.mount_point)
+  const ready = active && !active.read_only && !usb?.ejected && active.volume_id === usb?.bound_volume_id
   const shareInfo = resolveUSBShareInfo(usbInfo)
+
+  function toggleLog(key: 'events' | 'plugin_logs', label: string) {
+    return <Toggle label={label} checked={!!usb?.[key]} disabled={action.busy}
+      onChange={(e) => {
+        const body = { volume_id: usb?.bound_volume_id, events: !!usb?.events, plugin_logs: !!usb?.plugin_logs, [key]: e.currentTarget.checked }
+        runUSB(key, () => api('/rpkg/usb/logs', 'PUT', body), '日志归档设置已更新')
+      }} />
+  }
 
   function runUSB(op: string, task: () => Promise<unknown>, message?: string) {
     setBusyOp(op)
@@ -1573,7 +1584,7 @@ export function USBStorageModal({
           </div>
         )}
         <div class="row wrap between rpkg-gap-sm">
-          <small class="muted">{active ? '当前已绑定可用的 USB 扩展卷' : usb?.bound_volume_id ? '已绑定卷暂未接入' : '尚未绑定 USB 扩展卷'}</small>
+          <small class="muted">{usb?.ejected ? '已停止使用，重新插入后恢复' : active ? '已绑定 USB 扩展卷' : usb?.bound_volume_id ? '等待原盘接入' : '尚未绑定 USB 扩展卷'} · 每 2 秒刷新</small>
           <Button
             icon={<RefreshCw />}
             busy={busyOp === 'refresh'}
@@ -1599,8 +1610,8 @@ export function USBStorageModal({
                   <Button
                     icon={<Unplug />}
                     busy={busyOp === 'eject'}
-                    disabled={action.busy}
-                    onClick={() => runUSB('eject', ejectUSBVolume, '已停止 USB 插件，可安全拔出 U 盘')}
+                    disabled={action.busy || usb.ejected}
+                    onClick={() => runUSB('eject', ejectUSBVolume, '已停止使用 USB，请从原厂管理页安全弹出')}
                   >
                     安全弹出
                   </Button>
@@ -1629,17 +1640,47 @@ export function USBStorageModal({
           )
         )}
 
-        <div class="stack tight">
-          <b>已发现的挂载卷 ({volumes.length})</b>
+        {usb?.bound_volume_id && (
+          <div class="stack tight">
+            <b>日志持久化</b>
+            {toggleLog('events', '归档系统操作事件')}
+            {toggleLog('plugin_logs', '归档插件输出')}
+            <small>增量写入 .zteplus/logs，重复消息合并计数。插件输出会遮盖常见密钥，仍可能包含隐私信息，请勿公开共享。</small>
+            {(usb.events || usb.plugin_logs) && <small>本次已归档 {usb.archived ?? 0} 条 · 合并 {usb.merged ?? 0} 条{usb.dropped_bytes ? ' · 缓冲溢出 ' + bytes(usb.dropped_bytes) : ''}</small>}
+            <Failure error={usb.log_error} />
+          </div>
+        )}
+        {ready && !!items.length && (
+          <div class="stack tight">
+            <b>迁移已有插件</b>
+            <small>先在已安装列表中停止插件。包、回退版本和数据一起迁移，配置留在机内。</small>
+            {items.map(item => {
+              const external = item.storage_location === 'usb'
+              const required = external && item.manifest.requires?.storage === 'usb_required'
+              const busy = item.running || !['stopped', 'failed'].includes(item.state)
+              return (
+                <div class="row between wrap rpkg-gap-sm" key={item.id}>
+                  <span>{item.manifest.name} <Badge>{external ? 'USB' : '机内'}</Badge></span>
+                  <Button disabled={busy || required || action.busy || (external && item.usb_volume_id !== usb?.bound_volume_id)}
+                    onClick={() => setMove({ item, volume: usb!.bound_volume_id! })}>
+                    {required ? '需要 USB' : busy ? '请先停止' : external ? '迁回机内' : '移至 USB'}
+                  </Button>
+                </div>
+              )
+            })}
+          </div>
+        )}
+        {(!active || volumes.length > 0) && <div class="stack tight">
+          <b>{active ? '其他挂载卷' : '已发现的挂载卷'} ({volumes.length})</b>
           {volumes.length === 0 ? (
-            <div class="hint"><small>暂未检测到 USB 存储挂载卷，请插入 U 盘并等待原厂挂载后点击刷新。</small></div>
+            <div class="hint"><small>请插入 U 盘，原厂系统挂载后将自动显示。</small></div>
           ) : (
             volumes.map((vol) => (
               <div class="inset row wrap between rpkg-gap-sm" key={vol.mount_point}>
                 <div class="stack tight" style={{ gap: '2px', minWidth: 0 }}>
                   <div class="row wrap rpkg-gap-xs">
                     <b>{vol.mount_point}</b>
-                    {vol.bound && <Badge tone="green">已绑定</Badge>}
+                    {vol.bound && <Badge>已有标记</Badge>}
                     {vol.read_only && <Badge tone="amber">只读</Badge>}
                     <Badge tone={vol.exec_capable ? 'green' : 'muted'}>
                       {vol.exec_capable ? '原生可执行' : '内存缓存执行'}
@@ -1652,7 +1693,7 @@ export function USBStorageModal({
                     <small class="amber">该挂载卷当前为只读状态，无法作为扩展存储写入。</small>
                   )}
                 </div>
-                {!vol.bound && !vol.read_only && (
+                {!usb?.bound_volume_id && !vol.read_only && (
                   <Button
                     kind="primary"
                     busy={busyOp === `bind:${vol.mount_point}`}
@@ -1665,7 +1706,7 @@ export function USBStorageModal({
               </div>
             ))
           )}
-        </div>
+        </div>}
 
         <Failure error={action.error} />
         <div class="modal-foot">
@@ -1673,6 +1714,18 @@ export function USBStorageModal({
         </div>
       </div>
 
+      {move && (
+        <Confirm title={move.item.storage_location === 'usb' ? '迁回机内' : '移至 USB'} close={() => setMove(undefined)}
+          success="插件已迁移" task={async () => {
+            if (!ready || usb?.bound_volume_id !== move.volume) throw new Error('卷状态已变化，请重新选择')
+            await api('/rpkg/' + encodeURIComponent(move.item.id) + '/storage', 'PUT', {
+              volume_id: move.volume, storage: move.item.storage_location === 'usb' ? 'internal' : 'usb', etag: move.item.etag,
+            }, { timeoutMs: 600000 })
+            await reload()
+          }}>
+          确认迁移 {move.item.manifest.name} 的插件包和可写数据？校验并切换成功后清理原件。请保持供电和 USB 连接。
+        </Confirm>
+      )}
       {confirmUnbind && (
         <Confirm
           title="解除 USB 扩展存储绑定"
@@ -1693,8 +1746,9 @@ export function USBStorageModal({
 
 export default function PluginsPage() {
   const { status, tab, reload: reloadConsole, notify } = useConsole()
+  const [dialog, setDialog] = useState<Dialog>()
   const source = useRemote<PluginInventory>('/rpkg', 10000, { shareCache: true })
-  const usbSource = useRemote<USBStorageStatus>('/rpkg/usb', 15000)
+  const usbSource = useRemote<USBStorageStatus>('/rpkg/usb', dialog?.kind === 'usb' ? 2000 : 15000)
   const recipesSource = useRemote<{ recipes: BackupPluginRecipe[] }>('/system/backup/plugin-recipes', 0)
   const sysInfo = useRemote<{ hardware?: HardwareProfile }>('/system/info', 0)
   const uiAction = useAction()
@@ -1710,7 +1764,6 @@ export default function PluginsPage() {
     prevSyncKey.current = syncKey
     void source.reload()
   }, [syncKey, source.reload])
-  const [dialog, setDialog] = useState<Dialog>()
   const [view, setView] = useState<'installed' | 'market'>('installed')
   const [orphanRuntimeHint, setOrphanRuntimeHint] = useState<boolean>(false)
   const [runtimeRestartIds, setRuntimeRestartIds] = useState<string[]>([])
@@ -2121,7 +2174,7 @@ export default function PluginsPage() {
       {dialog?.kind === 'config' && <ConfigModal item={dialog.item} close={() => setDialog(undefined)} reload={refreshAll} />}
       {dialog?.kind === 'logs' && <LogsModal item={dialog.item} close={() => setDialog(undefined)} />}
       {dialog?.kind === 'usb' && (
-        <USBStorageModal close={() => setDialog(undefined)} usb={usbStatus} usbInfo={usbInfo} reload={refreshAll} />
+        <USBStorageModal close={() => setDialog(undefined)} usb={usbStatus} usbInfo={usbInfo} items={items} reload={refreshAll} />
       )}
       {dialog?.kind === 'market-release' && (
         <ReleaseModal

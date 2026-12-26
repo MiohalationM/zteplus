@@ -141,6 +141,7 @@ type Manager struct {
 	activeActionVols   map[string]int
 	actionWaitCh       chan struct{}
 	activeCacheDigests map[string]int
+	logStart           int
 	snapshot           atomic.Pointer[model.PluginSummary]
 	adminHosts         atomic.Pointer[[]string]
 	hostPlugins        atomic.Pointer[[]HostPluginSummary]
@@ -553,11 +554,11 @@ func (m *Manager) storageBytesLocked(rec *pluginRecord) (diskBytes, prevBytes, i
 		var usbPkg, usbPrev int64
 		if mnt, _, _, ok := m.usbActiveForLocked(rec); ok {
 			if metaRoot, pluginsRoot, pluginRoot, err := openUSBPluginRoot(mnt, rec.USBVolumeID, rec.ID, false); err == nil {
-				if sr, serr := openSubdirNoSymlink(pluginRoot, "pkg", false); serr == nil {
+				if sr, serr := OpenStorageDir(pluginRoot, "pkg", false); serr == nil {
 					usbPkg = dirSizeBytesInRoot(sr)
 					_ = sr.Close()
 				}
-				if pr, perr := openSubdirNoSymlink(pluginRoot, "pkg.prev", false); perr == nil {
+				if pr, perr := OpenStorageDir(pluginRoot, "pkg.prev", false); perr == nil {
 					usbPrev = dirSizeBytesInRoot(pr)
 					_ = pr.Close()
 				}
@@ -920,7 +921,7 @@ func (m *Manager) ConfigBundle(id string) (ConfigBundle, error) {
 		}
 		bundle.ConfigFiles[cf.Name] = string(b)
 	}
-	if p.rec.InlineScript {
+	if p.rec.InlineScript && !isUSBRecord(p.rec) {
 		if pkgDir, ok := m.pkgDirForLocked(p.rec); ok {
 			if entry := p.rec.Manifest.Entry; entry != "" {
 				if clean, err := rpkg.SafeRelPath(entry); err == nil {
@@ -990,7 +991,7 @@ func (m *Manager) itemLocked(p *managedPlugin) Item {
 		}
 	}
 	editable := false
-	if rec.InlineScript && rec.Manifest.Entry != "" {
+	if rec.InlineScript && !isUSBRecord(rec) && rec.Manifest.Entry != "" {
 		if pkgDir, ok := m.pkgDirForLocked(rec); ok {
 			if clean, err := rpkg.SafeRelPath(rec.Manifest.Entry); err == nil {
 				_, editable = readEditableScript(filepath.Join(pkgDir, filepath.FromSlash(clean)), maxRunScriptBytes)
@@ -1173,7 +1174,7 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 		}
 	}
 	if existing != nil && normalizeStorageLocation(existing.rec.StorageLocation) != target {
-		return Item{}, fmt.Errorf("插件 %s 当前安装在 %s，请先卸载后再切换存储位置到 %s", id, normalizeStorageLocation(existing.rec.StorageLocation), target)
+		return Item{}, fmt.Errorf("插件 %s 当前安装在 %s，请先在 USB 存储中迁移到 %s", id, normalizeStorageLocation(existing.rec.StorageLocation), target)
 	}
 	if target == StorageInternal && (size > rpkg.MaxPackage || rep.ExpandedBytes > rpkg.MaxExpanded || rep.EstimatedDiskBytes > rpkg.MaxExpanded) {
 		return Item{}, rpkg.ErrTooLarge
@@ -1217,6 +1218,17 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 		}
 		if existing != nil && existing.rec.USBVolumeID != "" && existing.rec.USBVolumeID != usbVolID {
 			return Item{}, fmt.Errorf("%w: 插件 %s 绑定到其他 USB 卷", ErrUSBUnavailable, id)
+		}
+		// A retry with identical content and provenance is not an upgrade.
+		// Recheck the actual slot so a re-upload can still repair damage.
+		if existing != nil && !existing.usbQuarantined {
+			r := existing.rec
+			if (r.PackageSHA256 == rep.SHA256 || maps.Equal(rep.FileDigests, r.InstalledFileDigests)) && r.Publisher == rep.Publisher && r.SignatureStatus == rep.SignatureStatus &&
+				r.MarketRepo == marketRepo && r.MarketAssetID == marketAsset {
+				if _, e := m.verifyUSBSlotLocked(r, "pkg", r.Manifest.Version, r.EntrySHA256); e == nil {
+					return m.itemLocked(existing), nil
+				}
+			}
 		}
 		heavyRoot = m.usbPluginRoot(usbMount, id)
 		freeFn = m.o.USBFree
@@ -1302,11 +1314,11 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	if budget < needed && existing != nil {
 		var prevBytes, livePkgBytes int64
 		if isUSB {
-			if pr, perr := openSubdirNoSymlink(usbPluginRoot, "pkg.prev", false); perr == nil {
+			if pr, perr := OpenStorageDir(usbPluginRoot, "pkg.prev", false); perr == nil {
 				prevBytes = dirSizeBytesInRoot(pr)
 				_ = pr.Close()
 			}
-			if lr, lerr := openSubdirNoSymlink(usbPluginRoot, "pkg", false); lerr == nil {
+			if lr, lerr := OpenStorageDir(usbPluginRoot, "pkg", false); lerr == nil {
 				livePkgBytes = dirSizeBytesInRoot(lr)
 				_ = lr.Close()
 			}
@@ -1609,7 +1621,7 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	var entrySHA string
 	var fileDigests map[string]string
 	if isUSB {
-		if sr, serr := openSubdirNoSymlink(usbPluginRoot, filepath.ToSlash(filepath.Join(usbStageName, "pkg")), false); serr != nil {
+		if sr, serr := OpenStorageDir(usbPluginRoot, filepath.ToSlash(filepath.Join(usbStageName, "pkg")), false); serr != nil {
 			return failInPlace(serr)
 		} else {
 			fileDigests, err = computeDirDigestsInRoot(sr, rpkg.DefaultMaxFiles, USBMaxExpanded)
@@ -1874,7 +1886,7 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	if !inPlace && existing != nil {
 		var prevPkgBytes int64
 		if isUSB {
-			if pr, perr := openSubdirNoSymlink(usbPluginRoot, "pkg.prev", false); perr == nil {
+			if pr, perr := OpenStorageDir(usbPluginRoot, "pkg.prev", false); perr == nil {
 				prevPkgBytes = dirSizeBytesInRoot(pr)
 				_ = pr.Close()
 			}
@@ -1991,6 +2003,9 @@ func (m *Manager) InstallScript(ctx context.Context, spec ScriptSpec) (Item, err
 	}
 	if existing != nil && !existing.rec.InlineScript {
 		return Item{}, errors.New("该 ID 已由 .rpkg 插件包占用，请通过上传新包升级或先卸载")
+	}
+	if existing != nil && isUSBRecord(existing.rec) {
+		return Item{}, errors.New("请先将脚本插件迁回机内再编辑")
 	}
 	rev := int64(1)
 	if existing != nil {
@@ -3316,7 +3331,7 @@ func (m *Manager) ClearRollback(id string) (freed int64, item Item, err error) {
 				defer metaRoot.Close()
 				defer pluginsRoot.Close()
 				defer pluginRoot.Close()
-				if pr, perr := openSubdirNoSymlink(pluginRoot, "pkg.prev", false); perr == nil {
+				if pr, perr := OpenStorageDir(pluginRoot, "pkg.prev", false); perr == nil {
 					freed += dirSizeBytesInRoot(pr)
 					_ = pr.Close()
 				} else if !errors.Is(perr, os.ErrNotExist) {

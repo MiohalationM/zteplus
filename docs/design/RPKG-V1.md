@@ -101,6 +101,12 @@ ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/relea
 
 ### USB 外部存储（v2.1 Beta）
 
+**[迁移与日志归档](../PLUGIN-BETA.md#usb-迁移与日志归档)** 沿用原有卷标记、插件目录、注册表、日志环和宿主定时检查。接口均以 `/api/v1` 为前缀，写请求需要面板会话和 CSRF 校验。
+
+- `PUT /rpkg/{id}/storage` 接收当前插件的 `etag`、绑定分区的 `volume_id` 和 `storage`（`usb` 或 `internal`）。只允许迁移未运行且未被占用的插件，目标存在同名目录时保留双方原件。
+- `PUT /rpkg/usb/logs` 接收 `volume_id` 及两个布尔开关 `events`、`plugin_logs`。解绑后清除开关，已归档文件保留。`GET /rpkg/usb` 同时返回开关、弹出状态、归档和合并条数、插件缓冲溢出字节数及写入错误。
+- 每轮最多处理 64 条时间线事件和 256 行插件输出，插件共用 64 KiB 读取预算，轮换读取起点。确认写入后才移动内存游标，空闲时无需创建归档文件或写入闪存。
+
 完整版宿主在保留内置 `/Plugin`（严格维持 `≥ 2.5 MiB` 剩余空间底线；Lite 单槽机型驻留 `/status` 并维持 `≥ 2.50 MiB` 余量）的前提下，新增只读发现、隔离绑定的 **USB 外部存储插件托管（Beta）**：
 
 - **零干扰发现与隔离标识**：仅解析 `/proc/mounts` 发现可移动/USB 挂载点（自动过滤系统伪文件系统与内置闪存分区），**绝不调用 `umount`、不改动原厂挂载点，对原厂 Samba/FTP 零干扰**。绑定时仅在卷根目录创建隔离的 `.zteplus/` 与随机十六进制 `.zteplus/volume-id` 标记，插件包与持久化 `data/` 均位于 `.zteplus/plugins/<id>/`。

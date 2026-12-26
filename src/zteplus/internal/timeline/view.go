@@ -73,6 +73,28 @@ func (l *Log) bounds() Range {
 	return r
 }
 
+// Since returns only new, immutable event bodies in sequence order. The
+// position belongs to this log instance. A first sequence greater than
+// after+1 indicates that the in-memory retention limit was reached.
+func (l *Log) Since(after uint64, limit int) (first uint64, bodies []json.RawMessage) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if after >= l.seq {
+		return 0, nil
+	}
+	first = max(l.dropped, after) + 1
+	bodies = make([]json.RawMessage, 0, min(uint64(limit), l.seq-first+1))
+	for _, s := range l.segments {
+		for i := max(first, s.first) - s.first; i < uint64(s.count); i++ {
+			if len(bodies) >= limit {
+				return first, bodies
+			}
+			bodies = append(bodies, append(json.RawMessage(nil), s.entries[i].raw...))
+		}
+	}
+	return first, bodies
+}
+
 // snapshot captures immutable references under the writer lock. All decoding
 // and copying into public response objects happen after releasing the lock.
 func (l *Log) snapshot(limit int, epoch string, last uint64) (Range, []record, digest, error) {

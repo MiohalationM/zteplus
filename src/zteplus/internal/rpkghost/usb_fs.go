@@ -26,39 +26,10 @@ func openUSBPluginsRoot(mountPoint, volID string, create bool) (metaRoot, plugin
 	if err != nil {
 		return nil, nil, err
 	}
-	info, err := metaRoot.Lstat("plugins")
+	pluginsRoot, err = OpenStorageDir(metaRoot, "plugins", create)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) || !create {
-			_ = metaRoot.Close()
-			return nil, nil, err
-		}
-		if mkErr := metaRoot.Mkdir("plugins", 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			_ = metaRoot.Close()
-			return nil, nil, mkErr
-		}
-		info, err = metaRoot.Lstat("plugins")
-		if err != nil {
-			_ = metaRoot.Close()
-			return nil, nil, err
-		}
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		_ = metaRoot.Close()
-		return nil, nil, fmt.Errorf("%w: .zteplus/plugins 不是普通目录或为符号链接", ErrUSBIntegrity)
-	}
-	pluginsRoot, err = metaRoot.OpenRoot("plugins")
-	if err != nil {
-		_ = metaRoot.Close()
+		metaRoot.Close()
 		return nil, nil, err
-	}
-	openedInfo, err := pluginsRoot.Stat(".")
-	if err != nil || !openedInfo.IsDir() || !os.SameFile(info, openedInfo) {
-		_ = pluginsRoot.Close()
-		_ = metaRoot.Close()
-		if err != nil {
-			return nil, nil, err
-		}
-		return nil, nil, fmt.Errorf("%w: .zteplus/plugins 在打开期间发生变化", ErrUSBIntegrity)
 	}
 	return metaRoot, pluginsRoot, nil
 }
@@ -71,79 +42,22 @@ func openUSBPluginRoot(mountPoint, volID, id string, create bool) (metaRoot, plu
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	info, err := pluginsRoot.Lstat(id)
+	pluginRoot, err = OpenStorageDir(pluginsRoot, id, create)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) || !create {
-			_ = pluginsRoot.Close()
-			_ = metaRoot.Close()
-			return nil, nil, nil, err
-		}
-		if mkErr := pluginsRoot.Mkdir(id, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			_ = pluginsRoot.Close()
-			_ = metaRoot.Close()
-			return nil, nil, nil, mkErr
-		}
-		info, err = pluginsRoot.Lstat(id)
-		if err != nil {
-			_ = pluginsRoot.Close()
-			_ = metaRoot.Close()
-			return nil, nil, nil, err
-		}
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		_ = pluginsRoot.Close()
-		_ = metaRoot.Close()
-		return nil, nil, nil, fmt.Errorf("%w: .zteplus/plugins/%s 不是普通目录或为符号链接", ErrUSBIntegrity, id)
-	}
-	pluginRoot, err = pluginsRoot.OpenRoot(id)
-	if err != nil {
-		_ = pluginsRoot.Close()
-		_ = metaRoot.Close()
+		pluginsRoot.Close()
+		metaRoot.Close()
 		return nil, nil, nil, err
-	}
-	openedInfo, err := pluginRoot.Stat(".")
-	if err != nil || !openedInfo.IsDir() || !os.SameFile(info, openedInfo) {
-		_ = pluginRoot.Close()
-		_ = pluginsRoot.Close()
-		_ = metaRoot.Close()
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return nil, nil, nil, fmt.Errorf("%w: .zteplus/plugins/%s 在打开期间发生变化", ErrUSBIntegrity, id)
 	}
 	return metaRoot, pluginsRoot, pluginRoot, nil
 }
 
-func openSubdirNoSymlink(parent *os.Root, name string, create bool) (*os.Root, error) {
-	info, err := parent.Lstat(name)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) || !create {
-			return nil, err
-		}
-		if mkErr := parent.Mkdir(name, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return nil, mkErr
-		}
-		info, err = parent.Lstat(name)
-		if err != nil {
-			return nil, err
-		}
+// OpenStorageDir maps unsafe volume paths to a plugin integrity failure.
+func OpenStorageDir(parent *os.Root, name string, create bool) (*os.Root, error) {
+	sub, err := usbstore.OpenDir(parent, name, create)
+	if errors.Is(err, usbstore.ErrInvalidMountPoint) {
+		return nil, ErrUSBIntegrity
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return nil, fmt.Errorf("%w: %s 不是普通目录或为符号链接", ErrUSBIntegrity, name)
-	}
-	sub, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, err
-	}
-	openedInfo, err := sub.Stat(".")
-	if err != nil || !openedInfo.IsDir() || !os.SameFile(info, openedInfo) {
-		_ = sub.Close()
-		if err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: %s 在打开期间发生变化", ErrUSBIntegrity, name)
-	}
-	return sub, nil
+	return sub, err
 }
 
 func removeAllConfined(parent *os.Root, name string) error {
@@ -280,7 +194,7 @@ func ensureUSBNoOrphanDir(mountPoint, volID, id string) error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("%w: .zteplus/plugins/%s 不是普通目录或为符号链接", ErrUSBIntegrity, id)
 	}
-	pluginRoot, err := openSubdirNoSymlink(pluginsRoot, id, false)
+	pluginRoot, err := OpenStorageDir(pluginsRoot, id, false)
 	if err != nil {
 		return err
 	}
@@ -315,7 +229,8 @@ func ensureUSBNoOrphanDir(mountPoint, volID, id string) error {
 	return nil
 }
 
-func readRegularFileFromRoot(root *os.Root, rel string, maxBytes int64) ([]byte, error) {
+// ReadStorageFile reads a bounded regular file from a confined directory.
+func ReadStorageFile(root *os.Root, rel string, maxBytes int64) ([]byte, error) {
 	clean, err := rpkg.SafeRelPath(rel)
 	if err != nil {
 		return nil, err
@@ -696,13 +611,13 @@ func (m *Manager) verifyUSBSlotWithDigestsLocked(rec *pluginRecord, slotName str
 		}
 	}
 
-	slotRoot, err := openSubdirNoSymlink(pluginRoot, slotName, false)
+	slotRoot, err := OpenStorageDir(pluginRoot, slotName, false)
 	if err != nil {
 		return rpkg.Manifest{}, nil, fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
 	}
 	defer slotRoot.Close()
 
-	manifestRaw, err := readRegularFileFromRoot(slotRoot, "manifest.json", rpkg.MaxManifestSize)
+	manifestRaw, err := ReadStorageFile(slotRoot, "manifest.json", rpkg.MaxManifestSize)
 	if err != nil {
 		return rpkg.Manifest{}, nil, fmt.Errorf("%w: 读取 manifest.json 失败: %v", ErrUSBIntegrity, err)
 	}
@@ -774,7 +689,7 @@ func verifyAndReadSingleUSBFile(mountPoint, volID, id string, expectedDigests ma
 	defer pluginsRoot.Close()
 	defer pluginRoot.Close()
 
-	pkgRoot, err := openSubdirNoSymlink(pluginRoot, "pkg", false)
+	pkgRoot, err := OpenStorageDir(pluginRoot, "pkg", false)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
 	}
@@ -827,7 +742,7 @@ func collectTemplateOutputsInRoot(pkgRoot *os.Root) ([]string, error) {
 	if pkgRoot == nil {
 		return nil, nil
 	}
-	tplRoot, err := openSubdirNoSymlink(pkgRoot, "templates", false)
+	tplRoot, err := OpenStorageDir(pkgRoot, "templates", false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -890,7 +805,7 @@ func collectTemplateOutputsInRoot(pkgRoot *os.Root) ([]string, error) {
 
 func (m *Manager) legacyTemplateOutputsLocked(id string, usbPluginRoot *os.Root) ([]string, error) {
 	if usbPluginRoot != nil {
-		pkgRoot, err := openSubdirNoSymlink(usbPluginRoot, "pkg", false)
+		pkgRoot, err := OpenStorageDir(usbPluginRoot, "pkg", false)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, nil

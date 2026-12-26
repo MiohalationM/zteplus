@@ -125,7 +125,7 @@ func (m *Manager) stageUSBExecPathLocked(ctx context.Context, rec *pluginRecord,
 	defer metaRoot.Close()
 	defer pluginsRoot.Close()
 	defer pluginRoot.Close()
-	pkgRoot, err := openSubdirNoSymlink(pluginRoot, "pkg", false)
+	pkgRoot, err := OpenStorageDir(pluginRoot, "pkg", false)
 	if err != nil {
 		return "", "", fmt.Errorf("%w: %v", ErrUSBIntegrity, err)
 	}

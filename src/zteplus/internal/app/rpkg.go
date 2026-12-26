@@ -281,6 +281,7 @@ func (a *App) runSignedHost(ctx context.Context, m *rpkghost.Manager) {
 				return
 			}
 			m.Tick(ctx)
+			a.scheduleUSBLogs(m)
 		}
 	}
 }
