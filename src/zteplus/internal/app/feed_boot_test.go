@@ -123,6 +123,7 @@ func TestDialFeedLoopbackDNSFallback(t *testing.T) {
 		"feed.example.test": netip.MustParseAddr("1.1.1.1"),
 		"fake.example.test": netip.MustParseAddr("198.18.0.1"),
 		"lan.example.test":  netip.MustParseAddr("192.168.5.1"),
+		"lit.example.test":  netip.MustParseAddr("127.0.0.1"),
 	})
 
 	t.Run("public_ip_succeeds", func(t *testing.T) {
@@ -160,7 +161,7 @@ func TestDialFeedLoopbackDNSFallback(t *testing.T) {
 		name string
 		host string
 	}{
-		{name: "rejects_fake_ip", host: "fake.example.test:443"},
+		{name: "rejects_loopback", host: "lit.example.test:443"},
 		{name: "rejects_rfc1918", host: "lan.example.test:443"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -186,6 +187,35 @@ func TestDialFeedLoopbackDNSFallback(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("fake_ip_hostname_is_dialed_for_transparent_proxy", func(t *testing.T) {
+		saveFeedHooks(t)
+		setFeedLocalDNSPort(dnsPort)
+		var dialed []string
+		feedLookupMu.Lock()
+		feedPrimaryLookup = func(context.Context, string, string) ([]netip.Addr, error) {
+			return nil, errors.New("dial udp [::1]:53: connect: connection refused")
+		}
+		feedDialFunc = func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		}
+		feedLookupMu.Unlock()
+		conn, err := dialFeed(context.Background(), "tcp", "fake.example.test:443")
+		if err != nil {
+			t.Fatalf("dialFeed(fake-ip) failed: %v", err)
+		}
+		_ = conn.Close()
+		if !reflect.DeepEqual(dialed, []string{"198.18.0.1:443"}) {
+			t.Fatalf("dialed = %v, want [198.18.0.1:443]", dialed)
+		}
+		// Literal Fake-IP URLs remain rejected; only DNS answers are allowed.
+		if err := validatePublicFeedURL("https://198.18.0.1/feed.txt"); err == nil {
+			t.Fatal("literal 198.18.x.x URL must stay rejected")
+		}
+	})
 
 	t.Run("mixed_fallback_ips_filters_private_and_fake", func(t *testing.T) {
 		saveFeedHooks(t)
@@ -215,7 +245,7 @@ func TestDialFeedLoopbackDNSFallback(t *testing.T) {
 		}
 		_ = conn.Close()
 		if !reflect.DeepEqual(dialed, []string{"1.1.1.1:443"}) {
-			t.Fatalf("dialed = %v, want [1.1.1.1:443]", dialed)
+			t.Fatalf("dialed = %v, want public IP first [1.1.1.1:443]", dialed)
 		}
 	})
 
@@ -224,7 +254,7 @@ func TestDialFeedLoopbackDNSFallback(t *testing.T) {
 		var fbCalls atomic.Int32
 		feedLookupMu.Lock()
 		feedPrimaryLookup = func(context.Context, string, string) ([]netip.Addr, error) {
-			return []netip.Addr{netip.MustParseAddr("198.18.0.1")}, nil
+			return []netip.Addr{netip.MustParseAddr("192.168.5.1")}, nil
 		}
 		feedFallbackLookup = func(context.Context, string, string) ([]netip.Addr, error) {
 			fbCalls.Add(1)

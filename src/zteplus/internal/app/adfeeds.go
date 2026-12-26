@@ -110,6 +110,29 @@ func publicFeedIP(ip netip.Addr) bool {
 	return ip.Is4() || feedGlobalUnicastPrefix.Contains(ip)
 }
 
+// feedFakeIPPrefix is the RFC 2544 benchmarking block that transparent proxies
+// (OpenClash / Mihomo / sing-box Fake-IP mode) hand out as synthetic DNS
+// answers. No real LAN device or admin page lives there, so a *hostname* that
+// resolves into it is dialed (integrity still rests on TLS + SHA-256 +
+// Ed25519). Literal 198.18.x.x URLs stay rejected by publicFeedIP.
+var feedFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
+// feedDialIPs keeps the resolved addresses that may be dialed, public ones
+// first and Fake-IP answers last.
+func feedDialIPs(ips []netip.Addr) []netip.Addr {
+	out := make([]netip.Addr, 0, len(ips))
+	var fake []netip.Addr
+	for _, ip := range ips {
+		switch {
+		case publicFeedIP(ip):
+			out = append(out, ip)
+		case ip.Unmap().Is4() && feedFakeIPPrefix.Contains(ip.Unmap()):
+			fake = append(fake, ip)
+		}
+	}
+	return append(out, fake...)
+}
+
 const (
 	defaultFeedLocalDNSPort = 1054
 	feedPrimaryDNSTimeout   = 2 * time.Second
@@ -250,10 +273,7 @@ func dialFeedWithLookup(ctx context.Context, network, addr string, lookup func(c
 	}
 	var publicCount int
 	var lastErr error
-	for _, ip := range ips {
-		if !publicFeedIP(ip) {
-			continue
-		}
+	for _, ip := range feedDialIPs(ips) {
 		publicCount++
 		conn, err := dialFn(ctx, network, net.JoinHostPort(ip.String(), port))
 		if err == nil {
