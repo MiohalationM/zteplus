@@ -1072,6 +1072,10 @@
   width: 64px;
   margin: 18px 0;
 }
+.prose img[src$='/qq-group-qr.png'] {
+  max-width: 240px;
+  border-radius: 14px;
+}
 .prose .diagram {
   cursor: zoom-in;
   width: 100%;

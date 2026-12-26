@@ -16,10 +16,11 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/Core-GPL--3.0-2563eb" alt="Core GPL-3.0" /></a>
   <a href="#官方插件生态"><img src="https://img.shields.io/badge/Plugins-MIT-10b981" alt="Official Plugins MIT" /></a>
   <img src="https://img.shields.io/badge/Go-Zero_Deps-00ADD8?logo=go&logoColor=white" alt="Go Pure Stdlib" />
+  <a href="https://qm.qq.com/q/lRM06u19rW"><img src="https://img.shields.io/badge/QQ%E7%BE%A4-1020223454-12B7F5" alt="QQ 交流群 1020223454" /></a>
 </p>
 
 <p>
-  <b>简体中文</b> · <a href="README_EN.md">English</a> · <a href="https://zteplus.org">官网与文档</a> · <a href="https://zteplus.org/demo/">在线体验</a>
+  <b>简体中文</b> · <a href="README_EN.md">English</a> · <a href="https://zteplus.org">官网与文档</a> · <a href="https://zteplus.org/demo/">在线体验</a> · <a href="#致谢与声明">QQ 群 1020223454</a>
 </p>
 
 <p>
@@ -282,6 +283,14 @@ REQUIRE_RPKG_INTEROP=1 python3 -m unittest discover -s tools -v
 ## 致谢与声明
 
 - **开源协议**：主仓库以 **GNU GPL v3.0**（[`LICENSE`](LICENSE)）开源；8 款官方独立插件与官方公共组件 `zteplus-plugin-box` 仓库均以 **MIT License** 开源。
-- **社区交流**：欢迎在 [`GitHub Discussions`](https://github.com/MiohalationM/zteplus/discussions) 与 [`LINUX DO`](https://linux.do) 社区交流反馈与分享新机型适配。
+- **社区交流**：欢迎加入 [QQ 交流群 `1020223454`](https://qm.qq.com/q/lRM06u19rW)（日常交流与中兴新机型适配互助），或在 [`GitHub Discussions`](https://github.com/MiohalationM/zteplus/discussions) 与 [`LINUX DO`](https://linux.do) 社区交流反馈。
+
+<details>
+<summary>📱 展开扫码加入 QQ 交流群（群号 <code>1020223454</code>）</summary>
+
+<br />
+<a href="https://qm.qq.com/q/lRM06u19rW"><img src="docs/assets/qq-group-qr.png" width="240" alt="ZTEPlus QQ 交流群二维码（1020223454）" /></a>
+
+</details>
 - **致谢**：感谢 [`Dropbear`](https://github.com/mkj/dropbear)、[`musl libc`](https://musl.libc.org/)、[`Preact`](https://github.com/preactjs/preact)、[`Vite`](https://github.com/vitejs/vite)、[`mkst/zte-config-utility`](https://github.com/mkst/zte-config-utility) 及中兴路由器开源社区（完整清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
 - **声明**：非中兴通讯（ZTE）官方项目，与中兴通讯无关联或背书。仅面向用户合法拥有的自有零售设备，全部操作均在局域网本机凭原厂管理员密码完成，不含任何免密未授权漏洞，不分发原厂固件或闭源转发核心。请在遵守当地法律法规的前提下使用，操作前务必先完成原厂 `config.bin` 冷备，使用风险自担。

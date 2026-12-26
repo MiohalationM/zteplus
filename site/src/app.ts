@@ -258,6 +258,15 @@ for (const button of all('[data-copy-raw]')) {
   }
 }
 
+for (const button of all('[data-copy-text]')) {
+  const idleLabel = button.querySelector('span')?.textContent || '复制'
+  button.onclick = () => {
+    const value = button.dataset.copyText || ''
+    if (!value) return
+    void handleCopyClick(button, value, null, idleLabel)
+  }
+}
+
 // Docs sidebar viewport scroll (only when hidden), outline scrollspy (including bottom-of-page), and mobile back-to-top.
 if (one('.side')) {
   const side = one('.side')

@@ -1,5 +1,5 @@
 import { router } from './router.ts'
-import { cta, devices, github, githubIcon, icon, latestRelease, shot, textLink } from './shared.ts'
+import { cta, devices, github, githubIcon, icon, latestRelease, qqGroupNumber, shot, textLink } from './shared.ts'
 
 const features = [
   [
@@ -318,7 +318,7 @@ export function home() {
       ${benchmarkSection(true)}
     </section>
     <section class="band start"><div class="wrap space"><div class="eyebrow">${icon('timer')}预计 3–5 分钟</div><h2>三步上手 ZTEPlus</h2>${steps()}
-    <div class="actions">${cta}${textLink('/docs/install-and-restore/', '完整安装与恢复指南')}</div></div></section>`
+    <div class="actions">${cta}${textLink('/docs/install-and-restore/', '完整安装与恢复指南')}<button type="button" class="text-link" data-open="qq-group">QQ 交流群（${qqGroupNumber}）${icon('qr-code')}</button></div></div></section>`
 }
 
 export function devicePage() {
@@ -344,7 +344,7 @@ export function devicePage() {
   <div id="empty" hidden>没有找到匹配的机型。<button type="button">清除筛选</button></div>
   ${benchmarkSection(false)}
   <aside class="notice">${icon('info')}<div>紧凑完整版适配 256 MiB 内存；其中 <strong>BE3600 Pro（SR7011）</strong>采用原厂 <code>uuplugind</code> 自启（仅路由模式生效），若已安装原厂网易 UU 加速器，工具箱默认只读保护并提供 Beta 链式共存开关，详见<a href="/docs/devices/sr7011/">SR7011 硬件档案</a>。Lite (Beta) 提供轻量控制台、加密 DoT/DoH、实时流量与单设备暂停，不含 AI MCP 或原厂无线调优。<strong>Tier 1 工具箱</strong>机型（128 MiB 内存的巡天青春版 AX1500（<code>SR6001T</code>）与巡天 AX3000T（<code>ZXHN E2631_T</code> / <code>E2631T</code>，64 MiB 闪存））受内存、闪存与原厂无自启守护/权限限制，仅支持配置冷备、开关 Telnet（<code>E2631T</code> 原厂 Telnet 为 root，可免重启关断）与还原原厂，不支持持久 SSH 或控制台。插件 Beta 的实测范围请查看<a href="/docs/versions/v2.0.0-validation/">版本验证记录</a>。</div></aside>
-  <div class="actions">${textLink(github + '/issues/new?template=device_adaptation.yml', '申请适配机型')}${textLink('/docs/device-adaptation/', '参与机型适配')}</div></div>`
+  <div class="actions">${textLink(github + '/issues/new?template=device_adaptation.yml', '申请适配机型')}${textLink('/docs/device-adaptation/', '参与机型适配')}<button type="button" class="text-link" data-open="qq-group">进群交流新机型（QQ ${qqGroupNumber}）${icon('qr-code')}</button></div></div>`
 }
 
 export function pluginPage() {
@@ -421,7 +421,7 @@ export function downloadPage() {
       <details><summary>查看文件名与 GitHub 源站</summary>${assets.map(([, file]) => `<code>ZTEPlus-Tool-${file}</code> <a href="${ghBase}ZTEPlus-Tool-${file}" data-github-asset="ZTEPlus-Tool-${file}">GitHub 源站</a>`).join('<br>')}</details></section>`,
       )
       .join('')}</div>
-    <aside class="notice">${icon('star')}<div><strong>开源免费，无广告无收费。</strong>装好用顺手的话，欢迎顺手去 <a href="${github}" target="_blank" rel="noopener noreferrer">GitHub 点个 Star 支持一下</a>。</div></aside>
+    <aside class="notice">${icon('star')}<div><strong>开源免费，无广告无收费。</strong>装好用顺手的话，欢迎顺手去 <a href="${github}" target="_blank" rel="noopener noreferrer">GitHub 点个 Star</a>，或加入 <button type="button" class="inline-link" data-open="qq-group">QQ 交流群（${qqGroupNumber}）</button> 一起交流与反馈新机型。</div></aside>
     <details class="verify"><summary>${icon('shield-check')}如何校验下载文件？</summary><p>打开同一版本的 <a href="${dlBase}SHA256SUMS.txt" data-asset="SHA256SUMS.txt">SHA256SUMS.txt</a>（或直接核对 <a href="${ghBase}SHA256SUMS.txt" data-github-asset="SHA256SUMS.txt">GitHub 源站校验文件</a>），按文件名找到对应的 SHA256 值。用下方命令计算本地文件摘要，将「文件名」替换为下载文件的实际名称。Android 可使用本地文件校验工具。逐位核对，一致后再打开。</p>
     <dl><dt>Windows PowerShell</dt><dd><code>Get-FileHash -Algorithm SHA256 "文件名"</code></dd><dt>macOS</dt><dd><code>shasum -a 256 "文件名"</code></dd><dt>Linux</dt><dd><code>sha256sum "文件名"</code></dd></dl></details>
     <section class="quick"><h2>首次安装 · 约 3–5 分钟</h2>${steps()}

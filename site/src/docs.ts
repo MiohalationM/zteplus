@@ -6,7 +6,7 @@ import cjkFriendly from 'markdown-it-cjk-friendly'
 import highlight from 'highlight.js'
 import { renderMermaidSVG } from 'beautiful-mermaid'
 import GithubSlugger from 'github-slugger'
-import { devices, escape, github, icon, layout, source, type SearchItem } from './shared.ts'
+import { devices, escape, github, icon, layout, qqGroupNumber, source, type SearchItem } from './shared.ts'
 
 interface DocEntry {
   file: string
@@ -658,6 +658,7 @@ export function buildDocs(search: SearchItem[], write: (path: string, html: stri
       <nav aria-label="文档页脚导航">
         <a href="/download/">下载工具箱</a>
         <a href="/devices/">支持机型</a>
+        <button type="button" class="footer-link" data-open="qq-group">QQ 交流群 ${qqGroupNumber}</button>
         <a href="${github}/blob/main/LICENSE">GPL-3.0</a>
         <a href="${github}">GitHub</a>
       </nav>

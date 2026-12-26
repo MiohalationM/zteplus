@@ -246,6 +246,6 @@ Core architecture invariants enforced by CI:
 ## License, Credits & Disclaimer
 
 - **License**: Core repository is licensed under **GNU GPL v3.0** ([`LICENSE`](LICENSE)); all 8 standalone official plugin repositories and the official common runtime `zteplus-plugin-box` are licensed under the **MIT License**.
-- **Community**: Open-source sharing and feedback on [`GitHub Discussions`](https://github.com/MiohalationM/zteplus/discussions) and [`LINUX DO`](https://linux.do).
+- **Community**: Open-source sharing and feedback on [`GitHub Discussions`](https://github.com/MiohalationM/zteplus/discussions), [`LINUX DO`](https://linux.do), and [QQ Group `1020223454`](https://qm.qq.com/q/lRM06u19rW) (Chinese user community).
 - **Credits**: Built with [`Dropbear`](https://github.com/mkj/dropbear), [`musl libc`](https://musl.libc.org/), [`Preact`](https://github.com/preactjs/preact), [`Vite`](https://github.com/vitejs/vite), [`mkst/zte-config-utility`](https://github.com/mkst/zte-config-utility), and the open-source ZTE router community (full notices in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).
 - **Disclaimer**: Independent community project — not affiliated with or endorsed by ZTE Corporation. Intended strictly for user-owned devices on your own LAN using your stock administrator password. Contains no unauthenticated exploits, stock firmware images, or closed-source forwarding cores. Always create and verify a `config.bin` cold backup before modifying your router.
