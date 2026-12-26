@@ -27,6 +27,8 @@ import {
   Wifi,
 } from 'lucide-preact'
 import { api, useRemote } from './api'
+import { DeviceLimitsDialog, DeviceMetrics, useDeviceQoS } from './device-limits'
+import { hasLimits, rateRule } from './deviceLimits'
 import { accessResult, isDNSCaptureActive, type Device, type Role } from './model'
 import { devicePluginBadges, formatHookLabel } from './rpkg'
 import { t } from './i18n'
@@ -209,7 +211,9 @@ function DevicePauseButton({ device, reload, action, onRequestPause }: DeviceAct
   )
 }
 
-function DeviceEditor({ device, close, reload }: Close & { device: Device; reload: () => Promise<void> }) {
+function DeviceEditor({ device, close, reload, openLimits }: Close & {
+  device: Device; reload: () => Promise<void>; openLimits: () => void
+}) {
   const action = useAction()
   const pauseAction = useAction()
   const { status, notify } = useConsole()
@@ -320,6 +324,11 @@ function DeviceEditor({ device, close, reload }: Close & { device: Device; reloa
       <Failure error={pauseAction.error} />
       {!!device.pause_until && (
         <small class="amber">预计 {time(new Date(device.pause_until * 1000).toISOString())} 恢复上网</small>
+      )}
+      {!device.internal && device.mac && (
+        <Button class="settings-link" disabled={action.busy || pauseAction.busy} onClick={openLimits}>
+          限速与连接 <ChevronRight class="push" />
+        </Button>
       )}
       <details class="disclosure">
         <summary>{t.connectionInfo}</summary>
@@ -478,17 +487,22 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
   const [filter, select] = useState('all')
   const [sortBy, setSortBy] = useState<'total' | 'down' | 'up'>('total')
   const [selected, edit] = useState<Device>()
+  const [limitDevice, setLimitDevice] = useState<Device>()
+  const qos = useDeviceQoS(view === 'full' || !!limitDevice)
   const [resumingMac, setResumingMac] = useState('')
   const resumeAction = useAction()
   const { notify, status } = useConsole()
   const hooks = status?.plugins?.active_hooks ?? []
-  const filters = { all: t.all, online: t.online, offline: t.offline, paused: '已暂停' }
+  const filters = { all: t.all, online: t.online, offline: t.offline, paused: '已暂停', limits: '已设上限' }
   const devices = (source.data?.devices || []).filter((d) => !d.internal)
+  const target = limitDevice && (devices.find((d) => d.mac === limitDevice.mac) || { ...limitDevice, online: false })
+  const limited = (d: Device) => hasLimits(rateRule(qos.state, d.mac))
   const filterCounts: Record<keyof typeof filters, number> = {
     all: devices.length,
     online: devices.filter((d) => d.online).length,
     offline: devices.filter((d) => !d.online).length,
     paused: devices.filter((d) => d.internet_paused).length,
+    limits: devices.filter(limited).length,
   }
   const filtered = filter !== 'all' || !!search.trim()
   function clearFilters() {
@@ -503,6 +517,7 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
       .includes(search.toLowerCase().trim())
     if (!found) return false
     if (filter === 'paused') return device.internet_paused
+    if (filter === 'limits') return limited(device)
     return filter === 'all' || device.online === (filter === 'online')
   })
   const download = (d: Device) => (d.rate_source ? d.rx_bps || 0 : d.rx_bps_est)
@@ -560,7 +575,7 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
             </div>
           </div>
           <div class="filter-chips" role="group" aria-label={t.device}>
-            {names(filters).map((key) => (
+            {names(filters).filter((key) => key !== 'limits' || !!qos.state || filter === key).map((key) => (
               <button
                 key={key}
                 type="button"
@@ -592,27 +607,24 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
               <div class="device-row row-label">
                 <span>{t.device}</span>
                 <span>{t.role}</span>
-                <span>{t.download}</span>
-                <span>{t.upload}</span>
+                {view === 'full' ? (
+                  <div class="device-metrics">
+                    <span>{t.download}</span><span>{t.upload}</span><span>连接数</span>
+                  </div>
+                ) : <><span>{t.download}</span><span>{t.upload}</span></>}
               </div>
               {rows.map((device) => {
                 const pHooks = device.internal ? [] : devicePluginBadges(device, hooks)
+                const down = !device.online ? '—' : device.rate_source ? speed(device.rx_bps || 0) : `≈${speed(device.rx_bps_est)}`
+                const up = !device.online ? '—' : `${device.rate_source ? '' : '≈'}${speed(upload(device))}`
                 return (
                 <div
                   key={device.mac}
                   class="device-row"
-                  role="button"
-                  tabIndex={0}
                   style={{ cursor: 'pointer' }}
                   onClick={() => edit(device)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      edit(device)
-                    }
-                  }}
                 >
-                  <div class="row">
+                  <button type="button" class="row device-open" title={deviceName(device)}>
                     <DeviceGlyph device={device} />
                     <div class="shrink">
                       <b class="truncate">
@@ -629,7 +641,7 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
                           .join(' · ')}{' '}
                       </small>
                     </div>
-                  </div>
+                  </button>
                   <div class="role row wrap">
                     <span class="truncate">{t.roles[device.role] || device.role}</span>
                     {!!device.ip && (status.wan.dual_wan?.bound_ips?.includes(device.ip) ?? false) && (
@@ -672,21 +684,19 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
                       </Button>
                     )}
                   </div>
-                  <span>
-                    <ArrowDown class="blue" />
-                    {!device.online ? '—' : device.rate_source ? speed(device.rx_bps || 0) : `≈${speed(device.rx_bps_est)}`}
-                  </span>
-                  <span>
-                    <ArrowUp class="upload" />
-                    {!device.online ? '—' : `${device.rate_source ? '' : '≈'}${speed(upload(device))}`}
-                  </span>
+                  {view === 'full' ? (
+                    <DeviceMetrics device={device} name={deviceName(device)} down={down} up={up}
+                      qos={qos} open={() => setLimitDevice(device)} />
+                  ) : (
+                    <><span><ArrowDown class="blue" />{down}</span><span><ArrowUp class="upload" />{up}</span></>
+                  )}
                   <ChevronRight class="muted" />
                 </div>
                 )
               })}
               <Failure error={resumeAction.error} />
               <div class="device-foot">
-                <small>{t.estimateHelp}</small>
+                <small>{t.estimateHelp}{view === 'full' && ' 点击速率或连接数设置上限。'}</small>
                 {view === 'mini' && <Link page="devices">{t.seeAll}</Link>}
               </div>
             </div>
@@ -698,7 +708,12 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
           device={devices.find((d) => d.mac === selected.mac) || selected}
           close={() => edit(undefined)}
           reload={source.reload}
+          openLimits={() => setLimitDevice(selected)}
         />
+      )}
+      {target && (
+        <DeviceLimitsDialog key={target.mac} device={target} name={deviceName(target)}
+          qos={qos} close={() => setLimitDevice(undefined)} />
       )}
     </Card>
   )
