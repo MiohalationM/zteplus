@@ -27,8 +27,8 @@ import {
   Wifi,
 } from 'lucide-preact'
 import { api, useRemote } from './api'
-import { DeviceLimitsDialog, DeviceMetrics, useDeviceQoS } from './device-limits'
-import { hasLimits, rateRule } from './deviceLimits'
+import { DeviceLimitsDialog, DeviceMetrics, DevicePluginActionDialog, useDeviceQoS } from './device-limits'
+import { hasLimits, rateRule, type DevicePluginAction } from './deviceLimits'
 import { accessResult, isDNSCaptureActive, type Device, type Role } from './model'
 import { devicePluginBadges, formatHookLabel } from './rpkg'
 import { t } from './i18n'
@@ -211,8 +211,14 @@ function DevicePauseButton({ device, reload, action, onRequestPause }: DeviceAct
   )
 }
 
-function DeviceEditor({ device, close, reload, openLimits }: Close & {
-  device: Device; reload: () => Promise<void>; openLimits: () => void
+function DeviceEditor({ device, close, reload, showLimits, limitsLabel, openLimits, pluginActions, openPluginAction }: Close & {
+  device: Device
+  reload: () => Promise<void>
+  showLimits: boolean
+  limitsLabel: string
+  openLimits: () => void
+  pluginActions: readonly DevicePluginAction[]
+  openPluginAction: (act: DevicePluginAction) => void
 }) {
   const action = useAction()
   const pauseAction = useAction()
@@ -325,11 +331,21 @@ function DeviceEditor({ device, close, reload, openLimits }: Close & {
       {!!device.pause_until && (
         <small class="amber">预计 {time(new Date(device.pause_until * 1000).toISOString())} 恢复上网</small>
       )}
-      {!device.internal && device.mac && (
+      {!device.internal && device.mac && showLimits && (
         <Button class="settings-link" disabled={action.busy || pauseAction.busy} onClick={openLimits}>
-          限速与连接 <ChevronRight class="push" />
+          {limitsLabel} <ChevronRight class="push" />
         </Button>
       )}
+      {!device.internal && device.mac && pluginActions.map((act) => (
+        <Button
+          key={act.id}
+          class="settings-link"
+          disabled={action.busy || pauseAction.busy}
+          onClick={() => openPluginAction(act)}
+        >
+          {act.label} <ChevronRight class="push" />
+        </Button>
+      ))}
       <details class="disclosure">
         <summary>{t.connectionInfo}</summary>
         <Facts
@@ -488,7 +504,8 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
   const [sortBy, setSortBy] = useState<'total' | 'down' | 'up'>('total')
   const [selected, edit] = useState<Device>()
   const [limitDevice, setLimitDevice] = useState<Device>()
-  const qos = useDeviceQoS(view === 'full' || !!limitDevice)
+  const [pluginActionModal, setPluginActionModal] = useState<{ device: Device; action: DevicePluginAction }>()
+  const qos = useDeviceQoS(view === 'full' || !!selected || !!limitDevice || !!pluginActionModal)
   const [resumingMac, setResumingMac] = useState('')
   const resumeAction = useAction()
   const { notify, status } = useConsole()
@@ -696,7 +713,7 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
               })}
               <Failure error={resumeAction.error} />
               <div class="device-foot">
-                <small>{t.estimateHelp}{view === 'full' && ' 点击速率或连接数设置上限。'}</small>
+                <small>{t.estimateHelp}{view === 'full' && !!qos.plugin && ' 点击速率或连接数设置上限。'}</small>
                 {view === 'mini' && <Link page="devices">{t.seeAll}</Link>}
               </div>
             </div>
@@ -708,12 +725,25 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
           device={devices.find((d) => d.mac === selected.mac) || selected}
           close={() => edit(undefined)}
           reload={source.reload}
+          showLimits={!!qos.plugin}
+          limitsLabel={qos.plugin?.manifest.web_ui?.device_action?.label || '限速与连接'}
           openLimits={() => setLimitDevice(selected)}
+          pluginActions={qos.actions}
+          openPluginAction={(act) => setPluginActionModal({ device: selected, action: act })}
         />
       )}
       {target && (
         <DeviceLimitsDialog key={target.mac} device={target} name={deviceName(target)}
           qos={qos} close={() => setLimitDevice(undefined)} />
+      )}
+      {pluginActionModal && (
+        <DevicePluginActionDialog
+          key={`${pluginActionModal.action.id}:${pluginActionModal.device.mac}`}
+          device={devices.find((d) => d.mac === pluginActionModal.device.mac) || { ...pluginActionModal.device, online: false }}
+          name={deviceName(devices.find((d) => d.mac === pluginActionModal.device.mac) || pluginActionModal.device)}
+          pluginAction={pluginActionModal.action}
+          close={() => setPluginActionModal(undefined)}
+        />
       )}
     </Card>
   )

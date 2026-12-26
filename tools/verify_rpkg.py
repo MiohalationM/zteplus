@@ -274,6 +274,32 @@ def _validate_manifest(manifest: dict) -> dict:
         ui_static_dir = (raw_static or "").strip()
         if ui_static_dir:
             ui_static_dir = _safe_rel(ui_static_dir)
+        dev_act = web_ui.get("device_action")
+        if dev_act is not None:
+            if not isinstance(dev_act, dict):
+                raise ValueError("invalid web_ui.device_action")
+            if ui_port == 0 and not ui_auto_port and not ui_unix_sock and not ui_static_dir:
+                raise ValueError("web_ui.device_action requires active web_ui listener or static_dir")
+            raw_label = dev_act.get("label")
+            if not isinstance(raw_label, str):
+                raise ValueError("invalid web_ui.device_action.label")
+            da_label = raw_label.strip()
+            if not da_label or len(da_label) > 32 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in da_label):
+                raise ValueError("invalid web_ui.device_action.label")
+            raw_path = dev_act.get("path", "")
+            if raw_path is not None and not isinstance(raw_path, str):
+                raise ValueError("invalid web_ui.device_action.path")
+            da_path = (raw_path or "").strip() or "/#mac={mac}"
+            if (
+                len(da_path) > 128
+                or not (da_path.startswith("/") or da_path.startswith("#"))
+                or da_path.startswith("//")
+                or ".." in da_path
+                or "://" in da_path
+                or "\\" in da_path
+                or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in da_path)
+            ):
+                raise ValueError("invalid web_ui.device_action.path")
     actions = manifest.get("actions")
     if actions is not None and not isinstance(actions, list):
         raise ValueError("invalid actions")

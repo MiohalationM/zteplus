@@ -1,7 +1,14 @@
 import { ArrowDown, ArrowUp } from 'lucide-preact'
 import { useRemote } from './api'
 import { PluginFrame } from './rpkg-frame'
-import { deviceFrame, rateRule, type QoSState } from './deviceLimits'
+import {
+  collectDeviceActions,
+  deviceActionURL,
+  deviceFrame,
+  rateRule,
+  type DevicePluginAction,
+  type QoSState,
+} from './deviceLimits'
 import type { Device } from './model'
 import type { PluginInventory } from './rpkg'
 import { Button, Modal, useConsole } from './ui'
@@ -14,8 +21,9 @@ export function useDeviceQoS(enabled: boolean) {
   const legacy = /^v?1\.[01]\./.test(plugin?.manifest.version || '')
   const ready = plugin?.running && plugin.web_ui_path && !legacy
   const source = useRemote<QoSState>(ready ? '/rpkg-ui/smart-qos/api/limits' : null, 15000)
+  const actions = collectDeviceActions(inventory.data?.items)
   return {
-    plugin, legacy, state: source.data,
+    plugin, legacy, state: source.data, actions,
     error: inventory.error || source.error,
     reload: async () => { await Promise.all([inventory.reload(), source.reload()]) },
   }
@@ -29,11 +37,8 @@ export function DeviceMetrics({ device, name, down, up, qos, open }: {
   const rateLabel = (enabled: boolean) => qos.error ? '待核对' : !enabled ? '未启用' : rule?.tcp_limit_state === 'waiting' ? '待确认' : '上限'
   const blocked = rule?.tcp_limit_state === 'limited'
   const failed = rule?.tcp_limit_state === 'unavailable'
-  const label = `设置「${name}」的限速与连接`
-  return (
-    <button type="button" class="device-metrics" title={label}
-      aria-label={`${label}，下载 ${down}，上传 ${up}，连接数 ${device.online ? device.conn_count : '未知'}`}
-      onClick={(e) => { e.stopPropagation(); open() }}>
+  const content = (
+    <>
       <span>
         <span><ArrowDown class="blue" />{down}</span>
         {!!rule?.down_limit_mbps && (
@@ -52,6 +57,18 @@ export function DeviceMetrics({ device, name, down, up, qos, open }: {
           </small>
         )}
       </span>
+    </>
+  )
+  // Keep the row purely informational when smart-qos is not installed.
+  if (!qos.plugin) {
+    return <div class="device-metrics">{content}</div>
+  }
+  const label = `设置「${name}」的限速与连接`
+  return (
+    <button type="button" class="device-metrics" title={label}
+      aria-label={`${label}，下载 ${down}，上传 ${up}，连接数 ${device.online ? device.conn_count : '未知'}`}
+      onClick={(e) => { e.stopPropagation(); open() }}>
+      {content}
     </button>
   )
 }
@@ -59,7 +76,7 @@ export function DeviceMetrics({ device, name, down, up, qos, open }: {
 type QoS = ReturnType<typeof useDeviceQoS>
 
 function qosHint(qos: QoS, mac: string) {
-  if (!qos.plugin) return '请在插件中心的「探索市场」安装智能流控。'
+  if (!qos.plugin) return '未安装智能流控插件。'
   if (qos.legacy) return '请将智能流控更新到支持设备上限的版本，旧版仍可从插件面板设置带宽。'
   if (!qos.plugin.running) return '请先启动智能流控插件。'
   if ((!qos.state && qos.error) || !qos.plugin.web_ui_path) return '无法读取上限。请检查插件状态，或更新智能流控及其共享运行时。'
@@ -75,8 +92,14 @@ export function DeviceLimitsDialog({ device, name, qos, close }: {
 }) {
   const { notify, status } = useConsole()
   const hint = qosHint(qos, device.mac)
+  const customAction = qos.plugin?.manifest.web_ui?.device_action
+  const frameSrc =
+    customAction && qos.plugin?.web_ui_path
+      ? deviceActionURL({ webUIPath: qos.plugin.web_ui_path, path: customAction.path || '/#mac={mac}' }, device) ||
+        deviceFrame(device.mac)
+      : deviceFrame(device.mac)
   return (
-    <Modal title="限速与连接" close={close} closeOnBackdrop={false}>
+    <Modal title={customAction?.label || '限速与连接'} close={close} closeOnBackdrop={false}>
       <div class="stack tight">
         <div class="row">
           <b class="truncate">{name}</b>
@@ -97,8 +120,45 @@ export function DeviceLimitsDialog({ device, name, qos, close }: {
         </div>
       ) : (
         <div class="device-limit-frame">
-          <PluginFrame src={deviceFrame(device.mac)} title="智能流控设备规则" minHeight={180}
+          <PluginFrame src={frameSrc} title="智能流控设备规则" minHeight={180}
             notify={(message, tone) => { notify(message, tone); void qos.reload() }} />
+        </div>
+      )}
+    </Modal>
+  )
+}
+
+export function DevicePluginActionDialog({
+  device,
+  name,
+  pluginAction,
+  close,
+}: {
+  device: Device
+  name: string
+  pluginAction: DevicePluginAction
+  close: () => void
+}) {
+  const { notify } = useConsole()
+  const src = deviceActionURL(pluginAction, device)
+  return (
+    <Modal title={pluginAction.label} close={close} closeOnBackdrop={false}>
+      <div class="stack tight">
+        <div class="row">
+          <b class="truncate">{name}</b>
+          <a class="subtle-link push" href={`/plugins?ui=${encodeURIComponent(pluginAction.id)}`} target="_blank" rel="noopener noreferrer">
+            {pluginAction.name}
+          </a>
+        </div>
+        <small>{device.mac} · {device.online ? device.ip || '在线' : '离线'}</small>
+      </div>
+      {src ? (
+        <div class="device-limit-frame">
+          <PluginFrame src={src} title={`${pluginAction.name} · ${pluginAction.label}`} minHeight={180} notify={notify} />
+        </div>
+      ) : (
+        <div class="inset">
+          <span>插件页面地址无效。</span>
         </div>
       )}
     </Modal>

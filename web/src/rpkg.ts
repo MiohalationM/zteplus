@@ -19,6 +19,11 @@ export type NetworkSpec = {
   net_down?: string
 }
 
+export type DeviceActionSpec = {
+  label: string
+  path?: string
+}
+
 export type WebUISpec = {
   port?: number
   auto_port?: boolean
@@ -27,6 +32,7 @@ export type WebUISpec = {
   static_dir?: string
   mount?: 'panel' | 'menu' | 'standalone'
   title?: string
+  device_action?: DeviceActionSpec
 }
 
 export type PackageDependency = {

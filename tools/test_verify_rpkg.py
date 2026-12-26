@@ -455,6 +455,21 @@ class VerifyRpkgTests(unittest.TestCase):
                 "arch": "any", "kind": "service", "entry": "bin/run.sh",
                 "mcp": {"expose_status": "true"},
             }),
+            ("device_action_valid", True, {
+                "format": 1, "id": "par-da-ok", "name": "Parity DA OK", "version": "1.0.0",
+                "arch": "any", "kind": "service", "entry": "bin/run.sh",
+                "web_ui": {"unix_socket": True, "device_action": {"label": "限速与连接", "path": "/#mac={mac}"}},
+            }),
+            ("device_action_no_listener", False, {
+                "format": 1, "id": "par-da-nolisten", "name": "Parity DA NoListen", "version": "1.0.0",
+                "arch": "any", "kind": "service", "entry": "bin/run.sh",
+                "web_ui": {"device_action": {"label": "限速与连接"}},
+            }),
+            ("device_action_bad_path", False, {
+                "format": 1, "id": "par-da-badpath", "name": "Parity DA BadPath", "version": "1.0.0",
+                "arch": "any", "kind": "service", "entry": "bin/run.sh",
+                "web_ui": {"unix_socket": True, "device_action": {"label": "限速与连接", "path": "//evil.test/#mac={mac}"}},
+            }),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

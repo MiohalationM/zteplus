@@ -1,3 +1,6 @@
+import type { Device } from './model'
+import type { PluginItem } from './rpkg'
+
 export type DeviceLimit = {
   mac: string
   enabled: boolean
@@ -15,6 +18,14 @@ export type QoSState = {
   wan?: string
 }
 
+export type DevicePluginAction = {
+  id: string
+  name: string
+  label: string
+  path: string
+  webUIPath: string
+}
+
 // MAC only. An offline device can share its last lease with a new client.
 export function rateRule(state: QoSState | undefined, mac: string) {
   return Array.isArray(state?.devices)
@@ -26,3 +37,49 @@ export const hasLimits = (r?: DeviceLimit) => !!(r?.up_limit_mbps || r?.down_lim
 
 // Keep client identifiers out of request URLs and access logs.
 export const deviceFrame = (mac: string) => '/api/v1/rpkg-ui/smart-qos/#mac=' + encodeURIComponent(mac)
+
+// Collect declarative `web_ui.device_action` slots from installed, running plugins.
+// Excludes `smart-qos` because the Devices page already renders its richer QoS entry when installed.
+export function collectDeviceActions(items: readonly PluginItem[] | undefined): DevicePluginAction[] {
+  if (!Array.isArray(items)) return []
+  const out: DevicePluginAction[] = []
+  for (const item of items) {
+    if (!item?.running || item.id === 'smart-qos' || !item.web_ui_path) continue
+    const spec = item.manifest?.web_ui?.device_action
+    const label = spec?.label?.trim()
+    if (!label) continue
+    const rawPath = (spec?.path || '/#mac={mac}').trim()
+    if (
+      !rawPath ||
+      (!rawPath.startsWith('/') && !rawPath.startsWith('#')) ||
+      rawPath.startsWith('//') ||
+      rawPath.includes('..') ||
+      rawPath.includes('://') ||
+      rawPath.includes('\\') ||
+      /\s/.test(rawPath)
+    ) {
+      continue
+    }
+    out.push({
+      id: item.id,
+      name: item.manifest.name || item.id,
+      label,
+      path: rawPath,
+      webUIPath: item.web_ui_path,
+    })
+  }
+  return out
+}
+
+export function deviceActionURL(
+  action: Pick<DevicePluginAction, 'webUIPath' | 'path'>,
+  device: Pick<Device, 'mac' | 'ip' | 'alias' | 'hostname'>,
+): string {
+  const base = action.webUIPath.replace(/\/+$/, '')
+  if (!base.startsWith('/api/v1/rpkg-ui/')) return ''
+  const rendered = action.path
+    .replaceAll('{mac}', encodeURIComponent(device.mac || ''))
+    .replaceAll('{ip}', encodeURIComponent(device.ip || ''))
+    .replaceAll('{name}', encodeURIComponent(device.alias || device.hostname || device.mac || ''))
+  return rendered.startsWith('#') ? `${base}/${rendered}` : `${base}${rendered}`
+}

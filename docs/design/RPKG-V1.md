@@ -198,6 +198,7 @@ ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/relea
 
 - **静态页面与 HTTP 后台反代（`web_ui`）**：
   - 声明 `static_dir` 时由宿主经 `/api/v1/rpkg-ui/<id>/` 直接提供静态资源；`kind: "page"` 必须使用 `static_dir` 且禁止设置 `port`、`auto_port` 或 `unix_socket`；
+  - **声明式宿主界面插槽（`web_ui.device_action`）**：插件严禁向宿主页面直接注入脚本或修改宿主 DOM，仅允许通过 `manifest.json` 声明挂载宿主预留的标准插槽。声明 `web_ui.device_action: { "label": "...", "path": "/#mac={mac}" }`（`label` ≤ 32 字符；`path` 可选，默认 `/#mac={mac}`，仅允许 `/` 或 `#` 相对路径，支持 `{mac}`、`{ip}`、`{name}` 自动 URL 编码，推荐放在 `#` 片段中避免设备标识进入服务端日志）且插件已安装运行时，宿主自动在「联网设备」弹窗渲染统一风格按钮并通过隔离 `iframe` 打开对应页面；插件未安装或已停止时宿主界面零残留；
   - 控制台对静态与内嵌插件页面下发严格 CSP（含 `script-src 'self'`），**禁止内联 `<script>` 标签**，脚本须放在独立外部文件（如 `app.js`）并通过 `<script src="app.js" defer></script>` 引入（参考 [`plugins/ui-starter/`](../../plugins/ui-starter/)）；
   - 声明静态 `port`、`auto_port: true`（宿主动态分配回环高端口）或 `unix_socket: true`（宿主通过 `${RPKG_RUNTIME_DIR}/ui.sock` 代理，彻底消除端口冲突）时，由宿主经 `/api/v1/rpkg-ui/<id>/` 反向代理（支持实时 SSE / WebSocket 流式透传，自动剔除请求 `Cookie`/`X-CSRF-Token` 与响应 `Set-Cookie`，改写 `Origin` 为目标地址并修正绝对路径 `Location` 重定向），在面板内以同源 `SAMEORIGIN` iframe 挂载；原生界面 SDK `/api/v1/rpkg-sdk/bridge.js` 提供 `ZTEPlusSDK.context(force)`（读取 `/api/v1/rpkg-sdk/context` 跨品牌环境上下文）与 `ZTEPlusSDK.toast(msg, tone)`（向父窗口弹出统一风格提示）。
 - **只读 MCP（`mcp.expose_status`）**：声明 `mcp.expose_status: true` 的插件首次安装默认开启只读 MCP（仍受全局 AI 开关与单插件开关控制，升级时保留用户设定）；暴露只读状态工具 `plugin_status_<id>(include_logs)`（ID 中 `-` 转为 `_`，可按需附带内存环缓冲日志片段）及诊断提示模板 `diagnose-plugin`，不泄露配置与凭据。

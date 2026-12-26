@@ -148,15 +148,32 @@ type NetworkSpec struct {
 	NetDown         string   `json:"net_down,omitempty"`
 }
 
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// DeviceActionSpec declares an optional per-device entry point shown inside
+// the host Devices modal when this plugin is installed and running.
+type DeviceActionSpec struct {
+	Label string `json:"label"`
+	Path  string `json:"path,omitempty"`
+}
+
 // WebUISpec declares an optional plugin Web UI (reverse-proxied HTTP server or static dir).
 type WebUISpec struct {
-	Port       int    `json:"port,omitempty"`
-	AutoPort   bool   `json:"auto_port,omitempty"`
-	UnixSocket bool   `json:"unix_socket,omitempty"`
-	Path       string `json:"path,omitempty"`
-	StaticDir  string `json:"static_dir,omitempty"`
-	Mount      string `json:"mount,omitempty"` // panel | menu | standalone
-	Title      string `json:"title,omitempty"`
+	Port         int               `json:"port,omitempty"`
+	AutoPort     bool              `json:"auto_port,omitempty"`
+	UnixSocket   bool              `json:"unix_socket,omitempty"`
+	Path         string            `json:"path,omitempty"`
+	StaticDir    string            `json:"static_dir,omitempty"`
+	Mount        string            `json:"mount,omitempty"` // panel | menu | standalone
+	Title        string            `json:"title,omitempty"`
+	DeviceAction *DeviceActionSpec `json:"device_action,omitempty"`
 }
 
 // ActionSpec declares an operator-triggered custom command button.
@@ -648,6 +665,25 @@ func (m *Manifest) NormalizeAndValidate() error {
 		case "panel", "menu", "standalone":
 		default:
 			return fmt.Errorf("rpkg: invalid web_ui.mount %q", u.Mount)
+		}
+		if da := u.DeviceAction; da != nil {
+			if u.Port == 0 && !u.AutoPort && !u.UnixSocket && u.StaticDir == "" {
+				return errors.New("rpkg: web_ui.device_action requires active web_ui listener or static_dir")
+			}
+			da.Label = strings.TrimSpace(da.Label)
+			if da.Label == "" || utf8.RuneCountInString(da.Label) > 32 || hasControlChar(da.Label) {
+				return fmt.Errorf("rpkg: invalid web_ui.device_action.label %q", da.Label)
+			}
+			da.Path = strings.TrimSpace(da.Path)
+			if da.Path == "" {
+				da.Path = "/#mac={mac}"
+			}
+			if len(da.Path) > 128 || (!strings.HasPrefix(da.Path, "/") && !strings.HasPrefix(da.Path, "#")) ||
+				strings.HasPrefix(da.Path, "//") || strings.Contains(da.Path, "..") ||
+				strings.Contains(da.Path, "://") || strings.Contains(da.Path, "\\") ||
+				strings.ContainsAny(da.Path, " \r\n\t") || hasControlChar(da.Path) {
+				return fmt.Errorf("rpkg: invalid web_ui.device_action.path %q", da.Path)
+			}
 		}
 	}
 	if hc := m.Healthcheck; hc != nil {

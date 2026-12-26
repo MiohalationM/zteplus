@@ -362,3 +362,58 @@ func TestXZRuntimeEntryRemainsCompressedOnExtract(t *testing.T) {
 		t.Fatalf("decompressed content mismatch: %q, err=%v", string(got), err)
 	}
 }
+
+func TestManifestWebUIDeviceActionValidation(t *testing.T) {
+	base := func() Manifest {
+		return Manifest{
+			Format:  1,
+			ID:      "dev-slot",
+			Name:    "Device Slot",
+			Version: "1.0.0",
+			Arch:    ArchAny,
+			Kind:    KindService,
+			Entry:   "bin/run.sh",
+			WebUI: &WebUISpec{
+				UnixSocket: true,
+				DeviceAction: &DeviceActionSpec{
+					Label: "限速与连接",
+				},
+			},
+		}
+	}
+	m := base()
+	if err := m.NormalizeAndValidate(); err != nil {
+		t.Fatalf("valid device_action rejected: %v", err)
+	}
+	if m.WebUI.DeviceAction.Path != "/#mac={mac}" {
+		t.Fatalf("default path = %q, want /#mac={mac}", m.WebUI.DeviceAction.Path)
+	}
+
+	mHash := base()
+	mHash.WebUI.DeviceAction.Path = "#mac={mac}&ip={ip}"
+	if err := mHash.NormalizeAndValidate(); err != nil {
+		t.Fatalf("hash path rejected: %v", err)
+	}
+
+	badCases := []struct {
+		name   string
+		mutate func(*Manifest)
+	}{
+		{"empty_label", func(m *Manifest) { m.WebUI.DeviceAction.Label = "   " }},
+		{"long_label", func(m *Manifest) { m.WebUI.DeviceAction.Label = strings.Repeat("a", 33) }},
+		{"no_listener", func(m *Manifest) { m.WebUI.UnixSocket = false }},
+		{"external_url", func(m *Manifest) { m.WebUI.DeviceAction.Path = "https://evil.test/#mac={mac}" }},
+		{"protocol_relative", func(m *Manifest) { m.WebUI.DeviceAction.Path = "//evil.test/x" }},
+		{"traversal", func(m *Manifest) { m.WebUI.DeviceAction.Path = "/../secret" }},
+		{"whitespace", func(m *Manifest) { m.WebUI.DeviceAction.Path = "/#mac= {mac}" }},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := base()
+			tc.mutate(&bad)
+			if err := bad.NormalizeAndValidate(); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}
