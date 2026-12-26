@@ -112,7 +112,7 @@ const groups: DocGroup[] = [
       { file: 'docs/design/COMPANION-ARCHITECTURE.md', title: '工具箱架构', summary: '四端统一核心、冷备校验与离线恢复流程' },
       { file: 'web/README.md', title: 'Web 控制台', summary: 'Preact + Vite 离线构建与体积预算规范' },
       { file: 'tools/README.md', title: '离线核验与只读巡检', summary: '零 pip 依赖 Python 校验脚本与静态 Dropbear 构建' },
-      { file: 'docs/versions/v2.3.2.md', title: 'v2.3.2 发行说明', summary: '进入系统页自动检查更新、升级内存不足自动临时放宽上限与兼容旁路由 Fake-IP 透明代理' },
+      { file: 'docs/versions/v2.3.2.md', title: 'v2.3.2 发行说明', summary: 'EasyMesh 子路由状态展示、双 WAN 分出口 DNS 与独立测速、系统页自动检查更新、升级内存临时放宽、兼容 Fake-IP 与旧版 SSH 红灯修复' },
       { file: 'docs/versions/v2.3.1.md', title: 'v2.3.1 发行说明', summary: '在线升级空间预检与醒目报错、远程访问加载过渡与资源缓存、侧边栏零闪烁、插件根证书注入与官方插件加速' },
       { file: 'docs/versions/v2.3.0.md', title: 'v2.3.0 发行说明', summary: '新增星云 MAX、AX3000 Pro+、AX3000T 与 AX1500 适配、双 WAN 实时流量、USB 配置同步、256M 过滤门槛优化与全栈稳定性修复' },
       { file: 'docs/versions/v2.2.0.md', title: 'v2.2.0 发行说明', summary: '侧栏远程访问入口、公共组件联动安装与原位空间清理、RPKG v1.2 plugins:read 与红灯/冷启动稳定性修复' },
