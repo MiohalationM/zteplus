@@ -61,6 +61,9 @@ const (
 	upstreamTimeout = 2500 * time.Millisecond
 	// queryBudget is the total time a single client query may consume.
 	queryBudget = 3 * time.Second
+	// stockGrace is the minimum time the stock fallback gets, even when slow
+	// upstreams have already used up queryBudget.
+	stockGrace = 500 * time.Millisecond
 	// hedgeDelay is when fastest sends a duplicate to the runner-up.
 	hedgeDelay = 450 * time.Millisecond
 	// failThreshold opens the circuit breaker.
@@ -518,6 +521,11 @@ func (r *resolver) exchange(ctx context.Context, query []byte, network string) (
 	// inflate the "recovered" counter on every query.
 	if r.stock != nil {
 		attempted := len(candidates) > 0 || len(r.upstreams) > 0
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < stockGrace {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), stockGrace)
+			defer cancel()
+		}
 		if resp, err = r.attempt(ctx, r.stock, query, network); err == nil {
 			return resp, attempted, upstreamLabel(r.stock), nil
 		}
