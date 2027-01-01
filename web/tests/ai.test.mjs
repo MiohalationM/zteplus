@@ -529,7 +529,7 @@ test('AI & MCP is promoted to a standalone nav entry under 管理 above 系统�
 
   assert.equal(i18nSrc.includes("ai: 'AI 与 MCP'"), true)
   assert.equal(mainSrc.includes("['ai', 'system']"), true)
-  assert.equal(mainSrc.includes("i === 1 && menu.length > 0 ? [section, pluginNav(false)] : [section]"), true)
+  assert.equal(mainSrc.includes("i === pluginAfterGroupIndex && menu.length > 0 ? [section, pluginNav(false)] : [section]"), true)
   assert.equal(mainSrc.includes("if (page === 'system' && queryTab === 'ai') return { page: 'ai' }"), true)
   assert.equal(systemSrc.includes("id: 'ai'"), false)
 })

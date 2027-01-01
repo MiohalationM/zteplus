@@ -378,6 +378,9 @@ details[open] summary { margin-bottom: 14px; }
   grid-template-columns: minmax(0, 1.85fr) minmax(320px, 1fr);
   grid-template-areas: "plot guard" "plot extensions" "devices router";
 }
+.overview.minimal-view {
+  grid-template-areas: "plot plot" "devices router";
+}
 .overview .plot { grid-area: plot; }
 .overview .router { grid-area: router; }
 .overview .device-list { grid-area: devices; }
@@ -2493,7 +2496,7 @@ details.card.adv-maint[open] {
     position: absolute;
     z-index: -1;
     inset: 5px auto 5px 5px;
-    width: calc((100% - 10px) / 5);
+    width: calc((100% - 10px) / var(--slots, 5));
     background: var(--nav-active);
     border-radius: 18px;
     transform: translateX(calc(var(--slot) * 100%));
@@ -2517,6 +2520,7 @@ details.card.adv-maint[open] {
   .top h1 { font-size: 23px; }
   .tools .badge { display: none; }
   .overview { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "plot plot" "guard extensions" "devices devices" "router router"; }
+  .overview.minimal-view { grid-template-areas: "plot plot" "devices devices" "router router"; }
   .overview .chart-wrap { min-height: 210px; }
   .columns { grid-template-columns: minmax(0, 1fr); }
   .row-label { font-size: 11px; }
@@ -2691,6 +2695,7 @@ details.card.adv-maint[open] {
   h2 > svg.lucide { width: 19px; height: 19px; }
   .card { border-radius: 16px; }
   .overview { grid-template-columns: minmax(0, 1fr); grid-template-areas: "plot" "guard" "extensions" "devices" "router"; }
+  .overview.minimal-view { grid-template-areas: "plot" "devices" "router"; }
   .overview .quick { gap: 6px; padding-block: 11px; }
   .top h1 { font-size: 22px; }
   .tools { gap: 0; }
@@ -3152,3 +3157,32 @@ details.card.adv-maint[open] {
 }
 .homescreen-tip-copy strong { font-size: 13px; font-weight: 600; color: var(--text); }
 .homescreen-tip-copy small { font-size: 12px; line-height: 1.5; color: var(--muted); }
+.display-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.display-pref-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.display-pref-copy b { font-size: 14px; font-weight: 560; color: var(--text); }
+.display-pref-copy small { line-height: 1.55; }
+.display-pref-warn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.display-pref-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  align-items: center;
+}

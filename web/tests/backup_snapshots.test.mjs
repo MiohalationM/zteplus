@@ -26,9 +26,9 @@ async function loadSystemHelpers() {
           export const lazy = () => noop, Suspense = noop
           export const jsx = noop, jsxs = noop, Fragment = noop
           export const api = noop, formatApiError = (e) => String(e), useRemote = noop, waitAndReload = noop, waitForServerAndReload = () => noop
-          export const Activity = noop, Archive = noop, ArrowUpRight = noop, BookOpen = noop, ChevronRight = noop, Clock = noop, Cpu = noop, Download = noop, HardDrive = noop, HeartPulse = noop, Info = noop, Network = noop, Pin = noop, Plus = noop, Power = noop, RefreshCw = noop, RotateCcw = noop, Router = noop, ShieldCheck = noop, Trash2 = noop, Upload = noop
-          export const Badge = noop, Button = noop, Card = noop, Confirm = noop, CopyButton = noop, Failure = noop, Facts = noop, Loader = noop, Meter = noop, Modal = noop, Password = noop, Selection = noop, Select = noop
-          export const bytes = (n) => String(n ?? '—'), count = (n) => String(n ?? '0'), time = (v) => v ? 'T(' + v + ')' : '—', uptime = (s) => String(s), useAction = noop, useConsole = noop
+          export const Activity = noop, AlertTriangle = noop, Archive = noop, ArrowUpRight = noop, BookOpen = noop, ChevronRight = noop, Clock = noop, Cpu = noop, Download = noop, HardDrive = noop, HeartPulse = noop, Info = noop, LayoutDashboard = noop, Network = noop, Pin = noop, Plus = noop, Power = noop, RefreshCw = noop, RotateCcw = noop, Router = noop, ShieldCheck = noop, Trash2 = noop, Upload = noop
+          export const Badge = noop, Button = noop, Card = noop, Confirm = noop, CopyButton = noop, Failure = noop, Facts = noop, Loader = noop, Meter = noop, Modal = noop, Password = noop, Selection = noop, Select = noop, Toggle = noop
+          export const bytes = (n) => String(n ?? '—'), count = (n) => String(n ?? '0'), time = (v) => v ? 'T(' + v + ')' : '—', uptime = (s) => String(s), useAction = noop, useConsole = noop, useMinimalView = () => [false, noop]
           export const DiagnosticsCard = noop, UpdateCard = noop
         `,
         loader: 'js',
@@ -314,10 +314,10 @@ test('USB backup helpers build distinct API path vs download URL and BackupCard 
       build.onLoad({ filter: /^lucide-preact$/, namespace: 'stub' }, () => ({
         contents: `
           const icon = (name) => () => ({ type: name, props: {} })
-          export const Activity = icon('Activity'), Archive = icon('Archive'), ArrowUpRight = icon('ArrowUpRight'),
+          export const Activity = icon('Activity'), AlertTriangle = icon('AlertTriangle'), Archive = icon('Archive'), ArrowUpRight = icon('ArrowUpRight'),
             BookOpen = icon('BookOpen'), ChevronRight = icon('ChevronRight'), Clock = icon('Clock'),
             Cpu = icon('Cpu'), Download = icon('Download'), HardDrive = icon('HardDrive'),
-            HeartPulse = icon('HeartPulse'), Info = icon('Info'), Network = icon('Network'),
+            HeartPulse = icon('HeartPulse'), Info = icon('Info'), LayoutDashboard = icon('LayoutDashboard'), Network = icon('Network'),
             Pin = icon('Pin'), Plus = icon('Plus'), Power = icon('Power'), RefreshCw = icon('RefreshCw'), RotateCcw = icon('RotateCcw'),
             Router = icon('Router'), ShieldCheck = icon('ShieldCheck'), Trash2 = icon('Trash2'), Upload = icon('Upload')
         `,
@@ -339,11 +339,12 @@ test('USB backup helpers build distinct API path vs download URL and BackupCard 
           export const Badge = comp('Badge'), Button = comp('Button'), Card = comp('Card'),
             Confirm = comp('Confirm'), CopyButton = comp('CopyButton'), Failure = comp('Failure'), Facts = comp('Facts'),
             Loader = comp('Loader'), Meter = comp('Meter'), Modal = comp('Modal'),
-            Password = comp('Password'), Selection = comp('Selection'), Select = comp('Select')
+            Password = comp('Password'), Selection = comp('Selection'), Select = comp('Select'), Toggle = comp('Toggle')
           export const bytes = (n) => String(n ?? 0) + ' B'
           export const count = (n) => String(n ?? 0)
           export const time = (v) => v ? 'T(' + v + ')' : '—'
           export const uptime = (s) => String(s)
+          export const useMinimalView = () => [false, () => {}]
           export const useAction = () => ({
             busy: false,
             error: '',

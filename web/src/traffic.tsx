@@ -75,6 +75,7 @@ import {
   uptime,
   useAction,
   useConsole,
+  useMinimalView,
   useSpeedUnit,
 } from './ui'
 
@@ -953,6 +954,7 @@ function WANStats() {
 
 export function Overview() {
   const { status } = useConsole()
+  const [minimalView] = useMinimalView()
   const overviewRef = useRef<HTMLDivElement>(null)
   const [miniLimit, setMiniLimit] = useState(5)
   const meshCount = status.mesh?.nodes?.length ?? 0
@@ -997,14 +999,14 @@ export function Overview() {
     if (list) ro.observe(list)
     measure()
     return () => ro.disconnect()
-  }, [meshCount])
+  }, [meshCount, minimalView])
 
   return (
     <div class="stack">
-      <div class="overview" ref={overviewRef}>
+      <div class={minimalView ? 'overview minimal-view' : 'overview'} ref={overviewRef}>
         <Plot compact />
-        <GuardQuick />
-        <PluginsQuick />
+        {!minimalView && <GuardQuick />}
+        {!minimalView && <PluginsQuick />}
         <DeviceList view="mini" maxRows={miniLimit} />
         <RouterCard />
       </div>
@@ -1335,35 +1337,38 @@ function DeviceTrafficCard() {
   )
 }
 export function Traffic() {
+  const [minimalView] = useMinimalView()
   return (
     <div class="stack">
       <Plot />
       <WANStats />
       <DeviceTrafficCard />
       <DeviceList view="rank" />
-      <ExtensionStrip
-        title="流量与诊断扩展"
-        items={[
-          {
-            id: 'smart-qos',
-            repo: 'MiohalationM/zteplus-plugin-smart-qos',
-            name: '智能 QoS 流控',
-            desc: '大流量下载时保障游戏与音视频通话低延迟。',
-          },
-          {
-            id: 'lan-speed',
-            repo: 'MiohalationM/zteplus-plugin-lan-speed',
-            name: '内网测速',
-            desc: '实测手机、电脑到路由器的无线与有线速率。',
-          },
-          {
-            id: 'net-capture',
-            repo: 'MiohalationM/zteplus-plugin-net-capture',
-            name: '抓包诊断',
-            desc: '按设备抓包排查断流、慢加载与协议异常。',
-          },
-        ]}
-      />
+      {!minimalView && (
+        <ExtensionStrip
+          title="流量与诊断扩展"
+          items={[
+            {
+              id: 'smart-qos',
+              repo: 'MiohalationM/zteplus-plugin-smart-qos',
+              name: '智能 QoS 流控',
+              desc: '大流量下载时保障游戏与音视频通话低延迟。',
+            },
+            {
+              id: 'lan-speed',
+              repo: 'MiohalationM/zteplus-plugin-lan-speed',
+              name: '内网测速',
+              desc: '实测手机、电脑到路由器的无线与有线速率。',
+            },
+            {
+              id: 'net-capture',
+              repo: 'MiohalationM/zteplus-plugin-net-capture',
+              name: '抓包诊断',
+              desc: '按设备抓包排查断流、慢加载与协议异常。',
+            },
+          ]}
+        />
+      )}
     </div>
   )
 }

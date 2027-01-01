@@ -25,6 +25,7 @@ import { t } from './i18n'
 import type { Rate, Sample, Status } from './model'
 import { formatApiError, getRecentApiFailures, type Remote } from './api'
 import { formatSpeed, getSpeedUnit, setSpeedUnit, subscribeSpeedUnit, type SpeedUnit } from './speed-unit'
+import { getMinimalView, setMinimalView, subscribeMinimalView } from './view-prefs'
 import { cycleTheme, useTheme } from './theme'
 import mark from './mark.svg'
 
@@ -69,6 +70,11 @@ export function useSpeedUnit(): [SpeedUnit, (next: SpeedUnit) => void] {
   const [unit, setUnit] = useState<SpeedUnit>(getSpeedUnit)
   useEffect(() => subscribeSpeedUnit(() => setUnit(getSpeedUnit())), [])
   return [unit, setSpeedUnit]
+}
+export function useMinimalView(): [boolean, (next: boolean) => void] {
+  const [minimal, setMinimal] = useState<boolean>(getMinimalView)
+  useEffect(() => subscribeMinimalView(() => setMinimal(getMinimalView())), [])
+  return [minimal, setMinimalView]
 }
 export function time(value?: string, date = true) {
   if (!value || value.startsWith('0001-') || Number.isNaN(Date.parse(value))) return '—'

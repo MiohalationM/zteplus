@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
 import {
   Activity,
+  AlertTriangle,
   Archive,
   ArrowUpRight,
   BookOpen,
@@ -11,6 +12,7 @@ import {
   HardDrive,
   HeartPulse,
   Info,
+  LayoutDashboard,
   Network,
   Pin,
   Plus,
@@ -51,15 +53,18 @@ import {
   Password,
   Selection,
   time,
+  Toggle,
   uptime,
   useAction,
   useConsole,
+  useMinimalView,
   type Child,
   type Close,
 } from './ui'
 import { HealthCenter } from './health-center'
 import { DiagnosticsCard, UpdateCard } from './maintenance'
 import { detectHomeScreenPlatform, homeScreenHint, isStandaloneDisplay } from './webapp'
+import { detectActiveHiddenFeatures } from './view-prefs'
 
 const Notifications = lazy(() => import('./notifications'))
 
@@ -956,6 +961,59 @@ export function buildSilentUpgradeRows(
   return rows
 }
 
+function DisplayPrefsCard() {
+  const { status, notify } = useConsole()
+  const [minimalView, setMinimalView] = useMinimalView()
+  const activeHidden = detectActiveHiddenFeatures(status)
+
+  return (
+    <Card
+      class="span"
+      title={
+        <>
+          <LayoutDashboard class="blue" />
+          界面显示
+        </>
+      }
+      side={<Badge tone="muted">仅本机生效</Badge>}
+    >
+      <div class="display-pref-row">
+        <div class="display-pref-copy">
+          <b>精简视图</b>
+          <small class="muted">
+            隐藏侧栏「网络增强」分组（DNS 与域名过滤、远程访问、实用工具、插件中心）、总览 DNS/插件快捷卡片与手机底栏对应入口，仅保留「家庭网络」「管理」与已安装插件。仅保存在本机浏览器，不改变路由器功能开关；隐藏后仍可直接访问对应网址。
+          </small>
+        </div>
+        <Toggle
+          label="精简视图"
+          checked={minimalView}
+          onChange={(e) => {
+            const next = e.currentTarget.checked
+            setMinimalView(next)
+            notify(next ? '已开启精简视图（仅影响本机界面显示）' : '已恢复完整视图')
+          }}
+        />
+      </div>
+      {minimalView && activeHidden.length > 0 && (
+        <div class="notice amber" role="status">
+          <AlertTriangle />
+          <div class="display-pref-warn">
+            <span>以下功能仍在后台运行（精简视图仅隐藏菜单入口，不会关闭功能）：</span>
+            <span class="display-pref-links">
+              {activeHidden.map((item) => (
+                <a key={item.id} href={item.href} class="subtle-link">
+                  {item.label}
+                  <ChevronRight />
+                </a>
+              ))}
+            </span>
+          </div>
+        </div>
+      )}
+    </Card>
+  )
+}
+
 function AboutCard() {
   const { status } = useConsole()
   const [licenses, showLicenses] = useState(false)
@@ -1445,6 +1503,7 @@ export default function System() {
           <UpdateCard />
           <BackupCard />
           <DiagnosticsCard hardware={hw} />
+          <DisplayPrefsCard />
           <details
             class="card span adv-maint"
             open={advOpen}

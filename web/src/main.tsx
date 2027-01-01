@@ -28,6 +28,7 @@ import {
 } from 'lucide-preact'
 import { api, ApiError, setSession, useRemote, useTelemetry, waitAndReload } from './api'
 import { detectHomeScreenPlatform, homeScreenHint, isStandaloneDisplay, type InstallPromptEvent } from './webapp'
+import { resolveMobilePages, resolveMorePages, resolveNavGroups } from './view-prefs'
 import { formatRecoveryAction, t } from './i18n'
 import {
   resolveScopeBarMode,
@@ -58,6 +59,7 @@ import {
   time,
   useAction,
   useConsole,
+  useMinimalView,
   type Close,
   type Page,
   type StockPendingAlert,
@@ -689,6 +691,7 @@ function NavPluginIcon({ src }: { src?: string }) {
 function Console({ leave }: { leave: () => void }) {
   const [page, setPage] = useState<Page>(currentPage)
   const [tab, setTab] = useState<string | undefined>(currentTab)
+  const [minimalView] = useMinimalView()
   const [overlay, show] = useState<'account' | 'more' | 'alerts' | null>(null)
   const [eventsInitialTab, setEventsInitialTab] = useState<'timeline' | 'alerts'>('timeline')
   const [seenAlerts, setSeenAlerts] = useState<SeenAlertCursor | null>(loadSeenAlerts)
@@ -864,11 +867,25 @@ function Console({ leave }: { leave: () => void }) {
       </div>
     )
   const Content = pages[page]
+  const visibleMobilePages = resolveMobilePages(mobilePages, minimalView)
+  const visibleGroups = resolveNavGroups(groups, minimalView)
   const activeUiId = page === 'plugins' ? new URLSearchParams(tab ?? '').get('ui') : null
   const activePluginMenu = !!activeUiId && menu.some((p) => p.id === activeUiId)
   const navItem = (p: Page, mobile = false, more = false) => {
     const Icon = icons[p]
-    const label = mobile ? (p === 'home' ? t.home : p === 'adblock' ? t.mobileAdblock : p === 'plugins' ? '插件' : t.pages[p]) : t.pages[p]
+    const label = mobile
+      ? (p === 'home'
+          ? t.home
+          : p === 'adblock'
+            ? t.mobileAdblock
+            : p === 'plugins'
+              ? '插件'
+              : p === 'traffic'
+                ? '流量'
+                : p === 'system'
+                  ? '系统'
+                  : t.pages[p])
+      : t.pages[p]
     return (
       <a
         href={href(p)}
@@ -899,15 +916,14 @@ function Console({ leave }: { leave: () => void }) {
         ))}
       </div>
     ) : null
+  const pluginAfterGroupIndex = visibleGroups.some((g) => g.index === 1) ? 1 : 0
   const nav = (more = false) => (
     <nav class={more ? 'more-list' : 'nav'} aria-label={more ? t.more : t.console}>
       {more ? (
         <>
           {pluginNav(true)}
           <div>
-            {moreOrder
-              .filter((p) => !mobilePages.includes(p))
-              .map((p) => navItem(p, false, true))}
+            {resolveMorePages(moreOrder, visibleMobilePages, minimalView).map((p) => navItem(p, false, true))}
             <button type="button" onClick={openEvents}>
               <History />
               {t.activityLog}
@@ -917,21 +933,21 @@ function Console({ leave }: { leave: () => void }) {
           </div>
         </>
       ) : (
-        groups.flatMap((group, i) => {
+        visibleGroups.flatMap(({ index: i, items: group }) => {
           const section = (
             <div key={t.nav[i]}>
               <small>{t.nav[i]}</small>
               {group.map((p) => navItem(p, false, false))}
             </div>
           )
-          // Place mounted plugin entries right below 网络增强 (and above 管理).
-          return i === 1 && menu.length > 0 ? [section, pluginNav(false)] : [section]
+          // Place mounted plugin entries right below 网络增强 (or 家庭网络 in minimal view) and above 管理.
+          return i === pluginAfterGroupIndex && menu.length > 0 ? [section, pluginNav(false)] : [section]
         })
       )}
     </nav>
   )
   const { storage } = status
-  const mobileIndex = mobilePages.indexOf(page)
+  const mobileIndex = visibleMobilePages.indexOf(page)
   const alertSeverity = unreadAlerts.severity
   const alertCount = unreadAlerts.count
   const scopeMode = resolveScopeBarMode(status)
@@ -1080,9 +1096,15 @@ function Console({ leave }: { leave: () => void }) {
                   <Content />
                 </Suspense>
               </div>
-              <nav class="dock" style={{ '--slot': mobileIndex < 0 ? mobilePages.length : mobileIndex }}>
+              <nav
+                class="dock"
+                style={{
+                  '--slot': mobileIndex < 0 ? visibleMobilePages.length : mobileIndex,
+                  '--slots': visibleMobilePages.length + 1,
+                }}
+              >
                 <i aria-hidden="true" />
-                {mobilePages.map((p) => navItem(p, true))}
+                {visibleMobilePages.map((p) => navItem(p, true))}
                 <button
                   class={mobileIndex < 0 ? 'selected' : ''}
                   aria-expanded={overlay === 'more'}
