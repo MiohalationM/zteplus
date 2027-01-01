@@ -8,6 +8,7 @@ import {
   initialDeviceAliasDraft,
   initialMeshAliasDraft,
   isMeshAliasDirty,
+  normalizeDisplayRole,
   resolveDeviceAliasPatch,
   resolveDeviceName,
   sortDeviceTrafficItems,
@@ -293,11 +294,21 @@ test('mesh alias helpers prefill existing name and compute dirty state accuratel
   assert.equal(initialMeshAliasDraft(ipNamedNode), '')
 })
 
-test('devices and mesh modal editors wire prefill alias helpers', () => {
+test('devices and mesh modal editors wire prefill alias helpers and drop legacy role/UU noise', () => {
+  assert.equal(normalizeDisplayRole('direct_clean'), 'direct_clean')
+  assert.equal(normalizeDisplayRole('adblock_only'), 'adblock_only')
+  assert.equal(normalizeDisplayRole('smart'), 'adblock_only')
+  assert.equal(normalizeDisplayRole('global'), 'adblock_only')
+  assert.equal(normalizeDisplayRole(undefined), 'adblock_only')
+
   const devicesSrc = readFileSync(new URL('../src/devices.tsx', import.meta.url), 'utf8')
   const meshModalSrc = readFileSync(new URL('../src/mesh-modal.tsx', import.meta.url), 'utf8')
+  const i18nSrc = readFileSync(new URL('../src/i18n.ts', import.meta.url), 'utf8')
   assert.match(devicesSrc, /initialDeviceAliasDraft/)
   assert.match(devicesSrc, /resolveDeviceAliasPatch/)
+  assert.match(devicesSrc, /normalizeDisplayRole/)
+  assert.doesNotMatch(devicesSrc, /UU 共存豁免/)
+  assert.doesNotMatch(i18nSrc, /旧版兼容/)
   assert.match(meshModalSrc, /initialMeshAliasDraft/)
   assert.match(meshModalSrc, /isMeshAliasDirty/)
 })

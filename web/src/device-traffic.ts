@@ -23,6 +23,10 @@ export function resolveDeviceName(device: Pick<Device, 'alias' | 'stock_alias' |
   )
 }
 
+export function normalizeDisplayRole(role: string | undefined): 'adblock_only' | 'direct_clean' {
+  return role === 'direct_clean' ? 'direct_clean' : 'adblock_only'
+}
+
 export function initialDeviceAliasDraft(
   device: Pick<Device, 'alias' | 'stock_alias' | 'mesh_name' | 'hostname' | 'ip' | 'mac'>,
 ): string {

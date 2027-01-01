@@ -433,7 +433,7 @@ func TestMCPReadWriteToolsAndConfigPush(t *testing.T) {
 		{"router_doctor", nil},
 		{"router_logs", map[string]any{"source": "all", "lines": 20}},
 		{"router_iptables_stats", map[string]any{"include_conntrack": true, "client_ip": "192.168.5.12"}},
-		{"dns_logs", map[string]any{"limit": 10, "listener": "smart"}},
+		{"dns_logs", map[string]any{"limit": 10, "listener": "real"}},
 		{"adblock_lookup", map[string]any{"domain": "nas.lan"}},
 		{"net_capture", map[string]any{"iface": "wan", "duration_sec": 1, "max_packets": 10}},
 		{"net_probe", map[string]any{"target": "api.openai.com", "http_head": true}},

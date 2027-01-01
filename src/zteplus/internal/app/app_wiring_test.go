@@ -21,6 +21,7 @@ import (
 	"zteplus/internal/platform"
 	"zteplus/internal/rpkg"
 	"zteplus/internal/rpkghost"
+	"zteplus/internal/server"
 	"zteplus/internal/stewards"
 	"zteplus/internal/usbstore"
 )
@@ -1042,5 +1043,26 @@ func TestTrimDaemonLogFileRotatesAndResetsAppendFD(t *testing.T) {
 	// Under limit -> no-op.
 	if trimDaemonLogFile(logPath, daemonLogMaxBytes, daemonLogKeepBytes) {
 		t.Fatal("small daemon.log must not rotate")
+	}
+}
+
+func TestUpdateDeviceClearsLegacyUUCoexistWhenLeavingDirectClean(t *testing.T) {
+	a := newTestApp(t)
+	mac := "02:11:22:33:44:99"
+	direct := model.RoleDirectClean
+	uu := true
+	if _, err := a.UpdateDevice(mac, server.DevicePatch{Role: &direct, UUCoexist: &uu}); err != nil {
+		t.Fatalf("seed direct_clean + uu_coexist: %v", err)
+	}
+	adblock := model.RoleAdblockOnly
+	dev, err := a.UpdateDevice(mac, server.DevicePatch{Role: &adblock})
+	if err != nil {
+		t.Fatalf("switch back to adblock_only: %v", err)
+	}
+	if dev.Role != model.RoleAdblockOnly || dev.UUCoexist {
+		t.Fatalf("expected role=adblock_only and uu_coexist=false, got %+v", dev)
+	}
+	if got := a.Store().Get().Devices[mac]; got.Role != model.RoleAdblockOnly || got.UUCoexist {
+		t.Fatalf("persisted override still keeps legacy uu_coexist: %+v", got)
 	}
 }

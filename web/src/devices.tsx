@@ -30,8 +30,8 @@ import {
 import { api, useRemote } from './api'
 import { DeviceLimitsDialog, DeviceMetrics, DevicePluginActionDialog, useDeviceQoS } from './device-limits'
 import { hasLimits, rateRule, type DevicePluginAction } from './deviceLimits'
-import { initialDeviceAliasDraft, resolveDeviceAliasPatch, resolveDeviceName } from './device-traffic'
-import { accessResult, isDNSCaptureActive, type Device, type Role, type StockAliasSyncResult } from './model'
+import { initialDeviceAliasDraft, normalizeDisplayRole, resolveDeviceAliasPatch, resolveDeviceName } from './device-traffic'
+import { accessResult, isDNSCaptureActive, type Device, type StockAliasSyncResult } from './model'
 import { deviceConnectionType, formatDeviceLinkLabel, formatMeshSpeed } from './mesh'
 import { formatHookLabel } from './rpkg-nav'
 import { devicePluginBadges } from './rpkg'
@@ -237,17 +237,15 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
   const [alias, setAlias] = useState(initialAlias)
   const [syncStock, setSyncStock] = useState(stockWebReady && !device.is_mesh_node)
   const [icon, setIcon] = useState(device.icon || '')
-  const [role, setRole] = useState<Role>(device.role)
-  const [uu, setUU] = useState(device.uu_coexist)
+  const initialRole = normalizeDisplayRole(device.role)
+  const [role, setRole] = useState<'adblock_only' | 'direct_clean'>(initialRole)
   const [adblockBypass, setAdblockBypass] = useState(device.adblock_bypass)
   const [ignoreHighUpload, setIgnoreHighUpload] = useState(!!device.ignore_high_upload)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [pausePickerOpen, setPausePickerOpen] = useState(false)
   const [pauseMinutes, setPauseMinutes] = useState<number>(15)
   const allowsBypassToggle = role !== 'direct_clean'
-  const roleChoices = names(t.roles).filter(
-    (key) => key === 'adblock_only' || key === 'direct_clean' || key === device.role,
-  )
+  const roleChoices: readonly ('adblock_only' | 'direct_clean')[] = ['adblock_only', 'direct_clean']
   const save = (patch: Partial<Device> & { sync_stock?: boolean }) =>
     action.run(
       async () => {
@@ -454,14 +452,20 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
       <form
         onSubmit={(e) => {
           e.preventDefault()
-          const values = {
-            role,
-            icon,
-            uu_coexist: role === 'direct_clean' ? uu : false,
-            adblock_bypass: allowsBypassToggle ? adblockBypass : false,
+          const patch: Partial<Device> & { sync_stock?: boolean } = {}
+          if (role !== initialRole) {
+            patch.role = role
           }
-          const changed = names(values).filter((k) => values[k] !== (device[k] ?? ''))
-          const patch: Partial<Device> & { sync_stock?: boolean } = Object.fromEntries(changed.map((k) => [k, values[k]]))
+          if (role !== 'direct_clean' && device.uu_coexist) {
+            patch.uu_coexist = false
+          }
+          if (icon !== (device.icon ?? '')) {
+            patch.icon = icon
+          }
+          const nextAdblockBypass = allowsBypassToggle ? adblockBypass : false
+          if (nextAdblockBypass !== !!device.adblock_bypass) {
+            patch.adblock_bypass = nextAdblockBypass
+          }
           if (ignoreHighUpload !== !!device.ignore_high_upload) {
             patch.ignore_high_upload = ignoreHighUpload
           }
@@ -552,10 +556,8 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
                 aria-pressed={role === key}
                 disabled={action.busy}
                 onClick={() => {
-                  const next = key as Role
-                  setRole(next)
-                  if (next !== 'direct_clean') setUU(false)
-                  if (next === 'direct_clean') setAdblockBypass(false)
+                  setRole(key)
+                  if (key === 'direct_clean') setAdblockBypass(false)
                 }}
               >
                 <div>
@@ -592,17 +594,6 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
           checked={ignoreHighUpload}
           onChange={(e) => setIgnoreHighUpload(e.currentTarget.checked)}
         />
-        {role === 'direct_clean' && (
-          <label>
-            <input
-              type="checkbox"
-              checked={uu}
-              disabled={action.busy}
-              onChange={(e) => setUU(e.currentTarget.checked)}
-            />
-            游戏主机 / UU 共存豁免（跳过插件转发与本地 DNS）
-          </label>
-        )}
         <Save action={action} />
       </form>
     </Modal>

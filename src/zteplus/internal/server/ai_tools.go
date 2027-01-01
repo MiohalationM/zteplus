@@ -25,15 +25,15 @@ import (
 	"zteplus/internal/util"
 )
 
-const aiServerInstructions = "ZTEPlus router MCP server (BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ & compatible ZTE routers; generic Linux/OpenWrt via platform adapter). Read zteplus://guide for hardware redlines, FFE offload caveat, :1054/:53 DNS & AdBlock pipeline, RPKG v1.1 plugin/USB diagnostics, and stock system tuning safeguards. Always diagnose with read-only tools first (including stock_wifi_status / stock_hardware_perf / stock_csp_inspect), preview changes with dry_run=true, and confirm or cancel pending Level-3 stock tuning transactions explicitly."
+const aiServerInstructions = "ZTEPlus router MCP server (BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX & compatible ZTE routers; generic Linux/OpenWrt via platform adapter). Read zteplus://guide for hardware redlines, FFE offload caveat, :1054/:53 DNS & AdBlock pipeline, RPKG v1.1 plugin/USB diagnostics, and stock system tuning safeguards. Always diagnose with read-only tools first (including stock_wifi_status / stock_hardware_perf / stock_csp_inspect), preview changes with dry_run=true, and confirm or cancel pending Level-3 stock tuning transactions explicitly."
 
 const aiBuiltinGuide = `# ZTEPlus Router Operations & Debugging Guide
 
 ## 1. Hardware & Kernel Constraints (Multi-Model ZTE Routers)
 - **Hardware Tiers**:
   - **Compact** (e.g. BE3600 Pro / ZXSLC SR7011, 256 MiB RAM, ZX279129 with ARMv8 aes_ce): Layout 2 Direct-ELF mode (no .xz double-copy), 32 MiB tmpfs, 64 MiB plugin cgroup budget, 24 MiB Go heap, 250k adblock.
-  - **Standard** (e.g. BE5100 / BE5100 Pro+ / BE6800 Pro+, 512 MiB RAM, ZX279133): 128 MiB plugin cgroup budget, 800k adblock.
-  - **Pro** (e.g. BE7200 Pro+ / ZXSLC SR7410, 1 GiB RAM, ZX279133): 256 MiB plugin cgroup budget, Wi-Fi 7 MLO.
+  - **Standard** (e.g. BE5100 / BE5100 Pro+ / BE6800 Pro+ / 星云 MAX SR1010, 512 MiB RAM, ZX279133): 128 MiB plugin cgroup budget, 800k adblock.
+  - **Pro** (e.g. BE7200 Pro+ SR7410 / BE7200 Max SR7420, 1 GiB RAM, ZX279133): 256 MiB plugin cgroup budget, Wi-Fi 7 MLO.
   - Inspect router_status and stock_hardware_perf to check live RAM, has_aes_ce, thermals, conntrack, and FFE limits.
 - **Dual-Core RPS Caveat (empirically verified on SR7011)**: Avoid pairing RPS+RFS with single-core CPU1-pinned workloads (can degrade throughput by 20-35%). Prefer pure RPS (rps_cpus=3, rps_flow_cnt=0) with dual-core 0-1 affinity for multi-stream traffic.
 - **Flash (JFFS2 / UBIFS)**: Mandatory >= 2.5 MiB free floor on /Plugin. Never waste flash writes; logs/telemetry live in tmpfs (/var/run/zteplus).
@@ -73,7 +73,7 @@ The 33 built-in tools are independent of plugin_status_<id>. Refresh tools/list 
 - stock_hardware_perf supports include_processes=true (stat/status only, never cmdline/environ) and include_routes=true.
 
 ### RPKG v1.1, shared runtimes, USB storage (Beta) & cross-vendor platforms
-- **Shared runtimes & dependencies**: kind="runtime" packages (for example zteplus-box and zteplus-runtime) serve flat 1-level requires_pkg dependents (both strict thin-shell and optional: true soft-reuse). Inspect depended_by and missing_dependency in router_status(include_plugins=true) when diagnosing missing or locked runtimes.
+- **Shared runtimes & dependencies**: kind="runtime" packages (for example zteplus-box) serve flat 1-level requires_pkg dependents (both strict thin-shell and optional: true soft-reuse). Inspect depended_by and missing_dependency in router_status(include_plugins=true) when diagnosing missing or locked runtimes.
 - **Scheduled tasks (0-RAM idle)**: kind="task" plugins with schedule (@every 30s..168h or 5-field cron) run on demand without occupying resident RAM. Check schedule, last_run_at, last_run_ok, and next_run_at.
 - **Health, summaries & dynamic listeners**: health_state reports healthy/unhealthy liveness probe results; runtime_summary is strictly sanitized (secret-redacted and capped via rpkghost.SanitizeMCPSummary). Dynamic listeners expose active_admin_port, active_dns_port, active_redirect_tcp, and active_redirect_udp when non-zero.
 - **USB external storage (Beta)**: Call router_status(include_plugins=true) or router_status(include_usb=true) to inspect storage_location ("internal"/"usb") and read-only usb_storage volume status. States waiting_usb and usb_detached mean the bound volume is unmounted or ejected (never write large files to /Plugin). On noexec FAT32/exFAT volumes, executable entries stage by SHA-256 in tmpfs .exec-cache.
@@ -580,8 +580,7 @@ func (s *Server) registerReadTools(srv *mcp.Server) {
     "listener": {
       "description": "Optional listener filter (default all; full hosts serve :1054 as 'real')",
       "enum": [
-        "real",
-        "smart"
+        "real"
       ],
       "type": "string"
     }
@@ -3360,7 +3359,7 @@ Follow this diagnostic sequence using the MCP tools:
 
 Follow this read-only diagnostic sequence:
 1. Call router_status(include_plugins=true) to inspect state, running, storage_location ("internal"/"usb"), health_state, sanitized runtime_summary, missing_dependency, depended_by, schedule/last_run_at/last_run_ok/next_run_at, active_admin_port/active_dns_port/active_redirect_tcp/active_redirect_udp, process_rss_bytes, cgroup_active, cpu_affinity, crash_count, last_error, dns_active/dns_answered/dns_fallback, redirect_active/redirect_chain, ipv6_nat, usb_storage (Beta), and pending_plugin_recipes_count (integer count only).
-2. If state is waiting_usb or usb_detached, check usb_storage (mount_point, bound, read_only, no_exec, free_bytes) before assuming a plugin crash. If missing_dependency is non-empty, note the missing or incompatible shared runtime (e.g. zteplus-box or zteplus-runtime).
+2. If state is waiting_usb or usb_detached, check usb_storage (mount_point, bound, read_only, no_exec, free_bytes) before assuming a plugin crash. If missing_dependency is non-empty, note the missing or incompatible shared runtime (e.g. zteplus-box).
 3. Check tools/list to see whether %s is authorized. If authorized, call it with include_logs=true to inspect host-observed state, health_state, and sanitized runtime_summary alongside up to the last 30 lines (<= 4 KiB) of secret-redacted in-memory stdout/stderr logs (even when the plugin is stopped, backing off, failed, waiting_usb, or usb_detached).
 4. Call router_doctor(), dns_status(), and stock_hardware_perf() to check RAM availability, /Plugin flash headroom (>= 2.5 MiB required), DNS fallback health, and CPU0 NET_RX pressure.
 5. Summarize the likely root cause clearly, distinguishing host-observed facts from uncertainty. Never ask the user to paste raw config secrets, tokens, or credentials, and remember backup restores never auto-download plugins.

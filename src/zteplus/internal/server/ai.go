@@ -66,7 +66,7 @@ var aiToolCatalog = []AIToolItem{
 	{Name: "adblock_control", Category: "dns_adblock", Label: "控制去广告规则", Description: "开关去广告、增删单个预设/自定义列表、黑白名单与立即刷新", Write: true},
 
 	// 4. Devices, Utilities & Bulk Config Push (3 read-only + 4 write)
-	{Name: "devices_list", Category: "devices_config", Label: "联网设备与工具状态", Description: "查看局域网设备列表、分流角色及实用工具开关状态", Write: false},
+	{Name: "devices_list", Category: "devices_config", Label: "联网设备与工具状态", Description: "查看局域网设备列表、上网方式及实用工具开关状态", Write: false},
 	{Name: "config_export", Category: "devices_config", Label: "导出脱敏配置快照", Description: "导出不含密码与密钥的完整可移植配置", Write: false},
 	{Name: "config_backups_list", Category: "devices_config", Label: "查看内置配置快照", Description: "查看路由器闪存中的内置配置快照、基线标记与硬件自适应存储预算", Write: false},
 	{Name: "device_update", Category: "devices_config", Label: "修改设备策略", Description: "为指定设备设置域名过滤、游戏直连、上网暂停或备注名", Write: true},

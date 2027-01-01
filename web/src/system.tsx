@@ -972,7 +972,7 @@ function AboutCard() {
       }
       side={<Badge tone="teal">GPL-3.0 开源</Badge>}
     >
-      <p>面向中兴原厂固件路由器（巡天 BE3600 Pro / BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ 等机型）的零刷机开源增强控制台，完整保留原厂 Wi-Fi 7 与硬件加速。</p>
+      <p>面向中兴原厂固件路由器（巡天 BE3600 Pro / BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX 等机型）的零刷机开源增强控制台，完整保留原厂 Wi-Fi 7 与硬件加速。</p>
       <div class="about-links">
         <a class="btn" href={repoURL} target="_blank" rel="noreferrer">
           GitHub 仓库

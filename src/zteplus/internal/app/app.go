@@ -3407,6 +3407,9 @@ func (a *App) updateDeviceLocked(mac string, patch server.DevicePatch) (model.De
 	}
 	if patch.Role != nil {
 		ov.Role = *patch.Role
+		if ov.Role != model.RoleDirectClean && patch.UUCoexist == nil {
+			ov.UUCoexist = false
+		}
 	}
 	if patch.AdblockBypass != nil {
 		ov.AdblockBypass = *patch.AdblockBypass

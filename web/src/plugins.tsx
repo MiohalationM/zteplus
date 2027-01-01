@@ -862,9 +862,8 @@ export function ConfigModal({ item, close, reload }: Close & { item: PluginItem;
                 <div class="row wrap rpkg-gap-sm">
                   {devices.map((d) => {
                     const hints = [
-                      d.role === 'direct_clean' && '直连豁免',
+                      (d.role === 'direct_clean' || d.uu_coexist) && '直连豁免',
                       dnsScope !== 'off' && d.adblock_bypass && '过滤豁免',
-                      d.uu_coexist && 'UU 共存',
                       d.internet_paused && '已暂停',
                     ].filter(Boolean)
                     return (
