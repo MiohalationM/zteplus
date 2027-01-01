@@ -16,6 +16,39 @@ import (
 	"time"
 )
 
+var (
+	pluginUIWriteTimeout      = 60 * time.Second
+	pluginUIDownloadTimeout   = 10 * time.Minute
+	pluginUIErrorWriteTimeout = 15 * time.Second
+)
+
+func isPluginUIUpgradeRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
+}
+
+func pluginUIResponseWriteTimeout(req *http.Request, res *http.Response) (time.Duration, bool) {
+	if res == nil {
+		return pluginUIWriteTimeout, false
+	}
+	if res.StatusCode == http.StatusSwitchingProtocols {
+		return 0, true
+	}
+	ct := strings.ToLower(strings.TrimSpace(res.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "text/event-stream") {
+		return 0, true
+	}
+	if !isPluginUIUpgradeRequest(req) {
+		disp := strings.ToLower(res.Header.Get("Content-Disposition"))
+		if strings.Contains(disp, "attachment") || strings.HasPrefix(ct, "application/octet-stream") {
+			return pluginUIDownloadTimeout, false
+		}
+	}
+	return pluginUIWriteTimeout, false
+}
+
 // ServeUI serves a plugin's declared Web UI either by reverse-proxying to its
 // local HTTP port (static or dynamically allocated) / Unix domain socket, or
 // by serving static files from pkg/<static_dir>.
@@ -93,9 +126,12 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 			http.Error(w, "invalid plugin ui target", http.StatusBadGateway)
 			return
 		}
-		// Allow SSE and WebSocket upgrades through the plugin proxy without hitting
-		// the outer HTTP server's WriteTimeout.
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		// Clear the outer http.Server WriteTimeout before proxying so SSE,
+		// WebSocket upgrades, and slow uploads are not cut short prematurely.
+		// ModifyResponse restores a finite deadline for regular HTTP responses
+		// so stalled slow consumers cannot pin host goroutines indefinitely.
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Time{})
 
 		proxy := httputil.NewSingleHostReverseProxy(target)
 		proxy.FlushInterval = -1
@@ -132,9 +168,13 @@ func (m *Manager) ServeUI(w http.ResponseWriter, r *http.Request, id, restPath s
 				}
 				res.Header.Set("Location", basePrefix+loc)
 			}
+			if d, unlimited := pluginUIResponseWriteTimeout(r, res); !unlimited && d > 0 {
+				_ = rc.SetWriteDeadline(time.Now().Add(d))
+			}
 			return nil
 		}
 		proxy.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, _ error) {
+			_ = http.NewResponseController(rw).SetWriteDeadline(time.Now().Add(pluginUIErrorWriteTimeout))
 			http.Error(rw, "无法连接插件后台界面，请稍候重试或查看插件日志", http.StatusBadGateway)
 		}
 		proxy.ServeHTTP(w, r)
