@@ -214,6 +214,9 @@ func (s *Server) checkReleaseDetailedWithSeq(ctx context.Context, c *http.Client
 	if !validRepo(t.Repo) {
 		return "manual", ""
 	}
+	if marketRepoDelisted(t.Repo) {
+		return "delisted", ""
+	}
 	metaCtx, metaCancel := context.WithTimeout(ctx, marketMetaTimeout)
 	mirrorBudget := marketMirrorHeaderTimeout
 	if !allowAutoInstall {

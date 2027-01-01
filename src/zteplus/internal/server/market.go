@@ -853,7 +853,7 @@ func (mc *marketCache) getSearch(key string) ([]marketRepo, bool) {
 		return nil, false
 	}
 	mc.sOrder = lruTouch(mc.sOrder, key)
-	return cloneMarketRepos(entry.rows), true
+	return filterMarketRepos(cloneMarketRepos(entry.rows)), true
 }
 
 func (mc *marketCache) putRepoMetaLocked(repo string, meta marketRepoMeta, now time.Time, ttl time.Duration) {
@@ -2998,6 +2998,10 @@ func (s *Server) handleMarket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_storage", "无效的存储目标（仅支持 internal 或 usb）")
 		return
 	}
+	if q.Repo != "" && marketRepoDelisted(q.Repo) {
+		writeError(w, http.StatusGone, marketDelistedCode, errMarketDelisted.Error())
+		return
+	}
 
 	var rb rpkgBackend
 	if b, ok := s.be.(rpkgBackend); ok {
@@ -3295,7 +3299,7 @@ func fetchMarketRepos(ctx context.Context, c *http.Client, q marketQuery, obs *m
 	}
 	rows := []marketRepo{}
 	for _, raw := range data.Items {
-		if !raw.Archived && validRepo(raw.Name) && len(raw.Summary) <= 2048 {
+		if !raw.Archived && validRepo(raw.Name) && !marketRepoDelisted(raw.Name) && len(raw.Summary) <= 2048 {
 			item := marketRepo{
 				Name:      raw.Name,
 				Summary:   raw.Summary,
@@ -3557,6 +3561,9 @@ func serveMarketWithBackend(ctx context.Context, w http.ResponseWriter, c *http.
 		}
 		writeJSON(w, http.StatusOK, rows)
 		return nil
+	}
+	if marketRepoDelisted(q.Repo) {
+		return errMarketDelisted
 	}
 
 	var release marketRelease

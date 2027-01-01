@@ -98,6 +98,10 @@ ZTEPlus 社区插件市场完全基于公开 GitHub 仓库的 Topics 与 `/relea
   - `zteplus-lite` — 明确提供 `armv5` 或 `any` 构建并兼容 `ZTEPlus-Lite` 单槽机型（如 E2631 Lite），市场卡片自动展示「兼容 Lite」微标。
   - `zteplus-usb` — 依赖外接 USB 存储扩展（如 BE7200 Pro+ 等带 USB 接口机型），市场卡片与安装详情自动展示「需 USB 存储」提示，避免无 USB 机型误装。
 - **渲染与兼容规则**：未携带 `zteplus-cat-*` 的历史仓库自动回退至关键词分类；控制台自动隐藏空分类 Tab（社区新增匹配插件后自动显示，无需更新宿主固件），并过滤 `zteplus-plugin`、`zteplus-cat-*`、`zteplus`、`router`、`golang` 等通用噪声标签。
+- **问题插件市场下架机制（`market-delisted.json`）**：
+  - 清单内嵌于 `src/zteplus/internal/server/assets/market-delisted.json`（格式 `{"v": 1, "repos": ["owner/repo"]}`，上限 8 KiB / 128 条，仅允许精确 `owner/repo` 大小写无关匹配，禁止通配符/正则/作者级封禁，官方命名空间 `MiohalationM/*` 始终豁免；零额外联网请求与零遥测，镜像侧部署时可直接复用同一份 JSON 同步过滤）；
+  - **严格限定作用面**：仅覆盖市场搜索列表过滤、市场直接粘贴仓库查 Release/安装拦截（返回 `HTTP 410 Gone`、`error: "market_delisted"` 中性提示且零外部 HTTP/安装调用）以及后台/手动市场更新检查跳过（状态 `delisted`）；
+  - **绝不干预本地控制权**：已安装插件的启停、配置、卸载、回滚以及用户自行执行的本地 `.rpkg` 导入完全不受下架清单影响；问题修复后从 `repos` 移除条目即可恢复上架。
 
 ### USB 外部存储（v2.1 Beta）
 
