@@ -6,18 +6,17 @@ ZTEPlus 2.0 的 `.rpkg`（Router Package）坚持**“宿主提供通用能力�
 - **可选签名**：官方与社区仓库可附带 Ed25519 签名（`signature.sig` + `.pub`）；个人本地自制包不签名也可直接导入安装。
 - **原生网络组合层**：同一插件可同时声明 `network.dns_port`（原生 UDP/TCP DNS 转发，ZTEPlus `v2.0.1+` 自动注入无环路 `RPKG_UPSTREAM_DNS` 复用宿主加密上游与缓存，异常毫秒回落）与 `network.redirect_tcp_port` / `redirect_udp_port`（内核 `iptables -t nat` 专属 `ZTEPLUS_PLUG_<ID>` 链 `REDIRECT`，支持可选 `network.redirect_cidrs` 按网段接管并保留非目标流量 FFE 硬件直通，重启随自启自动恢复）；高级组网场景可声明 `privileged: true` + `net_up`/`net_down` 钩子（接口级转发保护原厂 FFE 硬件加速）。
 - **原生界面 SDK、宿主能力桥与按机型自动分发**：支持 `ui-schema.json` + 模板、`config_files` 原始配置编辑，以及 2 行接入 `/api/v1/rpkg-sdk/theme.css` + `bridge.js`（含 `ZTEPlusSDK.context()` 与 `ZTEPlusSDK.toast()`）的原生亮暗色 Web 界面；`v2.0.2+` 自动注入 `RPKG_NOTIFY_URL` / `RPKG_NOTIFY_TOKEN`，`v2.1+` 扩展为按 `manifest.host_api` 权限令牌强校验的宿主能力桥（`RPKG_HOST_API` / `RPKG_HOST_TOKEN`，涵盖通知、在线设备、网络快照、SSE 事件、`/v1/summary` 内存摘要与 `v2.2 / RPKG v1.2` 新增只读拓扑 `plugins:read`）；社区市场与自动更新按路由器架构、已装官方公共组件（`zteplus-box` / 内建 `builtin_applets`）及目标存储（`/Plugin` 或已绑定 USB 外置卷）余量自动匹配最优版本。
-- **官方公共组件与社区通用运行时（`v2.1+`）**：官方公共组件 [**`zteplus-box v2.5.0+`**](https://github.com/MiohalationM/zteplus-plugin-box)（`~3.18 MiB`，一次安装供 9 款官方插件与全部社区轻量插件共用）与精简独立社区底座 [**`zteplus-runtime`**](https://github.com/MiohalationM/zteplus-plugin-runtime)（`~2.27 MiB`）均内置安全沙箱 Lua 5.1 引擎（`lua`）及 `httpd` / `fetch` / `json` / `kv` / `notify` 微工具集，社区插件免 Go 编译即可做到 **`6–20 KiB`**；官方插件总闪存占用降低约 **`82%`**、并发物理内存 `PSS` 降低 **`60.5%`**。完整实测见 [`MULTICALL-PLUGIN-BOX-POC.md`](../docs/design/MULTICALL-PLUGIN-BOX-POC.md)。
+- **官方与社区统一公共底座（`v2.1+`）**：官方唯一统一公共组件 [**`zteplus-box v2.6.0+`**](https://github.com/MiohalationM/zteplus-plugin-box)（`~3.34 MiB`，一次安装供 9 款官方插件与全部社区轻量插件共用）内置安全沙箱 Lua 5.1 引擎（`lua`）及 `httpd` / `proxy` / `qr` / `fetch` / `json` / `kv` / `notify` 7 项微工具（含 Go 层安全反代与受控 WebSocket、管理端 SSE 推送、32 KiB 固定缓冲流式上传与 Range 下载、轻量网络探活/WOL/TLS、USB/tmpfs 隔离存储、TOTP/gzip 与宿主只读桥/SSE），绝大多数社区插件免 Go 编译即可做到 **`4–20 KiB`**；官方插件总闪存占用降低约 **`82%`**、并发物理内存 `PSS` 降低 **`60.5%`**。完整实测见 [`MULTICALL-PLUGIN-BOX-POC.md`](../docs/design/MULTICALL-PLUGIN-BOX-POC.md)。
 
 ---
 
-## 一、官方正式插件（9 款 + 2 个官方公共底座 · 独立公开仓库 · 已上架插件市场）
+## 一、官方正式插件（9 款 + 官方统一公共底座 · 独立公开仓库 · 已上架插件市场）
 
-官方 9 款正式插件与 2 个官方公共组件底座均维护在各自的独立公开 GitHub 仓库中（独立 CI、源码、详细文档、Ed25519 签名 Release 与 `zteplus-plugin` Topic），与主仓 `src/zteplus/go.mod` 完全解耦：
+官方 9 款正式插件与官方公共组件底座均维护在各自的独立公开 GitHub 仓库中（独立 CI、源码、详细文档、Ed25519 签名 Release 与 `zteplus-plugin` Topic），与主仓 `src/zteplus/go.mod` 完全解耦：
 
 | 官方插件仓库 | 分类 Topic | 定位与形态 | 适用平台 | 轻量版体积 | 说明 |
 |---|---|---|---|---|---|
-| [zteplus-plugin-box](https://github.com/MiohalationM/zteplus-plugin-box) | `zteplus-cat-tools`（实用工具） | 官方 9 合 1 + 社区通用底座（`kind: "runtime"`） | Full ARM64 | `~3.18 MiB`<br /><sub>一次安装 · 全员共用</sub> | 内置全部 9 款官方插件核心逻辑 + 全部 6 个开放社区通用能力（`lua` / `httpd` / `fetch` / `json` / `kv` / `notify`），官方与社区轻量插件共用同一份只读代码页，显著节省闪存与内存（BE5100 真机已验证） |
-| [zteplus-plugin-runtime](https://github.com/MiohalationM/zteplus-plugin-runtime) | `zteplus-cat-tools`（实用工具） | 社区精简通用运行底座（`kind: "runtime"`） | Full ARM64 | `~2.27 MiB`<br /><sub>纯社区运行时</sub> | 仅含安全沙箱 Lua 5.1 引擎（`lua`）与 `httpd` / `fetch` / `json` / `kv` / `notify` 微工具集（不含 9 款官方插件），适合只装社区插件的精简场景，命令与 API 与 `zteplus-box v2.5.0+` 100% 一致 |
+| [zteplus-plugin-box](https://github.com/MiohalationM/zteplus-plugin-box) | `zteplus-cat-tools`（实用工具） | 官方 9 合 1 + 社区统一底座（`kind: "runtime"`） | Full ARM64 | `~3.34 MiB`<br /><sub>一次安装 · 全员共用</sub> | 唯一官方公共底座：内置全部 9 款官方插件核心 + 全部 8 个开放社区通用能力（`lua` / `httpd` / `proxy` / `qr` / `fetch` / `json` / `kv` / `notify`，含 Go 层安全反代/WebSocket、管理端 SSE、流式上传下载、网络探活、二维码与 USB/tmpfs 沙箱），官方与社区轻量插件共用同一份只读代码页（BE5100 真机已验证） |
 | [zteplus-plugin-lan-speed](https://github.com/MiohalationM/zteplus-plugin-lan-speed) | `zteplus-cat-monitor`（监控与诊断） | 内网测速与链路监控（纯 Go 零依赖） | Full ARM64 | **`~15 KiB`** | 免命令行浏览器一键测内网 Wi-Fi 上下行/延迟/抖动、位置对比与 2h 链路质量趋势（`non_cpu0` 绑核、纯内存零闪存磨损） |
 | [zteplus-plugin-ddns](https://github.com/MiohalationM/zteplus-plugin-ddns) | `zteplus-cat-network`（网络与互联） | 多平台动态域名同步（纯 Go 零依赖） | Full ARM64 | **`~15 KiB`** | 支持 Cloudflare / 阿里云 / 腾讯云 DNSPod / Webhook，支持路由器网卡直读、IPv6 动态前缀拼接、宿主通知与断线重连即刻同步 |
 | [zteplus-plugin-wireguard](https://github.com/MiohalationM/zteplus-plugin-wireguard) | `zteplus-cat-network`（网络与互联） | WireGuard 回家组网（开源用户态核心） | Full ARM64 | **`~30 KiB`** | 内置开源用户态 WireGuard 与二维码导出，手机扫码连回家访问路由器与内网设备，接口级转发不破坏原厂 FFE 加速 |
@@ -40,7 +39,7 @@ ZTEPlus 2.0 的 `.rpkg`（Router Package）坚持**“宿主提供通用能力�
 
 | 目录 | 类型 | 适用平台 | 说明 |
 |---|---|---|---|
-| [lua-starter/](lua-starter/) | 社区轻量 Lua 插件模板（`~6 KiB`） | 任意（`arch: "any"`） | 免 Go 编译，复用 `zteplus-box v2.5.0+` 或 `zteplus-runtime` 的 Lua 5.1 沙箱（含 Web 面板、KV、定时器与 `host_api`） |
+| [lua-starter/](lua-starter/) | 社区轻量 Lua 插件模板（`~4 KiB`） | 任意（`arch: "any"`） | 免 Go 编译，复用 `zteplus-box v2.6.0+` 的 Lua 5.1 沙箱（含 Web 面板、KV、定时器、`host_api` 及反代/WebSocket/管理端 SSE/流式传输/探活/二维码配方） |
 | [ui-starter/](ui-starter/) | 前端 SDK 起手模板 | Full ARM64 | 2 行接入 `/api/v1/rpkg-sdk/theme.css` 与 `bridge.js`，零框架对齐原生亮暗色与无缝画布 |
 | [home-note/](home-note/) | 纯静态页面示例（`kind: "page"`） | 任意（`arch: "any"`） | 零后台进程、零内存占用，直接打包即可挂载到侧栏菜单 |
 | [ddns-go/](ddns-go/) | 第三方静态二进制封装配方 | Full ARM64 | 演示 `ui-schema.json` + 模板渲染 + 系统 CA + Web 后台反代（需自备 `ddns-go` 二进制） |

@@ -91,7 +91,7 @@ docs/
 | [`companion/README.md`](../companion/README.md) | 五端工具箱 `ZTEPlus-Tool`（Win / macOS / Linux / Android / iOS）使用与构建说明 |
 | [`web/README.md`](../web/README.md) | 离线 Preact + Vite Web 控制台设计、交互规范与本地开发指南 |
 | [`tools/README.md`](../tools/README.md) | 零 pip 依赖 Python 3.10+ 离线核验/只读巡检脚本与静态 Dropbear 可复现构建脚本 |
-| [`plugins/README.md`](../plugins/README.md) | 9 款官方独立开源插件（含 `mcast-relay`）与 2 个开放公共底座（`zteplus-box` / `zteplus-runtime`）、开发模板及上架指南 |
+| [`plugins/README.md`](../plugins/README.md) | 9 款官方独立开源插件（含 `mcast-relay`）与官方统一公共底座（`zteplus-box`）、开发模板及上架指南 |
 | [`skills/zteplus-router/SKILL.md`](../skills/zteplus-router/SKILL.md) | AI 路由日常排障、加密 DNS / 通用域名过滤、设备管控与原厂硬件调优运维手册 |
 | [`skills/zteplus-device-adapt/SKILL.md`](../skills/zteplus-device-adapt/SKILL.md) | AI 辅助新机型三层分诊与全流程适配工作流 |
 | [`skills/zteplus-plugin-adapt/SKILL.md`](../skills/zteplus-plugin-adapt/SKILL.md) | 为现有服务选择插件实现方式，检查程序、权限、页面和升级，离线预演双端安装 |

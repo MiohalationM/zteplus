@@ -69,7 +69,7 @@ func main() {{
         rt_spec = build_box.APPLET_BY_NAME["runtime"]
         self.assertTrue(rt_spec.multi_register)
         self.assertFalse(rt_spec.pure_stdlib)
-        self.assertEqual(rt_spec.repo, "zteplus-plugin-runtime")
+        self.assertEqual(rt_spec.repo, "zteplus-plugin-box")
         ssh_spec = build_box.APPLET_BY_NAME["ssh-tunnel"]
         self.assertEqual(ssh_spec.pkg, "sshtunnel")
         self.assertEqual(ssh_spec.repo, "zteplus-plugin-ssh-tunnel")

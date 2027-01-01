@@ -64,7 +64,7 @@ RPKG v1（`.rpkg`，Router Package，向后兼容 v1.1 与 v1.2 扩展字段）�
 - `id`：小写字母、数字、连字符，长度 2–32（`^[a-z0-9][a-z0-9-]{1,31}$`）。
 - `icon`（可选）：包内相对图标路径（支持 `.png` / `.webp` / `.jpg` / `.jpeg` / `.svg`，不超过 `64 KiB`）；未声明时在面板使用默认占位图标，机主亦可在面板插件「配置」中随时上传或重置自定义图标（经 `/api/v1/rpkg/{id}/icon` 以 `sandbox` CSP 安全返回并同步展示于卡片与左侧菜单）。
 - `arch`：`arm64`、`armv5` 或 `any`（兼容别名 `linux-arm64` / `aarch64`、`linux-armv5-soft` / `arm5`）。
-- **多变体 Release 自动分发命名约定**：同一插件仓库可在单个 GitHub Release 同时上传多个架构或体积变体（如 `<id>-arm64.rpkg` 完整版、`<id>-arm64-slim.rpkg` 精简版、`<id>-arm64-shared.rpkg` / `<id>-any-shared.rpkg` 共享运行时薄壳、`<id>-armv5.rpkg` Lite 版、`<id>-any.rpkg` 社区 Lua / 脚本 / 静态页包；变体共用相同 `manifest.id` 以保持配置与状态平滑互通）。ZTEPlus 社区市场与自动更新会根据路由器本机架构、已安装的共享运行时（如 `zteplus-box` / `zteplus-runtime` / 内建 `builtin_applets`）及 `/Plugin`（或已绑定 USB 卷）可用空间（含同仓库原地升级可回收空间）自动推荐与分发最优变体：空间充裕机型默认选中完整版，紧凑机型自动回落至精简版，已命中共享运行时/内建 applet 时优先推荐薄壳版。社区零编译轻量插件推荐声明 `arch: "any"` + `requires_pkg` 复用 `zteplus-box (>= 2.5.0)` 或 `zteplus-runtime (>= 1.0.0)`，单包仅约 **`6–20 KiB`**。
+- **多变体 Release 自动分发命名约定**：同一插件仓库可在单个 GitHub Release 同时上传多个架构或体积变体（如 `<id>-arm64.rpkg` 完整版、`<id>-arm64-slim.rpkg` 精简版、`<id>-arm64-shared.rpkg` / `<id>-any-shared.rpkg` 共享运行时薄壳、`<id>-armv5.rpkg` Lite 版、`<id>-any.rpkg` 社区 Lua / 脚本 / 静态页包；变体共用相同 `manifest.id` 以保持配置与状态平滑互通）。ZTEPlus 社区市场与自动更新会根据路由器本机架构、已安装的共享运行时（如 `zteplus-box` / 内建 `builtin_applets`）及 `/Plugin`（或已绑定 USB 卷）可用空间（含同仓库原地升级可回收空间）自动推荐与分发最优变体：空间充裕机型默认选中完整版，紧凑机型自动回落至精简版，已命中共享运行时/内建 applet 时优先推荐薄壳版。社区零编译轻量插件推荐声明 `arch: "any"` + `requires_pkg` 复用 `zteplus-box (>= 2.6.0)`（仅用基础能力可填 `>= 2.5.0`），单包仅约 **`4–20 KiB`**。
 - `kind`：`service`（常驻服务）、`task`（单次或定时任务）、`page`（纯静态网页，零后台进程；**严格仅限静态托管**：必须声明 `web_ui.static_dir`，且禁止声明 `web_ui.port`、`web_ui.auto_port` 或 `web_ui.unix_socket`）或 `runtime`（`v2.1+` 共享运行时包：不常驻、零 `privileged` 权限、禁止网络钩子，供其他插件通过 `requires_pkg` 单层复用）。
 - `min_host_version`（`v2.1+` 可选）：要求宿主最低版本号（如 `"2.1.0"`），低于该版本时宿主与市场拒绝安装并提示升级。
 - `requires_pkg`（`v2.1+` 可选）：声明单个共享运行时依赖（`{ "id", "min_version", "repo", "optional" }`），严格限制为 **1 层扁平依赖**（`runtime` 包不可再声明 `requires_pkg`，无传递依赖与环路）；启动时宿主自动注入 `RPKG_DEP_DIR` 与 `RPKG_DEP_BIN`，强依赖（`optional: false`）在仍有依赖插件安装时禁止卸载该运行时；独立完整包可设 `optional: true` 实现“未装运行时照常独立跑、已装运行时自动共享代码页”。
@@ -255,7 +255,7 @@ go run ./cmd/rpkg dev -dir /tmp/my-tool -listen 127.0.0.1:9098 -theme light
 
 `rpkg dev` 在本机提供与真机一致的宿主契约：`/api/v1/rpkg-sdk/{theme.css,bridge.js,context}`、强制 `script-src 'self'` CSP、静态目录/`auto_port`/`unix_socket` 反代、`64 KiB` 实时内存日志环，以及模拟 `$RPKG_HOST_API`（`notify`、`/v1/devices`、`/v1/network`、`/v1/events` SSE、`/v1/summary` 与 `/v1/plugins`）。
 
-若开发免 Go 编译的社区轻量插件，可直接复制 [`plugins/lua-starter/`](../../plugins/lua-starter/)（`~6 KiB`，基于 `zteplus-box v2.5.0+` / `zteplus-runtime` 的 Lua 5.1 安全沙箱）作为起手模板。
+若开发免 Go 编译的社区轻量插件，可直接复制 [`plugins/lua-starter/`](../../plugins/lua-starter/)（`~4 KiB`，基于官方公共底座 `zteplus-box v2.6.0+` 的 Lua 5.1 安全沙箱）作为起手模板。
 
 ### 签名、打包与双端校验
 
@@ -274,34 +274,41 @@ python3 -I tools/verify_rpkg.py --in /tmp/ddns-go-v2.rpkg --pub /tmp/dev.pub --c
 
 ---
 
-## 8. 多调用共享运行时与开放社区通用底座（`zteplus-box` / `zteplus-runtime` / `zteplus-compact`）
+## 8. 多调用共享运行时与开放社区统一底座（`zteplus-box` / `zteplus-compact`）
 
-多个独立静态 Go 插件重复打包 Go `runtime` 与标准库，会同时放大闪存、`tmpfs` 解压缓存与每进程代码页内存。`v2.1+` 引入基于 `kind: "runtime"` 与 `entry_mode: "xz_runtime"` 的 **Multi-call 共享运行时**（保留独立进程、独立权限与独立 `cgroup` 边界；早期 7 插件 PoC 实测基准见 [`MULTICALL-PLUGIN-BOX-POC.md`](MULTICALL-PLUGIN-BOX-POC.md)，构建工具见 [`tools/multicall_box/README.md`](../../tools/multicall_box/README.md)），并进一步面向社区插件开放**免 Go 编译通用运行时底座**：
+多个独立静态 Go 插件重复打包 Go `runtime` 与标准库，会同时放大闪存、`tmpfs` 解压缓存与每进程代码页内存。`v2.1+` 引入基于 `kind: "runtime"` 与 `entry_mode: "xz_runtime"` 的 **Multi-call 共享运行时**（保留独立进程、独立权限与独立 `cgroup` 边界；早期 7 插件 PoC 实测基准见 [`MULTICALL-PLUGIN-BOX-POC.md`](MULTICALL-PLUGIN-BOX-POC.md)，构建工具见 [`tools/multicall_box/README.md`](../../tools/multicall_box/README.md)），并进一步面向社区插件开放**免 Go 编译通用运行时底座**（原早期拆分实验包 `zteplus-runtime` 已合并归入 `zteplus-box`，避免普通用户误双装撑爆 256 MiB 紧凑机型 `16 MiB` `.exec-cache`）：
 
-### 8.1 双官方公共底座
+### 8.1 官方统一公共底座
 
-| 底座包 | 形态与体积（ARM64 `xz`） | 内置能力 | 推荐场景 |
+| 底座包 | 形态与体积（ARM64 `.rpkg` / `xz`） | 内置能力 | 推荐场景 |
 |---|---|---|---|
-| [**`zteplus-box v2.5.0+`**](https://github.com/MiohalationM/zteplus-plugin-box) | `kind: "runtime"` · `~3.18 MiB` | 全部 9 款官方插件核心 + 全部 6 个开放社区通用命令（`lua` / `httpd` / `fetch` / `json` / `kv` / `notify`） | 同时使用官方与社区插件（**一次安装、全员共用**；现有 `v2.2+` / `v2.3.5` 面板支持一键自动链式安装与升级） |
-| [**`zteplus-runtime v1.0.0+`**](https://github.com/MiohalationM/zteplus-plugin-runtime) | `kind: "runtime"` · `~2.27 MiB` | 仅含 6 个开放社区通用命令（不含 9 款官方插件），命令参数、Lua API 与 `--has <cmd>` 探测与 `zteplus-box v2.5.0+` **100% 一致** | 不装官方插件、仅需最轻社区通用底座 |
+| [**`zteplus-box v2.6.0+`**](https://github.com/MiohalationM/zteplus-plugin-box) | `kind: "runtime"` · `~3.34 MiB`（`xz` `3.31 MiB` / `raw` `11.44 MiB`） | 全部 9 款官方插件核心 + 全部 8 个开放社区通用命令（`lua` / `httpd` / `proxy` / `qr` / `fetch` / `json` / `kv` / `notify`） | 唯一官方公共底座（**一次安装、官方与社区插件全员共用**；现有 `v2.2+` / `v2.3.5+` 面板原生支持一键自动链式安装与升级） |
 
 - **闪存与内存收益**：官方插件合编并共用同一只读代码页后总闪存占用降低约 **`82%`**；Linux `smaps_rollup` 5 进程并发稳态实测总 `PSS` 从 `34.90 MiB` 降至 **`13.80 MiB`（`-60.5%`）**，可执行代码页 `Pss_File` 从 `29.10 MiB` 降至 **`6.81 MiB`（`-76.6%`）**。
 - **`-shared.rpkg` 极薄插件壳**：官方轻量版仅携带 `manifest.json`、`bin/run.sh`、脚本与静态界面资产（典型约 `9–30 KiB`），按 `RPKG_DEP_BIN` → `RPKG_SHARED_BOX` → `RPKG_BUILTIN_BOX --applet` 顺序解析共享可执行文件，未命中时清晰提示或回退独立版。
 - **`zteplus-compact` 小闪存单文件宿主**：通过 [`tools/multicall_box/build_box.py`](../../tools/multicall_box/build_box.py) `--compact-host-src` 在临时目录内将纯标准库 applet 编入主程序（5 个插件净增量仅 **`+213.5 KiB` `xz`**），宿主通过 `RPKG_BUILTIN_BOX` 注入自身路径并响应 `--applet [--list | --has <name> | <name> [args...]]`。
 
-### 8.2 开放社区通用能力层（零 Go 编译 · 6–20 KiB 社区插件）
+### 8.2 开放社区通用能力层（零 Go 编译 · 4–20 KiB 社区插件）
 
-社区开发者无需向官方申请白名单收录，也不必为每个小工具单独打包 `~2 MiB` Go 运行时，只需声明 `arch: "any"` + `requires_pkg`（推荐指向 `zteplus-box >= 2.5.0` 以获面板一键链式安装，或指向 `zteplus-runtime >= 1.0.0`），并在 `bin/run.sh` 同时探测 `$RPKG_DEP_BIN` 与 `$RPKG_SHARED_BOX`（见 [`plugins/lua-starter/`](../../plugins/lua-starter/)）：
+社区开发者无需向官方申请白名单收录，也不必为每个小工具单独打包 `~2 MiB` Go 运行时，只需声明 `arch: "any"` + `requires_pkg`（统一指向 `zteplus-box >= 2.6.0` 以获面板一键链式安装，仅用基础能力可写 `>= 2.5.0`），并在 `bin/run.sh` 同时探测 `$RPKG_DEP_BIN` 与 `$RPKG_SHARED_BOX`（见 [`plugins/lua-starter/`](../../plugins/lua-starter/)）：
 
-1. **Layer 1 · 零脚本微工具（纯 Shell / HTML 插件直接调用）**：
+1. **Layer 1 · 7 个零脚本微工具（纯 Shell / HTML / 光猫伴侣插件直接调用）**：
    - `httpd`：监听 `RPKG_ADMIN_SOCKET`（`0600`）或 `127.0.0.1:$RPKG_ADMIN_PORT`，托管静态页、`/health` 与 `/api/config` 原子 JSON 读写；
-   - `fetch`：内置系统 CA、代理环境变量与 `4 MiB` 上限的 HTTPS 客户端；
+   - `proxy`：监听 `RPKG_ADMIN_SOCKET` 安全反向代理（仅限 RFC1918/CGNAT/ULA 私网，拨号前二次校验解析 IP 防 DNS Rebinding，剥离浏览器 `Cookie`/`X-CSRF-Token` 与上游 `Set-Cookie`，可选隔离内存 `CookieJar` 上限 64 条，硬拦截宿主 `:9099`、`$RPKG_HOST_API` 及 `/api/v1/mcp`、`/api/v1/ha` 路径穿越；响应超限返 `502` 或中止分块流，绝不静默截断；可选显式 `--websocket` 透传，默认关闭、每进程最多 2 条并发、握手 10s / 空闲 120s / 最大存活 30min）；
+   - `qr`：纯 Go ISO/IEC 18004 二维码生成器（V1–V10，最长 271 字节，支持原始 SVG 与 CSP 安全 `-data-uri`）；
+   - `fetch`：内置系统 CA、冷启动本机 DNS（`127.0.0.1:$RPKG_DNS_PORT|1054`）回退、代理环境变量与 `4 MiB` 上限的 HTTPS 客户端（禁止直连 `$RPKG_HOST_API` / `$RPKG_NOTIFY_URL` 回环端口）；
    - `json`：JSON 查询 / 改写 / 删除 / 格式化（替代 `jq`）；
    - `kv`：限域 `${RPKG_DATA_DIR}/kv.json` 的原子 `0600` 键值存储（含空间底线校验）；
-   - `notify`：一行调用宿主通知中心或上报内存状态摘要。
+   - `notify`：一行调用宿主通知中心（`POST /notify`）或上报内存状态摘要。
 2. **Layer 2 · 安全沙箱 Lua 5.1 引擎（`lua <entry.lua>`，基于纯 Go `gopher-lua`）**：
-   - 暴露内置全局对象 **`zte`**：`zte.http`（`serve_admin` / `serve_lan` / `fetch`）、`zte.kv`（`get` / `set` / `del` / `all`）、`zte.fs`（`read_data` / `write_data` / `remove_data` / `list_data` / `read_pkg`）、`zte.host`（`devices` / `network` / `plugins` / `notify` / `summary`）、`zte.json`（`encode` / `decode`）、`zte.crypto`（`sha256` / `hmac_sha256` / `base64_encode` / `base64_decode` / `random_hex`）、`zte.timer`（`every` / `after`，上限 16 个）、`zte.env`（白名单 `RPKG_*` 元数据）与限域 `require("mod")`（仅允许加载 `${RPKG_PKG_DIR}` 内 `.lua` 模块）。
-   - **安全与资源边界**：默认移除 `io`、`debug`、`package`、`dofile`、`loadfile`、`load`、`loadstring`、`os.execute`、`os.remove`、`os.rename`、`os.getenv`、`os.exit`（保留安全的 `os.time` / `date` / `clock` / `difftime`）；`zte.fs` / `zte.kv` 通过 Go `os.Root` 强限域并在写入前校验 `/Plugin ≥ 2.5 MiB`（USB `≥ 64 MiB`）空间底线；`zte.host` 严格直连回环并受 `manifest.host_api` 权限约束、不向 Lua 明文暴露 `RPKG_HOST_TOKEN`；单事件循环串行执行回调，每次调用带独立超时上下文（死循环自动中止），默认设置 `GOMEMLIMIT=22MiB`、`GOMAXPROCS=1`。
+   - 暴露内置全局对象 **`zte`**（内置运行时 `v1.1.0`）：
+     - `zte.http`（`serve_admin`［支持 Go 层 `proxies` 前缀反代（含可选 `websocket = true`）、`sse` 管理端广播路由（20s 心跳、最多 4 客户端第 5 个返 503、队列深 1 保最新快照、单条 ≤ 4 KiB）、`uploads` 32 KiB 固定缓冲流式大文件上传（multipart 上限 32 part 且失败清理残留、空间不足返 507），以及 `file_data`/`file_usb`/`file_runtime`/`file_pkg` 下载（文件内容不进 Lua，原生支持 `Range` 断点续传）］/`set_proxy`/`sse_publish`/`sse_clients`/`serve_lan`/`fetch`［复用引擎级 `http.Transport`］）；
+     - `zte.host`（`devices` / `network` / `plugins` / `traffic` / `traffic_devices` / `dns` / `system` / `on_event` SSE 订阅［最后一个监听器退订即刻断流］/ `notify` / `summary`［支持最多 6 组指标］）；
+     - `zte.net`（`dial_tcp` / `probe_tcp`［1–16 目标 4 并发］/ `resolve`［`A`/`AAAA`/`CNAME`/`TXT`，自动 `:1054` 回退］/ `wol` / `tls_info`）；
+     - `zte.qr`（`svg` / `data_uri`）；
+     - `zte.fs`（持久化 `*_data` / `read_pkg`、USB 隔离 `usb_available`/`*_usb`［`≥ 64 MiB` 底线］、内存易失 `runtime_available`/`*_runtime`［`≥ 8 MiB` 底线，零闪存磨损］）；
+     - `zte.kv`（`get` / `set` / `del` / `all`）、`zte.json`（`encode` / `decode`）、`zte.crypto`（`sha256` / `md5` / `hmac_sha256` / `hmac_sha1` / `base64_encode` / `base64_decode` / `random_hex` / `totp` / `totp_verify`）、`zte.util`（`url_encode` / `url_decode` / `html_escape` / `gzip_encode` / `gzip_decode`）、`zte.timer`（`every` / `after`，上限 16 个）、`zte.env`（白名单 `RPKG_*` 含 `RPKG_USB_AVAILABLE`）与限域 `require("mod")`（仅允许加载 `${RPKG_PKG_DIR}` 内 `.lua` 模块）。
+   - **安全与资源边界**：默认移除 `io`、`debug`、`package`、`dofile`、`loadfile`、`load`、`loadstring`、`os.execute`、`os.remove`、`os.rename`、`os.getenv`、`os.exit`（保留安全的 `os.time` / `date` / `clock` / `difftime`）；`zte.fs` / `zte.kv` 与流式上传下载全部通过 Go `os.Root` 强限域并在写入前校验 `/Plugin ≥ 2.5 MiB`（USB `≥ 64 MiB`、tmpfs `≥ 8 MiB`）空间底线；`zte.host` 严格直连回环并受 `manifest.host_api` 权限约束、不向 Lua 明文暴露 `RPKG_HOST_TOKEN`；反代（含 WebSocket）、管理端 SSE 与大文件流式传输在 Go 层执行不阻塞 Lua 单事件循环，每次 Lua 回调带独立超时上下文（死循环自动中止），默认设置 `GOMEMLIMIT=22MiB`、`GOMAXPROCS=1`。
 
 ---
 
@@ -341,7 +348,7 @@ python3 -I tools/verify_rpkg.py --in /tmp/ddns-go-v2.rpkg --pub /tmp/dev.pub --c
 
   （`reason` 取值为 `"missing"` / `"outdated"` / `"usb_detached"` / `"quarantined"`。）
 
-- 市场 Release 查询（`POST /api/v1/rpkg/market`，请求体 `{"repo": "<owner>/<repo>", "include_repo": true}`，`refresh` 可选）增量补充可选字段：`shared_runtime_repo`、`shared_package_id`、`standalone_package_id`、`installed_runtime_versions`（完全向后兼容 `recommended_package_id`）。宿主校验层对任意 `requires_pkg`（含 `zteplus-box` 与 `zteplus-runtime`）通用生效；控制台当前在 `required_id == "zteplus-box"` 且 `required_repo == "MiohalationM/zteplus-plugin-box"` 的 `"runtime_outdated"` 场景提供两步链式安装/升级（「先装/升官方公共组件 → 再装轻量版插件」），并在无依赖残留时提示可选清理孤立公共组件。因此面向存量 `v2.2+` / `v2.3.5` 用户的社区 Lua 插件，推荐优先在 `requires_pkg` 声明 `zteplus-box (>= 2.5.0)` 以获得开箱一键联动体验，并在 `bin/run.sh` 中同时兼容探测 `zteplus-runtime`。
+- 市场 Release 查询（`POST /api/v1/rpkg/market`，请求体 `{"repo": "<owner>/<repo>", "include_repo": true}`，`refresh` 可选）增量补充可选字段：`shared_runtime_repo`、`shared_package_id`、`standalone_package_id`、`installed_runtime_versions`（完全向后兼容 `recommended_package_id`）。宿主校验层对任意 `requires_pkg` 通用生效；控制台当前在 `required_id == "zteplus-box"` 且 `required_repo == "MiohalationM/zteplus-plugin-box"` 的 `"runtime_outdated"` 场景提供两步链式安装/升级（「先装/升官方公共组件 → 再装轻量版插件」），并在无依赖残留时提示可选清理孤立公共组件。社区免编译轻量插件统一在 `requires_pkg` 声明 `zteplus-box (>= 2.6.0)`（仅用基础能力可填 `>= 2.5.0`）即可获得开箱一键联动体验。
 
 ### 9.4 备份配方与自动更新的公共组件优先排序
 

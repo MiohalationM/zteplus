@@ -63,7 +63,7 @@ for (const [path, title, content, desc] of [
     '/plugins/',
     '插件生态',
     pluginPage(),
-    '探索 ZTEPlus 免重启热加载插件市场：官方与社区双公共底座（zteplus-box / zteplus-runtime，开放 Lua 5.1 安全沙箱与微工具）、9 款 MIT 官方开源插件、远程访问集中管理、USB 双向迁移与 RPKG v1.2 零路由器开发指南。',
+    '探索 ZTEPlus 免重启热加载插件市场：官方统一公共底座（zteplus-box，开放 Lua 5.1 安全沙箱与 7 项微工具）、9 款 MIT 官方开源插件、远程访问集中管理、USB 双向迁移与 RPKG v1.2 零路由器开发指南。',
   ],
   ['/404.html', '页面未找到', notFound, '页面未找到，试试站内搜索或返回 ZTEPlus 首页。'],
 ] as const)

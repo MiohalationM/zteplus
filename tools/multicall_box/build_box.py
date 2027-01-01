@@ -93,7 +93,7 @@ OFFICIAL_APPLETS: tuple[AppletSpec, ...] = (
     AppletSpec("wg-panel", "wgpanel", "zteplus-plugin-wireguard", "wg-panel", "applet_wg_panel", False, 9114, "/api/status"),
     AppletSpec("ssh-tunnel", "sshtunnel", "zteplus-plugin-ssh-tunnel", "ssh-tunnel", "applet_ssh_tunnel", False, 0, "/api/health"),
     AppletSpec("mcast-relay", "mcastrelay", "zteplus-plugin-mcast-relay", "mcast-relay", "applet_mcast_relay", True, 0, "/health"),
-    AppletSpec("runtime", "runtime", "zteplus-plugin-runtime", "zteplus-runtime", "applet_runtime", False, 0, "", multi_register=True),
+    AppletSpec("runtime", "runtime", "zteplus-plugin-box", "zteplus-runtime", "applet_runtime", False, 0, "", multi_register=True),
 )
 
 # Local applets are opt-in until their source repositories are published.

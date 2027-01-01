@@ -1,15 +1,15 @@
 # ZTEPlus 插件 Beta 使用与验收
 
-**插件生态标注 Beta（支持 RPKG v1.1 / v1.2 公共组件、社区通用运行时与 USB 外置存储 Beta）。** 9 款官方实用插件与 2 个官方公共底座（`zteplus-box`、`zteplus-runtime`）维护在各自独立开源仓库（索引见 [`plugins/`](../plugins/README.md)），可在面板「插件 → 探索市场」一键安装更新。插件支持热加载，安装、配置、启停与卸载无需重启路由器或面板。
+**插件生态标注 Beta（支持 RPKG v1.1 / v1.2 公共组件、社区通用运行时与 USB 外置存储 Beta）。** 9 款官方实用插件与官方统一公共底座（`zteplus-box`）维护在各自独立开源仓库（索引见 [`plugins/`](../plugins/README.md)），可在面板「插件 → 探索市场」一键安装更新。插件支持热加载，安装、配置、启停与卸载无需重启路由器或面板。
 
-完整版与 Lite 单槽宿主均已通过离线回归。BE5100 已真机验收 `zteplus-box`、`lan-speed`、`ddns`、`wireguard`、`tailscale` 精简版（slim）、`home-dns`、`net-capture` 与 `ssh-tunnel`。`tailscale` 完整版（full）、`smart-qos`、`mcast-relay` 与 `zteplus-runtime` 已完成离线 / CI 验收、待真机补验，`ZTEPlus-Lite` 单槽待在 E2631 上[真机验收](versions/v2.0.0-validation.md)。
+完整版与 Lite 单槽宿主均已通过离线回归。BE5100 已真机验收 `zteplus-box`、`lan-speed`、`ddns`、`wireguard`、`tailscale` 精简版（slim）、`home-dns`、`net-capture` 与 `ssh-tunnel`。`tailscale` 完整版（full）、`smart-qos` 与 `mcast-relay` 已完成离线 / CI 验收、待真机补验，`ZTEPlus-Lite` 单槽待在 E2631 上[真机验收](versions/v2.0.0-validation.md)。
 
 ---
 
 ## 1. 快速上手
 
 1. **获取或打包 `.rpkg`**：
-   - 官方 9 款插件与 2 个公共底座可直接从面板 **「插件 → 探索市场」** 一键拉取，或按[插件目录](../plugins/README.md)前往各独立仓库下载/构建。
+   - 官方 9 款插件与官方统一公共底座（`zteplus-box`）可直接从面板 **「插件 → 探索市场」** 一键拉取，或按[插件目录](../plugins/README.md)前往各独立仓库下载/构建。
    - 使用 `cd src/zteplus && go run ./cmd/rpkg pack ...` 打包；本地自制包无需签名即可直接安装（面板展示签名状态与提示），公开发布建议附带 `.pub` 公钥。
 2. **安装或从社区市场拉取插件**：
    - 打开 Web 控制台「插件」页，点击右上角 **「导入 .rpkg」** 拖入本地 `.rpkg` 包（同 ID 再次导入即为平滑升级），或进入 **「社区插件市场」** 按近期热度 / 星标 / 最近更新 / 综合排序与 7 大固定分类检索 GitHub `topic:zteplus-plugin` 仓库（亦支持直接粘贴任意 GitHub 仓库链接打开其 Latest Release），全部公开社区仓库均走 **SHA-256 验签镜像加速**，内置弱网空闲停滞检测、自动断点续传与一键安全取消安装；

@@ -6,8 +6,7 @@ declare const DEMO_CATALOG: CatalogItem[]
 // Offline fallback sizes for simulating full GitHub Release asset selection
 // (including Tailscale's slim/full variants and lightweight shared packages).
 const demoStandaloneMiB: Record<string, number[]> = {
-  box: [3.18],
-  runtime: [2.27],
+  box: [3.34],
   'lan-speed': [2.07],
   ddns: [2.11],
   wireguard: [2.29],
@@ -32,8 +31,7 @@ type Repo = {
   html_url: string
 }
 const officialCategoryTopics: Record<string, string[]> = {
-  box: ['zteplus-cat-tools', 'runtime'],
-  runtime: ['zteplus-cat-tools', 'runtime', 'lua'],
+  box: ['zteplus-cat-tools', 'runtime', 'lua'],
   'lan-speed': ['zteplus-cat-monitor', 'speedtest'],
   ddns: ['zteplus-cat-network', 'ddns', 'ipv6'],
   wireguard: ['zteplus-cat-network', 'vpn', 'wireguard'],
@@ -63,17 +61,16 @@ function fallback(plugin: CatalogItem & { sizes: number[] }): MarketRelease {
   const isBox = plugin.id === 'box'
   const isRuntime = isBox || plugin.id === 'runtime'
   const releaseVersions: Record<string, string> = {
-    box: '2.5.0',
-    runtime: '1.0.0',
+    box: '2.6.0',
     'ssh-tunnel': '1.1.2',
     'mcast-relay': '1.0.0',
     ddns: '1.1.2',
     'lan-speed': '1.1.2',
+    tailscale: '1.1.2',
   }
   const ver = releaseVersions[plugin.id] ?? '1.1.1'
   const exactStandalone: Record<string, number> = {
-    box: 3331072,
-    runtime: 2382336,
+    box: 3505664,
     'lan-speed': 2176000,
     ddns: 2219520,
     'ssh-tunnel': 2543616,

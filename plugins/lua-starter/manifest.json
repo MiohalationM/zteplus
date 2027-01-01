@@ -2,10 +2,10 @@
   "format": 1,
   "id": "lua-starter",
   "name": "Lua 轻量插件模板",
-  "version": "1.0.0",
-  "revision": 1,
+  "version": "1.1.0",
+  "revision": 2,
   "min_host_version": "2.2.0",
-  "description": "基于 zteplus-box v2.5.0+ / zteplus-runtime 的 6 KiB 零编译社区插件起手模板（含 Web 面板、KV 持久化、定时任务与宿主通知）。",
+  "description": "基于官方公共底座 zteplus-box v2.6.0+ 的轻量零编译社区插件起手模板（含 Web 面板、KV 持久化、定时任务、宿主桥/SSE、二维码、安全反代/WebSocket 与流式传输示例）。",
   "author": "Community Template",
   "arch": "any",
   "kind": "service",
@@ -20,7 +20,7 @@
   ],
   "requires_pkg": {
     "id": "zteplus-box",
-    "min_version": "2.5.0",
+    "min_version": "2.6.0",
     "repo": "MiohalationM/zteplus-plugin-box"
   },
   "web_ui": {
