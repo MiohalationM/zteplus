@@ -1319,7 +1319,9 @@ export function AICard() {
       }
     >
       <small class="muted">
-        在局域网内通过局域网 AI 接口 (MCP) 或 ZTEPlus 工具箱接入 AI 助手，支持实时排查网络、查看域名过滤与调整设置。默认只读（仅开放 {DEFAULT_AI_STD_READ_TOOLS} 项只读诊断工具，配置修改默认关闭），仅限局域网访问并受访问令牌保护。
+        在局域网内通过局域网 AI 接口 (MCP) 或 ZTEPlus 工具箱接入 AI 助手，支持实时排查网络、查看域名过滤与调整设置。默认只读（仅开放{' '}
+        {data?.tools ? data.tools.filter((tool) => !tool.write && !tool.stock_web).length : DEFAULT_AI_STD_READ_TOOLS}{' '}
+        项只读诊断工具，配置修改默认关闭），仅限局域网访问并受访问令牌保护。
       </small>
 
       <Failure error={remote.error} retry={remote.reload} />

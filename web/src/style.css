@@ -669,6 +669,8 @@ dialog[inert]::backdrop { animation: fade .17s ease-in reverse forwards; }
 .notice, .hint, .toast { border-radius: 13px; padding: 12px 15px; font-size: 13px; }
 .notice, .toast { display: flex; align-items: center; gap: 12px; }
 .notice { background: var(--red-soft); border: 1px solid var(--red-border); }
+.notice.info { background: var(--blue-soft); border-color: color-mix(in srgb, var(--blue) 28%, var(--line)); justify-content: space-between; flex-wrap: wrap; }
+.notice.info .actions { flex: none; margin-left: auto; }
 .hint { background: var(--hint-bg); color: var(--soft); line-height: 1.8; }
 .hint.blue { background: var(--blue-soft); color: var(--blue); }
 .hint.amber { background: var(--amber-soft); color: var(--amber); }
@@ -2585,6 +2587,7 @@ details.card.adv-maint[open] {
     position: sticky;
     bottom: calc(-1 * (var(--pad) + env(safe-area-inset-bottom)));
     z-index: 1;
+    max-width: none;
     margin-inline: calc(-1 * var(--pad));
     padding-inline: var(--pad);
     padding-block: 10px max(10px, env(safe-area-inset-bottom));
@@ -2724,9 +2727,8 @@ details.card.adv-maint[open] {
   .tabs button { padding-inline: 9px; }
   .plot .card-head { gap: 8px; }
   .plot .plot-controls { display: contents; }
-  .plot .tabs { order: 3; }
-  .page-traffic .plot .tabs { width: 100%; }
-  .page-traffic .plot .tabs button { flex: 1; white-space: nowrap; padding-inline: 4px; }
+  .plot .tabs { order: 3; width: 100%; }
+  .plot .tabs button { flex: 1; white-space: nowrap; padding-inline: 4px; }
   .metrics .metric strong { font-size: 22px; }
   .item { gap: 7px; }
   .item .btn { padding-inline: 8px; }

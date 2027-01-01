@@ -20,31 +20,38 @@ const names = [
   '卧室空调',
 ]
 const loads = [6, 18, 28, 7, 5, 3, 0.4, 0]
-export const devices: (Device & { limit?: number })[] = names.map((alias, i) => ({
-  alias,
-  icon: i === 7 ? 'smarthome' : undefined,
-  mac: '02:00:00:00:00:' + String(i + 10),
-  ip: '192.168.5.' + (21 + i),
-  hostname: 'home-' + (i + 1),
-  interface: i < 2 || i === 3 ? 'eth0' : i > 5 ? 'wlan0' : 'wlan1',
-  signal_dbm: i === 2 || i >= 4 ? -42 - i * 3 : undefined,
-  wifi_mode: i > 5 ? '802.11n' : '802.11be',
-  link_mbps: i < 2 ? 1000 : 866,
-  role: i === 0 ? 'direct_clean' : 'adblock_only',
-  adblock_bypass: false,
-  uu_coexist: i === 0,
-  smart_home: i >= 6,
-  internet_paused: false,
-  online: i !== 7,
-  known: true,
-  last_seen: iso(i === 7 ? -3600 : 0),
-  conn_count: 0,
-  rx_bps_est: 0,
-  tx_bps_est: 0,
-  rx_bytes_est: loads[i] * 125 * MiB,
-  tx_bytes_est: loads[i] * 15 * MiB,
-  rate_source: i < 2 || i === 3 ? 'port' : 'wifi',
-}))
+export const devices: (Device & { limit?: number })[] = names.map((alias, i) => {
+  const wired = i < 2 || i === 3
+  const lanPort = i === 0 ? 1 : i === 1 ? 2 : 3
+  return {
+    alias,
+    icon: i === 7 ? 'smarthome' : undefined,
+    mac: '02:00:00:00:00:' + String(i + 10),
+    ip: '192.168.5.' + (21 + i),
+    hostname: 'home-' + (i + 1),
+    interface: wired ? `eth${lanPort}` : i > 5 ? 'wlan0' : 'wlan1',
+    connection_type: wired ? 'wired' : 'wifi',
+    port_label: wired ? `LAN${lanPort}` : undefined,
+    wifi_band: wired ? undefined : i > 5 ? '2.4G' : '5G',
+    signal_dbm: wired ? undefined : -42 - i * 3,
+    wifi_mode: wired ? undefined : i > 5 ? '802.11n' : '802.11be',
+    link_mbps: wired ? 1000 : 866,
+    role: i === 0 ? 'direct_clean' : 'adblock_only',
+    adblock_bypass: false,
+    uu_coexist: i === 0,
+    smart_home: i >= 6,
+    internet_paused: false,
+    online: i !== 7,
+    known: true,
+    last_seen: iso(i === 7 ? -3600 : 0),
+    conn_count: 0,
+    rx_bps_est: 0,
+    tx_bps_est: 0,
+    rx_bytes_est: loads[i] * 125 * MiB,
+    tx_bytes_est: loads[i] * 15 * MiB,
+    rate_source: wired ? 'port' : 'wifi',
+  }
+})
 function rates(i: number, t: number) {
   const d = devices[i]
   const wave = 1 + 0.37 * Math.sin(t / 6 + i * 2) + 0.19 * Math.cos(t / 2 + i) + 0.28 * Math.sin(t / 21 + i)

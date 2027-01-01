@@ -853,11 +853,9 @@ export function UpdateCard() {
               <div class="row wrap between">
                 <div class="row wrap">
                   <b>
-                    {checkView.state === 'source_unreachable'
-                      ? checkView.label
-                      : checkView.state === 'unchecked'
-                        ? checkView.label
-                        : `最新版本：${check?.latest_version || '—'}`}
+                    {checkView.state === 'source_unreachable' || checkView.state === 'unchecked'
+                      ? '在线版本检查'
+                      : `最新版本：${check?.latest_version || '—'}`}
                   </b>
                   <Badge tone={checkView.tone}>{checkView.label}</Badge>
                 </div>
@@ -880,7 +878,7 @@ export function UpdateCard() {
           )}
 
           {showAutoUpdateTip && (
-            <div class="notice" role="status">
+            <div class="notice info" role="status">
               <div class="shrink">
                 <b>推荐开启定时自动升级</b>
                 <small>

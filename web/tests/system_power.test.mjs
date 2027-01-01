@@ -22,4 +22,5 @@ test('dialog uses fit-content height with flex-basis auto children to avoid 90dv
   assert.doesNotMatch(dialogBlock, /height:\s*auto;/)
   assert.match(css, /\.modal-inner\s*\{[^}]*flex:\s*1 1 auto;/)
   assert.match(css, /\.modal-body\s*\{[^}]*flex:\s*1 1 auto;/)
+  assert.match(css, /\.modal-foot\s*\{[^}]*max-width:\s*none;[^}]*margin-inline:\s*calc\(-1 \* var\(--pad\)\);/)
 })

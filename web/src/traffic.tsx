@@ -1318,14 +1318,16 @@ function DeviceTrafficCard() {
           }}
           success={clearScope === 'wan' ? '已清空外网拆分口径的累计数据' : '已清空全部按设备累计流量'}
         >
-          <p>手动清空本地滚动窗口（最长 {report?.retention_days ?? 30} 天）内的按设备累计流量，用于计数异常或误统计后重新开始；不影响路由器设置，不可撤销。</p>
-          <div class="wan-pills" role="group" aria-label="清空范围">
-            <button type="button" class="wan-pill" aria-pressed={clearScope === 'wan'} onClick={() => setClearScope('wan')}>
-              仅外网拆分口径（保留总流量）
-            </button>
-            <button type="button" class="wan-pill" aria-pressed={clearScope === 'all'} onClick={() => setClearScope('all')}>
-              全部累计（含总流量）
-            </button>
+          <div class="stack tight">
+            <p>手动清空本地滚动窗口（最长 {report?.retention_days ?? 30} 天）内的按设备累计流量，用于计数异常或误统计后重新开始；不影响路由器设置，不可撤销。</p>
+            <div class="wan-pills" role="group" aria-label="清空范围">
+              <button type="button" class="wan-pill" aria-pressed={clearScope === 'wan'} onClick={() => setClearScope('wan')}>
+                仅外网拆分口径（保留总流量）
+              </button>
+              <button type="button" class="wan-pill" aria-pressed={clearScope === 'all'} onClick={() => setClearScope('all')}>
+                全部累计（含总流量）
+              </button>
+            </div>
           </div>
         </Confirm>
       )}

@@ -670,37 +670,37 @@ function SideStoreCard() {
       }
       side={
         st && (
-          <Toggle
-            label=""
-            aria-label="启用 SideStore 局域网续签"
-            checked={on}
-            disabled={action.busy || !st.supported}
-            onChange={(e) => {
-              const next = e.currentTarget.checked
-              void action.run(async () => {
-                await api<SideStoreStatus>('/sidestore', 'PATCH', { enabled: next })
-                await source.reload()
-              }, next ? '已开启 SideStore 局域网续签' : '已关闭 SideStore 局域网续签')
-            }}
-          />
+          <div class="row tight">
+            <Badge tone={st.running ? 'green' : 'muted'}>
+              {st.running ? `运行中 · ${st.target_ip}` : st.supported ? '未启用' : '当前平台不支持'}
+            </Badge>
+            <Toggle
+              label=""
+              aria-label="启用 SideStore 局域网续签"
+              checked={on}
+              disabled={action.busy || !st.supported}
+              onChange={(e) => {
+                const next = e.currentTarget.checked
+                void action.run(async () => {
+                  await api<SideStoreStatus>('/sidestore', 'PATCH', { enabled: next })
+                  await source.reload()
+                }, next ? '已开启 SideStore 局域网续签' : '已关闭 SideStore 局域网续签')
+              }}
+            />
+          </div>
         )
       }
     >
       <Read source={source}>
         {(data) => (
           <div class="stack tight">
-            <div class="row wrap" style={{ gap: '8px' }}>
-              <Badge tone={data.running ? 'green' : 'muted'}>
-                {data.running ? `运行中 · ${data.target_ip}` : data.supported ? '未启用' : '当前平台不支持'}
-              </Badge>
-              {data.running && (
-                <small class="muted">
-                  已回环 {data.packets_reflected.toLocaleString('zh-CN')} 包
-                  {data.bytes_reflected > 0 ? ` · ${bytes(data.bytes_reflected)}` : ''}
-                  {data.last_active ? ` · 最近 ${time(data.last_active, false)}` : ''}
-                </small>
-              )}
-            </div>
+            {data.running && (
+              <small class="muted">
+                已回环 {data.packets_reflected.toLocaleString('zh-CN')} 包
+                {data.bytes_reflected > 0 ? ` · ${bytes(data.bytes_reflected)}` : ''}
+                {data.last_active ? ` · 最近 ${time(data.last_active, false)}` : ''}
+              </small>
+            )}
             <small>
               提供轻量 <code>10.7.0.1</code> 局域网回环，连接本路由器 Wi-Fi 的 iOS 设备可直接在 SideStore 无线续签。
             </small>
