@@ -2,12 +2,17 @@ package rpkghost
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"zteplus/internal/rpkg"
 	"zteplus/internal/util"
 )
 
@@ -153,5 +158,186 @@ func TestResolveExecPathReclaimsStoppedPluginCacheOnTmpfsShortfall(t *testing.T)
 	}
 	if _, statErr := os.Stat(stoppedCache); !os.IsNotExist(statErr) {
 		t.Fatalf("expected stopped plugin cache removed, stat err=%v", statErr)
+	}
+}
+
+func TestDynamicExecCacheBudgetAndMemAvailableGuard(t *testing.T) {
+	cacheRoot := filepath.Join(t.TempDir(), ".exec-cache")
+
+	// 1. Dynamic mode (maxBudget == 0) allows staging bounded by real tmpfs & MemAvailable
+	// without being artificially clamped to the legacy 48 MiB static cap.
+	info, err := execCacheCopyLimitInfoPolicy(cacheRoot, 40<<20, USBMaxExpanded, execCachePolicy{
+		headroom:   8 << 20,
+		memFloor:   80 << 20,
+		freeFn:     func(string) (int64, error) { return 65 << 20, nil },
+		memAvailFn: func() (int64, error) { return 280 << 20, nil },
+		usbHint:    true,
+	})
+	if err != nil {
+		t.Fatalf("dynamic budget with 65 MiB tmpfs & 280 MiB RAM failed: %v", err)
+	}
+	if info.allowed != 57<<20 {
+		t.Fatalf("allowed = %d, want 57 MiB", info.allowed)
+	}
+
+	// 2. Real MemAvailable floor overrides ample tmpfs to prevent OOM and includes ext4 hint for USB.
+	_, err = execCacheCopyLimitInfoPolicy(cacheRoot, 20<<20, USBMaxExpanded, execCachePolicy{
+		headroom:   8 << 20,
+		memFloor:   80 << 20,
+		freeFn:     func(string) (int64, error) { return 65 << 20, nil },
+		memAvailFn: func() (int64, error) { return 90 << 20, nil },
+		usbHint:    true,
+	})
+	if !errors.Is(err, ErrSpace) {
+		t.Fatalf("low MemAvailable got %v, want ErrSpace", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "系统可用内存不足") || !strings.Contains(msg, "ext4") || strings.Contains(msg, "可用闪存空间不足") {
+		t.Fatalf("unexpected low-RAM error message: %s", msg)
+	}
+
+	// 3. Real MemAvailable read failure fails closed; ErrUnsupported gracefully falls back to tmpfs.
+	if _, err := execCacheCopyLimitInfoPolicy(cacheRoot, 1<<20, USBMaxExpanded, execCachePolicy{
+		headroom:   8 << 20,
+		memFloor:   80 << 20,
+		freeFn:     func(string) (int64, error) { return 65 << 20, nil },
+		memAvailFn: func() (int64, error) { return 0, errors.New("procfs unreadable") },
+	}); !errors.Is(err, ErrSpace) {
+		t.Fatalf("MemAvailable error should fail closed with ErrSpace, got %v", err)
+	}
+	info, err = execCacheCopyLimitInfoPolicy(cacheRoot, 1<<20, USBMaxExpanded, execCachePolicy{
+		headroom:   8 << 20,
+		memFloor:   80 << 20,
+		freeFn:     func(string) (int64, error) { return 65 << 20, nil },
+		memAvailFn: func() (int64, error) { return 0, errors.ErrUnsupported },
+	})
+	if err != nil || info.allowed != 57<<20 {
+		t.Fatalf("ErrUnsupported should defer to tmpfs watermark, got info=%+v err=%v", info, err)
+	}
+
+	// 4. Low MemAvailable recovers automatically when stopped plugin cache in tmpfs is reclaimed.
+	root := t.TempDir()
+	runDir := t.TempDir()
+	stoppedCache := filepath.Join(runDir, "idle-other", "cache")
+	if err := os.MkdirAll(stoppedCache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stoppedCache, "blob"), bytes.Repeat([]byte("M"), 512<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pkgDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(pkgDir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "bin", "run.sh"), append([]byte("#!/bin/sh\n# "), bytes.Repeat([]byte("P"), 128<<10)...), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const memFloor int64 = 80 << 20
+	baseAvail := memFloor + (64 << 10) + util.DirSizeBytes(runDir)
+	m, err := New(Options{
+		Root:                   root,
+		Runtime:                runDir,
+		DisableCgroup:          true,
+		ExecCacheHeadroomBytes: 8 << 20,
+		ExecCacheMemFloorBytes: memFloor,
+		Free:                   func(string) (int64, error) { return 64 << 20, nil },
+		MemAvailable:           func() (int64, error) { return baseAvail - util.DirSizeBytes(runDir), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	m.mu.Lock()
+	staged, _, err := m.resolveExecPathLocked(t.Context(), pkgDir, "bin/run.sh", "", false)
+	m.mu.Unlock()
+	if err != nil || staged == "" {
+		t.Fatalf("expected MemAvailable pressure to reclaim stopped cache and succeed, got path=%q err=%v", staged, err)
+	}
+	if _, statErr := os.Stat(stoppedCache); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stopped cache reclaimed under MemAvailable pressure, stat err=%v", statErr)
+	}
+}
+
+func TestExplicitStopEvictsExecCacheWhileRestartPreservesAndUpgradePrePrunes(t *testing.T) {
+	if _, err := exec.LookPath("xz"); err != nil {
+		t.Skip("xz binary not available")
+	}
+	runDir := t.TempDir()
+	// Budget allows one ~8 KiB binary at a time, NOT two simultaneously.
+	m, err := New(Options{
+		Root:              t.TempDir(),
+		Runtime:           runDir,
+		LANIP:             netip.MustParseAddr("127.0.0.1"),
+		MaxExecCacheBytes: 12000,
+		Free:              func(string) (int64, error) { return 64 << 20, nil },
+		DisableCgroup:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = m.StopAll(context.Background())
+		_ = m.Close()
+	}()
+
+	makePkg := func(id, ver, tag string) []byte {
+		return packTestPluginWithFiles(t, rpkg.Manifest{
+			Format: 1, ID: id, Name: id, Version: ver, Arch: rpkg.ArchAny,
+			Kind: rpkg.KindService, Entry: "bin/run.sh", EntryMode: rpkg.EntryModeXZRuntime,
+		}, map[string]string{
+			"bin/run.sh": "#!/bin/sh\n# " + tag + " " + strings.Repeat("X", 8000) + "\nexec sleep 30\n",
+		}, true)
+	}
+
+	// 1. Start plugin -> .exec-cache entry created.
+	v1 := makePkg("dyn-app", "1.0.0", "v1")
+	if _, err := m.Install(t.Context(), bytes.NewReader(v1), int64(len(v1)), nil, "", 0); err != nil {
+		t.Fatalf("install v1: %v", err)
+	}
+	if _, err := m.Start(t.Context(), "dyn-app"); err != nil {
+		t.Fatalf("start v1: %v", err)
+	}
+	dig1 := m.plugins["dyn-app"].rec.EntrySHA256
+	dir1 := filepath.Join(m.execCacheRoot(), dig1)
+	if _, err := os.Stat(dir1); err != nil {
+		t.Fatalf("expected v1 cached at %s: %v", dir1, err)
+	}
+
+	// 2. Restart keeps the entry intact (no unnecessary eviction on hot restart).
+	if _, err := m.Restart(t.Context(), "dyn-app"); err != nil {
+		t.Fatalf("restart v1: %v", err)
+	}
+	if _, err := os.Stat(dir1); err != nil {
+		t.Fatalf("expected v1 cache preserved across Restart: %v", err)
+	}
+
+	// 3. Upgrade v1 -> v2 while running: pre-prune clears v1 before v2 starts so tight budget passes cleanly.
+	v2 := makePkg("dyn-app", "2.0.0", "v2")
+	item, err := m.Install(t.Context(), bytes.NewReader(v2), int64(len(v2)), nil, "", 0)
+	if err != nil {
+		t.Fatalf("upgrade v1->v2 under tight exec-cache budget failed: %v", err)
+	}
+	if !item.Running || item.Manifest.Version != "2.0.0" {
+		t.Fatalf("expected v2 running, got %+v", item)
+	}
+	dig2 := m.plugins["dyn-app"].rec.EntrySHA256
+	if dig2 == dig1 {
+		t.Fatal("expected distinct v2 digest")
+	}
+	if _, err := os.Stat(dir1); !os.IsNotExist(err) {
+		t.Fatalf("expected old v1 cache %s pruned during upgrade, stat err=%v", dir1, err)
+	}
+	dir2 := filepath.Join(m.execCacheRoot(), dig2)
+	if _, err := os.Stat(dir2); err != nil {
+		t.Fatalf("expected v2 cached at %s: %v", dir2, err)
+	}
+
+	// 4. Explicit Stop immediately evicts v2's .exec-cache entry (freeing tmpfs RAM right away).
+	if _, err := m.Stop(t.Context(), "dyn-app", false); err != nil {
+		t.Fatalf("stop v2: %v", err)
+	}
+	if _, err := os.Stat(dir2); !os.IsNotExist(err) {
+		t.Fatalf("expected explicit Stop to immediately evict %s, stat err=%v", dir2, err)
 	}
 }

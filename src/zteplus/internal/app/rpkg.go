@@ -17,6 +17,7 @@ import (
 	"zteplus/internal/model"
 	"zteplus/internal/rpkg"
 	"zteplus/internal/rpkghost"
+	"zteplus/internal/util"
 )
 
 var errPackageBusy = rpkghost.ErrBusy
@@ -212,42 +213,52 @@ func (a *App) openSignedHost() (*rpkghost.Manager, error) {
 
 func (a *App) signedHostOptions() rpkghost.Options {
 	cfg := a.store.Get()
-	var maxExecCache int64
+	var execHeadroom, execMemFloor int64
 	switch a.hw.Tier {
 	case hwprofile.TierCompact:
-		maxExecCache = 16 << 20
+		execHeadroom = 4 << 20
+		execMemFloor = 48 << 20
 	case hwprofile.TierStandard:
-		maxExecCache = 64 << 20
+		execHeadroom = 8 << 20
+		execMemFloor = 80 << 20
 	case hwprofile.TierUltra:
-		maxExecCache = 96 << 20
+		execHeadroom = 8 << 20
+		execMemFloor = 192 << 20
 	default:
-		maxExecCache = 72 << 20
+		execHeadroom = 8 << 20
+		execMemFloor = 128 << 20
+	}
+	memAvail := a.opts.MemAvailable
+	if memAvail == nil {
+		memAvail = util.MemAvailable
 	}
 	return rpkghost.Options{
-		Root:                filepath.Join(cfg.Plugins.Dir, "rpkg-v1"),
-		Runtime:             filepath.Join(cfg.RuntimeDir, "rpkg-v1"),
-		Floor:               cfg.Plugins.FlashFloorBytes,
-		MemoryCapMB:         a.hwLimits.PluginMemoryCapMB,
-		HostVersion:         model.Version,
-		HostVendor:          a.hostVendor(),
-		HWTier:              string(a.hw.Tier),
-		HostRAMMB:           a.hw.RAMMB,
-		HostCapabilities:    slices.Clone(a.hw.Capabilities),
-		HostCapabilitiesSet: a.hw.RAMMB > 0 || len(a.hw.Capabilities) > 0 || a.hw.BoardType != "",
-		LANIP:               a.pluginIP,
-		LANBridge:           cfg.Dataplane.BrIface,
-		DNSPort:             cfg.DNS.EffectiveRealDNSPort(),
-		CAFile:              a.caFile(),
-		UpstreamDNS:         a.pluginUpstreamDNS,
-		EnableHostBridge:    true,
-		USBActiveVolume:     a.activeUSBVolume,
-		USBVolumeProbe:      a.usbVolumeProbe,
-		USBIsVolumeEjected:  a.isUSBVolumeEjectedLocal,
-		USBSetVolumeEjected: a.setUSBVolumeEjected,
-		USBClearEjected:     a.clearUSBVolumesEjectedExcept,
-		BuiltinBoxPath:      a.builtinBoxPath,
-		BuiltinApplets:      a.BuiltinApplets(),
-		MaxExecCacheBytes:   maxExecCache,
+		Root:                   filepath.Join(cfg.Plugins.Dir, "rpkg-v1"),
+		Runtime:                filepath.Join(cfg.RuntimeDir, "rpkg-v1"),
+		Floor:                  cfg.Plugins.FlashFloorBytes,
+		MemoryCapMB:            a.hwLimits.PluginMemoryCapMB,
+		HostVersion:            model.Version,
+		HostVendor:             a.hostVendor(),
+		HWTier:                 string(a.hw.Tier),
+		HostRAMMB:              a.hw.RAMMB,
+		HostCapabilities:       slices.Clone(a.hw.Capabilities),
+		HostCapabilitiesSet:    a.hw.RAMMB > 0 || len(a.hw.Capabilities) > 0 || a.hw.BoardType != "",
+		LANIP:                  a.pluginIP,
+		LANBridge:              cfg.Dataplane.BrIface,
+		DNSPort:                cfg.DNS.EffectiveRealDNSPort(),
+		CAFile:                 a.caFile(),
+		UpstreamDNS:            a.pluginUpstreamDNS,
+		EnableHostBridge:       true,
+		USBActiveVolume:        a.activeUSBVolume,
+		USBVolumeProbe:         a.usbVolumeProbe,
+		USBIsVolumeEjected:     a.isUSBVolumeEjectedLocal,
+		USBSetVolumeEjected:    a.setUSBVolumeEjected,
+		USBClearEjected:        a.clearUSBVolumesEjectedExcept,
+		BuiltinBoxPath:         a.builtinBoxPath,
+		BuiltinApplets:         a.BuiltinApplets(),
+		ExecCacheHeadroomBytes: execHeadroom,
+		ExecCacheMemFloorBytes: execMemFloor,
+		MemAvailable:           memAvail,
 		DevicesSnapshot: func() any {
 			return a.Devices()
 		},

@@ -26,8 +26,8 @@ const (
 	dynamicPortMin = 18000
 	dynamicPortMax = 19999
 
-	defaultMaxExecCacheBytes = int64(48 << 20)
-	execCacheHeadroomBytes   = int64(8 << 20)
+	execCacheHeadroomBytes        = int64(8 << 20)
+	compactExecCacheHeadroomBytes = int64(4 << 20)
 )
 
 type portKey struct {
@@ -43,15 +43,40 @@ type activePorts struct {
 	redirectUDP int
 }
 
+type execCachePolicy struct {
+	maxBudget  int64
+	headroom   int64
+	memFloor   int64
+	freeFn     func(string) (int64, error)
+	memAvailFn func() (int64, error)
+	usbHint    bool
+}
+
 func (m *Manager) execCacheRoot() string {
 	return filepath.Join(m.o.Runtime, ".exec-cache")
 }
 
-func (m *Manager) execCacheBudget() int64 {
-	if m.o.MaxExecCacheBytes > 0 {
-		return m.o.MaxExecCacheBytes
+func (m *Manager) execCachePolicy(usbHint bool) execCachePolicy {
+	headroom := m.o.ExecCacheHeadroomBytes
+	if headroom <= 0 {
+		if strings.EqualFold(m.o.HWTier, "compact") {
+			headroom = compactExecCacheHeadroomBytes
+		} else {
+			headroom = execCacheHeadroomBytes
+		}
 	}
-	return defaultMaxExecCacheBytes
+	memAvailFn := m.o.MemAvailable
+	if memAvailFn == nil && m.o.ExecCacheMemFloorBytes > 0 {
+		memAvailFn = util.MemAvailable
+	}
+	return execCachePolicy{
+		maxBudget:  m.o.MaxExecCacheBytes,
+		headroom:   headroom,
+		memFloor:   m.o.ExecCacheMemFloorBytes,
+		freeFn:     m.o.Free,
+		memAvailFn: memAvailFn,
+		usbHint:    usbHint,
+	}
 }
 
 func (m *Manager) pinCacheDigestLocked(digest string) {
@@ -89,13 +114,14 @@ func (m *Manager) execCacheDigestFromPath(p string) string {
 }
 
 func (m *Manager) resolveExecPathLocked(ctx context.Context, pkgDir, entry, entryMode string, execCapable bool) (path, digest string, err error) {
-	path, digest, err = resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, m.execCacheBudget(), m.o.Free)
+	pol := m.execCachePolicy(!execCapable)
+	path, digest, err = resolveEntryExecPathPolicy(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, pol)
 	if errors.Is(err, ErrSpace) {
 		if m.pruneExecCacheLocked() > 0 {
-			path, digest, err = resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, m.execCacheBudget(), m.o.Free)
+			path, digest, err = resolveEntryExecPathPolicy(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, pol)
 		}
 		if errors.Is(err, ErrSpace) && m.reclaimStoppedRuntimeCacheLocked() > 0 {
-			path, digest, err = resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, m.execCacheBudget(), m.o.Free)
+			path, digest, err = resolveEntryExecPathPolicy(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, pol)
 		}
 	}
 	return path, digest, err
@@ -134,13 +160,14 @@ func (m *Manager) stageUSBExecPathLocked(ctx context.Context, rec *pluginRecord,
 	}
 	defer pkgRoot.Close()
 
-	path, digest, err = stageExecFileFromRoot(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), m.execCacheBudget(), m.o.Free)
+	pol := m.execCachePolicy(true)
+	path, digest, err = stageExecFileFromRootPolicy(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), pol)
 	if errors.Is(err, ErrSpace) {
 		if m.pruneExecCacheLocked() > 0 {
-			path, digest, err = stageExecFileFromRoot(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), m.execCacheBudget(), m.o.Free)
+			path, digest, err = stageExecFileFromRootPolicy(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), pol)
 		}
 		if errors.Is(err, ErrSpace) && m.reclaimStoppedRuntimeCacheLocked() > 0 {
-			path, digest, err = stageExecFileFromRoot(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), m.execCacheBudget(), m.o.Free)
+			path, digest, err = stageExecFileFromRootPolicy(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), pol)
 		}
 	}
 	return path, digest, err
@@ -162,12 +189,18 @@ func resolveEntryExecPathWithExec(ctx context.Context, pkgDir, entry, entryMode,
 }
 
 type execCacheBudgetInfo struct {
-	allowed     int64
-	used        int64
-	maxBudget   int64
-	tmpfsFree   int64
-	hasTmpfs    bool
-	limitedByFS bool
+	allowed      int64
+	used         int64
+	maxBudget    int64
+	headroom     int64
+	tmpfsFree    int64
+	hasTmpfs     bool
+	limitedByFS  bool
+	memAvail     int64
+	memFloor     int64
+	hasMem       bool
+	limitedByMem bool
+	usbHint      bool
 }
 
 func execCacheCopyLimit(cacheRoot string, needBytes, maxBudget, maxCap int64, freeFn func(string) (int64, error)) (int64, error) {
@@ -176,43 +209,87 @@ func execCacheCopyLimit(cacheRoot string, needBytes, maxBudget, maxCap int64, fr
 }
 
 func execCacheCopyLimitInfo(cacheRoot string, needBytes, maxBudget, maxCap int64, freeFn func(string) (int64, error)) (execCacheBudgetInfo, error) {
+	return execCacheCopyLimitInfoPolicy(cacheRoot, needBytes, maxCap, execCachePolicy{
+		maxBudget: maxBudget,
+		headroom:  execCacheHeadroomBytes,
+		freeFn:    freeFn,
+	})
+}
+
+func execCacheUSBHintSuffix(usbHint bool) string {
+	if !usbHint {
+		return ""
+	}
+	return "；大体积 USB 插件建议改用 ext4 分区直接运行，不占内存执行缓存"
+}
+
+func execCacheCopyLimitInfoPolicy(cacheRoot string, needBytes, maxCap int64, pol execCachePolicy) (execCacheBudgetInfo, error) {
+	headroom := pol.headroom
+	if headroom <= 0 {
+		headroom = execCacheHeadroomBytes
+	}
 	info := execCacheBudgetInfo{
 		allowed:   maxCap,
-		maxBudget: maxBudget,
+		maxBudget: pol.maxBudget,
+		headroom:  headroom,
+		usbHint:   pol.usbHint,
 	}
 	mib := func(v int64) float64 { return float64(max(v, 0)) / (1024 * 1024) }
-	if maxBudget > 0 {
+	usbHint := execCacheUSBHintSuffix(pol.usbHint)
+	if pol.maxBudget > 0 {
 		used := util.DirSizeBytes(cacheRoot)
 		info.used = used
-		rem := maxBudget - used
+		rem := pol.maxBudget - used
 		if rem <= 0 || (needBytes > 0 && needBytes > rem) {
 			if used > 0 {
-				return execCacheBudgetInfo{}, newSpaceErrorf("内存执行缓存空间不足（已用 %.1f / 上限 %.1f MiB，剩余 %.1f MiB；请停止其他插件释放缓存）",
-					mib(used), mib(maxBudget), mib(rem))
+				return execCacheBudgetInfo{}, newSpaceErrorf("内存执行缓存空间不足（已用 %.1f / 上限 %.1f MiB，剩余 %.1f MiB；请停止其他插件释放缓存%s）",
+					mib(used), mib(pol.maxBudget), mib(rem), usbHint)
 			}
 			return execCacheBudgetInfo{}, newSpaceErrorf("内存执行缓存空间不足（单机上限 %.1f MiB；大体积 USB 插件建议关闭 xz_runtime 并在 ext4 分区直接运行）",
-				mib(maxBudget))
+				mib(pol.maxBudget))
 		}
 		if rem < info.allowed {
 			info.allowed = rem
 		}
 	}
-	if freeFn != nil {
+	if pol.freeFn != nil {
 		parent := filepath.Dir(cacheRoot)
-		free, err := freeFn(parent)
+		free, err := pol.freeFn(parent)
 		if err != nil {
 			return execCacheBudgetInfo{}, newSpaceErrorf("无法检测内存运行盘（tmpfs）剩余空间: %v", err)
 		}
 		info.tmpfsFree = free
 		info.hasTmpfs = true
-		remFree := free - execCacheHeadroomBytes
+		remFree := free - headroom
 		if remFree <= 0 || (needBytes > 0 && needBytes > remFree) {
-			return execCacheBudgetInfo{}, newSpaceErrorf("内存运行盘（tmpfs）剩余空间不足（当前可用 %.1f MiB，需预留 8.0 MiB 安全余量）",
-				mib(free))
+			return execCacheBudgetInfo{}, newSpaceErrorf("内存运行盘（tmpfs）剩余空间不足（当前可用 %.1f MiB，需预留 %.1f MiB 安全余量；请停止其他插件释放缓存%s）",
+				mib(free), mib(headroom), usbHint)
 		}
 		if remFree < info.allowed {
 			info.allowed = remFree
 			info.limitedByFS = true
+		}
+	}
+	if pol.memFloor > 0 && pol.memAvailFn != nil {
+		avail, err := pol.memAvailFn()
+		if err != nil {
+			if !errors.Is(err, errors.ErrUnsupported) {
+				return execCacheBudgetInfo{}, newSpaceErrorf("无法读取系统可用内存: %v", err)
+			}
+		} else {
+			info.memAvail = avail
+			info.memFloor = pol.memFloor
+			info.hasMem = true
+			remMem := avail - pol.memFloor
+			if remMem <= 0 || (needBytes > 0 && needBytes > remMem) {
+				return execCacheBudgetInfo{}, newSpaceErrorf("系统可用内存不足，无法写入插件执行缓存（当前可用 %.1f MiB，需保留 %.1f MiB 系统底线；请停止其他插件释放内存%s）",
+					mib(avail), mib(pol.memFloor), usbHint)
+			}
+			if remMem < info.allowed {
+				info.allowed = remMem
+				info.limitedByMem = true
+				info.limitedByFS = false
+			}
 		}
 	}
 	return info, nil
@@ -220,22 +297,40 @@ func execCacheCopyLimitInfo(cacheRoot string, needBytes, maxBudget, maxCap int64
 
 func formatExecCacheOverflow(action string, info execCacheBudgetInfo) error {
 	mib := func(v int64) float64 { return float64(max(v, 0)) / (1024 * 1024) }
+	usbHint := execCacheUSBHintSuffix(info.usbHint)
+	headroom := info.headroom
+	if headroom <= 0 {
+		headroom = execCacheHeadroomBytes
+	}
+	if info.limitedByMem && info.hasMem {
+		return newSpaceErrorf("系统可用内存不足，%s超出插件执行缓存可用余量（本次可用 %.1f MiB，系统可用 %.1f MiB，需保留 %.1f MiB 系统底线；请停止其他插件释放内存%s）",
+			action, mib(info.allowed), mib(info.memAvail), mib(info.memFloor), usbHint)
+	}
 	if info.limitedByFS && info.hasTmpfs {
-		return newSpaceErrorf("内存运行盘（tmpfs）空间不足，%s超出可用余量（本次可用 %.1f MiB，tmpfs 剩余 %.1f MiB，需预留 8.0 MiB）",
-			action, mib(info.allowed), mib(info.tmpfsFree))
+		return newSpaceErrorf("内存运行盘（tmpfs）空间不足，%s超出可用余量（本次可用 %.1f MiB，tmpfs 剩余 %.1f MiB，需预留 %.1f MiB%s）",
+			action, mib(info.allowed), mib(info.tmpfsFree), mib(headroom), usbHint)
 	}
 	if info.maxBudget > 0 {
 		if info.used > 0 {
-			return newSpaceErrorf("内存执行缓存空间不足，%s超出预算（本次可用 %.1f MiB，缓存已用 %.1f / %.1f MiB；请停止其他插件释放缓存）",
-				action, mib(info.allowed), mib(info.used), mib(info.maxBudget))
+			return newSpaceErrorf("内存执行缓存空间不足，%s超出预算（本次可用 %.1f MiB，缓存已用 %.1f / %.1f MiB；请停止其他插件释放缓存%s）",
+				action, mib(info.allowed), mib(info.used), mib(info.maxBudget), usbHint)
 		}
 		return newSpaceErrorf("内存执行缓存空间不足，%s超出单机上限（上限 %.1f MiB；大体积 USB 插件建议关闭 xz_runtime 并在 ext4 分区直接运行）",
 			action, mib(info.maxBudget))
 	}
-	return newSpaceErrorf("内存执行缓存空间不足，%s超出可用预算（本次可用 %.1f MiB）", action, mib(info.allowed))
+	return newSpaceErrorf("内存执行缓存空间不足，%s超出可用预算（本次可用 %.1f MiB%s）", action, mib(info.allowed), usbHint)
 }
 
 func resolveEntryExecPathBudget(ctx context.Context, pkgDir, entry, entryMode, cacheRoot string, execCapable bool, maxBudget int64, freeFn func(string) (int64, error)) (string, string, error) {
+	return resolveEntryExecPathPolicy(ctx, pkgDir, entry, entryMode, cacheRoot, execCapable, execCachePolicy{
+		maxBudget: maxBudget,
+		headroom:  execCacheHeadroomBytes,
+		freeFn:    freeFn,
+		usbHint:   !execCapable,
+	})
+}
+
+func resolveEntryExecPathPolicy(ctx context.Context, pkgDir, entry, entryMode, cacheRoot string, execCapable bool, pol execCachePolicy) (string, string, error) {
 	if entry == "" {
 		return "", "", nil
 	}
@@ -266,7 +361,7 @@ func resolveEntryExecPathBudget(ctx context.Context, pkgDir, entry, entryMode, c
 			}
 			return target, sum, nil
 		}
-		info, err := execCacheCopyLimitInfo(cacheRoot, fi.Size(), maxBudget, USBMaxExpanded, freeFn)
+		info, err := execCacheCopyLimitInfoPolicy(cacheRoot, fi.Size(), USBMaxExpanded, pol)
 		if err != nil {
 			return "", "", err
 		}
@@ -312,7 +407,7 @@ func resolveEntryExecPathBudget(ctx context.Context, pkgDir, entry, entryMode, c
 	if xfi, xerr := os.Stat(xzPath); xerr == nil {
 		xzSize = xfi.Size()
 	}
-	info, err := execCacheCopyLimitInfo(cacheRoot, xzSize, maxBudget, rpkg.MaxExpanded, freeFn)
+	info, err := execCacheCopyLimitInfoPolicy(cacheRoot, xzSize, rpkg.MaxExpanded, pol)
 	if err != nil {
 		return "", "", err
 	}
@@ -462,6 +557,40 @@ func (m *Manager) pruneExecCacheLocked() int64 {
 // compressed .xz payloads remain intact on flash and re-decompress on next start.
 func (m *Manager) pruneExecCachePressureLocked() int64 {
 	return m.pruneExecCacheWithRefsLocked(m.runningExecCacheDigestsLocked())
+}
+
+// evictStoppedPluginExecCacheLocked immediately frees .exec-cache entries owned
+// solely by an explicitly stopped non-runtime plugin so stopping a large binary
+// returns tmpfs RAM immediately instead of waiting for ErrSpace.
+func (m *Manager) evictStoppedPluginExecCacheLocked(p *managedPlugin) int64 {
+	if p == nil || p.rec == nil || p.rec.Manifest.Kind == rpkg.KindRuntime {
+		return 0
+	}
+	if p.proc != nil || p.startDone != nil || p.reloading {
+		return 0
+	}
+	running := m.runningExecCacheDigestsLocked()
+	candidates := make([]string, 0, 2)
+	if isHexSHA256(p.entryXZDigest) {
+		candidates = append(candidates, p.entryXZDigest)
+	}
+	if isHexSHA256(p.rec.EntrySHA256) && p.rec.EntrySHA256 != p.entryXZDigest {
+		candidates = append(candidates, p.rec.EntrySHA256)
+	}
+	var reclaimed int64
+	cacheRoot := m.execCacheRoot()
+	for _, dig := range candidates {
+		if running[dig] {
+			continue
+		}
+		dir := filepath.Join(cacheRoot, dig)
+		if size := util.DirSizeBytes(dir); size > 0 {
+			reclaimed += size
+			_ = os.RemoveAll(dir)
+		}
+	}
+	p.entryXZDigest = ""
+	return reclaimed
 }
 
 func copyExecFile(srcPath, dstPath string, limit int64) error {

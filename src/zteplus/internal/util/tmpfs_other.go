@@ -2,11 +2,14 @@
 
 package util
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // MemAvailable is only implemented on Linux routers.
 func MemAvailable() (int64, error) {
-	return 0, errors.New("util: MemAvailable is not implemented on this platform")
+	return 0, fmt.Errorf("util: MemAvailable is not implemented on this platform: %w", errors.ErrUnsupported)
 }
 
 // GrowTmpfs is only implemented on Linux routers.

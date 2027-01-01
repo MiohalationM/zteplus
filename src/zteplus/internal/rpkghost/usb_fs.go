@@ -444,6 +444,15 @@ func computeDirDigestsInRoot(slotRoot *os.Root, maxFiles int, maxTotalBytes int6
 }
 
 func stageExecFileFromRoot(ctx context.Context, slotRoot *os.Root, rel, entryMode, expectedDigest, cacheRoot string, maxBudget int64, freeFn func(string) (int64, error)) (string, string, error) {
+	return stageExecFileFromRootPolicy(ctx, slotRoot, rel, entryMode, expectedDigest, cacheRoot, execCachePolicy{
+		maxBudget: maxBudget,
+		headroom:  execCacheHeadroomBytes,
+		freeFn:    freeFn,
+		usbHint:   true,
+	})
+}
+
+func stageExecFileFromRootPolicy(ctx context.Context, slotRoot *os.Root, rel, entryMode, expectedDigest, cacheRoot string, pol execCachePolicy) (string, string, error) {
 	if rel == "" {
 		return "", "", nil
 	}
@@ -500,7 +509,7 @@ func stageExecFileFromRoot(ctx context.Context, slotRoot *os.Root, rel, entryMod
 		}
 		return target, sum, nil
 	}
-	info, err := execCacheCopyLimitInfo(cacheRoot, n, maxBudget, maxCap, freeFn)
+	info, err := execCacheCopyLimitInfoPolicy(cacheRoot, n, maxCap, pol)
 	if err != nil {
 		return "", "", err
 	}

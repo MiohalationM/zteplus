@@ -164,21 +164,24 @@ type Options struct {
 	// (known=false) from confirmed physical absence (present=false, known=true).
 	USBVolumeProbe func(force bool) (mountPoint, volumeID string, execCapable, readOnly, present, known bool)
 	// Optional shared authoritative eject-latch hooks owned by the host app.
-	USBIsVolumeEjected  func(volID string) bool
-	USBSetVolumeEjected func(volID string, ejected bool)
-	USBClearEjected     func(keepVolID string)
-	BuiltinBoxPath      string
-	BuiltinApplets      []string
-	HostRAMMB           int
-	HostCapabilities    []string
-	HostCapabilitiesSet bool
-	MaxExecCacheBytes   int64
-	Guard               func() error
-	Now                 func() time.Time
-	Network             NetworkHook
-	Notify              func(ctx context.Context, msg PluginNotifyMessage) error
-	Event               func(kind, result string)
-	DisableCgroup       bool
+	USBIsVolumeEjected     func(volID string) bool
+	USBSetVolumeEjected    func(volID string, ejected bool)
+	USBClearEjected        func(keepVolID string)
+	BuiltinBoxPath         string
+	BuiltinApplets         []string
+	HostRAMMB              int
+	HostCapabilities       []string
+	HostCapabilitiesSet    bool
+	MaxExecCacheBytes      int64
+	ExecCacheHeadroomBytes int64
+	ExecCacheMemFloorBytes int64
+	MemAvailable           func() (int64, error)
+	Guard                  func() error
+	Now                    func() time.Time
+	Network                NetworkHook
+	Notify                 func(ctx context.Context, msg PluginNotifyMessage) error
+	Event                  func(kind, result string)
+	DisableCgroup          bool
 }
 
 // NetworkConfig is the persisted per-plugin network integration config.

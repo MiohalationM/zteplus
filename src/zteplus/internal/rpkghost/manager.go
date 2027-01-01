@@ -1988,6 +1988,9 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	if err := m.switchVersionLocked(mp, heavyStage, stage, false, inPlace); err != nil {
 		return failInPlace(err)
 	}
+	// Evict superseded version's unreferenced .exec-cache before starting the
+	// new binary so upgrades avoid a double-peak in tmpfs and wasted retries.
+	m.pruneExecCacheLocked()
 	m.emitEvent("plugin.install", "success")
 
 	// Auto-restart if previously running; rollback automatically on immediate failure.
@@ -3176,6 +3179,9 @@ func (m *Manager) Stop(ctx context.Context, id string, clearAutostart bool) (Ite
 		saveErr = m.saveLocked()
 	}
 	err := errors.Join(saveErr, m.stopLocked(ctx, p))
+	if m.plugins[id] == p {
+		m.evictStoppedPluginExecCacheLocked(p)
+	}
 	m.publishLocked()
 	m.emitEvent("plugin.stop", outcomeStr(err))
 	return m.itemLocked(p), err
@@ -5055,6 +5061,9 @@ func (m *Manager) StopAll(ctx context.Context) error {
 		p.retryAt = time.Time{}
 		if err := m.stopLocked(ctx, p); err != nil && firstErr == nil {
 			firstErr = err
+		}
+		if m.plugins[p.rec.ID] == p {
+			m.evictStoppedPluginExecCacheLocked(p)
 		}
 	}
 	m.publishLocked()
