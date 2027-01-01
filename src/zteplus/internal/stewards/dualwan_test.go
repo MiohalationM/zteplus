@@ -206,3 +206,137 @@ func TestDualWANInterfaceSwitchResetsBaseline(t *testing.T) {
 		t.Fatalf("incorrect daily totals: %+v", d)
 	}
 }
+
+func TestMonitorAsyncDualWANWatcherNeverBlocksTick(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	proc := &fakeDualProc{
+		files: map[string]string{
+			"/proc/net/route": "Iface\tDestination\tGateway\nppp0\t00000000\t01010101\n",
+			"/proc/net/dev":   "Inter-| Receive | Transmit\n  ppp0: 1000 0 0 0 0 0 0 0 500 0 0 0 0 0 0 0\n",
+		},
+	}
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	mon := NewMonitor(proc, "", func() time.Time { return now }, nil)
+	mon.SetDualWANProvider(func(ctx context.Context) DualWANMeta {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return DualWANMeta{Enabled: true, Mode: "failover", WAN1Proto: "PPPoE"}
+		case <-ctx.Done():
+			return DualWANMeta{}
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := mon.StartDualWANWatcher(ctx)
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// Even with TTL expired and a slow provider in flight, Tick must never block
+	// on sendcmd once StartDualWANWatcher owns periodic refreshes.
+	refreshDone := make(chan DualWANMeta, 1)
+	go func() {
+		refreshDone <- mon.RefreshDualWAN(ctx)
+	}()
+	<-started
+
+	tickDone := make(chan struct{})
+	go func() {
+		mon.Tick()
+		close(tickDone)
+	}()
+	select {
+	case <-tickDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Tick blocked while RefreshDualWAN was in flight")
+	}
+
+	close(release)
+	got := <-refreshDone
+	if !got.Enabled || got.Mode != "failover" {
+		t.Fatalf("unexpected refreshed meta: %+v", got)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("dual-WAN watcher did not stop after ctx cancel")
+	}
+}
+
+func TestMonitorMinRateIntervalGuardsCompressedTick(t *testing.T) {
+	t.Run("single_wan", func(t *testing.T) {
+		now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+		proc := &fakeDualProc{
+			files: map[string]string{
+				"/proc/net/route": "Iface\tDestination\tGateway\nppp0\t00000000\t01010101\n",
+				"/proc/net/dev":   "Inter-| Receive | Transmit\n  ppp0: 1000000 0 0 0 0 0 0 0 200000 0 0 0 0 0 0 0\n",
+			},
+		}
+		mon := NewMonitor(proc, "", func() time.Time { return now }, nil)
+		mon.Tick()
+
+		// Normal 2 s tick: +2,000,000 B RX -> 8 Mbps, +500,000 B TX -> 2 Mbps.
+		now = now.Add(2 * time.Second)
+		proc.files["/proc/net/dev"] = "Inter-| Receive | Transmit\n  ppp0: 3000000 0 0 0 0 0 0 0 700000 0 0 0 0 0 0 0\n"
+		s1 := mon.Tick()
+		if s1.RxBps != 8_000_000 || s1.TxBps != 2_000_000 {
+			t.Fatalf("normal tick = (%d, %d), want (8000000, 2000000)", s1.RxBps, s1.TxBps)
+		}
+
+		// Compressed 50 ms tick with a 500 KB burst: without minRateIntervalSec
+		// this would spike to 80 Mbps. Must carry forward 8 Mbps / 2 Mbps while
+		// still crediting the 500 KB into daily totals.
+		now = now.Add(50 * time.Millisecond)
+		proc.files["/proc/net/dev"] = "Inter-| Receive | Transmit\n  ppp0: 3500000 0 0 0 0 0 0 0 800000 0 0 0 0 0 0 0\n"
+		s2 := mon.Tick()
+		if s2.RxBps != 8_000_000 || s2.TxBps != 2_000_000 {
+			t.Fatalf("compressed tick spiked: got (%d, %d), want carried (8000000, 2000000)", s2.RxBps, s2.TxBps)
+		}
+		if w := mon.WAN(); w.DailyRxBytes != 2_500_000 || w.DailyTxBytes != 600_000 {
+			t.Fatalf("compressed tick dropped bytes: daily=(%d, %d), want (2500000, 600000)", w.DailyRxBytes, w.DailyTxBytes)
+		}
+	})
+
+	t.Run("multi_wan", func(t *testing.T) {
+		now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+		proc := &fakeDualProc{
+			files: map[string]string{
+				"/proc/net/route": "Iface\tDestination\tGateway\nppp0\t00000000\t01010101\n",
+				"/proc/net/dev": "Inter-| Receive | Transmit\n" +
+					"  ppp0: 1000000 0 0 0 0 0 0 0 200000 0 0 0 0 0 0 0\n" +
+					" nbif1: 500000 0 0 0 0 0 0 0 100000 0 0 0 0 0 0 0\n",
+			},
+		}
+		mon := NewMonitor(proc, "", func() time.Time { return now }, nil)
+		mon.SetIfaceIPChecker(func(string) bool { return true })
+		mon.Tick()
+
+		now = now.Add(2 * time.Second)
+		proc.files["/proc/net/dev"] = "Inter-| Receive | Transmit\n" +
+			"  ppp0: 1200000 0 0 0 0 0 0 0 250000 0 0 0 0 0 0 0\n" +
+			" nbif1: 600000 0 0 0 0 0 0 0 125000 0 0 0 0 0 0 0\n"
+		s1 := mon.Tick()
+		if s1.RxBps != 1_200_000 || s1.WANs[0].RxBps != 800_000 || s1.WANs[1].RxBps != 400_000 {
+			t.Fatalf("multi-WAN normal tick = %+v", s1)
+		}
+
+		now = now.Add(50 * time.Millisecond)
+		proc.files["/proc/net/dev"] = "Inter-| Receive | Transmit\n" +
+			"  ppp0: 1700000 0 0 0 0 0 0 0 300000 0 0 0 0 0 0 0\n" +
+			" nbif1: 900000 0 0 0 0 0 0 0 150000 0 0 0 0 0 0 0\n"
+		s2 := mon.Tick()
+		if s2.RxBps != 1_200_000 || s2.WANs[0].RxBps != 800_000 || s2.WANs[1].RxBps != 400_000 {
+			t.Fatalf("multi-WAN compressed tick spiked: %+v", s2)
+		}
+		if w := mon.WAN(); w.Interfaces[0].DailyRxBytes != 700_000 || w.Interfaces[1].DailyRxBytes != 400_000 {
+			t.Fatalf("multi-WAN compressed tick dropped bytes: %+v", w.Interfaces)
+		}
+	})
+}

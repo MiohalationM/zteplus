@@ -908,8 +908,9 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 	}
 	// 5. Discover clients for the first telemetry sample.
 	devs, discoveredAt := a.discoverDevices()
-	// Prime the first telemetry sample immediately so /status reports WAN and
-	// estimated device rates without waiting for the background ticker.
+	// Prime dual-WAN metadata and the first telemetry sample immediately so
+	// /status reports WAN and estimated device rates before background loops.
+	a.mon.RefreshDualWAN(ctx)
 	a.mon.Tick()
 	// 5b. Restore today's WAN counters saved by a previous process on the same
 	// day, reconstructed against the WAN interface counters (which keep
@@ -959,6 +960,7 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 
 	// 7. Background loops.
 	go a.automationLoop(ctx)
+	a.mon.StartDualWANWatcher(ctx)
 	go a.monitorLoop(ctx)
 	a.wanAcctMu.Lock()
 	if !a.wanAcctClosed && a.wanAcctDone == nil {

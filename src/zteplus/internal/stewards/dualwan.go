@@ -232,7 +232,7 @@ func ParseDualWANMeta(dualXML, lbXML, prioXML, pppXML, ipXML string) DualWANMeta
 }
 
 func (m *Monitor) refreshDualWANMetaLocked(now time.Time) DualWANMeta {
-	if m.dualWANProvider == nil {
+	if m.dualWANProvider == nil || m.dualWANAsync {
 		return m.dualWANMeta
 	}
 	ttl := dualWanCacheTT
@@ -250,6 +250,101 @@ func (m *Monitor) refreshDualWANMetaLocked(now time.Time) DualWANMeta {
 	m.dualWANMeta = meta
 	m.dualWANCheckedAt = m.now()
 	return meta
+}
+
+// RefreshDualWAN refreshes cached dual-WAN metadata outside Tick() when the
+// cache TTL has expired (or before the first check). Safe to call concurrently
+// with Tick(); honors ctx cancellation so shutdown never waits on sendcmd.
+func (m *Monitor) RefreshDualWAN(ctx context.Context) DualWANMeta {
+	if m == nil {
+		return DualWANMeta{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.Lock()
+	provider := m.dualWANProvider
+	if provider == nil {
+		meta := m.dualWANMeta
+		m.mu.Unlock()
+		return meta
+	}
+	ttl := dualWanCacheTT
+	if !m.dualWANMeta.Enabled {
+		ttl = dualWanDisabledTT
+	}
+	now := m.now()
+	if !m.dualWANCheckedAt.IsZero() && now.Sub(m.dualWANCheckedAt) < ttl {
+		meta := m.dualWANMeta
+		m.mu.Unlock()
+		return meta
+	}
+	m.mu.Unlock()
+	if ctx.Err() != nil {
+		m.mu.Lock()
+		meta := m.dualWANMeta
+		m.mu.Unlock()
+		return meta
+	}
+	meta := provider(ctx)
+	if ctx.Err() != nil {
+		m.mu.Lock()
+		cached := m.dualWANMeta
+		m.mu.Unlock()
+		return cached
+	}
+	m.mu.Lock()
+	if m.dualWANProvider != nil {
+		m.dualWANMeta = meta
+		m.dualWANCheckedAt = m.now()
+	}
+	out := m.dualWANMeta
+	m.mu.Unlock()
+	return out
+}
+
+// StartDualWANWatcher moves periodic dual-WAN metadata refreshes off the 2 s
+// Tick() critical path onto a ctx-scoped goroutine. Call once after
+// SetDualWANProvider; returns a closed channel if no provider is configured.
+func (m *Monitor) StartDualWANWatcher(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	if m == nil {
+		close(done)
+		return done
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.Lock()
+	if m.dualWANProvider == nil || m.dualWANAsync {
+		m.mu.Unlock()
+		close(done)
+		return done
+	}
+	m.dualWANAsync = true
+	m.mu.Unlock()
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			m.dualWANAsync = false
+			m.mu.Unlock()
+			close(done)
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+		t := time.NewTicker(dualWanCacheTT)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				m.RefreshDualWAN(ctx)
+			}
+		}
+	}()
+	return done
 }
 
 func (m *Monitor) ifaceUpLocked(iface string, nets map[string]netCounters, defaultRouteIfaces map[string]bool) bool {
