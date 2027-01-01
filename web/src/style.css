@@ -617,7 +617,7 @@ dialog {
   max-width: none;
   border: 1px solid var(--border);
   border-radius: 22px;
-  height: auto;
+  height: fit-content;
   max-height: 90vh;
   max-height: 90dvh;
   overflow: hidden;
@@ -634,7 +634,10 @@ dialog[inert]::backdrop { animation: fade .17s ease-in reverse forwards; }
 .modal-inner { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; gap: 0; padding: 0; }
 .modal-head { flex: none; padding: 15px var(--pad); background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: nowrap; }
 .modal-head .btn { margin-right: -7px; }
-.modal-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--gap) var(--pad) var(--pad); display: flex; flex-direction: column; gap: var(--gap); scroll-padding-block: 16px; }
+.modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--gap) var(--pad) var(--pad); display: flex; flex-direction: column; gap: var(--gap); scroll-padding-block: 16px; }
+.power-option { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.power-option > .stack { flex: 1; min-width: 0; }
+.power-option > .btn { flex: none; white-space: nowrap; }
 .modal-sticky {
   position: sticky;
   top: calc(-1 * var(--gap));
@@ -2589,6 +2592,8 @@ details.card.adv-maint[open] {
     background: var(--panel);
   }
   .modal-foot > button { flex: 1; min-height: 45px; }
+  .power-option { flex-direction: column; align-items: stretch; gap: 10px; }
+  .power-option > .btn { width: 100%; }
   .update-banner { padding: 11px 14px; gap: 10px; }
   .update-banner-main { flex-basis: 100%; gap: 9px; align-items: flex-start; }
   .update-banner-icon { width: 28px; height: 28px; border-radius: 8px; }

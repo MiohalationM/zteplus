@@ -1126,34 +1126,34 @@ function SystemPowerModal({
             <small class="muted">当前运行环境不支持直接重启（如演示模式）。</small>
           )}
           <Failure error={error} />
-          <div class="inset stack tight">
-            <div class="row between wrap">
+          <div class="inset power-option">
+            <div class="stack tight">
               <b>重启面板服务</b>
-              <Button
-                icon={<RefreshCw />}
-                busy={busyAction === 'restart'}
-                disabled={!!busyAction || !!updatePending || !canRestart}
-                onClick={() => void trigger('restart')}
-              >
-                重启面板服务
-              </Button>
+              <small>仅重启 ZTEPlus 面板与插件，约 2–5 秒恢复，原厂 Wi-Fi 与宽带不断线。</small>
             </div>
-            <small>仅重启 ZTEPlus 面板与插件进程，约 2–5 秒恢复；不重启路由器，原厂 Wi-Fi 与宽带不断线。</small>
+            <Button
+              icon={<RefreshCw />}
+              busy={busyAction === 'restart'}
+              disabled={!!busyAction || !!updatePending || !canRestart}
+              onClick={() => void trigger('restart')}
+            >
+              重启服务
+            </Button>
           </div>
-          <div class="inset stack tight">
-            <div class="row between wrap">
+          <div class="inset power-option">
+            <div class="stack tight">
               <b>重启路由器</b>
-              <Button
-                kind="danger"
-                icon={<Power />}
-                busy={busyAction === 'reboot'}
-                disabled={!!busyAction || !!updatePending || !canReboot}
-                onClick={() => void trigger('reboot')}
-              >
-                重启路由器
-              </Button>
+              <small>先安全停止插件并保存今日流量与闪存数据，全屋网络与 Wi-Fi 将中断约 1–2 分钟。</small>
             </div>
-            <small>先安全停止插件、保存今日流量并同步闪存与 USB 数据，再重启整台路由器；全屋网络与 Wi-Fi 将中断约 1–2 分钟。</small>
+            <Button
+              kind="danger"
+              icon={<Power />}
+              busy={busyAction === 'reboot'}
+              disabled={!!busyAction || !!updatePending || !canReboot}
+              onClick={() => void trigger('reboot')}
+            >
+              立即重启
+            </Button>
           </div>
           <div class="modal-foot">
             <Button disabled={!!busyAction} onClick={close}>取消</Button>
