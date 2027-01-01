@@ -3194,7 +3194,7 @@ func (a *App) SyncStockAliases(ctx context.Context) (server.StockAliasSyncResult
 			}
 			ov := savedDevs[node.MAC]
 			if ov.Role == "" {
-				ov.Role = model.RoleSmart
+				ov.Role = model.RoleAdblockOnly
 			}
 			if ov.Alias == stockName {
 				res.Unchanged++
@@ -3363,12 +3363,12 @@ func (a *App) updateDeviceLocked(mac string, patch server.DevicePatch) (model.De
 		return model.Device{}, "", errors.New("只能控制设备列表中的终端")
 	}
 	if !ok {
-		cur = model.Device{MAC: mac, Role: model.RoleSmart}
+		cur = model.Device{MAC: mac, Role: model.RoleAdblockOnly}
 		if norm, nErr := util.NormalizeMAC(mac); nErr == nil {
 			if saved, hasSaved := a.store.Get().Devices[norm]; hasSaved {
 				role := saved.Role
 				if role == "" {
-					role = model.RoleSmart
+					role = model.RoleAdblockOnly
 				}
 				cur = model.Device{
 					MAC:              norm,

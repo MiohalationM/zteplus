@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"zteplus/internal/config"
 	"zteplus/internal/model"
 )
 
@@ -257,5 +258,46 @@ func TestWANPortRemapChangesARPFiltering(t *testing.T) {
 	r.SetWANPort("")
 	if r.wanPort != "" {
 		t.Fatalf("SetWANPort cannot be cleared: %q", r.wanPort)
+	}
+}
+
+func TestDeviceRegistryDefaultRoleAdblockOnlyAndCustomised(t *testing.T) {
+	arpPath := filepath.Join(t.TempDir(), "arp")
+	if err := os.WriteFile(arpPath, []byte("IP address HW type Flags HW address Mask Device\n192.168.5.10 0x1 0x2 aa:bb:cc:dd:ee:01 * br0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	r := NewDeviceRegistry(arpPath, "", nil, func() time.Time { return now })
+	r.Refresh()
+
+	dev, ok := r.Get("aa:bb:cc:dd:ee:01")
+	if !ok || dev.Role != model.RoleAdblockOnly {
+		t.Fatalf("new device default role = %q (ok=%v), want %q", dev.Role, ok, model.RoleAdblockOnly)
+	}
+	if customised(dev) {
+		t.Fatalf("unconfigured device with default role should not be marked customised: %+v", dev)
+	}
+	if customised(model.Device{MAC: dev.MAC, Role: model.RoleSmart}) {
+		t.Fatal("legacy smart role without extra overrides should not block offline pruning")
+	}
+	if !customised(model.Device{MAC: dev.MAC, Role: model.RoleDirectClean}) {
+		t.Fatal("direct_clean override must be marked customised")
+	}
+
+	// Override with empty Role normalizes to RoleAdblockOnly, and removing override restores RoleAdblockOnly.
+	r.ReplaceOverrides(map[string]config.DeviceOverride{
+		"aa:bb:cc:dd:ee:01": {Alias: "客厅灯"},
+		"aa:bb:cc:dd:ee:02": {Alias: "离线设备"},
+	})
+	if got, ok := r.Get("aa:bb:cc:dd:ee:01"); !ok || got.Role != model.RoleAdblockOnly || got.Alias != "客厅灯" {
+		t.Fatalf("empty override role not normalized: %+v", got)
+	}
+	if got, ok := r.Get("aa:bb:cc:dd:ee:02"); !ok || got.Role != model.RoleAdblockOnly {
+		t.Fatalf("offline override empty role not normalized: %+v", got)
+	}
+
+	r.ReplaceOverrides(nil)
+	if got, ok := r.Get("aa:bb:cc:dd:ee:01"); !ok || got.Role != model.RoleAdblockOnly || got.Alias != "" {
+		t.Fatalf("cleared override did not restore RoleAdblockOnly: %+v", got)
 	}
 }

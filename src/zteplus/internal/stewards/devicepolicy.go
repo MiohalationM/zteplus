@@ -306,7 +306,8 @@ const deviceRetention = 7 * 24 * time.Hour
 // customised reports whether the user (or a feature) attached any policy to a
 // device.  Such entries are never pruned: the user expects them back.
 func customised(d model.Device) bool {
-	return d.Role != model.RoleSmart || d.Alias != "" || d.Icon != "" || d.AdblockBypass ||
+	return (d.Role != "" && d.Role != model.RoleAdblockOnly && d.Role != model.RoleSmart) ||
+		d.Alias != "" || d.Icon != "" || d.AdblockBypass ||
 		d.IgnoreHighUpload || d.Known || d.UUCoexist || d.SmartHome || d.PauseUntil != 0 || d.Paused
 }
 
@@ -314,7 +315,7 @@ func (r *DeviceRegistry) mergeLocked(mac string, arp model.Device, meta dhcpInfo
 	lease := meta.dev
 	dev := r.devices[mac]
 	if dev == nil {
-		dev = &model.Device{MAC: mac, Role: model.RoleSmart, LastSeen: now}
+		dev = &model.Device{MAC: mac, Role: model.RoleAdblockOnly, LastSeen: now}
 		r.devices[mac] = dev
 	}
 	if lease.IP != "" {
@@ -347,7 +348,7 @@ func (r *DeviceRegistry) mergeLocked(mac string, arp model.Device, meta dhcpInfo
 	ov := r.overrides[mac]
 	dev.Role = ov.Role
 	if dev.Role == "" {
-		dev.Role = model.RoleSmart
+		dev.Role = model.RoleAdblockOnly
 	}
 	dev.Alias = ov.Alias
 	dev.Icon = ov.Icon
@@ -470,6 +471,9 @@ func (r *DeviceRegistry) ReplaceOverrides(overrides map[string]config.DeviceOver
 			dev.Alias = ov.Alias
 			dev.Icon = ov.Icon
 			dev.Role = ov.Role
+			if dev.Role == "" {
+				dev.Role = model.RoleAdblockOnly
+			}
 			dev.AdblockBypass = ov.AdblockBypass
 			dev.Known = ov.Known
 			dev.UUCoexist = ov.UUCoexist
@@ -477,7 +481,7 @@ func (r *DeviceRegistry) ReplaceOverrides(overrides map[string]config.DeviceOver
 		} else {
 			dev.Alias = ""
 			dev.Icon = ""
-			dev.Role = model.RoleSmart
+			dev.Role = model.RoleAdblockOnly
 			dev.AdblockBypass = false
 			dev.Known = false
 			dev.UUCoexist = false
@@ -491,11 +495,15 @@ func (r *DeviceRegistry) ReplaceOverrides(overrides map[string]config.DeviceOver
 	}
 	for mac, ov := range next {
 		if _, exists := r.devices[mac]; !exists {
+			role := ov.Role
+			if role == "" {
+				role = model.RoleAdblockOnly
+			}
 			r.devices[mac] = &model.Device{
 				MAC:           mac,
 				Alias:         ov.Alias,
 				Icon:          ov.Icon,
-				Role:          ov.Role,
+				Role:          role,
 				AdblockBypass: ov.AdblockBypass,
 				Known:         ov.Known,
 				UUCoexist:     ov.UUCoexist,
