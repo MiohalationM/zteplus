@@ -137,7 +137,7 @@ func DefaultOptions() Options {
 		MixedPort:   7890,
 		UUDPorts:    []int{14554, 16363},
 		QuicReject:  true,
-		DefaultRole: model.RoleSmart,
+		DefaultRole: model.RoleAdblockOnly,
 		// The production resolver is started before capture attaches.
 		DNSGuardEnabled: true,
 		StateFile:       filepath.Join(os.TempDir(), "zteplus-ipforward-owned"),
@@ -221,7 +221,7 @@ func New(r Runner, sys Sysctl, o Options) *Manager {
 		o.UUDPorts = []int{14554, 16363}
 	}
 	if o.DefaultRole == "" {
-		o.DefaultRole = model.RoleSmart
+		o.DefaultRole = model.RoleAdblockOnly
 	}
 	if o.ConsolePort <= 0 {
 		o.ConsolePort = 9099

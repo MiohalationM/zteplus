@@ -8,12 +8,13 @@ import (
 	"path/filepath"
 	"time"
 
+	"zteplus/internal/model"
 	"zteplus/internal/util"
 )
 
 const (
 	wanDailySnapshotVersion   = 1
-	wanDailySnapshotMaxBytes  = 1024
+	wanDailySnapshotMaxBytes  = 4096
 	wanDailySaveHeadroomBytes = 64 * 1024
 )
 
@@ -35,6 +36,10 @@ type WANDailySnapshot struct {
 	BootID      string `json:"boot_id,omitempty"`
 	WanIface    string `json:"wan_iface,omitempty"`
 	WanSource   string `json:"wan_source,omitempty"`
+	// Optional per-link daily byte totals in multi-WAN mode (keyed by slot ID
+	// such as "wan1", "wan2") so per-line "今日" cards stay consistent with
+	// aggregate daily totals across hot updates and service restarts.
+	WANs map[string]model.WANBucketBytes `json:"wans,omitempty"`
 }
 
 // WANCounterSource returns a stable identifier for the current WAN counter
@@ -58,6 +63,74 @@ func (m *Monitor) DailyWAN() (date string, rx, tx uint64) {
 		return m.day.Format("2006-01-02"), 0, 0
 	}
 	return m.day.Format("2006-01-02"), m.dailyRx + m.cache.pending.Rx, m.dailyTx + m.cache.pending.Tx
+}
+
+// DailyWANByLink returns a cloned copy of the per-link calendar-day WAN byte
+// totals accumulated in multi-WAN mode (nil in single-WAN mode or after midnight
+// roll).
+func (m *Monitor) DailyWANByLink() (string, map[string]model.WANBucketBytes) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prevDay := m.day
+	m.rollDayLocked(m.now())
+	date := m.day.Format("2006-01-02")
+	if !m.day.Equal(prevDay) || len(m.dailyWANBytes) == 0 {
+		return date, nil
+	}
+	out := make(map[string]model.WANBucketBytes, len(m.dailyWANBytes))
+	for id, b := range m.dailyWANBytes {
+		if b.RxBytes > 0 || b.TxBytes > 0 {
+			out[id] = b
+		}
+	}
+	if len(out) == 0 {
+		return date, nil
+	}
+	return date, out
+}
+
+// RestoreDailyWANLinks merges persisted same-day per-WAN link totals into the
+// in-memory multi-WAN daily counters. Must be called at most once per process
+// alongside RestoreDailyWAN / RestoreDailyWANAbsolute.
+func (m *Monitor) RestoreDailyWANLinks(date string, links map[string]model.WANBucketBytes) bool {
+	if len(links) == 0 {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.clockSuspect != nil && m.clockSuspect() {
+		return false
+	}
+	today := util.DayFloor(m.now())
+	if today.Format("2006-01-02") != date {
+		return false
+	}
+	m.day = today
+	if m.dailyWANBytes == nil {
+		m.dailyWANBytes = make(map[string]model.WANBucketBytes, len(links))
+	}
+	restoredAny := false
+	for id, saved := range links {
+		if id == "" || (saved.RxBytes == 0 && saved.TxBytes == 0) {
+			continue
+		}
+		cur := m.dailyWANBytes[id]
+		cur.RxBytes += saved.RxBytes
+		cur.TxBytes += saved.TxBytes
+		m.dailyWANBytes[id] = cur
+		restoredAny = true
+	}
+	if restoredAny && len(m.lastStatus.Interfaces) > 0 {
+		updated := append([]model.WANInterfaceStatus(nil), m.lastStatus.Interfaces...)
+		for i := range updated {
+			if cur, ok := m.dailyWANBytes[updated[i].ID]; ok {
+				updated[i].DailyRxBytes = cur.RxBytes
+				updated[i].DailyTxBytes = cur.TxBytes
+			}
+		}
+		m.lastStatus.Interfaces = updated
+	}
+	return restoredAny
 }
 
 // RestoreDailyWAN adds a persisted same-day checkpoint into the in-memory

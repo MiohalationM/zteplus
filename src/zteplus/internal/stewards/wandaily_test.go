@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -22,7 +23,7 @@ func TestWANDailySnapshotRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadWANDailySnapshot: %v", err)
 	}
-	if got != snap {
+	if !reflect.DeepEqual(got, snap) {
 		t.Fatalf("snapshot = %+v, want %+v", got, snap)
 	}
 	if _, err := os.Stat(path + ".tmp"); !errors.Is(err, fs.ErrNotExist) {
