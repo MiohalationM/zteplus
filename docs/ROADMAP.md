@@ -27,9 +27,13 @@
    - **支持级别轴**：完整版（`full`）/ 轻量版（`lite_beta`）/ 仅工具箱冷备与还原（`tier1_config`）；
    - **内存档位轴**：保持现有 4 档（`compact 256M` / `standard 512M` / `pro 1G` / `ultra 2G+`）不变，**不再拆出 `standard_plus` 等细碎档位**；
    - **能力特征轴**：大闪存、纯有线（`VirtualCard=1`）、2.5G/10G、USB 外置存储、ARMv8 硬件 AES-CE 加速、不同自启方式（`plugininfo` / `qduu` / `owdpts` / `none`）等差异全部通过实时探测值与正交能力标签表达，防止组合爆炸。
-3. **控制宿主机历史脚本自愈边界，并在 `v3.0` 统一退役清账**（无遥测前提下的防膨胀纪律）：
+3. **控制宿主机历史脚本自愈边界，并在 `v3.0` 统一退役历史遗留**（无遥测前提下的防膨胀纪律）：
    - **准入门槛**：仅针对在线 OTA 无法直接替换的宿主机外部启动脚本（`/Plugin/ssh32/start.sh`、`/Plugin/apps/{zteplus,ssh32}/start.sh`、`/Plugin/apps/zteplus/init.sh`）且会造成开机断网/红灯、原厂 `/dev` 节点缺失或核心功能不可用的历史缺陷，才允许加入 `src/zteplus/internal/platform/devheal.go`；所有自愈必须幂等、未命中时零闪存写入并严守 `/Plugin ≥ 2.50 MiB` 底线。
-   - **`v3.0` 清账清单**：当前 `v2.x` 周期保留 4 项历史脚本自愈（`PatchLegacySSHDevtmpfsScript`、`PatchLegacyPluginStartWrapper`、`PatchLegacySSHStartWrapper`、`PatchLegacyInitTmpfsScript`）；待未来发布 `v3.0` 大版本时，在升级说明中声明「需先经 `v2.4.5+` 过渡升级」，随后一次性移除上述 4 项 `v2.x` 历史脚本补丁（仅保留运行时 `/dev` 节点兜底检查）。
+   - **`v3.0` 历史脚本自愈清账**：当前 `v2.x` 周期保留 4 项历史脚本自愈（`PatchLegacySSHDevtmpfsScript`、`PatchLegacyPluginStartWrapper`、`PatchLegacySSHStartWrapper`、`PatchLegacyInitTmpfsScript`）；待未来发布 `v3.0` 大版本时，在升级说明中声明「需先经 `v2.4.5+` 过渡升级」，随后一次性移除上述 4 项 `v2.x` 历史脚本补丁（仅保留运行时 `/dev` 节点兜底检查）。
+   - **`v3.0` 历史协议与 `v1.x` 内部遗留清账（带一次性无感迁移）**：
+     - **集中移除**：`ModeHybrid` / `ModeTunOnly` / `ModeExplicit` 与 `dataplane` 对应死路径（`RoutePort`、`FakeIPCIDR`、`ReservationInUse`、`CaptureActive`、`DNSFakePort :1053`）、`RoleSmart` / `RoleGlobal` / `uu_coexist`、恒为 `false` 的 `smart_running` / `dns_smart` 字段及 `devmock` 旧版模拟数据；
+     - **无感迁移守卫**：读取旧 `config.json` 或恢复旧 `.zteplus` 备份时做一次性折算（`smart`/`global` → `adblock_only`，`uu_coexist=true` → `direct_clean`），确保老用户升级与还原零断网；
+     - **明确保留的现役护栏**：`UUDPorts`（插件 UDP 转发避让网易 UU）、暂停设备上网顺带封锁 `7890`/`7892`（防止借第三方代理插件绕过暂停）与广告订阅拉取对 `198.18.0.0/15` Fake-IP 的降权保护均在现役生效，继续保留。
 
 ---
 
