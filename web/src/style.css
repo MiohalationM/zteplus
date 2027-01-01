@@ -1567,11 +1567,9 @@ dd { text-align: right; min-width: 0; }
 /* Overview and telemetry */
 .plot { gap: 0; background: linear-gradient(148deg, #328bff0a, transparent 45%), var(--panel); }
 .plot-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
-.speed-unit-pick { position: relative; display: inline-flex; align-items: center; flex: none; }
-.speed-unit-pick select { appearance: none; -webkit-appearance: none; min-height: 36px; padding: 0 24px 0 10px; border-radius: 11px; border: 1px solid var(--line); background: var(--inset); color: var(--text); font-size: 12px; font-weight: 550; line-height: 1; }
-.speed-unit-pick select:hover { border-color: var(--border-strong); }
-.speed-unit-pick select:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-.speed-unit-pick svg { position: absolute; right: 7px; width: 13px; height: 13px; color: var(--muted); pointer-events: none; }
+.speed-unit-select { flex: none; }
+.speed-unit-select .select-trigger { min-height: 36px; padding: 0 9px 0 11px; gap: 5px; border-radius: 11px; border-color: var(--line); background: var(--inset); font-size: 12px; font-weight: 550; }
+.speed-unit-select .select-chevron { width: 13px; height: 13px; }
 .speeds { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-block: 23px 33px; }
 .speeds > div { white-space: nowrap; }
 .speeds > div > span { display: flex; align-items: center; gap: 5px; font-size: 13px; font-weight: 530; }

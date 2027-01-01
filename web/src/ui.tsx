@@ -458,6 +458,7 @@ export function Select({
   name,
   placeholder,
   required,
+  menuMinWidth = 160,
   'aria-label': ariaLabel,
   class: cls,
 }: {
@@ -470,6 +471,7 @@ export function Select({
   name?: string
   placeholder?: string
   required?: boolean
+  menuMinWidth?: number
   'aria-label'?: string
   class?: string
 }) {
@@ -505,7 +507,7 @@ export function Select({
       const vw = window.innerWidth
       const vh = window.innerHeight
       const pad = 8
-      const width = Math.min(Math.max(r.width, 160), vw - pad * 2)
+      const width = Math.min(Math.max(r.width, menuMinWidth), vw - pad * 2)
       let left = r.left
       if (left + width > vw - pad) left = Math.max(pad, vw - pad - width)
       const below = vh - r.bottom - pad

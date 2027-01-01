@@ -90,20 +90,33 @@ function sample(t: number, advance = false): Sample {
 const live = Array.from({ length: 120 }, (_, i) => sample(now() - 120 + i))
 let last = sample(now(), true)
 live.push(last)
+const liveMinRx = (last.rx_bps / 8) * 60
+const liveMinTx = (last.tx_bps / 8) * 60
 const history = Array.from({ length: 1440 }, (_, i) => {
   const t = now() - (1440 - i) * 60
   const factor = Math.max(
-    0.02,
-    0.45 + 0.26 * Math.cos(t / 7900) + 0.09 * Math.cos(t / 200) + 0.07 * Math.sin(t / 420),
+    0.08,
+    Math.min(1, 0.48 + 0.26 * Math.cos(t / 7900) + 0.14 * Math.sin(t / 1300) + 0.08 * Math.cos(t / 240)),
   )
+  const blend = i > 1424 ? (i - 1424) / 16 : 0
+  const rx = 520e6 * factor * (1 - blend) + liveMinRx * blend
+  const tx = 92e6 * factor * (1 - blend) + liveMinTx * blend
   return {
     time: new Date(t * 1000).toISOString(),
-    rx_bytes: Math.round(23e6 * factor),
-    tx_bytes: Math.round(4e6 * factor),
+    rx_bytes: Math.round(rx),
+    tx_bytes: Math.round(tx),
     sampled_seconds: 60,
   }
 })
-let bucket = { time: iso(), rx_bytes: 0, tx_bytes: 0, sampled_seconds: 0 }
+let bucket = {
+  time: iso(),
+  rx_bytes: Math.floor(last.rx_bps / 8),
+  tx_bytes: Math.floor(last.tx_bps / 8),
+  sampled_seconds: 1,
+}
+let wanBreakdownEnabled = false
+let deviceTrafficClearedAt = 0
+let deviceTrafficWANClearedAt = 0
 setInterval(() => {
   last = sample(now(), true)
   live.push(last)
@@ -140,6 +153,63 @@ export function household({ path, body, query }: RequestData) {
   if (path === '/telemetry/history') {
     const n = Number.parseInt(query.get('range') || '') * 60 || 1440
     return { bucket_seconds: 60, points: [...history, bucket].slice(-n) }
+  }
+  if (path === '/traffic/wan-breakdown') {
+    wanBreakdownEnabled = !!body.enabled
+    return { supported: true, enabled: wanBreakdownEnabled, active_flows: wanBreakdownEnabled ? 42 : 0 }
+  }
+  if (path === '/traffic/devices/clear') {
+    const scope = String(body.scope || 'all')
+    if (scope === 'wan') deviceTrafficWANClearedAt = now()
+    else deviceTrafficClearedAt = now()
+    return { cleared: devices.length }
+  }
+  if (path === '/traffic/devices') {
+    const days = Math.max(1, Math.min(30, Number(query.get('days') || 7) || 7))
+    const today = new Date().toISOString().slice(0, 10)
+    const since = new Date(Date.now() - (days - 1) * 86400 * 1000).toISOString().slice(0, 10)
+    const scale = Math.min(days, 7) * 0.65
+    const rows = deviceTrafficClearedAt
+      ? []
+      : devices
+          .filter((d) => d.rx_bytes_est > 0 || d.tx_bytes_est > 0)
+          .map((d, i) => {
+            const rx = Math.round(d.rx_bytes_est * scale)
+            const tx = Math.round(d.tx_bytes_est * scale * (i === 3 ? 5 : 1))
+            const wanFactor = i === 3 ? 0.35 : 0.92
+            const wanRx = deviceTrafficWANClearedAt ? 0 : Math.round(rx * wanFactor)
+            const wanTx = deviceTrafficWANClearedAt ? 0 : Math.round(tx * wanFactor)
+            return {
+              mac: d.mac,
+              ip: d.ip,
+              name: d.alias || d.hostname || d.ip,
+              online: d.online,
+              rx_bytes: rx,
+              tx_bytes: tx,
+              total_bytes: rx + tx,
+              wan_rx_bytes: wanRx,
+              wan_tx_bytes: wanTx,
+              upload_ratio: rx > 0 ? tx / rx : tx > 0 ? 999 : 0,
+              ignore_high_upload: !!(d as Body).ignore_high_upload,
+              possible_local_transfer: i === 3,
+              days_active: Math.min(days, 7),
+              source: d.rate_source === 'port' ? 'wired' : 'wifi',
+            }
+          })
+    return {
+      days,
+      since_date: since,
+      until_date: today,
+      retention_days: 30,
+      tracked_days: Math.min(days, 7),
+      total_rx_bytes: rows.reduce((s, r) => s + r.rx_bytes, 0),
+      total_tx_bytes: rows.reduce((s, r) => s + r.tx_bytes, 0),
+      pcdn_ratio_threshold: 0.8,
+      pcdn_min_upload_mib: 512,
+      export_overdue: false,
+      wan_breakdown: { supported: true, enabled: wanBreakdownEnabled, active_flows: wanBreakdownEnabled ? 42 : 0 },
+      devices: rows,
+    }
   }
   if (path === '/devices') return { devices }
   if (path.startsWith('/devices/')) {

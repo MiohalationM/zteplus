@@ -6,7 +6,6 @@ import {
   ArrowUp,
   Box,
   Cable,
-  ChevronDown,
   ChevronRight,
   Clock3,
   Cpu,
@@ -67,6 +66,7 @@ import {
   names,
   percent,
   Read,
+  Select,
   Selection,
   speed,
   State,
@@ -434,18 +434,14 @@ function Plot({ compact = false }: { compact?: boolean }) {
       }
       side={
         <div class="plot-controls">
-          <div class="speed-unit-pick" title="切换网速显示单位">
-            <select
-              aria-label="网速单位"
-              value={speedUnit}
-              onChange={(e) => setSpeedUnit(e.currentTarget.value as SpeedUnit)}
-            >
-              {SPEED_UNITS.map((opt) => (
-                <option key={opt.value} value={opt.value}>{opt.label}</option>
-              ))}
-            </select>
-            <ChevronDown aria-hidden="true" />
-          </div>
+          <Select
+            class="speed-unit-select"
+            aria-label="网速单位"
+            menuMinWidth={104}
+            value={speedUnit}
+            options={[...SPEED_UNITS]}
+            onChange={(v) => setSpeedUnit(v as SpeedUnit)}
+          />
           <div class="tabs">
             <Selection value={range} />
             {ranges.map((key) => (
