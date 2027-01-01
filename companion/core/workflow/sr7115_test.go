@@ -152,3 +152,53 @@ func TestSR7115SSHOnlyInspectDisambiguatesSharedE3710P(t *testing.T) {
 		})
 	}
 }
+
+func TestSSHOnlyInspectRejectsUnregisteredSharedBaseboardAndKeepsMarketingWebMatch(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		boardType string
+		devModel  string
+	}{
+		{"unregistered SR7999 on shared E3710P", "type       : E3710P\nflag       : 1\n", "ZXSLC SR7999"},
+		{"unregistered carrier E1630 on shared E1630", "type       : E1630\nflag       : 1\n", "ZXHN E1630"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sh := newFakeShell()
+			sh.commands["cat /proc/capability/boardtype 2>/dev/null"] = fakeResult{stdout: tc.boardType, code: 0}
+			sh.commands["sendcmd 1 DB p DevInfo 2>/dev/null"] = fakeResult{stdout: `<Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="` + tc.devModel + `"/></Row></Tbl>`, code: 0}
+			deps := Deps{
+				OpenSSH: func(context.Context, Request) (Transport, error) { return sh, nil },
+				Probe:   func(_ context.Context, _ string, port int, _ time.Duration) bool { return port == SSHPort },
+			}
+			res, err := Inspect(context.Background(), Request{Host: "192.168.5.1", ProfileID: "auto"}, deps, nil)
+			if err != nil {
+				t.Fatalf("Inspect(%s) error: %v", tc.name, err)
+			}
+			if !res.Unregistered || res.ProfileID != "" {
+				t.Fatalf("Inspect(%s) = (profile_id=%q unregistered=%v), want unregistered", tc.name, res.ProfileID, res.Unregistered)
+			}
+		})
+	}
+
+	t.Run("web marketing name keeps sr7115 on shared E3710P when DevInfo probe fails", func(t *testing.T) {
+		sh := newFakeShell()
+		sh.commands["cat /proc/capability/boardtype 2>/dev/null"] = fakeResult{stdout: "type       : E3710P\nflag       : 1\n", code: 0}
+		sh.commands["sendcmd 1 DB p DevInfo 2>/dev/null"] = fakeResult{stdout: "", code: 1}
+		web := &fakeWeb{
+			password:   "test-pw",
+			deviceInfo: WebDeviceInfo{Model: "中兴晴天 BE5100 Pro+", Firmware: "V1.0.0.4B8.8000"},
+		}
+		deps := Deps{
+			NewWeb:  func(Request) WebAPI { return web },
+			OpenSSH: func(context.Context, Request) (Transport, error) { return sh, nil },
+			Probe:   func(_ context.Context, _ string, port int, _ time.Duration) bool { return port == SSHPort },
+		}
+		res, err := Inspect(context.Background(), Request{Host: "192.168.5.1", WebPassword: "test-pw", ProfileID: "auto"}, deps, nil)
+		if err != nil {
+			t.Fatalf("Inspect error: %v", err)
+		}
+		if res.ProfileID != "sr7115" || res.Unregistered {
+			t.Fatalf("Inspect = (profile_id=%q unregistered=%v), want sr7115", res.ProfileID, res.Unregistered)
+		}
+	})
+}

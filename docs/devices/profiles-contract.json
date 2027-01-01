@@ -39,7 +39,10 @@
     {
       "id": "sr7115",
       "board": "SR7115",
-      "aliases": [],
+      "aliases": [
+        "晴天BE5100Pro+",
+        "晴天 BE5100 Pro+"
+      ],
       "min_firmware": "V1.0.0.4B8.8000",
       "support_tier": "full",
       "autostart": "plugininfo"

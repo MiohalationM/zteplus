@@ -313,6 +313,7 @@ var defaultProfiles = []DeviceProfile{
 		DisplayName:      "中兴晴天 BE5100 Pro+（ZXSLC SR7115）",
 		Model:            "晴天 BE5100 Pro+ / ZXSLC SR7115",
 		BoardType:        "SR7115",
+		Aliases:          []string{"晴天BE5100Pro+", "晴天 BE5100 Pro+"},
 		SharedBoardTypes: []string{"E3710P"},
 		DeclaredKeysOnly: true,
 		Keys: []KeyPair{

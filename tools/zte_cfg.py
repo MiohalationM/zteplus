@@ -105,6 +105,7 @@ DEVICE_PROFILES = [
         "display_name": "中兴晴天 BE5100 Pro+（ZXSLC SR7115）",
         "model": "晴天 BE5100 Pro+ / ZXSLC SR7115",
         "board_type": "SR7115",
+        "aliases": ["晴天BE5100Pro+", "晴天 BE5100 Pro+"],
         "shared_board_types": ["E3710P"],
         "declared_keys_only": True,
         "keys": [

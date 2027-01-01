@@ -1164,6 +1164,9 @@ class E2631TContainerRoundTripTests(unittest.TestCase):
         cases = [
             ("ZXSLC SR7115", "", "sr7115"),
             ("晴天 BE5100 Pro+", "", "sr7115"),
+            ("晴天BE5100Pro+", "", "sr7115"),
+            ("晴天 BE5100 Pro+", "type : E3710P\n", "sr7115"),
+            ("晴天BE5100Pro+", "E3710P", "sr7115"),
             ("晴天 BE5100 Pro+ / ZXSLC SR7115", "", "sr7115"),
             ("ZXSLC SR7115", "type : E3710P\n", "sr7115"),
             ("ZXSLC SR7110", "type : E3710P\n", "sr7110"),
@@ -1177,6 +1180,7 @@ class E2631TContainerRoundTripTests(unittest.TestCase):
                 self.assertIsNotNone(got)
                 self.assertEqual(got["id"], want_id)
         self.assertIsNone(zte_cfg.profile_by_board_or_model("中兴晴天 BE5100", ""))
+        self.assertIsNone(zte_cfg.profile_by_board_or_model("中兴晴天 BE5100 Pro+ Max", ""))
 
         self.assertTrue(zte_cfg.profile_accepts_key(sr7115, be5100["keys"][0][0]))
         self.assertTrue(zte_cfg.profile_accepts_shared_board_type(sr7115, "type : E3710P\n"))

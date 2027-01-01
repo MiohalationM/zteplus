@@ -302,6 +302,7 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 				res.SSH.HostKeyFingerprint = strings.TrimSpace(hk.HostKeyFingerprint())
 			}
 			Emit(emit, StepVerify, TotalSteps, "SSH 已登录", firstNonEmpty(res.SSH.User, "root"), LevelInfo, 75)
+			sharedBoardRejected := false
 			if autoProfile {
 				modelHint := ""
 				if res.WebOK {
@@ -313,9 +314,13 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 					sshBoardType = liveBT
 				}
 				matched, ok := ztecfg.ProfileByBoardOrModel(modelHint, liveBT)
-				if (isSharedBoardType(liveBT) || !ok) && !(res.WebOK && ztecfg.HasExplicitBoardCode(webReportedModel)) {
+				_, webModelMatched := ztecfg.ProfileByBoardOrModel(modelHint, "")
+				if (!ok || (isSharedBoardType(liveBT) && !webModelMatched)) && !(res.WebOK && ztecfg.HasExplicitBoardCode(webReportedModel)) {
 					if probed, ok2 := probeTransportProfile(ctx, tr, liveBT); ok2 {
 						matched, ok = probed, true
+					} else if isSharedBoardType(liveBT) {
+						matched, ok = ztecfg.DeviceProfile{}, false
+						sharedBoardRejected = true
 					}
 				}
 				if ok {
@@ -337,7 +342,7 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 					}
 				}
 			}
-			if autoProfile && !profileMatched {
+			if autoProfile && !profileMatched && !sharedBoardRejected {
 				if matched, ok := ztecfg.ProfileByBoardOrModel(res.Model, sshBoardType); ok {
 					profile = matched
 					profileMatched = true

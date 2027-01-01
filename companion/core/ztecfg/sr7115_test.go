@@ -34,7 +34,10 @@ func TestSR7115ProfileMetadataSharedBaseAndIsolation(t *testing.T) {
 	}{
 		{"ZXSLC SR7115", "", "sr7115", true},
 		{"晴天 BE5100 Pro+", "", "sr7115", true},
+		{"晴天BE5100Pro+", "", "sr7115", true},
 		{"中兴晴天 BE5100 Pro+", "", "sr7115", true},
+		{"晴天 BE5100 Pro+", "type       : E3710P\nflag       : 1\n", "sr7115", true},
+		{"晴天BE5100Pro+", "E3710P", "sr7115", true},
 		{"晴天 BE5100 Pro+ / ZXSLC SR7115", "", "sr7115", true},
 		{"ZXSLC SR7115", "type       : E3710P\nflag       : 1\n", "sr7115", true},
 		{"ZXSLC SR7110", "type       : E3710P\nflag       : 1\n", "sr7110", true},
@@ -44,6 +47,7 @@ func TestSR7115ProfileMetadataSharedBaseAndIsolation(t *testing.T) {
 		{"BE5100 Pro+", "", "sr7110", true},
 		{"巡天 BE5100 Pro+", "", "sr7110", true},
 		{"中兴晴天 BE5100", "", "", false},
+		{"中兴晴天 BE5100 Pro+ Max", "", "", false},
 		{"", "SR7110", "sr7110", true},
 	} {
 		got, found := ProfileByBoardOrModel(tc.model, tc.board)
