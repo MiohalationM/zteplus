@@ -70,13 +70,23 @@ const createMarker = pluginLayoutGuard + `if [ ! -e "$m" ]; then
 fi`
 
 func markerCommand(cmd string, lite bool) string {
-	if !lite {
+	return markerCommandFor(cmd, ztecfg.DeviceProfile{LitePlatform: lite})
+}
+
+func markerCommandFor(cmd string, profile ztecfg.DeviceProfile) string {
+	if !profile.LitePlatform {
 		return cmd
 	}
-	return strings.NewReplacer(ConfigPath, LiteDir+"/config.json", ConfigDir, LiteBinDir, PkgDir, LiteDir, PluginRoot, LiteRoot).Replace(cmd)
+	l := liteLayoutFor(profile)
+	return strings.NewReplacer(ConfigPath, l.ConfigPath, ConfigDir, l.BinDir, PkgDir, l.BaseDir, PluginRoot, l.RootDir).Replace(cmd)
 }
+
 func pluginMarkerPresent(ctx context.Context, tr Transport, lite bool) (bool, error) {
-	out, _, code, err := tr.Run(ctx, markerCommand(markerProbe, lite))
+	return pluginMarkerPresentFor(ctx, tr, ztecfg.DeviceProfile{LitePlatform: lite})
+}
+
+func pluginMarkerPresentFor(ctx context.Context, tr Transport, profile ztecfg.DeviceProfile) (bool, error) {
+	out, _, code, err := tr.Run(ctx, markerCommandFor(markerProbe, profile))
 	if err == nil && code == 0 {
 		switch strings.TrimSpace(out) {
 		case "present":
@@ -92,6 +102,10 @@ var errCtlOffline = errors.New("ZTEPlus 本机控制通道无响应")
 var errCtlRejected = errors.New("主程序未确认操作，请检查插件状态和闪存余量")
 
 func persistOfflineMarker(ctx context.Context, tr Transport, present, lite, direct bool) error {
+	return persistOfflineMarkerFor(ctx, tr, present, ztecfg.DeviceProfile{LitePlatform: lite}, direct)
+}
+
+func persistOfflineMarkerFor(ctx context.Context, tr Transport, present bool, profile ztecfg.DeviceProfile, direct bool) error {
 	if present {
 		return nil
 	}
@@ -99,8 +113,8 @@ func persistOfflineMarker(ctx context.Context, tr Transport, present, lite, dire
 		return err
 	}
 	root := PluginRoot
-	if lite {
-		root = LiteRoot
+	if profile.LitePlatform {
+		root = liteLayoutFor(profile).RootDir
 	}
 	free, err := dfBytes(ctx, tr, root)
 	if err != nil || free < FlashFloorBytes+4096 {
@@ -110,7 +124,7 @@ func persistOfflineMarker(ctx context.Context, tr Transport, present, lite, dire
 	if direct {
 		cmd = strings.ReplaceAll(cmd, ".plugins-disabled", ".direct")
 	}
-	_, _, code, err := tr.Run(ctx, markerCommand(cmd, lite))
+	_, _, code, err := tr.Run(ctx, markerCommandFor(cmd, profile))
 	if err != nil || code != 0 {
 		return errors.New("停用标记写入或同步未获确认，请重新查询状态")
 	}
@@ -199,7 +213,14 @@ func RescueSelection(ctx context.Context, req Request, deps Deps, action PluginA
 		}
 		defer release()
 	}
-	marker, err := pluginMarkerPresent(ctx, tr, lite)
+	marker, err := pluginMarkerPresentFor(ctx, tr, profile)
+	if err != nil && isAutoProfileID(req.ProfileID) && isSharedBoardType(bt) {
+		if probed, ok := probeTransportProfile(ctx, tr, bt); ok && !strings.EqualFold(probed.ID, profile.ID) && probed.SupportsLitePlatform() {
+			profile = probed
+			lite = profile.SupportsLitePlatform()
+			marker, err = pluginMarkerPresentFor(ctx, tr, profile)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +240,7 @@ func RescueSelection(ctx context.Context, req Request, deps Deps, action PluginA
 	}
 	result := &PluginRescueResult{Action: action, Marker: marker}
 	if first == nil {
-		if action == PluginStatus && directMarker(ctx, tr, lite) {
+		if action == PluginStatus && directMarkerFor(ctx, tr, profile) {
 			result.Partial = true
 			result.Summary = "存在直连保护标记。请核对原厂网络后再启动主程序。"
 			if checkDirect(ctx, tr, lite) && verifyMainStopped(ctx, tr) == nil {
@@ -236,10 +257,10 @@ func RescueSelection(ctx context.Context, req Request, deps Deps, action PluginA
 			if err := verifyMainStopped(ctx, tr); err != nil {
 				return nil, err
 			}
-			if err := persistOfflineMarker(ctx, tr, marker, lite, false); err != nil {
+			if err := persistOfflineMarkerFor(ctx, tr, marker, profile, false); err != nil {
 				return nil, err
 			}
-			result.Marker, err = pluginMarkerPresent(ctx, tr, lite)
+			result.Marker, err = pluginMarkerPresentFor(ctx, tr, profile)
 			if err != nil || !result.Marker {
 				return nil, errors.New("未核实停用标记，无法确认下次启动是否受保护")
 			}
@@ -261,7 +282,7 @@ func RescueSelection(ctx context.Context, req Request, deps Deps, action PluginA
 		if err != nil {
 			return nil, errors.New("主程序已受理，请求后的状态复核失败，请重新查询")
 		}
-		result.Marker, err = pluginMarkerPresent(ctx, tr, lite)
+		result.Marker, err = pluginMarkerPresentFor(ctx, tr, profile)
 		if err != nil {
 			return nil, err
 		}

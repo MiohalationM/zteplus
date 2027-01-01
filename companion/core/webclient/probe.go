@@ -95,14 +95,38 @@ func probeZTERouterWithClient(ctx context.Context, hc *http.Client, host string)
 		return false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode == http.StatusOK {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes))
+		if err != nil {
+			return false
+		}
+		return isZTELoginTokenReply(body)
+	}
+	if resp.StatusCode != http.StatusNotFound {
 		return false
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes))
+	// Fallback for ZTE Venus Lua firmware (e.g. ZXHN E2633).
+	vTarget := "http://" + hostPort + "/function_module/login_module/login_page/logintoken_lua.lua"
+	vReq, err := http.NewRequestWithContext(ctx, http.MethodGet, vTarget, nil)
 	if err != nil {
 		return false
 	}
-	return isZTELoginTokenReply(body)
+	vReq.Header.Set("User-Agent", UserAgent)
+	vReq.Header.Set("Accept", "application/xml, text/xml, */*")
+	vReq.Header.Set("Connection", "close")
+	vResp, err := hc.Do(vReq)
+	if err != nil {
+		return false
+	}
+	defer vResp.Body.Close()
+	if vResp.StatusCode != http.StatusOK {
+		return false
+	}
+	vBody, err := io.ReadAll(io.LimitReader(vResp.Body, maxProbeBodyBytes))
+	if err != nil {
+		return false
+	}
+	return isVenusLoginTokenReply(vBody)
 }
 
 func isZTELoginTokenReply(body []byte) bool {

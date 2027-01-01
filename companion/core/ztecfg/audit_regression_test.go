@@ -33,7 +33,7 @@ func TestAuditProfileMetadataAndBoundaries(t *testing.T) {
 		{"ZXHN E1630", "E1630"},
 		{"ZXHN E1630", "type : E1630\n"},
 		{"ZXHN E3630", ""},
-		{"ZXHN E2633", ""},
+		{"ZXHN E2639", ""},
 		{"ZXSLC SR1000", ""},
 		{"ZXSLC SR1001", ""},
 		{"BE3600 Pro+", ""},

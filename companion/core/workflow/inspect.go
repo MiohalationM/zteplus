@@ -360,7 +360,7 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 			}
 			if profileMatched {
 				if profile.SupportsLitePlatform() {
-					collectLiteSSHFacts(ctx, tr, res)
+					collectLiteSSHFactsForProfile(ctx, tr, profile, res)
 					sort.SliceStable(res.Facts, func(i, j int) bool { return res.Facts[i].Name < res.Facts[j].Name })
 				} else {
 					if profile.UsesQDUUAutostart() {
@@ -587,6 +587,11 @@ func appendPluginPlatformNotice(res *InspectResult, profile ztecfg.DeviceProfile
 				fmt.Sprintf("%s为 Beta 轻量增强模式（ARM64）：支持持久公钥 SSH 与 ZTEPlus-Lite 轻量面板（加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU）；无 /Plugin 分区且受 /status 与可用内存限制，不含 AI MCP 与原厂底层调优", name))
 			return
 		}
+		if profile.UsesPluginDaemonAutostart() {
+			res.Warnings = append(res.Warnings,
+				fmt.Sprintf("%s为 Beta 轻量增强模式：支持持久公钥 SSH 与 ZTEPlus-Lite 轻量面板（加密 DoT/DoH DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL 与单槽扩展插件，存储于 /tmpapp/permanent/zteplus-lite 并经 /tmpapp/net/pluginDaemon 自启）；受 32 位软浮点与 256 MiB 内存限制，不含 AI MCP 与原厂底层调优", name))
+			return
+		}
 		res.Warnings = append(res.Warnings,
 			fmt.Sprintf("%s为 Beta 轻量增强模式：支持持久公钥 SSH 与 ZTEPlus-Lite 轻量面板（加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU）；受 32 位软浮点与 256 MiB 内存限制，不含 AI MCP 与原厂底层调优", name))
 		return
@@ -648,7 +653,7 @@ func collectConfigBinFacts(xmlDoc []byte, profile ztecfg.DeviceProfile, res *Ins
 					OK:    v == "1",
 				})
 			}
-		} else if profile.SupportsLitePlatform() {
+		} else if profile.SupportsLitePlatform() && !profile.UsesPluginDaemonAutostart() {
 			if v := strings.TrimSpace(fields["OwdptsplugindEnable"]); v != "" {
 				res.Facts = append(res.Facts, SSHFact{
 					Name:  "QDCfg 自启（来自配置）",
@@ -1092,6 +1097,7 @@ func readUpgradeSwitches(ctx context.Context, tr Transport) (map[string]string, 
 	// including tables that only exist on newer firmware.
 	switches := allUpgradeSwitches()
 	seen := make(map[string]bool)
+	confirmedAbsent := make(map[string]bool)
 	for i, first := range switches {
 		table := first[0]
 		if seen[table] {
@@ -1103,13 +1109,17 @@ func readUpgradeSwitches(ctx context.Context, tr Transport) (map[string]string, 
 			return result, fmt.Errorf("读取 %s 失败: %w", table, err)
 		}
 		optionalTable := i >= len(UpgradeSwitches)
-		if optionalTable && (code == 0 || code == 1) && !strings.Contains(out, "<Tbl") {
-			// A missing response can also mean a transient failure. Only a
-			// recognized inventory or legacy firmware can confirm absence.
+		// Venus builds (such as ZXHN E2633) omit the TimeUpgrade table;
+		// allow TimeUpgrade absence ONLY when `sendcmd 1 DB all` explicitly
+		// returns a valid table catalog containing CloudServer without TimeUpgrade.
+		if (optionalTable || table == "TimeUpgrade") && (code == 0 || code == 1) && !strings.Contains(out, "<Tbl") {
 			if absentUpgradeTable(ctx, tr, table) {
+				confirmedAbsent[table] = true
 				continue
 			}
-			return result, fmt.Errorf("无法确认可选升级表 %s 状态，拒绝写入", table)
+			if optionalTable {
+				return result, fmt.Errorf("无法确认可选升级表 %s 状态，拒绝写入", table)
+			}
 		}
 		if code != 0 {
 			return result, fmt.Errorf("读取 %s 失败（rc=%d）", table, code)
@@ -1128,6 +1138,9 @@ func readUpgradeSwitches(ctx context.Context, tr Transport) (map[string]string, 
 		}
 	}
 	for _, sw := range UpgradeSwitches {
+		if confirmedAbsent[sw[0]] {
+			continue
+		}
 		key := sw[0] + "." + sw[2]
 		if _, ok := result[key]; !ok {
 			return result, fmt.Errorf("未能完整读取必需升级开关 %s（行 %s），拒绝写入", key, sw[1])

@@ -62,7 +62,7 @@ func readRemoteAuthorizedKeysFailClosed(ctx context.Context, tr Transport, authP
 			existing []byte
 			dlErr    error
 		)
-		if authPath == liteAuthorizedKeysPath {
+		if isLiteAuthorizedKeysPath(authPath) {
 			existing, dlErr = downloadFileLite(ctx, tr, authPath)
 		} else {
 			existing, dlErr = tr.DownloadBytes(ctx, authPath)
@@ -92,7 +92,7 @@ func restoreAuthorizedKeysWithDetachedCtx(parentCtx context.Context, write Trans
 
 	if existed {
 		fallbackBB := ""
-		if authPath == liteAuthorizedKeysPath {
+		if isLiteAuthorizedKeysPath(authPath) {
 			fallbackBB = BusyBox
 		}
 		var upErr error

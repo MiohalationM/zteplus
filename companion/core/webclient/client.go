@@ -87,6 +87,7 @@ type Client struct {
 	token   string
 	user    string
 	logged  bool
+	venus   bool
 }
 
 // New builds a client. It performs no I/O.
@@ -185,6 +186,44 @@ type response struct {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body io.Reader, contentType string, extra map[string]string) (*response, error) {
+	return c.doInternal(ctx, method, path, body, contentType, extra, true)
+}
+
+func (c *Client) doNoRedirect(ctx context.Context, method, path string, body io.Reader, contentType string, extra map[string]string) (*response, error) {
+	return c.doInternal(ctx, method, path, body, contentType, extra, false)
+}
+
+func (c *Client) absorbHeaders(h http.Header) {
+	for _, raw := range h.Values("Set-Cookie") {
+		for _, pair := range strings.Split(raw, ";") {
+			pair = strings.TrimSpace(pair)
+			if pair == "" {
+				continue
+			}
+			kv := strings.SplitN(pair, "=", 2)
+			if len(kv) != 2 {
+				continue
+			}
+			name := strings.TrimSpace(kv[0])
+			value := strings.TrimSpace(kv[1])
+			if strings.EqualFold(name, "path") || strings.EqualFold(name, "expires") ||
+				strings.EqualFold(name, "domain") || strings.EqualFold(name, "max-age") ||
+				strings.EqualFold(name, "secure") || strings.EqualFold(name, "httponly") ||
+				strings.EqualFold(name, "samesite") {
+				continue
+			}
+			c.cookies[name] = value
+		}
+	}
+	if v := h.Get("x_xsrf_token"); v != "" {
+		c.token = v
+	}
+	if v := h.Get("x-xsrf-token"); v != "" {
+		c.token = v
+	}
+}
+
+func (c *Client) doInternal(ctx context.Context, method, path string, body io.Reader, contentType string, extra map[string]string, followRedirects bool) (*response, error) {
 	full := strings.TrimRight(c.origin, "/") + path
 	parsed, err := url.Parse(full)
 	if err != nil {
@@ -218,7 +257,16 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader, co
 		req.Header.Set(k, v)
 	}
 
-	resp, err := c.http.Do(req)
+	httpClient := c.http
+	if !followRedirects {
+		cloned := *c.http
+		cloned.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		httpClient = &cloned
+	}
+
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -227,32 +275,17 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader, co
 	if err != nil {
 		return nil, err
 	}
-	for _, raw := range resp.Header.Values("Set-Cookie") {
-		for _, pair := range strings.Split(raw, ";") {
-			pair = strings.TrimSpace(pair)
-			if pair == "" {
-				continue
-			}
-			kv := strings.SplitN(pair, "=", 2)
-			if len(kv) != 2 {
-				continue
-			}
-			name := strings.TrimSpace(kv[0])
-			value := strings.TrimSpace(kv[1])
-			if strings.EqualFold(name, "path") || strings.EqualFold(name, "expires") ||
-				strings.EqualFold(name, "domain") || strings.EqualFold(name, "max-age") ||
-				strings.EqualFold(name, "secure") || strings.EqualFold(name, "httponly") ||
-				strings.EqualFold(name, "samesite") {
-				continue
-			}
-			c.cookies[name] = value
+	// Collect Set-Cookie and XSRF tokens across any redirect chain (oldest -> newest).
+	var hops []*http.Response
+	for cur := resp; cur != nil; {
+		hops = append(hops, cur)
+		if cur.Request == nil {
+			break
 		}
+		cur = cur.Request.Response
 	}
-	if v := resp.Header.Get("x_xsrf_token"); v != "" {
-		c.token = v
-	}
-	if v := resp.Header.Get("x-xsrf-token"); v != "" {
-		c.token = v
+	for i := len(hops) - 1; i >= 0; i-- {
+		c.absorbHeaders(hops[i].Header)
 	}
 	return &response{status: resp.StatusCode, headers: resp.Header, body: data}, nil
 }
@@ -266,15 +299,20 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader, co
 //     Password=sha256hex(password+logintoken).
 func (c *Client) Login(ctx context.Context, password string) error {
 	c.logged = false
+	c.venus = false
 	if strings.TrimSpace(password) == "" {
 		return errors.New("webclient: admin password must not be empty")
 	}
-	if _, err := c.do(ctx, http.MethodGet, "/", nil, "", nil); err != nil {
+	rootResp, err := c.do(ctx, http.MethodGet, "/", nil, "", nil)
+	if err != nil {
 		return fmt.Errorf("webclient: cannot reach %s: %w", c.origin, err)
 	}
 	resp, err := c.do(ctx, http.MethodGet, "/?_type=loginsceneData&_tag=login_token_json", nil, "", nil)
 	if err != nil {
 		return fmt.Errorf("webclient: login token request failed: %w", err)
+	}
+	if resp.status == http.StatusNotFound && isVenusLandingPage(rootResp.body) {
+		return c.loginVenus(ctx, rootResp.body, password)
 	}
 	if resp.status != http.StatusOK {
 		return fmt.Errorf("webclient: login token request returned HTTP %d", resp.status)
@@ -490,6 +528,9 @@ func (c *Client) DeviceInfo(ctx context.Context) (DeviceInfo, error) {
 	if !c.logged {
 		return DeviceInfo{}, ErrNotAuthenticated
 	}
+	if c.venus {
+		return c.deviceInfoVenus(ctx)
+	}
 	info := DeviceInfo{Fields: map[string]string{}}
 	tags := []struct{ kind, tag string }{
 		{"vueData", "vue_nowversion_lua"},
@@ -527,7 +568,7 @@ func (c *Client) DeviceInfo(ctx context.Context) (DeviceInfo, error) {
 		return DeviceInfo{}, fmt.Errorf("webclient: device info unavailable: %w", lastErr)
 	}
 	info.Model = firstField(info.Fields, "ModelName", "DevModel", "ProductName", "Model", "DevType", "BoardType")
-	info.Firmware = firstField(info.Fields, "SoftwareVer", "SoftVersion", "SoftVer", "Version", "SWVersion", "CfgVersion")
+	info.Firmware = exactField(info.Fields, "SoftwareVer", "SoftwareVersion", "SoftVersion", "SoftVer", "SWVersion", "SWVer", "Version", "CfgVersion")
 	info.Hardware = firstField(info.Fields, "HardwareVer", "HardVersion", "HWVersion", "HwVersion")
 	info.Serial = firstField(info.Fields, "SerialNumber", "SN", "SerialNo")
 
@@ -542,13 +583,20 @@ func (c *Client) DeviceInfo(ctx context.Context) (DeviceInfo, error) {
 	return info, nil
 }
 
-func firstField(fields map[string]string, names ...string) string {
+func exactField(fields map[string]string, names ...string) string {
 	for _, n := range names {
 		for k, v := range fields {
 			if strings.EqualFold(k, n) && v != "" {
 				return v
 			}
 		}
+	}
+	return ""
+}
+
+func firstField(fields map[string]string, names ...string) string {
+	if s := exactField(fields, names...); s != "" {
+		return s
 	}
 	// Fall back to a substring scan so firmware/model renames still resolve.
 	for _, n := range names {
@@ -575,6 +623,9 @@ func firstField(fields map[string]string, names ...string) string {
 func (c *Client) DownloadConfig(ctx context.Context) ([]byte, error) {
 	if !c.logged {
 		return nil, ErrNotAuthenticated
+	}
+	if c.venus {
+		return c.downloadConfigVenus(ctx)
 	}
 	for _, tag := range []string{"vue_loadprevent_data", "vue_cloudupload_data", "vue_dereset_data"} {
 		form := url.Values{}
@@ -630,6 +681,9 @@ func (c *Client) UploadConfig(ctx context.Context, blob []byte) error {
 	}
 	if len(blob) < 8 || !bytes.Equal(blob[0:4], []byte{0x01, 0x02, 0x03, 0x04}) {
 		return fmt.Errorf("%w: refusing to upload a payload that is not a Type-4 container", ErrUnexpectedPayload)
+	}
+	if c.venus {
+		return c.uploadConfigVenus(ctx, blob)
 	}
 	form := url.Values{}
 	if c.token != "" {

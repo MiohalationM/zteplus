@@ -466,6 +466,23 @@
     return { version: ver, platform: plat };
   }
 
+  function isPluginDaemonLiteInspect(ins) {
+    if (!ins) { return false; }
+    if (String(ins.profile_id || "").toLowerCase() === "e2633") { return true; }
+    if (typeof resolveEffectiveCapabilities === "function") {
+      var caps = resolveEffectiveCapabilities(ins);
+      if (caps && String(caps.ssh_authorized_keys_path || "").indexOf("/tmpapp/") === 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function flashMountForInspect(ins) {
+    if (!ins || ins.support_tier !== "lite_beta") { return "/Plugin"; }
+    return isPluginDaemonLiteInspect(ins) ? "/tmpapp" : "/status";
+  }
+
   function buildEnvStampText() {
     var meta = readBootMeta();
     var parts = [];
@@ -477,7 +494,7 @@
       if (modelLabel) { parts.push(modelLabel); }
       if (ins.firmware) { parts.push(ins.firmware); }
       if (typeof ins.plugin_free_bytes === "number" && ins.plugin_free_bytes > 0) {
-        var mount = (ins.support_tier === "lite_beta") ? "/status" : "/Plugin";
+        var mount = flashMountForInspect(ins);
         parts.push(mount + " 余 " + (ins.plugin_free_bytes / (1024 * 1024)).toFixed(2) + " MiB");
       }
     }
@@ -603,7 +620,7 @@
       var safeFw = sanitizeClientFirmware(ins.firmware);
       if (safeFw) { parts.push(safeFw); }
       if (typeof ins.plugin_free_bytes === "number" && ins.plugin_free_bytes > 0) {
-        var mount = (ins.support_tier === "lite_beta") ? "/status" : "/Plugin";
+        var mount = flashMountForInspect(ins);
         parts.push(mount + " 余 " + (ins.plugin_free_bytes / (1024 * 1024)).toFixed(2) + " MiB");
       }
     }
@@ -1776,13 +1793,15 @@
 
   function defaultCapabilitiesForTier(tier, profileId) {
     if (tier === "lite_beta") {
-      var isArm64Lite = String(profileId || "").toLowerCase() === "sr6110" || String(profileId || "").toLowerCase() === "sr6211";
+      var lowPid = String(profileId || "").toLowerCase();
+      var isArm64Lite = lowPid === "sr6110" || lowPid === "sr6211";
+      var isPluginDaemonLite = lowPid === "e2633";
       return {
         tier: "lite_beta",
         can_plugin_rescue: true,
         can_ssh: true,
         can_manage_ssh_keys: true,
-        ssh_authorized_keys_path: "/status/zteplus-lite/ssh/authorized_keys",
+        ssh_authorized_keys_path: isPluginDaemonLite ? "/tmpapp/permanent/zteplus-lite/ssh/authorized_keys" : "/status/zteplus-lite/ssh/authorized_keys",
         can_install: true,
         install_product: isArm64Lite ? "zteplus-lite-arm64" : "zteplus-lite",
         lite_artifact_name: isArm64Lite ? "zteplus-lite-arm64.xz" : "zteplus-lite-arm5.xz",
@@ -1937,7 +1956,7 @@
       if (rawSel === "sr6001t" || rawSel === "e2631t") {
         return defaultCapabilitiesForTier("tier1_config", rawSel);
       }
-      if (rawSel === "e2631" || rawSel === "sr6105" || rawSel === "sr6110" || rawSel === "sr6211") {
+      if (rawSel === "e2631" || rawSel === "e2633" || rawSel === "sr6105" || rawSel === "sr6110" || rawSel === "sr6211") {
         return defaultCapabilitiesForTier("lite_beta", rawSel);
       }
       if (rawSel === "be5100" || rawSel === "sr7011" || rawSel === "sr7110" || rawSel === "sr7115" || rawSel === "sr7310" || rawSel === "sr7410" || rawSel === "sr7420" || rawSel === "sr1010") {
@@ -1991,8 +2010,11 @@
 
     var descEl = $("install-card-desc");
     if (descEl) {
+      var liteDir = (caps && String(caps.ssh_authorized_keys_path || "").indexOf("/tmpapp/") === 0)
+        ? "/tmpapp/permanent/zteplus-lite"
+        : "/status/zteplus-lite";
       descEl.textContent = isLite
-        ? "在 /status/zteplus-lite 隔离目录安装轻量增强控制台，不修改原厂系统分区。"
+        ? "在 " + liteDir + " 隔离目录安装轻量增强控制台，不修改原厂系统分区。"
         : (caps && !caps.can_install
           ? capabilityBlockedReason(caps)
           : "在路由器扩展空间安装增强控制台，不修改原厂系统分区。");
@@ -2156,10 +2178,12 @@
     var telnetOpen = !!(d && d.telnet && d.telnet.enabled);
     var restoreCfgVal = $("restoreConfig") ? $("restoreConfig").value.trim() : "";
     var switches = (d && Array.isArray(d.upgrade_switches)) ? d.upgrade_switches : [];
-    var upgradeAllLocked = upgradeSwitchesComplete(switches) && switches.every(function (sw) { return sw.value === "0"; });
+    var upgradeAllLocked = upgradeSwitchesComplete(switches, d) && switches.every(function (sw) { return sw.value === "0"; });
 
     var stdBtns = document.querySelectorAll('button[data-action="restore-standard"]');
     var liteBeta = isLiteBeta(d);
+    var liteMount = flashMountForInspect(d);
+    var liteDir = isPluginDaemonLiteInspect(d) ? "/tmpapp/permanent/zteplus-lite" : "/status/zteplus-lite";
     var panelDefAbsent = loggedIn && !zteInstalled && !zteRunning && (liteBeta ? sshAuthed : (sshAuthed || !sshOpen));
     for (var s = 0; s < stdBtns.length; s++) {
       var sb = stdBtns[s];
@@ -2172,7 +2196,7 @@
       } else if (liteBeta && !sshAuthed && !zteInstalled && !zteRunning) {
         sb.textContent = "仅卸载面板（清理残留）";
         sb.disabled = !!state.busy;
-        sb.title = "未通过 SSH 读取 /status，若面板崩溃或重装提示空间不足可点此清理 /status/zteplus-lite";
+        sb.title = "未通过 SSH 读取 " + liteMount + "，若面板崩溃或重装提示空间不足可点此清理 " + liteDir;
       } else {
         sb.textContent = "仅卸载面板（免重启）";
         sb.disabled = !!state.busy;
@@ -2251,8 +2275,11 @@
     }
   }
 
-  function upgradeSwitchesComplete(switches) {
-    return ["CloudServer.AutoUpgrade", "CloudServer.ScheduledUpgrade", "TimeUpgrade.TimerSwitch", "Upgrade.UpgradeUserCfgEn"].every(function (key) {
+  function upgradeSwitchesComplete(switches, data) {
+    var required = isPluginDaemonLiteInspect(data)
+      ? ["CloudServer.AutoUpgrade", "CloudServer.ScheduledUpgrade", "CloudServer.RandomUpgrade", "Upgrade.UpgradeUserCfgEn"]
+      : ["CloudServer.AutoUpgrade", "CloudServer.ScheduledUpgrade", "TimeUpgrade.TimerSwitch", "Upgrade.UpgradeUserCfgEn"];
+    return required.every(function (key) {
       return switches.some(function (sw) { return sw.table + "." + sw.field === key && typeof sw.value === "string" && sw.value !== ""; });
     });
   }
@@ -2359,7 +2386,9 @@
         : (sshAuthed ? "Lite SSH 已就绪（可选安装轻量面板）" : "支持 ZTEPlus-Lite（Beta）轻量增强");
       text.textContent = isLiteARM64Product(liteCaps)
         ? "已适配 ARM64 轻量版（ZTEPlus-Lite ARM64 Beta）：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存与 /status 空间限制，不含 AI 原厂调优。"
-        : "已适配 E2631 轻量版：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存限制，不含 AI 原厂调优。";
+        : (isPluginDaemonLiteInspect(data)
+          ? "已适配 E2633 轻量增强（ZTEPlus-Lite Beta）：包含持久公钥 SSH、加密 DoT/DoH DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL 与单槽扩展插件，存储于 /tmpapp/permanent/zteplus-lite 并经 /tmpapp/net/pluginDaemon 自启。受 32 位软浮点与内存限制，不含 AI MCP 与原厂调优。"
+          : "已适配 E2631 轻量版：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存限制，不含 AI 原厂调优。");
       if (!zteRunning) {
         $("preset-full").classList.add("recommended");
       }
@@ -2795,7 +2824,7 @@
         if (data.upgrade_switches[i].value !== "0") { openSwitches++; }
       }
     }
-    var incomplete = totalSwitches > 0 && !upgradeSwitchesComplete(data.upgrade_switches);
+    var incomplete = totalSwitches > 0 && !upgradeSwitchesComplete(data.upgrade_switches, data);
     var upgLabel = incomplete ? "读取不完整" : totalSwitches === 0
       ? (sshAuthed ? "未读取" : "需 SSH 检测")
       : (openSwitches === 0 ? ("已全部关闭 (" + totalSwitches + "/" + totalSwitches + ")") : ("开启 (" + openSwitches + "/" + totalSwitches + " 项)"));

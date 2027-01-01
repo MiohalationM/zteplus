@@ -20,7 +20,7 @@ func TestInspectAutoUnregisteredDoesNotFallbackToBE5100(t *testing.T) {
 	}{
 		{"AX5400 Pro E3630", "ZXHN E3630", "V1.0.0.10B5.0000"},
 		{"Nebula SR1000", "ZXSLC SR1000", "V1.0.0.6B6.8000"},
-		{"China Mobile E2633", "ZXHN E2633", "V1.0.9"},
+		{"Unregistered E2639", "ZXHN E2639", "V1.0.9"},
 		{"Carrier E1630", "ZXHN E1630", "V1.0.0.1B1.8000"},
 		{"Unregistered BE3600 Pro+", "BE3600 Pro+", "V1.0.0.1B2.8000"},
 	} {

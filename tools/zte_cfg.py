@@ -261,11 +261,31 @@ DEVICE_PROFILES = [
         "lite_platform": True,
         "autostart_mode": "owdpts",
     },
+    {
+        "id": "e2633",
+        "display_name": "中兴巡天 AX3000（ZXHN E2633）",
+        "model": "AX3000 / ZXHN E2633",
+        "board_type": "E2633",
+        "aliases": ["ZXHN E2633", "E2633_YD_UBUS"],
+        "shared_board_types": ["E1630"],
+        "keys": [("E2633Key0238002E", "E2633Iv0238002E")],
+        "declared_keys_only": True,
+        "chunk_size": 65536,
+        "firmware_min": "V1.0.9",
+        "telnet_table": "TelnetCfg",
+        "port_control_table": "PortControl",
+        "port_control_server": "TELNET",
+        "no_plugin_platform": True,
+        "lite_platform": True,
+        "autostart_mode": "plugindaemon",
+        "telnet_port_enable": True,
+    },
 ]
 
 _EXPLICIT_BOARD_RE = re.compile(r"\b(?:SR|E)\d{4}(?:[A-Z0-9]|_[A-Z0-9])*\b", re.ASCII)
 _MARKETING_MODEL_RE = re.compile(r"\b(?:AX|BE)\d{4}[A-Z0-9+_-]*", re.ASCII)
 _FIRMWARE_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)\.(\d+)([A-Za-z]*)(\d*)\.(\d+)$", re.ASCII)
+_SHORT_FIRMWARE_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)$", re.ASCII)
 _DEVINFO_TBL_RE = re.compile(r'<Tbl\b[^>]*\bname="DevInfo"[^>]*>.*?</Tbl>', re.DOTALL)
 _DM_TAG_RE = re.compile(r"""<DM\b(?:[^>"']|"[^"]*"|'[^']*')*>""")
 _XML_NAME_ATTR_RE = re.compile(r'\sname="([^"]+)"')
@@ -581,29 +601,47 @@ def profile_by_key(key_str):
 
 
 def parse_firmware(value):
-    """Convert a stock version string into a comparable 7-int tuple, or None."""
-    m = _FIRMWARE_RE.match((value or "").strip())
-    if not m:
-        return None
-    nums = []
-    for i in (1, 2, 3, 4, 6, 7):
-        digits = m.group(i).lstrip("0") or "0"
-        # Match Go's atoi limit without converting unbounded input.
-        if len(digits) > 10:
-            return None
-        number = int(digits)
-        if number > 1 << 30:
-            return None
-        nums.append(number)
-    nums.insert(4, ord(m.group(5)[0].upper()) if m.group(5) else 0)
-    return tuple(nums)
+    """Convert a stock version string into a comparable tuple, or None.
+
+    Retail 4B8+ builds return a 7-int tuple; 3-segment Venus builds (such as
+    V1.0.9 on ZXHN E2633) return a 3-int tuple so the two families never
+    cross-compare as compatible.
+    """
+    text = (value or "").strip()
+    m = _FIRMWARE_RE.match(text)
+    if m:
+        nums = []
+        for i in (1, 2, 3, 4, 6, 7):
+            digits = m.group(i).lstrip("0") or "0"
+            # Match Go's atoi limit without converting unbounded input.
+            if len(digits) > 10:
+                return None
+            number = int(digits)
+            if number > 1 << 30:
+                return None
+            nums.append(number)
+        nums.insert(4, ord(m.group(5)[0].upper()) if m.group(5) else 0)
+        return tuple(nums)
+    sm = _SHORT_FIRMWARE_RE.match(text)
+    if sm:
+        nums = []
+        for i in (1, 2, 3):
+            digits = sm.group(i).lstrip("0") or "0"
+            if len(digits) > 10:
+                return None
+            number = int(digits)
+            if number > 1 << 30:
+                return None
+            nums.append(number)
+        return tuple(nums)
+    return None
 
 
 def compare_firmware(current, minimum):
     """Return -1, 0, or +1 comparing two stock firmware strings."""
     cur = parse_firmware(current)
     req = parse_firmware(minimum)
-    if cur is None or req is None:
+    if cur is None or req is None or len(cur) != len(req):
         a = (current or "").strip().lower()
         b = (minimum or "").strip().lower()
         return -1 if a < b else (1 if a > b else 0)
@@ -611,11 +649,11 @@ def compare_firmware(current, minimum):
 
 
 def firmware_supported(version, minimum=FIRMWARE_MIN):
-    """Return True if version is at or above minimum."""
+    """Return True if version matches minimum's version family and is >= minimum."""
     eff_min = (minimum or "").strip() or FIRMWARE_MIN
     current = parse_firmware(version)
     required = parse_firmware(eff_min)
-    return current is not None and required is not None and current >= required
+    return current is not None and required is not None and len(current) == len(required) and current >= required
 
 
 def keys_for_profile(profile_id=None):

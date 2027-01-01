@@ -1247,10 +1247,10 @@ func openWriteTransportWithTelnetPassword(ctx context.Context, req Request, deps
 }
 
 // postRebootFlashReadyCmd is a zero-flash-wear BusyBox-safe barrier run once
-// right after a Telnet-enabling reboot. It checks whether /Plugin, /status, or
-// /owdptsplugin/bin is mounted read-only and calls sync to drain any cold-boot
-// SPI-NAND/JFFS2 write contention before Dropbear upload begins.
-const postRebootFlashReadyCmd = `({ if [ -d /owdptsplugin/bin ]; then echo NEED_BIN; fi; } && awk '$2=="/Plugin"||$2=="/status"||$2=="/owdptsplugin/bin"{print $2,$4}' /proc/mounts && sync && echo READY) 2>/dev/null`
+// right after a Telnet-enabling reboot. It checks whether /Plugin, /status,
+// /owdptsplugin/bin, or /tmpapp is mounted read-only and calls sync to drain
+// any cold-boot SPI-NAND/JFFS2 write contention before Dropbear upload begins.
+const postRebootFlashReadyCmd = `({ if [ -d /owdptsplugin/bin ]; then echo NEED_BIN; fi; } && awk '$2=="/Plugin"||$2=="/status"||$2=="/owdptsplugin/bin"||$2=="/tmpapp"{print $2,$4}' /proc/mounts && sync && echo READY) 2>/dev/null`
 
 func checkFlashReady(out, profileID string) error {
 	mounts := map[string]string{}
@@ -1279,19 +1279,20 @@ func checkFlashReady(out, profileID string) error {
 	}
 	profile, known := ztecfg.ProfileByID(profileID)
 	if !known {
-		plugin, status := check("/Plugin"), check("/status")
-		if plugin == nil || status == nil {
+		plugin, status, tmpapp := check("/Plugin"), check("/status"), check("/tmpapp")
+		if plugin == nil || status == nil || tmpapp == nil {
 			return nil
 		}
-		return errors.Join(plugin, status)
+		return errors.Join(plugin, status, tmpapp)
 	}
 	if !profile.SupportsLitePlatform() {
 		return check("/Plugin")
 	}
-	if err := check("/status"); err != nil {
+	layout := liteLayoutFor(profile)
+	if err := check(layout.RootDir); err != nil {
 		return err
 	}
-	if needBin || mounts["/owdptsplugin/bin"] != "" {
+	if !layout.PluginDaemonMode && (needBin || mounts["/owdptsplugin/bin"] != "") {
 		return check("/owdptsplugin/bin")
 	}
 	return nil

@@ -712,7 +712,11 @@ func liteInstallFlashPeak(liteXZLen, caPeakBytes, adsGZLen int64) int64 {
 // A failed or interrupted transfer must not truncate the active file.
 // SSH UploadBytes verifies the .tmp file before a same-filesystem rename.
 func stageAndInstallLiteBinary(ctx context.Context, tr Transport, data []byte) error {
-	return liteCheckedUpload(ctx, tr, LiteBinaryXZ, data, 0644)
+	return stageAndInstallLiteBinaryFor(ctx, tr, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true}), data)
+}
+
+func stageAndInstallLiteBinaryFor(ctx context.Context, tr Transport, l liteLayout, data []byte) error {
+	return liteCheckedUploadFor(ctx, tr, l, l.BinaryXZ, data, 0644)
 }
 
 func startEphemeralFileServer(host string, data []byte) (string, func(), error) {
@@ -1326,6 +1330,10 @@ func uploadFileLiteWithBusyBox(ctx context.Context, tr Transport, host, remotePa
 		if err := liteCheckUploadSpace(ctx, tr, len(data)); err != nil {
 			return err
 		}
+	} else if strings.HasPrefix(remotePath, LitePluginDaemonRoot+"/") {
+		if err := liteUploadSpaceCheckFor(ctx, tr, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true, AutostartMode: "plugindaemon"}), len(data)); err != nil {
+			return err
+		}
 	}
 	if _, isSSH := tr.(*sshclient.Client); isSSH {
 		return tr.UploadBytes(ctx, remotePath, data, perm)
@@ -1368,6 +1376,16 @@ func uploadFileLiteWithBusyBox(ctx context.Context, tr Transport, host, remotePa
 			curlCmd := fmt.Sprintf("curl -sS --connect-timeout %d --max-time %d -o %s %s",
 				liteCurlConnectSeconds, liteCurlMaxSeconds, shellQuote(tmp), shellQuote(url))
 			curlOut, curlErrOut, curlCode, curlErr := runWithMinTimeout(ctx, tr, curlCmd, liteTelnetCurlTimeout)
+			// Venus BusyBox builds (such as ZXHN E2633) omit curl but ship
+			// BusyBox wget. When curl is absent (rc=127), try bounded wget
+			// against the still-open ephemeral server before closing it.
+			if curlErr == nil && curlCode == 127 {
+				wgetCmd := fmt.Sprintf(
+					"(wget -q -O %s %s </dev/null >/dev/null 2>&1 & wp=$!; i=0; while kill -0 \"$wp\" 2>/dev/null; do [ \"$i\" -ge %d ] && { kill \"$wp\" 2>/dev/null; sleep 1; kill -9 \"$wp\" 2>/dev/null; exit 124; }; sleep 1; i=$((i+1)); done; wait \"$wp\")",
+					shellQuote(tmp), shellQuote(url), liteCurlMaxSeconds,
+				)
+				curlOut, curlErrOut, curlCode, curlErr = runWithMinTimeout(ctx, tr, wgetCmd, liteTelnetCurlTimeout)
+			}
 			if closeFn != nil {
 				closeFn()
 			}
@@ -1607,7 +1625,11 @@ func downloadFileLiteWithBusyBox(ctx context.Context, tr Transport, remotePath, 
 }
 
 func readLiteCompanionMeta(ctx context.Context, tr Transport) (*liteCompanionMeta, error) {
-	raw, err := downloadFileLite(ctx, tr, LiteMetaPath)
+	return readLiteCompanionMetaFor(ctx, tr, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true}))
+}
+
+func readLiteCompanionMetaFor(ctx context.Context, tr Transport, l liteLayout) (*liteCompanionMeta, error) {
+	raw, err := downloadFileLite(ctx, tr, l.MetaPath)
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
 		return nil, err
 	}
@@ -1622,11 +1644,15 @@ func readLiteCompanionMeta(ctx context.Context, tr Transport) (*liteCompanionMet
 }
 
 func writeLiteCompanionMeta(ctx context.Context, tr Transport, host string, m liteCompanionMeta) error {
+	return writeLiteCompanionMetaFor(ctx, tr, host, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true}), m)
+}
+
+func writeLiteCompanionMetaFor(ctx context.Context, tr Transport, host string, l liteLayout, m liteCompanionMeta) error {
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
-	return uploadFileLite(ctx, tr, host, LiteMetaPath, append(data, '\n'), 0o600)
+	return uploadFileLite(ctx, tr, host, l.MetaPath, append(data, '\n'), 0o600)
 }
 
 func readQDCfgFields(ctx context.Context, tr Transport) map[string]string {
@@ -1660,7 +1686,11 @@ func setLiteAutostart(ctx context.Context, tr Transport, val string) error {
 }
 
 func readLiteInstallRecord(ctx context.Context, tr Transport) (*installRecord, error) {
-	raw, err := downloadFileLite(ctx, tr, LiteRecordPath)
+	return readLiteInstallRecordFor(ctx, tr, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true}))
+}
+
+func readLiteInstallRecordFor(ctx context.Context, tr Transport, l liteLayout) (*installRecord, error) {
+	raw, err := downloadFileLite(ctx, tr, l.RecordPath)
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
 		return nil, err
 	}
@@ -1675,8 +1705,12 @@ func readLiteInstallRecord(ctx context.Context, tr Transport) (*installRecord, e
 }
 
 func readLiteHostKeyFingerprint(ctx context.Context, tr Transport) (string, error) {
+	return readLiteHostKeyFingerprintFor(ctx, tr, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true}))
+}
+
+func readLiteHostKeyFingerprintFor(ctx context.Context, tr Transport, l liteLayout) (string, error) {
 	cmd := fmt.Sprintf(`[ -s %s ] && %s/bin/dropbearkey -y -f %s 2>/dev/null`,
-		shellQuote(liteHostKeyPath), shellQuote(LiteRunDir), shellQuote(liteHostKeyPath))
+		shellQuote(l.HostKeyPath), shellQuote(l.RunDir), shellQuote(l.HostKeyPath))
 	out, _, code, err := tr.Run(ctx, cmd)
 	if err != nil || code != 0 {
 		return "", fmt.Errorf("dropbearkey -y failed")
@@ -1718,7 +1752,7 @@ func stopLiteDropbearCmd(detached bool) string {
 // across /proc/[0-9]*/exe once (instead of forking per PID on slow ARMv5)
 // when readlink is absent, and match daemon, supervisor, and plugin cmdline
 // arguments with POSIX case.
-const liteStoppedCheck = `test -r /proc/self/cmdline||exit 1;t=$(printf '\t');n=$(printf '\n_');n=${n%_};r=0;l=0;command -v readlink >/dev/null 2>&1&&r=1||{ command -v ls >/dev/null 2>&1&&l=1||:;};[ "$r$l" = 01 ]&&{ ls -l /proc/[0-9]*/exe 2>/dev/null|while IFS= read -r e;do case "$e" in *" -> "*) case "${e#* -> }" in /tmp/zteplus-lite/bin/zteplus-lite*|*/rpkg-v1/*) exit 1;;esac;;esac;done||exit 1;};for d in /proc/[0-9]*;do [ -d "$d" ]||continue;[ "$r" = 1 ]&&case "$(readlink "$d/exe" 2>/dev/null)" in /tmp/zteplus-lite/bin/zteplus-lite*|*/rpkg-v1/*) exit 1;;esac;p=${d##*/};[ "$p" != "$$" ]&&[ "$p" != "$PPID" ]&&[ -r "$d/cmdline" ]||continue;a=$(tr "\000" "\n"<"$d/cmdline" 2>/dev/null|sed -n "1,2p");[ -n "$a" ]||continue;case "$a" in *"$n"*) a0=${a%%"$n"*};a1=${a#*"$n"};;*) a0=$a;a1=;;esac;for g in "$a0" "$a1";do case "$g" in /tmp/zteplus-lite/supervise.sh|/tmp/zteplus-lite/bin/zteplus-lite) exit 1;;/*/rpkg-v1/*) case "$g" in *" "*|*"$t"*) ;;*) exit 1;;esac;;esac;done;done;true`
+const liteStoppedCheck = `test -r /proc/self/cmdline||exit 1;t=$(printf '\t');n=$(printf '\n_');n=${n%_};r=0;l=0;type readlink >/dev/null 2>&1&&r=1||{ type ls >/dev/null 2>&1&&l=1||:;};[ "$r$l" = 01 ]&&{ ls -l /proc/[0-9]*/exe 2>/dev/null|while IFS= read -r e;do case "$e" in *" -> "*) case "${e#* -> }" in /tmp/zteplus-lite/bin/zteplus-lite*|*/rpkg-v1/*) exit 1;;esac;;esac;done||exit 1;};for d in /proc/[0-9]*;do [ -d "$d" ]||continue;[ "$r" = 1 ]&&case "$(readlink "$d/exe" 2>/dev/null)" in /tmp/zteplus-lite/bin/zteplus-lite*|*/rpkg-v1/*) exit 1;;esac;p=${d##*/};[ "$p" != "$$" ]&&[ "$p" != "$PPID" ]&&[ -r "$d/cmdline" ]||continue;a=$(tr "\000" "\n"<"$d/cmdline" 2>/dev/null|sed -n "1,2p");[ -n "$a" ]||continue;case "$a" in *"$n"*) a0=${a%%"$n"*};a1=${a#*"$n"};;*) a0=$a;a1=;;esac;for g in "$a0" "$a1";do case "$g" in /tmp/zteplus-lite/supervise.sh|/tmp/zteplus-lite/bin/zteplus-lite) exit 1;;/*/rpkg-v1/*) case "$g" in *" "*|*"$t"*) ;;*) exit 1;;esac;;esac;done;done;true`
 
 func stopLiteDaemonBody() string {
 	return `[ -x /status/zteplus-lite/bin/stop.sh ]&&/bin/sh /status/zteplus-lite/bin/stop.sh 2>/dev/null||:; ` +
@@ -1761,7 +1795,11 @@ func stopLiteDaemonCmd() string {
 // telnetd line buffer, and bounds each step with liteTelnetWriteTimeout (25s)
 // so single-core ARMv5 devices never trip the 10s default Telnet timeout.
 func runLiteStopDaemon(ctx context.Context, tr Transport) (string, string, int, error) {
-	script := []byte("#!/bin/sh\n" + stopLiteDaemonBody() + "\n")
+	return runLiteStopDaemonFor(ctx, tr, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true}))
+}
+
+func runLiteStopDaemonFor(ctx context.Context, tr Transport, l liteLayout) (string, string, int, error) {
+	script := []byte("#!/bin/sh\n" + l.stopDaemonBody() + "\n")
 	if err := uploadFileLite(ctx, tr, "", liteStopScriptPath, script, 0o700); err != nil {
 		if ctx.Err() != nil {
 			return "", "", 1, ctx.Err()
@@ -1769,7 +1807,7 @@ func runLiteStopDaemon(ctx context.Context, tr Transport) (string, string, int, 
 		if _, isTelnet := tr.(*telnet.Client); isTelnet {
 			return "", "", 1, err
 		}
-		return runWithMinTimeout(ctx, tr, stopLiteDaemonCmd(), liteTelnetWriteTimeout)
+		return runWithMinTimeout(ctx, tr, l.stopDaemonCmd(), liteTelnetWriteTimeout)
 	}
 	out, stderr, code, err := runWithMinTimeout(ctx, tr, liteStopRunCmd(), liteTelnetWriteTimeout)
 	if err != nil || code != 0 {
@@ -1871,19 +1909,24 @@ func liteResidueCheckCommand() string {
 // /status/zteplus-lite/bin and /tmp/zteplus-lite/bin/zteplus-lite are gone.
 // It fails closed on non-zero exit status, missing fields, or invalid values.
 func checkLiteResidue(ctx context.Context, tr Transport) ([]string, error) {
+	return checkLiteResidueFor(ctx, tr, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true}))
+}
+
+func checkLiteResidueFor(ctx context.Context, tr Transport, l liteLayout) ([]string, error) {
 	var (
 		out  string
 		code int
 		err  error
 	)
+	checkCmd := l.residueCheckCmd()
 	if _, isTelnet := tr.(*telnet.Client); isTelnet {
-		script := []byte("#!/bin/sh\n" + liteResidueCheckCommand() + "\n")
+		script := []byte("#!/bin/sh\n" + checkCmd + "\n")
 		if upErr := uploadFileLite(ctx, tr, "", liteResidueScriptPath, script, 0o700); upErr != nil {
 			return nil, upErr
 		}
 		out, _, code, err = runWithMinTimeout(ctx, tr, liteResidueRunCmd(), liteTelnetWriteTimeout)
 	} else {
-		out, _, code, err = runWithMinTimeout(ctx, tr, liteResidueCheckCommand(), liteTelnetWriteTimeout)
+		out, _, code, err = runWithMinTimeout(ctx, tr, checkCmd, liteTelnetWriteTimeout)
 	}
 	if err != nil {
 		return nil, err
@@ -1956,6 +1999,7 @@ func setupSSHLiteCore(
 	preflight liteSSHPreflightFunc,
 	emit ProgressFunc,
 ) (_ *SSHResult, retErr error) {
+	layout := liteLayoutFor(profile)
 	host := req.HostOrDefault()
 	res := &SSHResult{PluginInfoRow: -1}
 
@@ -2009,63 +2053,90 @@ func setupSSHLiteCore(
 	// Fail closed when probing pre-existing SSH/hook state so a transient
 	// cold-boot timeout can never trick the installer into skipping backup and
 	// wiping existing SSH keys on failure.
-	preDir, dirErr := remoteDirExists(ctx, write, LiteSSHDir)
+	preDir, dirErr := remoteDirExists(ctx, write, layout.SSHDir)
 	if dirErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(dirErr) {
 		if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
 			write = fresh
 			lockTransport = fresh
-			preDir, dirErr = remoteDirExists(ctx, write, LiteSSHDir)
+			preDir, dirErr = remoteDirExists(ctx, write, layout.SSHDir)
 		} else {
 			write = nil
 			lockTransport = nil
 		}
 	}
 	if dirErr != nil {
-		return nil, fmt.Errorf("workflow: 无法确认 %s 是否已存在，已中止以保护原有密钥: %w", LiteSSHDir, dirErr)
+		return nil, fmt.Errorf("workflow: 无法确认 %s 是否已存在，已中止以保护原有密钥: %w", layout.SSHDir, dirErr)
 	}
 	res.PreExistingDir = preDir
 
-	hookExists, hookErr := remoteFileExists(ctx, write, LiteHookDir+"/start.sh")
-	if hookErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(hookErr) {
-		if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
-			write = fresh
-			lockTransport = fresh
-			hookExists, hookErr = remoteFileExists(ctx, write, LiteHookDir+"/start.sh")
-		} else {
-			write = nil
-			lockTransport = nil
+	var (
+		hookExists            bool
+		hookDirExists         bool
+		pluginDaemonHookState string
+	)
+	if layout.PluginDaemonMode {
+		var hookErr error
+		pluginDaemonHookState, hookErr = inspectPluginDaemonHook(ctx, write, layout)
+		if hookErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(hookErr) {
+			if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+				write = fresh
+				lockTransport = fresh
+				pluginDaemonHookState, hookErr = inspectPluginDaemonHook(ctx, write, layout)
+			} else {
+				write = nil
+				lockTransport = nil
+			}
 		}
-	}
-	if hookErr != nil {
-		return nil, fmt.Errorf("workflow: 无法确认 %s/start.sh 是否已存在，已中止: %w", LiteHookDir, hookErr)
-	}
-	res.PreExistingRow = hookExists
+		if hookErr != nil {
+			return nil, fmt.Errorf("workflow: 无法确认 %s 挂钩状态，已中止以保护原有服务: %w", layout.HookPath, hookErr)
+		}
+		hookExists = pluginDaemonHookState == "owned"
+		res.PreExistingRow = hookExists
+	} else {
+		var hookErr error
+		hookExists, hookErr = remoteFileExists(ctx, write, LiteHookDir+"/start.sh")
+		if hookErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(hookErr) {
+			if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+				write = fresh
+				lockTransport = fresh
+				hookExists, hookErr = remoteFileExists(ctx, write, LiteHookDir+"/start.sh")
+			} else {
+				write = nil
+				lockTransport = nil
+			}
+		}
+		if hookErr != nil {
+			return nil, fmt.Errorf("workflow: 无法确认 %s/start.sh 是否已存在，已中止: %w", LiteHookDir, hookErr)
+		}
+		res.PreExistingRow = hookExists
 
-	hookDirExists, hookDirErr := remoteDirExists(ctx, write, LiteHookDir)
-	if hookDirErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(hookDirErr) {
-		if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
-			write = fresh
-			lockTransport = fresh
-			hookDirExists, hookDirErr = remoteDirExists(ctx, write, LiteHookDir)
-		} else {
-			write = nil
-			lockTransport = nil
+		var hookDirErr error
+		hookDirExists, hookDirErr = remoteDirExists(ctx, write, LiteHookDir)
+		if hookDirErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(hookDirErr) {
+			if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+				write = fresh
+				lockTransport = fresh
+				hookDirExists, hookDirErr = remoteDirExists(ctx, write, LiteHookDir)
+			} else {
+				write = nil
+				lockTransport = nil
+			}
+		}
+		if hookDirErr != nil {
+			return nil, fmt.Errorf("workflow: 无法确认 %s 目录是否已存在，已中止以保护原有插件: %w", LiteHookDir, hookDirErr)
+		}
+		if hookExists {
+			hookDirExists = true
 		}
 	}
-	if hookDirErr != nil {
-		return nil, fmt.Errorf("workflow: 无法确认 %s 目录是否已存在，已中止以保护原有插件: %w", LiteHookDir, hookDirErr)
-	}
-	if hookExists {
-		hookDirExists = true
-	}
-	existingMeta, _ := readLiteCompanionMeta(ctx, write)
+	existingMeta, _ := readLiteCompanionMetaFor(ctx, write, layout)
 
 	fastPathReady := false
 	if res.PreExistingDir && hookExists &&
 		opts.DropbearPath == "" && opts.DropbearURL == "" &&
 		!opts.ReplaceAllKeys && !opts.ForceReinstall {
 		probeCmd := fmt.Sprintf("test -s %s && test -x %s && grep 'sync_dev_nodes' %s >/dev/null 2>&1 && grep -- '--watch-lan' %s >/dev/null 2>&1 && test -x %s && echo ready || echo missing",
-			shellQuote(liteDropbearXZPath), shellQuote(liteSSHStartPath), shellQuote(liteSSHStartPath), shellQuote(liteSSHStartPath), shellQuote(LiteHookDir+"/start.sh"))
+			shellQuote(layout.DropbearXZ), shellQuote(layout.SSHStartPath), shellQuote(layout.SSHStartPath), shellQuote(layout.SSHStartPath), shellQuote(layout.hookProbeTarget()))
 		if probeOut, _, probeCode, probeErr := write.Run(ctx, probeCmd); probeErr == nil && probeCode == 0 && strings.TrimSpace(probeOut) == "ready" {
 			fastPathReady = true
 		}
@@ -2086,13 +2157,13 @@ func setupSSHLiteCore(
 				return nil, err
 			}
 		}
-		free, dfErr = dfBytes(ctx, write, LiteRoot)
+		free, dfErr = dfBytes(ctx, write, layout.RootDir)
 		if dfErr != nil {
-			return nil, fmt.Errorf("workflow: 无法读取 %s 剩余空间: %w", LiteRoot, dfErr)
+			return nil, fmt.Errorf("workflow: 无法读取 %s 剩余空间: %w", layout.RootDir, dfErr)
 		}
 		if free-fastAuthPeak < FlashFloorBytes {
 			return nil, fmt.Errorf("%w: 追加 SSH 公钥预计占用 %s，%s 剩余 %s，写入后仅剩 %s（底线 %s）",
-				ErrFlashFloor, humanBytes(fastAuthPeak), LiteRoot, humanBytes(free), humanBytes(free-fastAuthPeak), humanBytes(FlashFloorBytes))
+				ErrFlashFloor, humanBytes(fastAuthPeak), layout.RootDir, humanBytes(free), humanBytes(free-fastAuthPeak), humanBytes(FlashFloorBytes))
 		}
 	} else {
 		dropbearXZ, source, err = resolveLiteDropbearXZ(profile, opts, emit)
@@ -2107,13 +2178,13 @@ func setupSSHLiteCore(
 				return nil, err
 			}
 		}
-		free, dfErr = dfBytes(ctx, write, LiteRoot)
+		free, dfErr = dfBytes(ctx, write, layout.RootDir)
 		if dfErr != nil {
-			return nil, fmt.Errorf("workflow: 无法读取 %s 剩余空间: %w", LiteRoot, dfErr)
+			return nil, fmt.Errorf("workflow: 无法读取 %s 剩余空间: %w", layout.RootDir, dfErr)
 		}
 		if free-sshPeak < FlashFloorBytes {
 			return nil, fmt.Errorf("%w: 部署 Lite SSH 预计占用 %s，%s 剩余 %s，写入后仅剩 %s（底线 %s）",
-				ErrFlashFloor, humanBytes(sshPeak), LiteRoot, humanBytes(free), humanBytes(free-sshPeak), humanBytes(FlashFloorBytes))
+				ErrFlashFloor, humanBytes(sshPeak), layout.RootDir, humanBytes(free), humanBytes(free-sshPeak), humanBytes(FlashFloorBytes))
 		}
 	}
 
@@ -2182,11 +2253,11 @@ func setupSSHLiteCore(
 	)
 
 	if fastPathReady {
-		verify, probeErr = tryLiteSSHFastPath(ctx, write, deps, probeReq, host, authorizedLine)
+		verify, probeErr = tryLiteSSHFastPathFor(ctx, write, deps, probeReq, host, layout, authorizedLine)
 		if probeErr == nil && verify != nil {
 			res.FastPathUsed = true
 			res.DropbearSource = "existing:router"
-			Emit(emit, StepUpload, TotalSteps, "已快速追加本机 SSH 公钥（Lite Beta）", liteAuthorizedKeysPath, LevelInfo, 60)
+			Emit(emit, StepUpload, TotalSteps, "已快速追加本机 SSH 公钥（Lite Beta）", layout.AuthorizedKeys, LevelInfo, 60)
 		} else {
 			var readAbort *authKeysReadError
 			if errors.As(probeErr, &readAbort) || errors.Is(probeErr, sshclient.ErrHostKeyChanged) || ctx.Err() != nil {
@@ -2219,13 +2290,13 @@ func setupSSHLiteCore(
 					return nil, err
 				}
 			}
-			free, dfErr = dfBytes(ctx, write, LiteRoot)
+			free, dfErr = dfBytes(ctx, write, layout.RootDir)
 			if dfErr != nil {
-				return nil, fmt.Errorf("workflow: 无法读取 %s 剩余空间: %w", LiteRoot, dfErr)
+				return nil, fmt.Errorf("workflow: 无法读取 %s 剩余空间: %w", layout.RootDir, dfErr)
 			}
 			if free-sshPeak < FlashFloorBytes {
 				return nil, fmt.Errorf("%w: 部署 Lite SSH 预计占用 %s，%s 剩余 %s，写入后仅剩 %s（底线 %s）",
-					ErrFlashFloor, humanBytes(sshPeak), LiteRoot, humanBytes(free), humanBytes(free-sshPeak), humanBytes(FlashFloorBytes))
+					ErrFlashFloor, humanBytes(sshPeak), layout.RootDir, humanBytes(free), humanBytes(free-sshPeak), humanBytes(FlashFloorBytes))
 			}
 		}
 	}
@@ -2233,26 +2304,11 @@ func setupSSHLiteCore(
 	if !fastPathReady {
 		if exactPeak := liteSSHFlashPeak(int64(len(dropbearXZ)), int64(len(authorizedLine)+1)); exactPeak > sshPeak && free-exactPeak < FlashFloorBytes {
 			return nil, fmt.Errorf("%w: 部署 Lite SSH 预计占用 %s，%s 剩余 %s，写入后仅剩 %s（底线 %s）",
-				ErrFlashFloor, humanBytes(exactPeak), LiteRoot, humanBytes(free), humanBytes(free-exactPeak), humanBytes(FlashFloorBytes))
-		}
-		if clearErr := clearLiteHookBackupStrict(ctx, write); clearErr != nil {
-			if telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(clearErr) {
-				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
-					write = fresh
-					lockTransport = fresh
-					clearErr = clearLiteHookBackupStrict(ctx, write)
-				} else {
-					write = nil
-					lockTransport = nil
-				}
-			}
-			if clearErr != nil {
-				return nil, clearErr
-			}
+				ErrFlashFloor, humanBytes(exactPeak), layout.RootDir, humanBytes(free), humanBytes(free-exactPeak), humanBytes(FlashFloorBytes))
 		}
 		hookSnap := &liteHookSnapshot{dirExisted: hookDirExists}
 		restoreHookSnapshotBestEffort := func(triggerErr error) error {
-			if !hookSnap.taken || strings.Contains(triggerErr.Error(), "回滚原厂挂钩目录") {
+			if layout.PluginDaemonMode || !hookSnap.taken || strings.Contains(triggerErr.Error(), "回滚原厂挂钩目录") {
 				return nil
 			}
 			if telnetBootstrapped && write != nil && (isRetryableTelnetError(triggerErr) || ctx.Err() != nil) {
@@ -2276,31 +2332,64 @@ func setupSSHLiteCore(
 			}
 			return hookSnap.restoreIfTaken(rbCtx, rbTr)
 		}
-		if hookPreflightErr := preflightLiteHookPartitionWithSnapshot(ctx, write, emit, hookSnap); hookPreflightErr != nil {
-			if telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(hookPreflightErr) {
+		if layout.PluginDaemonMode {
+			var pdErr error
+			pluginDaemonHookState, pdErr = preflightPluginDaemonHook(ctx, write, layout)
+			if pdErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(pdErr) {
 				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
 					write = fresh
 					lockTransport = fresh
-					hookPreflightErr = preflightLiteHookPartitionWithSnapshot(ctx, write, emit, hookSnap)
+					pluginDaemonHookState, pdErr = preflightPluginDaemonHook(ctx, write, layout)
 				} else {
 					write = nil
 					lockTransport = nil
 				}
 			}
-			if hookPreflightErr != nil {
-				if rbErr := restoreHookSnapshotBestEffort(hookPreflightErr); rbErr != nil {
-					hookPreflightErr = errors.Join(hookPreflightErr, rbErr)
-				} else if telnetBootstrapped && write != nil && (isRetryableTelnetError(hookPreflightErr) || ctx.Err() != nil) {
-					_ = write.Close()
-					write = nil
-					lockTransport = nil
+			if pdErr != nil {
+				return nil, pdErr
+			}
+		} else {
+			if clearErr := clearLiteHookBackupStrict(ctx, write); clearErr != nil {
+				if telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(clearErr) {
+					if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+						write = fresh
+						lockTransport = fresh
+						clearErr = clearLiteHookBackupStrict(ctx, write)
+					} else {
+						write = nil
+						lockTransport = nil
+					}
 				}
-				return nil, hookPreflightErr
+				if clearErr != nil {
+					return nil, clearErr
+				}
+			}
+			if hookPreflightErr := preflightLiteHookPartitionWithSnapshot(ctx, write, emit, hookSnap); hookPreflightErr != nil {
+				if telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(hookPreflightErr) {
+					if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
+						write = fresh
+						lockTransport = fresh
+						hookPreflightErr = preflightLiteHookPartitionWithSnapshot(ctx, write, emit, hookSnap)
+					} else {
+						write = nil
+						lockTransport = nil
+					}
+				}
+				if hookPreflightErr != nil {
+					if rbErr := restoreHookSnapshotBestEffort(hookPreflightErr); rbErr != nil {
+						hookPreflightErr = errors.Join(hookPreflightErr, rbErr)
+					} else if telnetBootstrapped && write != nil && (isRetryableTelnetError(hookPreflightErr) || ctx.Err() != nil) {
+						_ = write.Close()
+						write = nil
+						lockTransport = nil
+					}
+					return nil, hookPreflightErr
+				}
 			}
 		}
 		if res.PreExistingDir {
-			if _, _, code, err := write.Run(ctx, "rm -rf /tmp/zteplus-lite-ssh.prev && cp -a "+LiteSSHDir+" /tmp/zteplus-lite-ssh.prev"); err != nil || code != 0 {
-				origErr := fmt.Errorf("workflow: 无法备份已存在的 %s，拒绝覆盖", LiteSSHDir)
+			if _, _, code, err := write.Run(ctx, "rm -rf /tmp/zteplus-lite-ssh.prev && cp -a "+layout.SSHDir+" /tmp/zteplus-lite-ssh.prev"); err != nil || code != 0 {
+				origErr := fmt.Errorf("workflow: 无法备份已存在的 %s，拒绝覆盖", layout.SSHDir)
 				triggerErr := origErr
 				if err != nil {
 					triggerErr = err
@@ -2310,9 +2399,9 @@ func setupSSHLiteCore(
 				}
 				return nil, origErr
 			}
-			if _, _, code, err := runWithMinTimeout(ctx, write, backupLiteMasterScriptsCmd(), liteTelnetWriteTimeout); err != nil || code != 0 {
+			if _, _, code, err := runWithMinTimeout(ctx, write, layout.backupMasterScriptsCmd(), liteTelnetWriteTimeout); err != nil || code != 0 {
 				_, _, _, _ = write.Run(ctx, "rm -rf /tmp/zteplus-lite-ssh.prev "+liteMasterPrevBackupDir)
-				origErr := fmt.Errorf("workflow: 无法备份已存在的 %s 启动脚本，拒绝覆盖", LiteDir)
+				origErr := fmt.Errorf("workflow: 无法备份已存在的 %s 启动脚本，拒绝覆盖", layout.BaseDir)
 				triggerErr := origErr
 				if err != nil {
 					triggerErr = err
@@ -2343,6 +2432,12 @@ func setupSSHLiteCore(
 				}()
 			}
 			rollbackHookDir := func() error {
+				if layout.PluginDaemonMode {
+					if pluginDaemonHookState == "stock" || pluginDaemonHookState == "absent" {
+						return restoreStockPluginDaemonSymlink(rbCtx, rbTr, layout)
+					}
+					return nil
+				}
 				if hookSnap.taken {
 					return hookSnap.restoreIfTaken(rbCtx, rbTr)
 				}
@@ -2359,26 +2454,26 @@ func setupSSHLiteCore(
 			}
 			var rbErrs error
 			if res.PreExistingDir {
-				if _, _, rbCode, rbErr := rbTr.Run(rbCtx, "if [ -d /tmp/zteplus-lite-ssh.prev ]; then rm -rf "+LiteSSHDir+" && mv /tmp/zteplus-lite-ssh.prev "+LiteSSHDir+"; else exit 2; fi"); rbErr != nil || rbCode != 0 {
-					rbErrs = errors.Join(rbErrs, fmt.Errorf("回滚原 %s 失败（rc=%d, err=%v）", LiteSSHDir, rbCode, rbErr))
+				if _, _, rbCode, rbErr := rbTr.Run(rbCtx, "if [ -d /tmp/zteplus-lite-ssh.prev ]; then rm -rf "+layout.SSHDir+" && mv /tmp/zteplus-lite-ssh.prev "+layout.SSHDir+"; else exit 2; fi"); rbErr != nil || rbCode != 0 {
+					rbErrs = errors.Join(rbErrs, fmt.Errorf("回滚原 %s 失败（rc=%d, err=%v）", layout.SSHDir, rbCode, rbErr))
 				}
-				if _, _, mCode, mErr := runWithMinTimeout(rbCtx, rbTr, restoreLiteMasterScriptsCmd(), liteTelnetWriteTimeout); mErr != nil || mCode != 0 {
-					rbErrs = errors.Join(rbErrs, fmt.Errorf("回滚原 %s 启动脚本失败（rc=%d, err=%v）", LiteDir, mCode, mErr))
+				if _, _, mCode, mErr := runWithMinTimeout(rbCtx, rbTr, layout.restoreMasterScriptsCmd(), liteTelnetWriteTimeout); mErr != nil || mCode != 0 {
+					rbErrs = errors.Join(rbErrs, fmt.Errorf("回滚原 %s 启动脚本失败（rc=%d, err=%v）", layout.BaseDir, mCode, mErr))
 				}
 				if hookRbErr := rollbackHookDir(); hookRbErr != nil {
 					rbErrs = errors.Join(rbErrs, hookRbErr)
 				}
-				_, _, _, _ = rbTr.Run(rbCtx, "rm -f "+shellQuote(LiteRunDir+"/bin/dropbear")+" "+shellQuote(LiteRunDir+"/bin/.dropbear.md5"))
-				_, _, _, _ = rbTr.Run(rbCtx, "/bin/sh "+liteSSHStartPath+" 2>/dev/null || true")
+				_, _, _, _ = rbTr.Run(rbCtx, "rm -f "+shellQuote(layout.RunDir+"/bin/dropbear")+" "+shellQuote(layout.RunDir+"/bin/.dropbear.md5"))
+				_, _, _, _ = rbTr.Run(rbCtx, "/bin/sh "+layout.SSHStartPath+" 2>/dev/null || true")
 				return rbErrs
 			}
-			rmCmd := stopLiteDropbearBody() + "; rm -rf " + LiteSSHDir + " " +
-				shellQuote(LiteRunDir+"/bin/dropbear") + " " +
-				shellQuote(LiteRunDir+"/bin/.dropbear.md5") + " " +
-				shellQuote(LiteRunDir+"/bin/dropbearkey") + " " +
+			rmCmd := stopLiteDropbearBody() + "; rm -rf " + layout.SSHDir + " " +
+				shellQuote(layout.RunDir+"/bin/dropbear") + " " +
+				shellQuote(layout.RunDir+"/bin/.dropbear.md5") + " " +
+				shellQuote(layout.RunDir+"/bin/dropbearkey") + " " +
 				shellQuote(liteDropbearPIDFile) +
-				"; if [ ! -e " + shellQuote(LiteBinaryXZ) + " ]; then rm -f " + shellQuote(liteMasterStartPath) + " " + shellQuote(liteMasterStopPath) + "; fi" +
-				"; rmdir " + LiteBinDir + " " + LiteDir + " 2>/dev/null || true; sync"
+				"; if [ ! -e " + shellQuote(layout.BinaryXZ) + " ]; then rm -f " + shellQuote(layout.MasterStartPath) + " " + shellQuote(layout.MasterStopPath) + "; fi" +
+				"; rmdir " + layout.BinDir + " " + layout.BaseDir + " 2>/dev/null || true; sync"
 			if _, _, rmCode, rmErr := rbTr.Run(rbCtx, rmCmd); rmErr != nil || rmCode != 0 {
 				rbErrs = errors.Join(rbErrs, fmt.Errorf("清理未完成的 Lite SSH 残留失败（rc=%d, err=%v）", rmCode, rmErr))
 			}
@@ -2403,27 +2498,31 @@ func setupSSHLiteCore(
 		if profile.StaticDropbearARM64 {
 			archLabel = "ARM64"
 		}
-		Emit(emit, StepUpload, TotalSteps, fmt.Sprintf("正在部署静态 %s Dropbear SSH（Lite Beta）", archLabel), LiteSSHDir, LevelInfo, 45)
+		Emit(emit, StepUpload, TotalSteps, fmt.Sprintf("正在部署静态 %s Dropbear SSH（Lite Beta）", archLabel), layout.SSHDir, LevelInfo, 45)
 		uploadCtx := withLiteHTTPPullState(ctx)
 		dropbearXZDone := false
-		if err := uploadLiteSSHTreeTracked(uploadCtx, write, host, dropbearXZ, authorizedLine, opts.ReplaceAllKeys, &dropbearXZDone, hookSnap); err != nil {
+		if err := uploadLiteSSHTreeTrackedFor(uploadCtx, write, host, layout, dropbearXZ, authorizedLine, opts.ReplaceAllKeys, &dropbearXZDone, hookSnap); err != nil {
 			if telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(err) {
 				Emit(emit, StepSSH, TotalSteps, "Telnet 写入超时或连接中断，等待闪存稳定后自动重连重试", safeErr(err), LevelWarn, 48)
 				if sleepErr := deps.sleep(ctx, 2*time.Second); sleepErr == nil {
 					if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
 						write = fresh
 						lockTransport = fresh
-						// Explicitly clean hidden .version.tmp / .version.b64 because
-						// POSIX glob `*.tmp` skips dotfiles starting with `.`.
-						if _, _, rc, cleanErr := write.Run(ctx, fmt.Sprintf(
+						cleanTmpCmd := fmt.Sprintf(
 							"rm -f %s/*.tmp %s/*.b64 %s/*.tmp %s/*.b64 %s/*.tmp %s/*.b64 %s/bin/*.tmp %s/bin/.version.tmp %s/bin/.version.b64",
-							LiteSSHDir, LiteSSHDir, LiteDir, LiteDir, LiteHookDir, LiteHookDir, LiteHookDir, LiteHookDir, LiteHookDir)); cleanErr != nil {
+							layout.SSHDir, layout.SSHDir, layout.BaseDir, layout.BaseDir, LiteHookDir, LiteHookDir, LiteHookDir, LiteHookDir, LiteHookDir)
+						if layout.PluginDaemonMode {
+							cleanTmpCmd = fmt.Sprintf(
+								"rm -f %s/*.tmp %s/*.b64 %s/*.tmp %s/*.b64 %s.tmp %s.b64",
+								layout.SSHDir, layout.SSHDir, layout.BaseDir, layout.BaseDir, layout.HookPath, layout.HookPath)
+						}
+						if _, _, rc, cleanErr := write.Run(ctx, cleanTmpCmd); cleanErr != nil {
 							return failLiteDeploy(fmt.Errorf("重试前清理临时文件失败: %w", cleanErr))
 						} else if rc != 0 {
 							return failLiteDeploy(fmt.Errorf("重试前清理临时文件失败（rc=%d）", rc))
 						}
 						if dropbearXZDone {
-							okExists, exErr := remoteFileExists(ctx, write, liteDropbearXZPath)
+							okExists, exErr := remoteFileExists(ctx, write, layout.DropbearXZ)
 							if exErr != nil {
 								_ = write.Close()
 								write = nil
@@ -2439,14 +2538,14 @@ func setupSSHLiteCore(
 							remXZ = 0
 						}
 						retryPeak := liteSSHFlashPeak(remXZ, int64(len(authorizedLine)+1))
-						retryFree, retryDFErr := dfBytes(ctx, write, LiteRoot)
+						retryFree, retryDFErr := dfBytes(ctx, write, layout.RootDir)
 						if retryDFErr != nil {
-							err = fmt.Errorf("workflow: 重试前无法读取 %s 剩余空间: %w", LiteRoot, retryDFErr)
+							err = fmt.Errorf("workflow: 重试前无法读取 %s 剩余空间: %w", layout.RootDir, retryDFErr)
 						} else if retryFree-retryPeak < FlashFloorBytes {
 							err = fmt.Errorf("%w: 重试部署 Lite SSH 预计占用 %s，%s 剩余 %s，写入后仅剩 %s（底线 %s）",
-								ErrFlashFloor, humanBytes(retryPeak), LiteRoot, humanBytes(retryFree), humanBytes(retryFree-retryPeak), humanBytes(FlashFloorBytes))
+								ErrFlashFloor, humanBytes(retryPeak), layout.RootDir, humanBytes(retryFree), humanBytes(retryFree-retryPeak), humanBytes(FlashFloorBytes))
 						} else {
-							err = uploadLiteSSHTreeTracked(uploadCtx, write, host, dropbearXZ, authorizedLine, opts.ReplaceAllKeys, &dropbearXZDone, hookSnap)
+							err = uploadLiteSSHTreeTrackedFor(uploadCtx, write, host, layout, dropbearXZ, authorizedLine, opts.ReplaceAllKeys, &dropbearXZDone, hookSnap)
 						}
 					} else {
 						write = nil
@@ -2476,14 +2575,14 @@ func setupSSHLiteCore(
 				return failLiteDeploy(stopErr)
 			}
 		}
-		_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(LiteRunDir+"/bin/dropbear")+" "+shellQuote(LiteRunDir+"/bin/.dropbear.md5"))
-		_, _, code, startErr := runWithMinTimeout(ctx, write, "/bin/sh "+liteSSHStartPath, liteTelnetWriteTimeout)
+		_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(layout.RunDir+"/bin/dropbear")+" "+shellQuote(layout.RunDir+"/bin/.dropbear.md5"))
+		_, _, code, startErr := runWithMinTimeout(ctx, write, "/bin/sh "+layout.SSHStartPath, liteTelnetWriteTimeout)
 		if startErr != nil && telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(startErr) {
 			Emit(emit, StepSSH, TotalSteps, "启动 Lite SSH 时 Telnet 连接中断，正在自动重连重试", safeErr(startErr), LevelWarn, 57)
 			if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
 				write = fresh
 				lockTransport = fresh
-				_, _, code, startErr = runWithMinTimeout(ctx, write, "/bin/sh "+liteSSHStartPath, liteTelnetWriteTimeout)
+				_, _, code, startErr = runWithMinTimeout(ctx, write, "/bin/sh "+layout.SSHStartPath, liteTelnetWriteTimeout)
 			} else {
 				write = nil
 				lockTransport = nil
@@ -2539,37 +2638,48 @@ func setupSSHLiteCore(
 		res.HostKeyFingerprint = strings.TrimSpace(hk.HostKeyFingerprint())
 	}
 	if res.HostKeyFingerprint == "" {
-		if fp, fpErr := readLiteHostKeyFingerprint(ctx, verify); fpErr == nil && fp != "" {
+		if fp, fpErr := readLiteHostKeyFingerprintFor(ctx, verify, layout); fpErr == nil && fp != "" {
 			res.HostKeyFingerprint = fp
 		}
 	}
 	Emit(emit, StepVerify, TotalSteps, "SSH 登录验证通过（Lite Beta）", firstNonEmpty(res.User, "root"), LevelInfo, 70)
 
-	// Enable QDCfg.OwdptsplugindEnable ONLY after SSH login is verified.
-	qdFields := readQDCfgFields(ctx, verify)
-	origOwdpts := strings.TrimSpace(qdFields["OwdptsplugindEnable"])
-	origUU := strings.TrimSpace(qdFields["QdUUplugindEnable"])
-	if origOwdpts != "0" && origOwdpts != "1" {
-		return nil, errors.New("无法读取 OwdptsplugindEnable 原值，未关闭 Telnet")
-	}
-	// Keep the original value across retries even if save or readback fails.
 	if existingMeta == nil {
 		existingMeta = &liteCompanionMeta{SchemaVersion: 1, CreatedAt: timestamp(), PreExistingSSH: res.PreExistingDir}
 	}
-	if existingMeta.OriginalOwdptsEnable == "" || existingMeta.OriginalUUEnable == "" {
-		existingMeta.OriginalOwdptsEnable = firstNonEmpty(existingMeta.OriginalOwdptsEnable, origOwdpts)
-		existingMeta.OriginalUUEnable = firstNonEmpty(existingMeta.OriginalUUEnable, origUU)
-		if err := writeLiteCompanionMeta(ctx, verify, host, *existingMeta); err != nil {
-			return nil, fmt.Errorf("保存 Lite 自启原值失败，未关闭 Telnet: %w", err)
+	if layout.PluginDaemonMode {
+		state, hkErr := inspectPluginDaemonHook(ctx, verify, layout)
+		if hkErr != nil || state != "owned" {
+			return nil, fmt.Errorf("pluginDaemon 自启挂钩回读未确认（state=%q, err=%v），未关闭 Telnet", state, hkErr)
 		}
+		if err := writeLiteCompanionMetaFor(ctx, verify, host, layout, *existingMeta); err != nil {
+			return nil, fmt.Errorf("保存 Lite 归属记录失败，未关闭 Telnet: %w", err)
+		}
+		Emit(emit, StepPlugin, TotalSteps, "已验证 pluginDaemon 自启挂钩", layout.HookPath, LevelInfo, 78)
+	} else {
+		// Enable QDCfg.OwdptsplugindEnable ONLY after SSH login is verified.
+		qdFields := readQDCfgFields(ctx, verify)
+		origOwdpts := strings.TrimSpace(qdFields["OwdptsplugindEnable"])
+		origUU := strings.TrimSpace(qdFields["QdUUplugindEnable"])
+		if origOwdpts != "0" && origOwdpts != "1" {
+			return nil, errors.New("无法读取 OwdptsplugindEnable 原值，未关闭 Telnet")
+		}
+		// Keep the original value across retries even if save or readback fails.
+		if existingMeta.OriginalOwdptsEnable == "" || existingMeta.OriginalUUEnable == "" {
+			existingMeta.OriginalOwdptsEnable = firstNonEmpty(existingMeta.OriginalOwdptsEnable, origOwdpts)
+			existingMeta.OriginalUUEnable = firstNonEmpty(existingMeta.OriginalUUEnable, origUU)
+			if err := writeLiteCompanionMetaFor(ctx, verify, host, layout, *existingMeta); err != nil {
+				return nil, fmt.Errorf("保存 Lite 自启原值失败，未关闭 Telnet: %w", err)
+			}
+		}
+		if err := setLiteAutostart(ctx, verify, "1"); err != nil {
+			return nil, fmt.Errorf("Lite 自启未确认，未关闭 Telnet: %w", err)
+		}
+		clearLiteHookBackup(ctx, verify)
+		Emit(emit, StepPlugin, TotalSteps, "已验证 owdpts 自启挂钩", LiteHookDir, LevelInfo, 78)
 	}
-	if err := setLiteAutostart(ctx, verify, "1"); err != nil {
-		return nil, fmt.Errorf("Lite 自启未确认，未关闭 Telnet: %w", err)
-	}
-	clearLiteHookBackup(ctx, verify)
-	Emit(emit, StepPlugin, TotalSteps, "已验证 owdpts 自启挂钩", LiteHookDir, LevelInfo, 78)
 
-	// Lock the 4 silent-upgrade switches over verified SSH.
+	// Lock the available silent-upgrade switches over verified SSH.
 	liveFW := liveFirmware(ctx, verify)
 	localOrigSwitches := readLocalUpgradeSwitchesFallbackForIdentity(req.WorkDirOrDefault(), host, res.HostKeyFingerprint, profile.ID, liveFW)
 	if opts.LockUpgrade {
@@ -2588,7 +2698,7 @@ func setupSSHLiteCore(
 	merged := mergeSwitchOriginals(existingMeta.OriginalSwitches, localOrigSwitches, res.OriginalSwitches)
 	if len(merged) > len(existingMeta.OriginalSwitches) {
 		existingMeta.OriginalSwitches = merged
-		if err := writeLiteCompanionMeta(ctx, verify, host, *existingMeta); err != nil {
+		if err := writeLiteCompanionMetaFor(ctx, verify, host, layout, *existingMeta); err != nil {
 			return nil, fmt.Errorf("保存 Lite 升级开关原值失败，未关闭 Telnet: %w", err)
 		}
 	}
@@ -2613,21 +2723,25 @@ func setupSSHLiteCore(
 }
 
 func tryLiteSSHFastPath(ctx context.Context, write Transport, deps Deps, probeReq Request, host, authorizedLine string) (Transport, error) {
-	existing, existed, err := readRemoteAuthorizedKeysFailClosed(ctx, write, liteAuthorizedKeysPath)
+	return tryLiteSSHFastPathFor(ctx, write, deps, probeReq, host, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true}), authorizedLine)
+}
+
+func tryLiteSSHFastPathFor(ctx context.Context, write Transport, deps Deps, probeReq Request, host string, l liteLayout, authorizedLine string) (Transport, error) {
+	existing, existed, err := readRemoteAuthorizedKeysFailClosed(ctx, write, l.AuthorizedKeys)
 	if err != nil {
 		return nil, err
 	}
 	merged := mergeAuthorizedKeys(existing, authorizedLine)
-	if err := uploadFileLite(ctx, write, host, liteAuthorizedKeysPath, merged, 0o600); err != nil {
-		return nil, fmt.Errorf("workflow: 写入 %s 失败: %w", liteAuthorizedKeysPath, err)
+	if err := uploadFileLite(ctx, write, host, l.AuthorizedKeys, merged, 0o600); err != nil {
+		return nil, fmt.Errorf("workflow: 写入 %s 失败: %w", l.AuthorizedKeys, err)
 	}
 	failWithRollback := func(origErr error) (Transport, error) {
-		if rbErr := restoreAuthorizedKeysWithDetachedCtx(ctx, write, host, liteAuthorizedKeysPath, existing, existed, true); rbErr != nil {
+		if rbErr := restoreAuthorizedKeysWithDetachedCtx(ctx, write, host, l.AuthorizedKeys, existing, existed, true); rbErr != nil {
 			return nil, errors.Join(origErr, rbErr)
 		}
 		return nil, origErr
 	}
-	chmodCmd := fmt.Sprintf("chmod 0700 %s && chmod 0600 %s", LiteSSHDir, liteAuthorizedKeysPath)
+	chmodCmd := fmt.Sprintf("chmod 0700 %s && chmod 0600 %s", l.SSHDir, l.AuthorizedKeys)
 	if _, _, code, chmodErr := write.Run(ctx, chmodCmd); chmodErr != nil || code != 0 {
 		if chmodErr != nil {
 			return failWithRollback(chmodErr)
@@ -2644,7 +2758,7 @@ func tryLiteSSHFastPath(ctx context.Context, write Transport, deps Deps, probeRe
 	if ctx.Err() != nil {
 		return failWithRollback(ctx.Err())
 	}
-	if _, _, code, startErr := write.Run(ctx, "/bin/sh "+liteSSHStartPath); startErr != nil || code != 0 {
+	if _, _, code, startErr := write.Run(ctx, "/bin/sh "+l.SSHStartPath); startErr != nil || code != 0 {
 		if startErr != nil {
 			return failWithRollback(startErr)
 		}
@@ -2676,8 +2790,12 @@ func uploadLiteSSHTree(ctx context.Context, tr Transport, host string, dropbearX
 }
 
 func uploadLiteSSHTreeTracked(ctx context.Context, tr Transport, host string, dropbearXZ []byte, authorizedLine string, replaceAllKeys bool, dropbearXZDone *bool, hookSnap *liteHookSnapshot) error {
+	return uploadLiteSSHTreeTrackedFor(ctx, tr, host, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true}), dropbearXZ, authorizedLine, replaceAllKeys, dropbearXZDone, hookSnap)
+}
+
+func uploadLiteSSHTreeTrackedFor(ctx context.Context, tr Transport, host string, l liteLayout, dropbearXZ []byte, authorizedLine string, replaceAllKeys bool, dropbearXZDone *bool, hookSnap *liteHookSnapshot) error {
 	ctx = withLiteHTTPPullState(ctx)
-	for _, dir := range []string{LiteDir, LiteSSHDir} {
+	for _, dir := range []string{l.BaseDir, l.SSHDir} {
 		if out, errOut, code, err := runWithMinTimeout(ctx, tr, "mkdir -p "+dir, liteTelnetWriteTimeout); err != nil {
 			return err
 		} else if code != 0 {
@@ -2688,8 +2806,8 @@ func uploadLiteSSHTreeTracked(ctx context.Context, tr Transport, host string, dr
 		}
 	}
 	if dropbearXZDone == nil || !*dropbearXZDone {
-		if err := uploadFileLite(ctx, tr, host, liteDropbearXZPath, dropbearXZ, 0o644); err != nil {
-			return fmt.Errorf("workflow: 上传 %s 失败: %w", liteDropbearXZPath, err)
+		if err := uploadFileLite(ctx, tr, host, l.DropbearXZ, dropbearXZ, 0o644); err != nil {
+			return fmt.Errorf("workflow: 上传 %s 失败: %w", l.DropbearXZ, err)
 		}
 		if dropbearXZDone != nil {
 			*dropbearXZDone = true
@@ -2699,29 +2817,51 @@ func uploadLiteSSHTreeTracked(ctx context.Context, tr Transport, host string, dr
 	if replaceAllKeys {
 		authData = []byte(strings.TrimSpace(authorizedLine) + "\n")
 	} else {
-		existing, _, readErr := readRemoteAuthorizedKeysFailClosed(ctx, tr, liteAuthorizedKeysPath)
+		existing, _, readErr := readRemoteAuthorizedKeysFailClosed(ctx, tr, l.AuthorizedKeys)
 		if readErr != nil {
 			return readErr
 		}
 		authData = mergeAuthorizedKeys(existing, authorizedLine)
 	}
-	if err := uploadFileLite(ctx, tr, host, liteAuthorizedKeysPath, authData, 0o600); err != nil {
-		return fmt.Errorf("workflow: 写入 %s 失败: %w", liteAuthorizedKeysPath, err)
+	if err := uploadFileLite(ctx, tr, host, l.AuthorizedKeys, authData, 0o600); err != nil {
+		return fmt.Errorf("workflow: 写入 %s 失败: %w", l.AuthorizedKeys, err)
 	}
 	statusFiles := []struct {
 		path string
 		data []byte
 		perm uint32
 	}{
-		{liteSSHStartPath, []byte(liteSSHStartScript), 0o755},
-		{liteSSHStopPath, []byte(liteSSHStopScript), 0o755},
-		{liteMasterStartPath, []byte(liteMasterStartScript), 0o755},
-		{liteMasterStopPath, []byte(liteMasterStopScript), 0o755},
+		{l.SSHStartPath, []byte(l.sshStartScript()), 0o755},
+		{l.SSHStopPath, []byte(l.sshStopScript()), 0o755},
+		{l.MasterStartPath, []byte(l.masterStartScript()), 0o755},
+		{l.MasterStopPath, []byte(l.masterStopScript()), 0o755},
 	}
 	for _, f := range statusFiles {
 		if err := uploadFileLite(ctx, tr, host, f.path, f.data, f.perm); err != nil {
 			return fmt.Errorf("workflow: 上传 %s 失败: %w", f.path, err)
 		}
+	}
+	if l.PluginDaemonMode {
+		if out, errOut, code, err := runWithMinTimeout(ctx, tr, "mkdir -p "+LitePluginDaemonHookDir, liteTelnetWriteTimeout); err != nil {
+			return err
+		} else if code != 0 {
+			return fmt.Errorf("workflow: 无法创建 %s（rc=%d%s）", LitePluginDaemonHookDir, code, remoteErrDetail(out, errOut))
+		}
+		if err := uploadFileLite(ctx, tr, host, l.HookPath, []byte(l.pluginDaemonHookScript()), 0o755); err != nil {
+			return fmt.Errorf("workflow: 上传 %s 失败: %w", l.HookPath, err)
+		}
+		if _, _, code, err := runWithMinTimeout(ctx, tr, fmt.Sprintf(
+			"chmod 0700 %s && chmod 0600 %s && chmod 0755 %s %s %s %s %s && sync",
+			l.SSHDir, l.AuthorizedKeys,
+			l.SSHStartPath, l.SSHStopPath,
+			l.MasterStartPath, l.MasterStopPath,
+			l.HookPath,
+		), liteTelnetWriteTimeout); err != nil {
+			return err
+		} else if code != 0 {
+			return fmt.Errorf("workflow: 设置 Lite SSH 权限失败（rc=%d）", code)
+		}
+		return nil
 	}
 	// Snapshot any pre-existing owdpts hook directory to tmpfs BEFORE creating
 	// hook subdirs, reclaiming stock Wanchen, or overwriting .version/start.sh/
@@ -2762,9 +2902,9 @@ func uploadLiteSSHTreeTracked(ctx context.Context, tr Transport, host string, dr
 	}
 	if _, _, code, err := runWithMinTimeout(ctx, tr, fmt.Sprintf(
 		"chmod 0700 %s && chmod 0600 %s && chmod 0755 %s %s %s %s %s %s && sync",
-		LiteSSHDir, liteAuthorizedKeysPath,
-		liteSSHStartPath, liteSSHStopPath,
-		liteMasterStartPath, liteMasterStopPath,
+		l.SSHDir, l.AuthorizedKeys,
+		l.SSHStartPath, l.SSHStopPath,
+		l.MasterStartPath, l.MasterStopPath,
 		LiteHookDir+"/start.sh", LiteHookDir+"/stop.sh",
 	), liteTelnetWriteTimeout); err != nil {
 		return err
@@ -2896,7 +3036,8 @@ func runLiteInstallPreflight(
 		Emit(emit, StepPreflight, TotalSteps, "NAND 坏块检查通过", "0", LevelInfo, 35)
 	}
 
-	cfgState, cfgErr := probeRemoteFileState(ctx, tr, LiteConfigPath)
+	layout := liteLayoutFor(profile)
+	cfgState, cfgErr := probeRemoteFileState(ctx, tr, layout.ConfigPath)
 	if cfgErr != nil && configMode != "reset" {
 		return nil, fmt.Errorf("workflow: 无法确认现有 Lite 配置状态，已中止以防误覆盖: %w", cfgErr)
 	}
@@ -2904,7 +3045,7 @@ func runLiteInstallPreflight(
 		if cfgState != "absent" {
 			return nil, errors.New("Lite 配置为空，请先用工具箱修复")
 		}
-		for _, path := range []string{LiteBinaryXZ, LiteRecordPath, LiteDir + "/rpkg-v1/slot.json", litePendingPath} {
+		for _, path := range []string{layout.BinaryXZ, layout.RecordPath, layout.BaseDir + "/rpkg-v1/slot.json", layout.PendingPath} {
 			if state, e := probeRemoteFileState(ctx, tr, path); e != nil || state != "absent" {
 				return nil, errors.New("现有 Lite 配置丢失，请先修复或明确选择重置配置")
 			}
@@ -2913,27 +3054,27 @@ func runLiteInstallPreflight(
 	if configMode == "preserve" && cfgState != "exists" {
 		return nil, fmt.Errorf("workflow: 未检测到现有 ZTEPlus-Lite 配置，无法按保留配置模式修复")
 	}
-	adsState, adsErr := probeRemoteFileState(ctx, tr, LiteAdsGZPath)
+	adsState, adsErr := probeRemoteFileState(ctx, tr, layout.AdsGZPath)
 	if adsErr != nil && configMode != "reset" {
 		return nil, fmt.Errorf("workflow: 无法确认现有 Lite 广告规则状态，已中止以防误覆盖: %w", adsErr)
 	}
 	pf.hasExistingConfig = cfgState == "exists"
 	pf.preserveAds = configMode != "reset" && (adsState == "exists" || adsState == "empty")
 	pf.preserveConfig = pf.hasExistingConfig && configMode != "reset"
-	hasExistingPanel := pf.hasExistingConfig || probeLitePanelInstalled(ctx, tr)
+	hasExistingPanel := pf.hasExistingConfig || probeLitePanelInstalledFor(ctx, tr, layout)
 
-	free, err := dfBytes(ctx, tr, LiteRoot)
+	free, err := dfBytes(ctx, tr, layout.RootDir)
 	if err != nil {
-		return nil, fmt.Errorf("workflow: 无法读取 %s 剩余空间: %w", LiteRoot, err)
+		return nil, fmt.Errorf("workflow: 无法读取 %s 剩余空间: %w", layout.RootDir, err)
 	}
 	// No credit for the previous file's logical size, including on JFFS2.
 	caPeak := int64(len(staged.caGZ)) * 2
-	if caState, caErr := probeRemoteFileState(ctx, tr, LiteCAGZPath); caErr == nil {
+	if caState, caErr := probeRemoteFileState(ctx, tr, layout.CAGZPath); caErr == nil {
 		switch caState {
 		case "absent":
 			caPeak = int64(len(staged.caGZ))
 		case "exists":
-			if verifyRemoteMD5(ctx, tr, LiteCAGZPath, liteMD5Hex(staged.caGZ)) == nil {
+			if verifyRemoteMD5(ctx, tr, layout.CAGZPath, liteMD5Hex(staged.caGZ)) == nil {
 				caPeak = 0
 			}
 		}
@@ -2948,18 +3089,18 @@ func runLiteInstallPreflight(
 	if effectiveFree-pf.actualPeak < FlashFloorBytes {
 		if hasExistingPanel {
 			return nil, fmt.Errorf("%w: %s 当前剩余 %s，不足以同时保留新旧两份安装包（需保持 ≥%s）；无需重置路由器，请先在工具箱执行「仅卸载面板」（保留 SSH）释放空间，再重新安装 ZTEPlus-Lite。注意：卸载会清空 Lite 配置与单槽插件，面板脱敏导出不含自定义 DoH 路径/令牌，请先单独记录关键配置并备份插件包",
-				ErrFlashFloor, LiteRoot, humanBytes(free), humanBytes(FlashFloorBytes))
+				ErrFlashFloor, layout.RootDir, humanBytes(free), humanBytes(FlashFloorBytes))
 		}
 		if reservedBytes > 0 {
 			return nil, fmt.Errorf("%w: %s 剩余 %s，扣除 Lite SSH（%s）与 ZTEPlus-Lite 峰值占用（%s）后仅剩 %s（底线 %s）",
-				ErrFlashFloor, LiteRoot, humanBytes(free), humanBytes(reservedBytes), humanBytes(pf.actualPeak),
+				ErrFlashFloor, layout.RootDir, humanBytes(free), humanBytes(reservedBytes), humanBytes(pf.actualPeak),
 				humanBytes(effectiveFree-pf.actualPeak), humanBytes(FlashFloorBytes))
 		}
 		return nil, fmt.Errorf("%w: %s 剩余 %s，ZTEPlus-Lite 峰值占用 %s，安装后仅剩 %s（底线 %s）",
-			ErrFlashFloor, LiteRoot, humanBytes(free), humanBytes(pf.actualPeak),
+			ErrFlashFloor, layout.RootDir, humanBytes(free), humanBytes(pf.actualPeak),
 			humanBytes(effectiveFree-pf.actualPeak), humanBytes(FlashFloorBytes))
 	}
-	Emit(emit, StepPreflight, TotalSteps, "/status 闪存预算通过",
+	Emit(emit, StepPreflight, TotalSteps, layout.RootDir+" 闪存预算通过",
 		fmt.Sprintf("剩余 %s → 预计余量 %s", humanBytes(free), humanBytes(effectiveFree-pf.actualPeak)), LevelInfo, 40)
 	return pf, nil
 }
@@ -3045,6 +3186,7 @@ func installZTEPlusLite(
 	backup *BackupResult,
 	emit ProgressFunc,
 ) (res *InstallResult, retErr error) {
+	layout := liteLayoutFor(profile)
 	configMode := strings.ToLower(strings.TrimSpace(opts.ConfigMode))
 	host := req.HostOrDefault()
 	res = &InstallResult{
@@ -3121,7 +3263,7 @@ func installZTEPlusLite(
 		return nil, lockErr
 	}
 	defer release()
-	if err := checkLitePending(ctx, tr); err != nil {
+	if err := checkLitePendingFor(ctx, tr, layout); err != nil {
 		return nil, err
 	}
 	if res.SSHHostKeyFingerprint == "" {
@@ -3130,7 +3272,7 @@ func installZTEPlusLite(
 		}
 	}
 
-	if priorMeta, metaErr := readLiteCompanionMeta(ctx, tr); metaErr == nil && priorMeta != nil {
+	if priorMeta, metaErr := readLiteCompanionMetaFor(ctx, tr, layout); metaErr == nil && priorMeta != nil {
 		preExistingSSH = priorMeta.PreExistingSSH
 		if len(originalSwitches) == 0 && len(priorMeta.OriginalSwitches) > 0 {
 			originalSwitches = cloneStringMap(priorMeta.OriginalSwitches)
@@ -3143,15 +3285,15 @@ func installZTEPlusLite(
 			return nil, err
 		}
 	} else {
-		free, dfErr := dfBytes(ctx, tr, LiteRoot)
+		free, dfErr := dfBytes(ctx, tr, layout.RootDir)
 		if dfErr != nil {
-			return nil, fmt.Errorf("workflow: 无法读取 %s 剩余空间: %w", LiteRoot, dfErr)
+			return nil, fmt.Errorf("workflow: 无法读取 %s 剩余空间: %w", layout.RootDir, dfErr)
 		}
 
 		pf.freeBefore = free
 		if free-pf.actualPeak < FlashFloorBytes {
 			return nil, fmt.Errorf("%w: %s 剩余 %s，ZTEPlus-Lite 峰值占用 %s，安装后仅剩 %s（底线 %s）",
-				ErrFlashFloor, LiteRoot, humanBytes(free), humanBytes(pf.actualPeak),
+				ErrFlashFloor, layout.RootDir, humanBytes(free), humanBytes(pf.actualPeak),
 				humanBytes(free-pf.actualPeak), humanBytes(FlashFloorBytes))
 		}
 	}
@@ -3171,7 +3313,7 @@ func installZTEPlusLite(
 			return nil, fmt.Errorf("保存升级开关原值失败: %w", err)
 		}
 		originalSwitches = mergeSwitchOriginals(originalSwitches, saved)
-		mergeOriginalSwitchesIntoLiteMeta(ctx, tr, host, originalSwitches)
+		mergeOriginalSwitchesIntoLiteMetaForLayout(ctx, tr, host, layout, originalSwitches)
 		locked, _, err := lockReadSwitches(ctx, tr, before)
 		if err != nil {
 			return nil, err
@@ -3187,24 +3329,24 @@ func installZTEPlusLite(
 	}
 
 	// Once stopped, no live configuration writer can race the journal.
-	prior, err := probeRemoteFileState(ctx, tr, LiteBinaryXZ)
+	prior, err := probeRemoteFileState(ctx, tr, layout.BinaryXZ)
 	if err != nil {
 		return nil, err
 	}
-	direct, err := probeRemoteFileState(ctx, tr, LiteConfigPath+".direct")
+	direct, err := probeRemoteFileState(ctx, tr, layout.ConfigPath+".direct")
 	if err != nil {
 		return nil, err
 	}
-	caChanged := verifyRemoteMD5(ctx, tr, LiteCAGZPath, liteMD5Hex(staged.caGZ)) != nil
+	caChanged := verifyRemoteMD5(ctx, tr, layout.CAGZPath, liteMD5Hex(staged.caGZ)) != nil
 	Emit(emit, StepUpload, TotalSteps, "停止旧版 ZTEPlus-Lite（如正在运行）", "", LevelInfo, 50)
-	if err := liteRunChecked(ctx, tr, stopLiteDaemonCmd(), "停止"); err != nil {
+	if err := liteRunChecked(ctx, tr, layout.stopDaemonCmd(), "停止"); err != nil {
 		return nil, err
 	}
-	cleanupRAM := fmt.Sprintf("rm -f %s %s %s %s", shellQuote(LiteRunDir+"/bin/zteplus-lite"), shellQuote(LiteRunDir+"/.zteplus-lite.md5"), shellQuote(LiteRunDir+"/ca-certificates.crt"), shellQuote(LiteRunDir+"/.ca.md5"))
+	cleanupRAM := fmt.Sprintf("rm -f %s %s %s %s", shellQuote(layout.RunDir+"/bin/zteplus-lite"), shellQuote(layout.RunDir+"/.zteplus-lite.md5"), shellQuote(layout.RunDir+"/ca-certificates.crt"), shellQuote(layout.RunDir+"/.ca.md5"))
 	if err := liteRunChecked(ctx, tr, cleanupRAM, "清理运行副本"); err != nil {
 		return nil, err
 	}
-	if err := prepareLiteUpgrade(ctx, tr, pf, caChanged, configMode == "reset"); err != nil {
+	if err := prepareLiteUpgradeFor(ctx, tr, layout, pf, caChanged, configMode == "reset"); err != nil {
 		return nil, err
 	}
 	commitStarted := false
@@ -3214,31 +3356,31 @@ func installZTEPlusLite(
 		}
 		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
 		defer cancel()
-		if err := liteRestorePending(rbCtx, tr); err != nil {
+		if err := liteRestorePendingFor(rbCtx, tr, layout); err != nil {
 			retErr = errors.Join(retErr, err)
 			return
 		}
 		if prior == "exists" && direct == "absent" && pf.hasExistingConfig {
-			if err := liteRunChecked(rbCtx, tr, cleanupRAM+" && /bin/sh "+liteBinStartPath, "启动原版本"); err != nil {
+			if err := liteRunChecked(rbCtx, tr, cleanupRAM+" && /bin/sh "+layout.BinStartPath, "启动原版本"); err != nil {
 				retErr = errors.Join(retErr, err)
 			}
 		}
 	}()
 	if direct != "absent" || configMode == "reset" {
-		if err := liteCheckedUpload(ctx, tr, LiteConfigPath+".plugins-disabled", []byte("1"), 0600); err != nil {
+		if err := liteCheckedUploadFor(ctx, tr, layout, layout.ConfigPath+".plugins-disabled", []byte("1"), 0600); err != nil {
 			return nil, err
 		}
-		if err := liteRunChecked(ctx, tr, "sync && test -s "+LiteConfigPath+".plugins-disabled", "保存插件禁启"); err != nil {
+		if err := liteRunChecked(ctx, tr, "sync && test -s "+layout.ConfigPath+".plugins-disabled", "保存插件禁启"); err != nil {
 			return nil, err
 		}
 	}
-	if err := stageAndInstallLiteBinary(ctx, tr, staged.daemonXZ); err != nil {
+	if err := stageAndInstallLiteBinaryFor(ctx, tr, layout, staged.daemonXZ); err != nil {
 		return nil, err
 	}
-	if err := verifyRemoteLiteELF(ctx, tr, profile, LiteBinaryXZ); err != nil {
+	if err := verifyRemoteLiteELF(ctx, tr, profile, layout.BinaryXZ); err != nil {
 		return nil, err
 	}
-	res.Uploaded = append(res.Uploaded, LiteBinaryXZ)
+	res.Uploaded = append(res.Uploaded, layout.BinaryXZ)
 
 	md5Line := []byte(fmt.Sprintf("%s  zteplus-lite.xz\n", liteMD5Hex(staged.daemonXZ)))
 	type uploadItem struct {
@@ -3247,33 +3389,33 @@ func installZTEPlusLite(
 		perm uint32
 	}
 	uploads := []uploadItem{
-		{liteBinMD5Path, md5Line, 0o644},
+		{layout.BinMD5Path, md5Line, 0o644},
 	}
 	if caChanged {
-		uploads = append(uploads, uploadItem{LiteCAGZPath, staged.caGZ, 0o644})
+		uploads = append(uploads, uploadItem{layout.CAGZPath, staged.caGZ, 0o644})
 	} else {
-		Emit(emit, StepUpload, TotalSteps, "CA 证书未变化，跳过重复写入闪存", LiteCAGZPath, LevelInfo, 62)
+		Emit(emit, StepUpload, TotalSteps, "CA 证书未变化，跳过重复写入闪存", layout.CAGZPath, LevelInfo, 62)
 	}
 	if !pf.preserveConfig {
 		cfgJSON, cfgErr := buildLiteConfigJSON()
 		if cfgErr != nil {
 			return nil, cfgErr
 		}
-		uploads = append(uploads, uploadItem{LiteConfigPath, cfgJSON, 0o600})
+		uploads = append(uploads, uploadItem{layout.ConfigPath, cfgJSON, 0o600})
 
 	}
 	if !pf.preserveAds {
-		uploads = append(uploads, uploadItem{LiteAdsGZPath, staged.adsGZ, 0o644})
+		uploads = append(uploads, uploadItem{layout.AdsGZPath, staged.adsGZ, 0o644})
 	}
 	uploads = append(uploads,
-		uploadItem{liteBinStartPath, []byte(liteBinStartScriptFor(profile)), 0o755},
-		uploadItem{liteBinStopPath, []byte(liteBinStopScript), 0o755},
+		uploadItem{layout.BinStartPath, []byte(layout.binStartScript(profile)), 0o755},
+		uploadItem{layout.BinStopPath, []byte(layout.binStopScript()), 0o755},
 
-		uploadItem{liteMasterStopPath, []byte(liteMasterStopScript), 0o755},
+		uploadItem{layout.MasterStopPath, []byte(layout.masterStopScript()), 0o755},
 	)
 
 	for _, u := range uploads {
-		if err := liteCheckedUpload(ctx, tr, u.path, u.data, u.perm); err != nil {
+		if err := liteCheckedUploadFor(ctx, tr, layout, u.path, u.data, u.perm); err != nil {
 			return nil, fmt.Errorf("workflow: 上传 %s 失败: %w", u.path, err)
 		}
 		res.Uploaded = append(res.Uploaded, u.path)
@@ -3283,7 +3425,7 @@ func installZTEPlusLite(
 	}
 	Emit(emit, StepUpload, TotalSteps, "已上传 ZTEPlus-Lite（Beta）", fmt.Sprintf("%d 个文件", len(res.Uploaded)), LevelInfo, 70)
 
-	if _, _, code, err := tr.Run(ctx, "/bin/sh "+liteBinStartPath+" --check-candidate"); err != nil {
+	if _, _, code, err := tr.Run(ctx, "/bin/sh "+layout.BinStartPath+" --check-candidate"); err != nil {
 		return nil, err
 	} else if code != 0 {
 		return nil, fmt.Errorf("workflow: ZTEPlus-Lite 启动脚本失败（rc=%d）", code)
@@ -3337,7 +3479,7 @@ func installZTEPlusLite(
 		Mode:                  "lite_beta",
 		BackupDir:             backup.Dir,
 		PluginInfoRow:         -1,
-		CreatedPaths:          []string{LiteDir, LiteHookDir},
+		CreatedPaths:          []string{layout.BaseDir, layout.HookPath},
 		ConfigPreserved:       res.ConfigPreserved,
 		OriginalSwitches:      cloneStringMap(res.OriginalSwitches),
 		PreExistingSSH:        preExistingSSH,
@@ -3347,33 +3489,33 @@ func installZTEPlusLite(
 	if mErr != nil {
 		return nil, mErr
 	}
-	if err := liteCheckedUpload(ctx, tr, LiteRecordPath, append(recData, '\n'), 0600); err != nil {
+	if err := liteCheckedUploadFor(ctx, tr, layout, layout.RecordPath, append(recData, '\n'), 0600); err != nil {
 		return nil, err
 	}
 
-	after, dfErr := dfBytes(ctx, tr, LiteRoot)
+	after, dfErr := dfBytes(ctx, tr, layout.RootDir)
 	if dfErr != nil {
-		return nil, fmt.Errorf("workflow: 安装后无法读取 %s 剩余空间，已中止提交并回滚: %w", LiteRoot, dfErr)
+		return nil, fmt.Errorf("workflow: 安装后无法读取 %s 剩余空间，已中止提交并回滚: %w", layout.RootDir, dfErr)
 	}
 	if after < FlashFloorBytes {
 		return nil, fmt.Errorf("%w: 安装后 %s 实测剩余空间 %s 低于 %s 安全底线，已中止提交并回滚",
-			ErrFlashFloor, LiteRoot, humanBytes(after), humanBytes(FlashFloorBytes))
+			ErrFlashFloor, layout.RootDir, humanBytes(after), humanBytes(FlashFloorBytes))
 	}
 
 	// An ambiguous acknowledgment is not permission to replay or undo.
 	commitStarted = true
 	if direct != "absent" {
-		if err := liteRunChecked(ctx, tr, liteRetireDirectCmd, "恢复管理"); err != nil {
+		if err := liteRunChecked(ctx, tr, liteRetireDirectCmdFor(layout), "恢复管理"); err != nil {
 			return nil, err
 		}
 	}
-	if err := liteRunChecked(ctx, tr, liteCommitCmd, "确认新版"); err != nil {
+	if err := liteRunChecked(ctx, tr, liteCommitCmdFor(layout), "确认新版"); err != nil {
 		return nil, err
 	}
-	if err := liteRunChecked(ctx, tr, "rm -rf "+LiteDir+"/.previous && sync", "清理旧版"); err != nil {
+	if err := liteRunChecked(ctx, tr, "rm -rf "+layout.BaseDir+"/.previous && sync", "清理旧版"); err != nil {
 		res.Warnings = append(res.Warnings, err.Error())
 	}
-	if free, err := dfBytes(ctx, tr, LiteRoot); err == nil {
+	if free, err := dfBytes(ctx, tr, layout.RootDir); err == nil {
 		after = free
 	} else {
 		res.Warnings = append(res.Warnings, "已确认升级，无法刷新清理后的闪存余量")
@@ -3552,6 +3694,7 @@ func runLiteRestoreCore(
 	emit ProgressFunc,
 	upload func() error,
 ) (*RestoreResult, bool, error) {
+	layout := liteLayoutFor(profile)
 	res := &RestoreResult{Tier: opts.Tier, SSHKept: true}
 	if opts.RestoreConfigBin != (upload != nil) {
 		return res, true, errors.New("Lite 配置恢复缺少上传步骤，已中止")
@@ -3576,8 +3719,8 @@ func runLiteRestoreCore(
 		return nil
 	}
 
-	remoteRec, _ := readLiteInstallRecord(ctx, tr)
-	liteMeta, _ := readLiteCompanionMeta(ctx, tr)
+	remoteRec, _ := readLiteInstallRecordFor(ctx, tr, layout)
+	liteMeta, _ := readLiteCompanionMetaFor(ctx, tr, layout)
 
 	var sshMeta *sshCompanionMeta
 	if liteMeta != nil {
@@ -3593,7 +3736,7 @@ func runLiteRestoreCore(
 
 	// 1) Standard cleanup: stop zteplus-lite, flush DNS/guard chains, remove daemon files, keep SSH & hook.
 	Emit(emit, StepPreflight, TotalSteps, "停止 ZTEPlus-Lite 并清理 DNS 防火墙链", "", LevelInfo, 25)
-	if _, errOut, code, err := runLiteStopDaemon(ctx, tr); err != nil || code != 0 {
+	if _, errOut, code, err := runLiteStopDaemonFor(ctx, tr, layout); err != nil || code != 0 {
 		if err == nil {
 			err = fmt.Errorf("停止 zteplus-lite 失败（rc=%d）：%s", code, truncate(strings.TrimSpace(errOut), 160))
 		}
@@ -3617,15 +3760,15 @@ func runLiteRestoreCore(
 	// SSH-down recovery stays safely below E2631's ~1,024-byte line buffer.
 	stdRemoveSteps := []string{
 		fmt.Sprintf("rm -rf %s %s %s %s %s %s/proxy-nodes.json %s/.config.tmp.* %s/.proxy-nodes.tmp.*",
-			LiteBinDir, LiteConfigPath, LiteAdsGZPath, LiteCAGZPath, LiteRecordPath, LiteDir, LiteDir, LiteDir),
+			layout.BinDir, layout.ConfigPath, layout.AdsGZPath, layout.CAGZPath, layout.RecordPath, layout.BaseDir, layout.BaseDir, layout.BaseDir),
 		fmt.Sprintf("rm -rf %s/proxy-domains.txt %s/ads-live.txt %s/lite.log* %s/.feed.* %s/.proxy-feed.* %s/.ads-live.tmp.* %s/.proxy-domains.tmp.*",
-			LiteRunDir, LiteRunDir, LiteRunDir, LiteRunDir, LiteRunDir, LiteRunDir, LiteRunDir),
+			layout.RunDir, layout.RunDir, layout.RunDir, layout.RunDir, layout.RunDir, layout.RunDir, layout.RunDir),
 		fmt.Sprintf("rm -rf %s/bin/zteplus-lite %s/.zteplus-lite.md5 %s/ca-certificates.crt %s/.ca.md5 %s %s %s /var/log/zteplus-lite.log*",
-			LiteRunDir, LiteRunDir, LiteRunDir, LiteRunDir, liteSupScriptPath, liteSupPIDFile, liteDaemonPIDFile),
+			layout.RunDir, layout.RunDir, layout.RunDir, layout.RunDir, liteSupScriptPath, liteSupPIDFile, liteDaemonPIDFile),
 		fmt.Sprintf("rm -rf %s/.previous %s/rpkg-v1 %s/rpkg-v1 %s/.ctl %s/prev %s/stage %s.plugins-disabled %s.direct %s",
-			LiteDir, LiteDir, LiteRunDir, LiteRunDir, LiteRunDir, LiteRunDir, LiteConfigPath, LiteConfigPath, litePendingPath),
+			layout.BaseDir, layout.BaseDir, layout.RunDir, layout.RunDir, layout.RunDir, layout.RunDir, layout.ConfigPath, layout.ConfigPath, layout.PendingPath),
 		fmt.Sprintf("rm -rf %s.plugins-disabled.tmp %s.tmp %s.tmp %s.tmp %s.tmp %s.tmp %s.tmp %s.tmp && sync",
-			LiteConfigPath, LiteConfigPath, LiteRecordPath, LiteCAGZPath, LiteAdsGZPath, litePendingPath, liteMasterStartPath, liteMasterStopPath),
+			layout.ConfigPath, layout.ConfigPath, layout.RecordPath, layout.CAGZPath, layout.AdsGZPath, layout.PendingPath, layout.MasterStartPath, layout.MasterStopPath),
 	}
 	for _, stepCmd := range stdRemoveSteps {
 		if rmErr := run("移除 ZTEPlus-Lite 运行文件", stepCmd); rmErr != nil {
@@ -3634,14 +3777,14 @@ func runLiteRestoreCore(
 			return res, false, fmt.Errorf("workflow: %w", rmErr)
 		}
 	}
-	if err := run("核对 Lite 插件和禁启记录", "for p in "+LiteDir+"/.previous "+LiteDir+"/rpkg-v1 "+LiteRunDir+"/rpkg-v1 "+LiteConfigPath+".plugins-disabled "+litePendingPath+" "+LiteConfigPath+".direct "+LiteBinDir+"; do [ ! -e \"$p\" ] && [ ! -L \"$p\" ] || exit 1; done"); err != nil {
+	if err := run("核对 Lite 插件和禁启记录", "for p in "+layout.BaseDir+"/.previous "+layout.BaseDir+"/rpkg-v1 "+layout.RunDir+"/rpkg-v1 "+layout.ConfigPath+".plugins-disabled "+layout.PendingPath+" "+layout.ConfigPath+".direct "+layout.BinDir+"; do [ ! -e \"$p\" ] && [ ! -L \"$p\" ] || exit 1; done"); err != nil {
 		res.Partial = true
 		return res, true, errors.New("Lite 插件残留检查未通过，已保留 SSH")
 	}
-	Emit(emit, StepPlugin, TotalSteps, "已卸载 ZTEPlus-Lite（SSH 保留）", LiteDir, LevelInfo, 55)
+	Emit(emit, StepPlugin, TotalSteps, "已卸载 ZTEPlus-Lite（SSH 保留）", layout.BaseDir, LevelInfo, 55)
 
 	// Fail-closed residue gate BEFORE completing RestoreStandard or deleting SSH / closing Telnet in RestoreFull.
-	residue, residueErr := checkLiteResidue(ctx, tr)
+	residue, residueErr := checkLiteResidueFor(ctx, tr, layout)
 	res.Residue = residue
 	if residueErr != nil {
 		res.Partial = true
@@ -3679,29 +3822,37 @@ func runLiteRestoreCore(
 	// must survive even when the user explicitly removes pre-existing SSH.
 	ownedHook := false
 	if !keepSSH {
-		out, _, code, err := tr.Run(ctx, "test -f "+LiteHookDir+"/start.sh && echo yes || echo no")
-		if err != nil || code != 0 || (strings.TrimSpace(out) != "yes" && strings.TrimSpace(out) != "no") {
-			return res, true, errors.New("无法确认 Lite 挂钩状态，已中止")
-		}
-		if strings.TrimSpace(out) == "yes" {
-			data, err := downloadFileLite(ctx, tr, LiteHookDir+"/start.sh")
-			if err != nil {
-				return res, true, fmt.Errorf("无法确认 Lite 挂钩归属: %w", err)
+		if layout.PluginDaemonMode {
+			state, hkErr := inspectPluginDaemonHook(ctx, tr, layout)
+			if hkErr != nil {
+				return res, true, fmt.Errorf("无法确认 %s 挂钩归属，已中止: %w", layout.HookPath, hkErr)
 			}
-			ownedHook = string(data) == liteHookStartScript
+			ownedHook = state == "owned"
+		} else {
+			out, _, code, err := tr.Run(ctx, "test -f "+LiteHookDir+"/start.sh && echo yes || echo no")
+			if err != nil || code != 0 || (strings.TrimSpace(out) != "yes" && strings.TrimSpace(out) != "no") {
+				return res, true, errors.New("无法确认 Lite 挂钩状态，已中止")
+			}
+			if strings.TrimSpace(out) == "yes" {
+				data, err := downloadFileLite(ctx, tr, LiteHookDir+"/start.sh")
+				if err != nil {
+					return res, true, fmt.Errorf("无法确认 Lite 挂钩归属: %w", err)
+				}
+				ownedHook = string(data) == liteHookStartScript
+			}
 		}
 	}
 	if upload != nil {
 		// Upload while the maintenance lock, SSH tree and DB startup flag are intact.
 		if err := upload(); err != nil {
 			res.Partial = true
-			out, _, code, probeErr := tr.Run(ctx, "test -f "+liteDropbearXZPath+" && echo yes || echo no")
+			out, _, code, probeErr := tr.Run(ctx, "test -f "+layout.DropbearXZ+" && echo yes || echo no")
 			res.SSHKept = !telnetBootstrapped && probeErr == nil && code == 0 && strings.TrimSpace(out) == "yes"
 			return res, false, err
 		}
 		res.Executed = append(res.Executed, "上传并导入纯净原厂 config.bin")
 	} else {
-		// Restore original 4 silent-upgrade switches + UU toggle (if paused).
+		// Restore original silent-upgrade switches + UU toggle (if applicable).
 		if len(originalSwitches) > 0 {
 			if restored, swErr := restoreUpgradeSwitches(ctx, tr, originalSwitches); swErr != nil {
 				res.Partial = true
@@ -3712,7 +3863,7 @@ func runLiteRestoreCore(
 				res.Executed = append(res.Executed, "恢复原厂静默升级开关")
 			}
 		}
-		if liteMeta != nil && liteMeta.OriginalUUEnable == "1" {
+		if !layout.PluginDaemonMode && liteMeta != nil && liteMeta.OriginalUUEnable == "1" {
 			if qd := readQDCfgFields(ctx, tr); qd["QdUUplugindEnable"] == "0" {
 				if _, _, code, err := runWithMinTimeout(ctx, tr, "sendcmd 1 DB set QDCfg 0 QdUUplugindEnable 1 && sendcmd 1 DB save && sync", liteTelnetWriteTimeout); err == nil && code == 0 {
 					res.Executed = append(res.Executed, "恢复原厂 UU 插件开关")
@@ -3731,20 +3882,32 @@ func runLiteRestoreCore(
 		}
 		Emit(emit, StepSSH, TotalSteps, keepTitle, keepWarn, LevelWarn, 70)
 	} else {
-		paths := LiteDir + " " + LiteRunDir + " /var/log/zteplus-lite.log* /var/log/zteplus-lite-ssh.log*"
+		paths := layout.BaseDir + " " + layout.RunDir + " /var/log/zteplus-lite.log* /var/log/zteplus-lite-ssh.log*"
 		if ownedHook {
-			if upload == nil {
-				target := "0"
-				if liteMeta != nil && liteMeta.OriginalOwdptsEnable != "" {
-					target = liteMeta.OriginalOwdptsEnable
-				}
-				if err := setLiteAutostart(ctx, tr, target); err != nil {
+			if layout.PluginDaemonMode {
+				if symErr := restoreStockPluginDaemonSymlink(ctx, tr, layout); symErr != nil {
 					res.Partial = true
-					return res, false, fmt.Errorf("恢复 owdpts 自启开关失败，已保留 SSH: %w", err)
+					if upload == nil {
+						return res, false, fmt.Errorf("恢复原厂 %s 软链失败，已保留 SSH: %w", layout.HookPath, symErr)
+					}
+					res.Warnings = append(res.Warnings, "配置已接受，重启前未能恢复原厂 pluginDaemon 软链："+safeErr(symErr))
+				} else {
+					res.Executed = append(res.Executed, "恢复原厂 pluginDaemon 软链")
 				}
-				res.Executed = append(res.Executed, "恢复 OwdptsplugindEnable 自启开关")
+			} else {
+				if upload == nil {
+					target := "0"
+					if liteMeta != nil && liteMeta.OriginalOwdptsEnable != "" {
+						target = liteMeta.OriginalOwdptsEnable
+					}
+					if err := setLiteAutostart(ctx, tr, target); err != nil {
+						res.Partial = true
+						return res, false, fmt.Errorf("恢复 owdpts 自启开关失败，已保留 SSH: %w", err)
+					}
+					res.Executed = append(res.Executed, "恢复 OwdptsplugindEnable 自启开关")
+				}
+				paths = LiteHookDir + " " + paths
 			}
-			paths = LiteHookDir + " " + paths
 		}
 		res.SSHKept = false
 		if rmErr := run("移除 Lite SSH 与工具箱挂钩", "rm -rf "+paths+" && sync"); rmErr != nil {
@@ -3860,22 +4023,32 @@ func litePanelResidueProbeCmd() string {
 }
 
 func probeLitePanelInstalled(ctx context.Context, tr Transport) bool {
+	return probeLitePanelInstalledFor(ctx, tr, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true}))
+}
+
+func probeLitePanelInstalledFor(ctx context.Context, tr Transport, l liteLayout) bool {
 	if tr == nil {
 		return false
 	}
-	if out, _, code, err := tr.Run(ctx, "test -f "+shellQuote(LiteBinaryXZ)+" && echo yes || echo no"); err == nil && code == 0 && strings.TrimSpace(out) == "yes" {
+	if out, _, code, err := tr.Run(ctx, "test -f "+shellQuote(l.BinaryXZ)+" && echo yes || echo no"); err == nil && code == 0 && strings.TrimSpace(out) == "yes" {
 		return true
 	}
-	if out, _, code, err := tr.Run(ctx, litePanelResidueProbeCmd()); err == nil && code == 0 && strings.TrimSpace(out) == "yes" {
+	if out, _, code, err := tr.Run(ctx, l.panelResidueProbeCmd()); err == nil && code == 0 && strings.TrimSpace(out) == "yes" {
 		return true
 	}
 	return false
 }
 
-// collectLiteSSHFacts augments InspectResult with Lite-specific facts from /status
-// and QDCfg after Inspect identifies a LitePlatform router over SSH.
+// collectLiteSSHFacts augments InspectResult with Lite-specific facts from
+// /status (owdpts) or /tmpapp (plugindaemon) after Inspect identifies a
+// LitePlatform router over SSH.
 func collectLiteSSHFacts(ctx context.Context, tr Transport, res *InspectResult) {
-	// Replace generic /Plugin free-space fact with authoritative /status reading.
+	collectLiteSSHFactsForProfile(ctx, tr, ztecfg.DeviceProfile{LitePlatform: true}, res)
+}
+
+func collectLiteSSHFactsForProfile(ctx context.Context, tr Transport, profile ztecfg.DeviceProfile, res *InspectResult) {
+	layout := liteLayoutFor(profile)
+	// Replace generic /Plugin free-space fact with authoritative Lite flash reading.
 	filtered := res.Facts[:0]
 	for _, f := range res.Facts {
 		if f.Name == "/Plugin 剩余" || f.Name == "PluginInfo 行数" || f.Name == "相关进程" {
@@ -3888,19 +4061,32 @@ func collectLiteSSHFacts(ctx context.Context, tr Transport, res *InspectResult) 
 	addFact := func(name, value string, ok bool, note string) {
 		res.Facts = append(res.Facts, SSHFact{Name: name, Value: value, OK: ok, Note: note})
 	}
-	if free, err := dfBytes(ctx, tr, LiteRoot); err == nil {
+	if free, err := dfBytes(ctx, tr, layout.RootDir); err == nil {
 		res.PluginFree = free
-		addFact("/status 剩余", humanBytes(free), free >= FlashFloorBytes, "Lite Beta 闪存分区")
+		addFact(layout.RootDir+" 剩余", humanBytes(free), free >= FlashFloorBytes, "Lite Beta 闪存分区")
 	} else {
-		addFact("/status 剩余", "读取失败", false, safeErr(err))
+		addFact(layout.RootDir+" 剩余", "读取失败", false, safeErr(err))
 	}
-	res.ZTEPlus.Installed = probeLitePanelInstalled(ctx, tr)
+	res.ZTEPlus.Installed = probeLitePanelInstalledFor(ctx, tr, layout)
 	if res.ZTEPlus.Installed {
-		if rec, recErr := readLiteInstallRecord(ctx, tr); recErr == nil && rec != nil {
+		if rec, recErr := readLiteInstallRecordFor(ctx, tr, layout); recErr == nil && rec != nil {
 			res.ZTEPlus.Version = strings.TrimSpace(rec.Version)
 		}
 	}
-	if qd := readQDCfgFields(ctx, tr); len(qd) > 0 {
+	if layout.PluginDaemonMode {
+		if state, err := inspectPluginDaemonHook(ctx, tr, layout); err != nil {
+			addFact("pluginDaemon 自启挂钩", "读取失败", false, safeErr(err))
+		} else {
+			switch state {
+			case "owned":
+				addFact("pluginDaemon 自启挂钩", "已挂载（ZTEPlus-Lite）", true, layout.HookPath)
+			case "stock", "absent":
+				addFact("pluginDaemon 自启挂钩", "原厂软链（未启用）", true, layout.HookPath)
+			default:
+				addFact("pluginDaemon 自启挂钩", "第三方脚本占用", false, layout.HookPath)
+			}
+		}
+	} else if qd := readQDCfgFields(ctx, tr); len(qd) > 0 {
 		owdptsVal := firstNonEmpty(qd["OwdptsplugindEnable"], "?")
 		addFact("QDCfg.OwdptsplugindEnable", owdptsVal, owdptsVal == "1", "Lite 自启挂钩")
 		if uuVal := qd["QdUUplugindEnable"]; uuVal != "" {

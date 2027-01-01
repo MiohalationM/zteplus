@@ -90,7 +90,7 @@ func NewSysInspector(runner CmdRunner, dataDir string) *SysInspector {
 		dataDir:    dataDir,
 		procRoot:   "/proc",
 		sysRoot:    "/sys",
-		leasePaths: []string{"/tmp/dhcp.leases", "/var/lib/misc/udhcpd.leases"},
+		leasePaths: []string{"/tmp/dhcp.leases", "/var/lib/misc/udhcpd.leases", "/var/udhcpd/udhcpd.leases"},
 	}
 }
 
@@ -202,6 +202,8 @@ func formatLiteModel(devModel, dtModel, boardType string) string {
 		return "AX5400 Pro+ / ZXSLC SR6211"
 	case upBoard == "SR6105" || strings.Contains(upDev, "SR6105"):
 		return "晴天 AX3000 / ZXSLC SR6105"
+	case upBoard == "E2633" || strings.Contains(upDev, "E2633"):
+		return "AX3000 / ZXHN E2633"
 	case upBoard == "E1630" || strings.Contains(upDev, "E2631"):
 		return "AX3000 / ZXHN E2631"
 	}
@@ -406,7 +408,7 @@ func (s *SysInspector) SetUUEnabled(ctx context.Context, enabled bool) (UUPlugin
 	if !enabled {
 		_, _ = s.runner.Run(ctx, "killall", "uuplugin")
 	} else {
-		_, _ = s.runner.Run(ctx, "sh", "-c", "command -v uuplugind >/dev/null 2>&1 && (uuplugind >/dev/null 2>&1 &) || true")
+		_, _ = s.runner.Run(ctx, "sh", "-c", "type uuplugind >/dev/null 2>&1 && (uuplugind >/dev/null 2>&1 &) || true")
 	}
 	s.invalidateUUCache()
 	return s.UUStatus(ctx), nil
