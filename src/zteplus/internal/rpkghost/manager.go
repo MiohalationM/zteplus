@@ -1643,6 +1643,13 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 			return abortBeforeDelete(fmt.Errorf("%w: 无法读取内存备份目录可用空间，已中止就地升级: %v", ErrSpace, tmpErr))
 		}
 		if tmpFree < liveTotalBytes+4<<20 {
+			if m.reclaimStoppedRuntimeCacheLocked() > 0 {
+				if refreshed, rerr := m.o.Free(m.o.Runtime); rerr == nil {
+					tmpFree = refreshed
+				}
+			}
+		}
+		if tmpFree < liveTotalBytes+4<<20 {
 			return abortBeforeDelete(formatSpaceError(tmpFree, liveTotalBytes, 4<<20))
 		}
 		bakDir, bakErr := os.MkdirTemp(m.o.Runtime, ".rpkg-upgrade-bak-*")
@@ -4975,6 +4982,10 @@ func (m *Manager) MCPStatus() []MCPStatus {
 func (m *Manager) ReclaimStoppedRuntimeCache() int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.reclaimStoppedRuntimeCacheLocked()
+}
+
+func (m *Manager) reclaimStoppedRuntimeCacheLocked() int64 {
 	known := make(map[string]bool, len(m.plugins))
 	active := make(map[string]bool, len(m.plugins))
 	for id, p := range m.plugins {
@@ -4982,7 +4993,7 @@ func (m *Manager) ReclaimStoppedRuntimeCache() int64 {
 			continue
 		}
 		known[id] = true
-		if p.proc != nil || p.startDone != nil {
+		if p.proc != nil || p.startDone != nil || p.reloading {
 			active[id] = true
 		}
 	}

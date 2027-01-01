@@ -94,7 +94,7 @@ func (m *Manager) resolveExecPathLocked(ctx context.Context, pkgDir, entry, entr
 		if m.pruneExecCacheLocked() > 0 {
 			path, digest, err = resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, m.execCacheBudget(), m.o.Free)
 		}
-		if errors.Is(err, ErrSpace) && m.pruneExecCachePressureLocked() > 0 {
+		if errors.Is(err, ErrSpace) && m.reclaimStoppedRuntimeCacheLocked() > 0 {
 			path, digest, err = resolveEntryExecPathBudget(ctx, pkgDir, entry, entryMode, m.execCacheRoot(), execCapable, m.execCacheBudget(), m.o.Free)
 		}
 	}
@@ -139,7 +139,7 @@ func (m *Manager) stageUSBExecPathLocked(ctx context.Context, rec *pluginRecord,
 		if m.pruneExecCacheLocked() > 0 {
 			path, digest, err = stageExecFileFromRoot(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), m.execCacheBudget(), m.o.Free)
 		}
-		if errors.Is(err, ErrSpace) && m.pruneExecCachePressureLocked() > 0 {
+		if errors.Is(err, ErrSpace) && m.reclaimStoppedRuntimeCacheLocked() > 0 {
 			path, digest, err = stageExecFileFromRoot(ctx, pkgRoot, rel, entryMode, expectedDigest, m.execCacheRoot(), m.execCacheBudget(), m.o.Free)
 		}
 	}

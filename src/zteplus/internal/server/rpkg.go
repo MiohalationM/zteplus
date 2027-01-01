@@ -61,6 +61,10 @@ type rpkgClearRollbackBackend interface {
 	RPKGClearRollback(string) (int64, rpkghost.Item, error)
 }
 
+type rpkgCacheReclaimBackend interface {
+	RPKGReclaimStoppedCache() int64
+}
+
 func writeMissingDependencyError(w http.ResponseWriter, err error) bool {
 	var depErr *rpkghost.MissingDependencyError
 	if !errors.As(err, &depErr) {
@@ -384,6 +388,11 @@ func (s *Server) handleRPKGUpload(w http.ResponseWriter, r *http.Request, instal
 				}
 			} else {
 				copyLimit, freeErr = tmpfsCopyBudget(config.DefaultFlashFloorBytes)
+				if freeErr != nil || copyLimit < maxPkgCap {
+					if rb, ok := s.be.(rpkgCacheReclaimBackend); ok && rb.RPKGReclaimStoppedCache() > 0 {
+						copyLimit, freeErr = tmpfsCopyBudget(config.DefaultFlashFloorBytes)
+					}
+				}
 			}
 			if freeErr != nil {
 				_ = part.Close()

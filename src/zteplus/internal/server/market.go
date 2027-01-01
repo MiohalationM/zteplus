@@ -3646,6 +3646,11 @@ func serveMarketWithBackend(ctx context.Context, w http.ResponseWriter, c *http.
 			return fmt.Errorf("插件包超过内置闪存上限（%d MiB），请选择外接 USB 扩展存储安装", rpkg.MaxPackage>>20)
 		}
 		free, err := tmpFreeSpace(os.TempDir())
+		if err == nil && free < pkg.Size+config.DefaultFlashFloorBytes {
+			if rb, ok := hostBe.(rpkgCacheReclaimBackend); ok && rb.RPKGReclaimStoppedCache() > 0 {
+				free, err = tmpFreeSpace(os.TempDir())
+			}
+		}
 		if err != nil || free < pkg.Size+config.DefaultFlashFloorBytes {
 			obs.recordCause(err)
 			return errors.New("路由器临时空间不足或不可用，无法下载该插件包")

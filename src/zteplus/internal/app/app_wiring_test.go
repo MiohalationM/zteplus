@@ -572,7 +572,7 @@ func TestSignedHostOptionsTierExecCacheAndBuiltinApplets(t *testing.T) {
 		want int64
 	}{
 		{name: "compact", tier: hwprofile.TierCompact, want: 16 << 20},
-		{name: "standard", tier: hwprofile.TierStandard, want: 48 << 20},
+		{name: "standard", tier: hwprofile.TierStandard, want: 64 << 20},
 		{name: "pro", tier: hwprofile.TierPro, want: 72 << 20},
 		{name: "ultra", tier: hwprofile.TierUltra, want: 96 << 20},
 	}

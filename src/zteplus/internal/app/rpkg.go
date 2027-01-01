@@ -217,7 +217,7 @@ func (a *App) signedHostOptions() rpkghost.Options {
 	case hwprofile.TierCompact:
 		maxExecCache = 16 << 20
 	case hwprofile.TierStandard:
-		maxExecCache = 48 << 20
+		maxExecCache = 64 << 20
 	case hwprofile.TierUltra:
 		maxExecCache = 96 << 20
 	default:
@@ -488,6 +488,14 @@ func (a *App) RPKGClearRollback(id string) (int64, rpkghost.Item, error) {
 	}
 	defer a.invalidateStorage()
 	return m.ClearRollback(id)
+}
+
+func (a *App) RPKGReclaimStoppedCache() int64 {
+	m := a.pluginHost.signed.Load()
+	if m == nil {
+		return 0
+	}
+	return m.ReclaimStoppedRuntimeCache()
 }
 
 func (a *App) RPKGRemove(ctx context.Context, id string) error {
