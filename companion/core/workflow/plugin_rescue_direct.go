@@ -62,14 +62,19 @@ fi
 }
 
 func directMarker(ctx context.Context, tr Transport, lite bool) bool {
+	return directMarkerFor(ctx, tr, ztecfg.DeviceProfile{LitePlatform: lite})
+}
+
+func directMarkerFor(ctx context.Context, tr Transport, profile ztecfg.DeviceProfile) bool {
 	cmd := strings.ReplaceAll(markerProbe, ".plugins-disabled", ".direct")
-	out, _, rc, err := tr.Run(ctx, markerCommand(cmd, lite))
+	out, _, rc, err := tr.Run(ctx, markerCommandFor(cmd, profile))
 	return err == nil && rc == 0 && strings.TrimSpace(out) == "present"
 }
 
 func rescueDirect(ctx context.Context, tr Transport, p ztecfg.DeviceProfile, action PluginAction, marker bool) (*PluginRescueResult, error) {
 	lite := p.LitePlatform
-	direct := directMarker(ctx, tr, lite)
+	layout := liteLayoutFor(p)
+	direct := directMarkerFor(ctx, tr, p)
 	if action == PluginRestart {
 		if !direct || !marker {
 			return nil, errors.New("请先完成恢复直连和禁启插件，再启动主程序")
@@ -79,14 +84,14 @@ func rescueDirect(ctx context.Context, tr Transport, p ztecfg.DeviceProfile, act
 		}
 		config, start, launch := ConfigPath, AppDir+"/start.sh", startZTEPlusDetachedCmd(p)
 		if lite {
-			config, start, launch = LiteDir+"/config.json", liteBinStartPath, "/bin/sh "+liteBinStartPath+" </dev/null >/dev/null 2>&1 &"
+			config, start, launch = layout.ConfigPath, layout.BinStartPath, "/bin/sh "+layout.BinStartPath+" </dev/null >/dev/null 2>&1 &"
 		}
 		// A stopped system with damaged files needs a repair installation.
 		pending := config + ".installing"
 		if lite {
 			pending = config + ".pending"
 		}
-		guard := markerCommand(pluginLayoutGuard, lite) + `[ -f "$m" ] || exit 1
+		guard := markerCommandFor(pluginLayoutGuard, p) + `[ -f "$m" ] || exit 1
 [ ! -e ` + pending + ` ] && [ ! -L ` + pending + ` ] || exit 4
 [ -f ` + config + ` ] && [ -s ` + config + ` ] && [ -f ` + start + ` ] && [ ! -L ` + start + ` ] || exit 2
 rm -f ` + config + `.direct && sync || exit 3
@@ -108,7 +113,7 @@ rm -f ` + config + `.direct && sync || exit 3
 			if e != nil {
 				continue
 			}
-			latch, e := pluginMarkerPresent(ctx, tr, lite)
+			latch, e := pluginMarkerPresentFor(ctx, tr, p)
 			if e != nil || !latch || !*state.Disabled || *state.Plugins.Running != 0 {
 				return nil, errCtlRejected
 			}
@@ -122,7 +127,7 @@ rm -f ` + config + `.direct && sync || exit 3
 /bin/sh /Plugin/apps/zteplus/stop.sh >/dev/null 2>&1`
 	cleanup := `[ -f /Plugin/apps/zteplus/zteplus-watchdog-cleanup.sh ] && [ ! -L /Plugin/apps/zteplus/zteplus-watchdog-cleanup.sh ] && /bin/sh /Plugin/apps/zteplus/zteplus-watchdog-cleanup.sh >/dev/null 2>&1`
 	if lite {
-		stop, cleanup = stopLiteDaemonCmd(), flushLiteFirewallCmd()
+		stop, cleanup = layout.stopDaemonCmd(), flushLiteFirewallCmd()
 	}
 	if _, _, rc, err := tr.Run(ctx, stop); err != nil || rc != 0 {
 		return nil, errors.New("停止主程序未获确认，请重新查询状态")
@@ -133,9 +138,9 @@ rm -f ` + config + `.direct && sync || exit 3
 	_, _, procCode, procErr := tr.Run(ctx, directProcesses)
 	stopped = stopped && procErr == nil && procCode == 0
 	// A timeout must not prevent the independent, space-checked boot latches.
-	direct = persistOfflineMarker(ctx, tr, direct, lite, true) == nil && directMarker(ctx, tr, lite)
-	marker = persistOfflineMarker(ctx, tr, marker, lite, false) == nil
-	observed, e := pluginMarkerPresent(ctx, tr, lite)
+	direct = persistOfflineMarkerFor(ctx, tr, direct, p, true) == nil && directMarkerFor(ctx, tr, p)
+	marker = persistOfflineMarkerFor(ctx, tr, marker, p, false) == nil
+	observed, e := pluginMarkerPresentFor(ctx, tr, p)
 	marker = marker && e == nil && observed
 	script := AppDir + "/init.sh"
 	if lite {

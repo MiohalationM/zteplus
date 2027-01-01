@@ -197,6 +197,10 @@ class ProfileContractTests(unittest.TestCase):
         self.assertEqual(by_id["sr7115"]["min_firmware"], "V1.0.0.4B8.8000")
         self.assertEqual(by_id["sr7115"]["support_tier"], "full")
         self.assertEqual(by_id["sr7115"]["autostart"], "plugininfo")
+        self.assertEqual(by_id["e2633"]["board"], "E2633")
+        self.assertEqual(by_id["e2633"]["min_firmware"], "V1.0.9")
+        self.assertEqual(by_id["e2633"]["support_tier"], "lite_beta")
+        self.assertEqual(by_id["e2633"]["autostart"], "plugindaemon")
 
     def test_python_zte_cfg_matches_contract_exactly(self):
         contract = _load_contract()["profiles"]

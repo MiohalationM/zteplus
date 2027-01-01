@@ -150,6 +150,17 @@
       "min_firmware": "V1.0.0.6B5.8000",
       "support_tier": "lite_beta",
       "autostart": "owdpts"
+    },
+    {
+      "id": "e2633",
+      "board": "E2633",
+      "aliases": [
+        "ZXHN E2633",
+        "E2633_YD_UBUS"
+      ],
+      "min_firmware": "V1.0.9",
+      "support_tier": "lite_beta",
+      "autostart": "plugindaemon"
     }
   ]
 }

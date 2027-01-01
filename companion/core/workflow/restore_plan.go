@@ -85,24 +85,36 @@ func evaluateRestoreState(ins *InspectResult, tier RestoreTier, opts RestoreOpti
 
 	switch {
 	case isLite:
-		if val, ok := factValueByName(ins, "QDCfg.OwdptsplugindEnable"); ok {
-			if val == "1" {
-				ev.hookPresent = true
-			} else if val == "?" || val == "读取失败" {
-				ev.insufficientInfo = true
-				ev.unknownReason = "未能读取 QDCfg.OwdptsplugindEnable，无法确认路由器是否干净"
+		layout := liteLayoutForInspect(ins)
+		if layout.PluginDaemonMode {
+			if val, ok := factValueByName(ins, "pluginDaemon 自启挂钩"); ok {
+				if strings.Contains(val, "ZTEPlus-Lite") {
+					ev.hookPresent = true
+				} else if val == "读取失败" {
+					ev.insufficientInfo = true
+					ev.unknownReason = "未能确认 /tmpapp/net/pluginDaemon 挂钩状态，无法确认路由器是否干净"
+				}
 			}
-		} else if val, ok := factValueByName(ins, "QDCfg 自启（来自配置）"); ok {
-			if strings.Contains(val, "OwdptsplugindEnable=1") {
-				ev.hookPresent = true
+		} else {
+			if val, ok := factValueByName(ins, "QDCfg.OwdptsplugindEnable"); ok {
+				if val == "1" {
+					ev.hookPresent = true
+				} else if val == "?" || val == "读取失败" {
+					ev.insufficientInfo = true
+					ev.unknownReason = "未能读取 QDCfg.OwdptsplugindEnable，无法确认路由器是否干净"
+				}
+			} else if val, ok := factValueByName(ins, "QDCfg 自启（来自配置）"); ok {
+				if strings.Contains(val, "OwdptsplugindEnable=1") {
+					ev.hookPresent = true
+				}
 			}
 		}
-		// Lite panel files live in /status/zteplus-lite (not in config.bin PluginInfo).
-		// Without an authenticated SSH inspection we cannot prove /status is free of
+		// Lite panel files live in layout.BaseDir (not in config.bin PluginInfo).
+		// Without an authenticated SSH inspection we cannot prove flash is free of
 		// crashed or leftover panel files, so never block RestoreStandard as already clean.
 		if tier == RestoreStandard && !ins.SSH.Authenticated && !ev.zteplusPresent {
 			ev.insufficientInfo = true
-			ev.unknownReason = "尚未通过 SSH 检查 /status/zteplus-lite，无法确认是否存在残留面板文件"
+			ev.unknownReason = "尚未通过 SSH 检查 " + layout.BaseDir + "，无法确认是否存在残留面板文件"
 		}
 	case isQDUU:
 		if val, ok := factValueByName(ins, "UU 自启钩子"); ok {
@@ -557,7 +569,25 @@ func isLiteBetaInspect(ins *InspectResult) bool {
 	return false
 }
 
+func liteLayoutForInspect(ins *InspectResult) liteLayout {
+	if ins != nil {
+		if ins.ProfileID != "" && !isAutoProfileID(ins.ProfileID) {
+			if prof, ok := ztecfg.ProfileByID(ins.ProfileID); ok && prof.SupportsLitePlatform() {
+				return liteLayoutFor(prof)
+			}
+		}
+		if ins.Model != "" {
+			if prof, ok := ztecfg.ProfileByBoardOrModel(ins.Model, ""); ok && prof.SupportsLitePlatform() {
+				return liteLayoutFor(prof)
+			}
+		}
+	}
+	return liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true})
+}
+
 func planRestoreLiteBeta(ins *InspectResult, tier RestoreTier, opts RestoreOptions, hasWebPassword bool) RestorePlan {
+	layout := liteLayoutForInspect(ins)
+	hookLabel := layout.hookDisplayLabel()
 	sshAuth := ins != nil && ins.SSH.Authenticated
 	hostKeyChanged := ins != nil && ins.SSH.HostKeyChanged
 	telnetOpen := ins != nil && ins.Telnet.Enabled
@@ -614,16 +644,16 @@ func planRestoreLiteBeta(ins *InspectResult, tier RestoreTier, opts RestoreOptio
 	case "ssh":
 		if configBinReboot {
 			plan.EstimatedDuration = "约 1-2 分钟（导入配置需重启）"
-			plan.Summary = "导入纯净原厂 config.bin 并移除 /status/zteplus-lite 与 /owdptsplugin/bin/owdpts 后重启"
+			plan.Summary = fmt.Sprintf("导入纯净原厂 config.bin 并移除 %s 与 %s 后重启", layout.BaseDir, layout.HookPath)
 		} else if afterReboot {
 			plan.EstimatedDuration = "约 1-2 分钟（清理后自动重启）"
-			plan.Summary = "通过现有 SSH 彻底清理 ZTEPlus-Lite、Dropbear SSH 与 owdpts 挂钩并重启路由器"
+			plan.Summary = fmt.Sprintf("通过现有 SSH 彻底清理 ZTEPlus-Lite、Dropbear SSH 与 %s 挂钩并重启路由器", hookLabel)
 		} else if tier == RestoreStandard {
 			plan.EstimatedDuration = "约 5-15 秒"
-			plan.Summary = "卸载 ZTEPlus-Lite 并清理 DNS 防火墙链（免重启，保留 Lite SSH 与 owdpts 挂钩）"
+			plan.Summary = fmt.Sprintf("卸载 ZTEPlus-Lite 并清理 DNS 防火墙链（免重启，保留 Lite SSH 与 %s 挂钩）", hookLabel)
 		} else {
 			plan.EstimatedDuration = "约 5-15 秒"
-			plan.Summary = "彻底清理 ZTEPlus-Lite、Dropbear SSH、owdpts 挂钩与临时 Telnet（免重启）"
+			plan.Summary = fmt.Sprintf("彻底清理 ZTEPlus-Lite、Dropbear SSH、%s 挂钩与临时 Telnet（免重启）", hookLabel)
 		}
 	case "telnet_existing":
 		plan.EstimatedDuration = "约 5-15 秒"
@@ -647,16 +677,24 @@ func planRestoreLiteBeta(ins *InspectResult, tier RestoreTier, opts RestoreOptio
 				Key:    "zteplus_lite",
 				Label:  "卸载 ZTEPlus-Lite 与清理 DNS 防火墙链",
 				Status: "run",
-				Detail: "停止 zteplus-lite、清理 ZTEPLUS_DNS_REDIR / ZTEPLUS_DNS6_GUARD 并移除 /status/zteplus-lite/bin 等运行文件",
+				Detail: fmt.Sprintf("停止 zteplus-lite、清理 ZTEPLUS_DNS_REDIR / ZTEPLUS_DNS6_GUARD 并移除 %s 等运行文件", layout.BinDir),
 			},
 			RestorePlanStep{
 				Key:    "ssh",
-				Label:  "保留 Dropbear SSH 与 owdpts 挂钩",
+				Label:  fmt.Sprintf("保留 Dropbear SSH 与 %s 挂钩", hookLabel),
 				Status: "skip",
-				Detail: "标准卸载保留 /status/zteplus-lite/ssh 与 /owdptsplugin/bin/owdpts，后续仍可 SSH 登录",
+				Detail: fmt.Sprintf("标准卸载保留 %s 与 %s，后续仍可 SSH 登录", layout.SSHDir, layout.HookPath),
 			},
 		)
 	} else {
+		upgradeLabel := "恢复原厂升级开关与 UU 插件开关"
+		upgradeDetail := "按记录恢复 4 项静默升级开关；若原厂 UU 被暂停则恢复启用（绝不删除 /UUPlugin/ 原厂文件）"
+		sshDetail := fmt.Sprintf("设置 QDCfg.OwdptsplugindEnable=0 并清理 %s、%s、%s", layout.HookPath, layout.BaseDir, layout.RunDir)
+		if layout.PluginDaemonMode {
+			upgradeLabel = "恢复原厂升级开关"
+			upgradeDetail = "按记录恢复原厂静默升级开关"
+			sshDetail = fmt.Sprintf("恢复原厂 %s 软链并清理 %s、%s", layout.HookPath, layout.BaseDir, layout.RunDir)
+		}
 		steps = append(steps,
 			RestorePlanStep{
 				Key:    "zteplus_lite",
@@ -666,20 +704,20 @@ func planRestoreLiteBeta(ins *InspectResult, tier RestoreTier, opts RestoreOptio
 			},
 			RestorePlanStep{
 				Key:    "upgrade_switches",
-				Label:  "恢复原厂升级开关与 UU 插件开关",
+				Label:  upgradeLabel,
 				Status: "run",
-				Detail: "按记录恢复 4 项静默升级开关；若原厂 UU 被暂停则恢复启用（绝不删除 /UUPlugin/ 原厂文件）",
+				Detail: upgradeDetail,
 			},
 		)
 		sshStep := RestorePlanStep{
 			Key:    "ssh",
-			Label:  "移除 Dropbear SSH 与 /owdptsplugin/bin/owdpts",
+			Label:  fmt.Sprintf("移除 Dropbear SSH 与 %s", layout.HookPath),
 			Status: "run",
-			Detail: "设置 QDCfg.OwdptsplugindEnable=0 并清理 /owdptsplugin/bin/owdpts、/status/zteplus-lite、/tmp/zteplus-lite",
+			Detail: sshDetail,
 		}
 		if opts.KeepSSH {
 			sshStep.Status = "skip"
-			sshStep.Label = "保留 Dropbear SSH 与 owdpts 挂钩"
+			sshStep.Label = fmt.Sprintf("保留 Dropbear SSH 与 %s 挂钩", hookLabel)
 			sshStep.Detail = "已勾选保留 SSH，仅移除 ZTEPlus-Lite 面板文件"
 		}
 		steps = append(steps, sshStep, RestorePlanStep{

@@ -57,6 +57,9 @@ type TelnetStatus struct {
 	ServIPMode int `json:"serv_ip_mode"`
 	// ServIPModeKnown is false when the PortControl Telnet row is absent.
 	ServIPModeKnown bool `json:"serv_ip_mode_known"`
+	// PortEnabled mirrors PortControl[ServName=TELNET].PortEnable on firmware
+	// profiles that declare TelnetPortEnable (e.g. ZXHN E2633).
+	PortEnabled *bool `json:"port_enabled,omitempty"`
 
 	// EnabledField, LanField, WanField and PortField report field presence so a
 	// caller can distinguish "0" from "missing".
@@ -69,7 +72,7 @@ type TelnetStatus struct {
 // LANAccessible reports whether Telnet is reachable from the LAN, which needs
 // both the service switch and the LAN switch, and requires WAN to stay closed.
 func (s TelnetStatus) LANAccessible() bool {
-	return s.Enabled && s.LanEnabled && !s.WanEnabled
+	return s.Enabled && s.LanEnabled && !s.WanEnabled && (s.PortEnabled == nil || *s.PortEnabled)
 }
 
 var (
@@ -347,13 +350,26 @@ func EnableLANTelnetProfile(xmlDoc []byte, password string, profile DeviceProfil
 		changes = append(changes, Change{Table: table, Field: w.field, Value: w.value, Secret: w.secret})
 	}
 	pcTable := profile.PortControlTableName()
-	next, applied, err := setFieldInRowWhere(out, pcTable, "ServName", profile.TelnetServerName(), "ServIPMode", "1")
-	if err != nil {
-		return nil, nil, err
-	}
-	if applied {
-		out = next
-		changes = append(changes, Change{Table: pcTable + "[" + profile.TelnetServerName() + "]", Field: "ServIPMode", Value: "1"})
+	if profile.TelnetPortEnable {
+		for _, field := range []string{"PortEnable", "PortLANEnable"} {
+			next, applied, err := setFieldInRowWhere(out, pcTable, "ServName", profile.TelnetServerName(), field, "1")
+			if err != nil {
+				return nil, nil, err
+			}
+			if applied {
+				out = next
+				changes = append(changes, Change{Table: pcTable + "[" + profile.TelnetServerName() + "]", Field: field, Value: "1"})
+			}
+		}
+	} else {
+		next, applied, err := setFieldInRowWhere(out, pcTable, "ServName", profile.TelnetServerName(), "ServIPMode", "1")
+		if err != nil {
+			return nil, nil, err
+		}
+		if applied {
+			out = next
+			changes = append(changes, Change{Table: pcTable + "[" + profile.TelnetServerName() + "]", Field: "ServIPMode", Value: "1"})
+		}
 	}
 	return out, changes, nil
 }
@@ -383,13 +399,17 @@ func DisableLANTelnetProfile(xmlDoc []byte, profile DeviceProfile) ([]byte, []Ch
 		changes = append(changes, Change{Table: table, Field: f, Value: "0"})
 	}
 	pcTable := profile.PortControlTableName()
-	next, applied, err := setFieldInRowWhere(out, pcTable, "ServName", profile.TelnetServerName(), "ServIPMode", "0")
+	pcField := "ServIPMode"
+	if profile.TelnetPortEnable {
+		pcField = "PortEnable"
+	}
+	next, applied, err := setFieldInRowWhere(out, pcTable, "ServName", profile.TelnetServerName(), pcField, "0")
 	if err != nil {
 		return nil, nil, err
 	}
 	if applied {
 		out = next
-		changes = append(changes, Change{Table: pcTable + "[" + profile.TelnetServerName() + "]", Field: "ServIPMode", Value: "0"})
+		changes = append(changes, Change{Table: pcTable + "[" + profile.TelnetServerName() + "]", Field: pcField, Value: "0"})
 	}
 	return out, changes, nil
 }
@@ -457,13 +477,21 @@ func InspectTelnetProfile(xmlDoc []byte, profile DeviceProfile) (TelnetStatus, e
 			if !condRe.Match(rowBody) {
 				continue
 			}
-			ipm := fieldInRowPattern("ServIPMode").FindSubmatch(rowBody)
-			if ipm == nil {
-				break
+			if profile.TelnetPortEnable {
+				if pem := fieldInRowPattern("PortEnable").FindSubmatch(rowBody); pem != nil {
+					v := strings.TrimSpace(unescapeAttr(string(pem[2])))
+					if v == "0" || v == "1" {
+						open := v == "1"
+						st.PortEnabled = &open
+					}
+				}
 			}
-			if n, err := strconv.Atoi(strings.TrimSpace(unescapeAttr(string(ipm[2])))); err == nil {
-				st.ServIPMode = n
-				st.ServIPModeKnown = true
+			ipm := fieldInRowPattern("ServIPMode").FindSubmatch(rowBody)
+			if ipm != nil {
+				if n, err := strconv.Atoi(strings.TrimSpace(unescapeAttr(string(ipm[2])))); err == nil {
+					st.ServIPMode = n
+					st.ServIPModeKnown = true
+				}
 			}
 			break
 		}

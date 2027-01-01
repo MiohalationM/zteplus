@@ -150,7 +150,7 @@ class DeviceProfileRegistryTests(unittest.TestCase):
             ("BE5100Pro+", ""), ("SR7100A", ""), ("BE5100", "SR7999"),
             ("BE5100 Pro+ / ZXSLC SR7999", ""), ("", "SR7100A"), ("XBE5100", ""),
             ("ZXHN E1630", ""), ("ZXHN E1630", "E1630"), ("ZXHN E1630", "type : E1630\n"),
-            ("ZXHN E3630", ""), ("ZXHN E2633", ""),
+            ("ZXHN E3630", ""), ("ZXHN E2639", ""),
             ("ZXSLC SR1000", ""), ("BE3600 Pro+", ""), ("BE3600Pro+", ""),
             ("星云 BE3600 Pro+", ""), ("中兴 AX3000 Pro", ""),
             ("中兴晴天 BE5100", ""),
@@ -1253,6 +1253,65 @@ class E2631TContainerRoundTripTests(unittest.TestCase):
         self.assertEqual(report["autostart_mode"], "owdpts")
         self.assertEqual(decoded_xml, xml)
         self.assertTrue(zte_cfg.profile_accepts_key(e2631, key_str))
+
+    def test_e2633_profile_shared_e1630_and_3seg_firmware(self):
+        e2633 = zte_cfg.profile_by_id("e2633")
+        e2631 = zte_cfg.profile_by_id("e2631")
+        self.assertIsNotNone(e2633)
+        self.assertEqual(e2633["board_type"], "E2633")
+        self.assertEqual(e2633["shared_board_types"], ["E1630"])
+        self.assertEqual(e2633["firmware_min"], "V1.0.9")
+        self.assertEqual(zte_cfg._support_tier(e2633), "lite_beta")
+        self.assertEqual(zte_cfg._autostart_mode(e2633), "plugindaemon")
+        self.assertTrue(e2633.get("no_plugin_platform"))
+        self.assertTrue(e2633.get("lite_platform"))
+        self.assertTrue(e2633.get("telnet_port_enable"))
+        self.assertEqual(e2633["keys"], [("E2633Key0238002E", "E2633Iv0238002E")])
+
+        for model, board in [
+            ("ZXHN E2633", ""),
+            ("ZXHN E2633", "type : E1630\n"),
+            ("E2633_YD_UBUS", ""),
+            ("", "E2633"),
+        ]:
+            hit = zte_cfg.profile_by_board_or_model(model, board)
+            self.assertIsNotNone(hit, (model, board))
+            self.assertEqual(hit["id"], "e2633", (model, board))
+
+        self.assertEqual(zte_cfg.profile_by_board_or_model("", "type : E1630\n")["id"], "e2631")
+        self.assertEqual(zte_cfg.profile_by_board_or_model("ZXHN E2631", "type : E1630\n")["id"], "e2631")
+        self.assertTrue(zte_cfg.profile_accepts_shared_board_type(e2633, "type : E1630\n"))
+        self.assertTrue(zte_cfg.profile_accepts_key(e2633, "E2633Key0238002E"))
+        self.assertFalse(zte_cfg.profile_accepts_key(e2633, "E2631Key13515211"))
+        self.assertFalse(zte_cfg.profile_accepts_key(e2631, "E2633Key0238002E"))
+        self.assertEqual(zte_cfg.profile_by_key("E2633Key0238002E")["id"], "e2633")
+
+        # 3-segment firmware comparisons are isolated from 4-segment retail versions.
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.9", e2633["firmware_min"]))
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.10", e2633["firmware_min"]))
+        self.assertTrue(zte_cfg.firmware_supported("V1.1.0", e2633["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.8", e2633["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.8B8.8000", e2633["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.9", e2631["firmware_min"]))
+
+        key_str, iv_str = e2633["keys"][0]
+        xml = SYNTHETIC_STOCK_XML
+        blob = zte_cfg.encode(xml, key_str, iv_str, e2633["chunk_size"])
+        report, decoded_xml = zte_cfg.roundtrip_report(blob)
+        self.assertTrue(report["byte_identical"])
+        self.assertEqual(report["profile_id"], "e2633")
+        self.assertEqual(report["support_tier"], "lite_beta")
+        self.assertEqual(report["autostart_mode"], "plugindaemon")
+        self.assertEqual(decoded_xml, xml)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = zte_cfg.main(["--list-profiles"])
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            "e2633\tE2633\tV1.0.9\tAX3000 / ZXHN E2633\tlite_beta",
+            buf.getvalue(),
+        )
 
 
 if __name__ == "__main__":

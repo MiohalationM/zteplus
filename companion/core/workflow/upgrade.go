@@ -263,24 +263,28 @@ func mergeOriginalSwitchesIntoSSHMetaForProfile(ctx context.Context, tr Transpor
 }
 
 func mergeOriginalSwitchesIntoLiteMeta(ctx context.Context, tr Transport, host string, orig map[string]string) {
+	mergeOriginalSwitchesIntoLiteMetaForLayout(ctx, tr, host, liteLayoutFor(ztecfg.DeviceProfile{LitePlatform: true}), orig)
+}
+
+func mergeOriginalSwitchesIntoLiteMetaForLayout(ctx context.Context, tr Transport, host string, layout liteLayout, orig map[string]string) {
 	if len(orig) == 0 {
 		return
 	}
-	dirOut, _, dirCode, dirErr := tr.Run(ctx, "test -d "+LiteSSHDir+" && echo yes || echo no")
+	dirOut, _, dirCode, dirErr := tr.Run(ctx, "test -d "+layout.SSHDir+" && echo yes || echo no")
 	if dirErr != nil || dirCode != 0 || strings.TrimSpace(dirOut) != "yes" {
 		return
 	}
-	if existing, metaErr := readLiteCompanionMeta(ctx, tr); metaErr == nil && existing != nil {
+	if existing, metaErr := readLiteCompanionMetaFor(ctx, tr, layout); metaErr == nil && existing != nil {
 		merged := mergeSwitchOriginals(existing.OriginalSwitches, orig)
 		if len(merged) == len(existing.OriginalSwitches) {
 			return
 		}
 		updated := *existing
 		updated.OriginalSwitches = merged
-		_ = writeLiteCompanionMeta(ctx, tr, host, updated)
+		_ = writeLiteCompanionMetaFor(ctx, tr, host, layout, updated)
 		return
 	}
-	existsOut, _, existsCode, existsErr := tr.Run(ctx, fmt.Sprintf("test -e %s && echo yes || echo no", shellQuote(LiteMetaPath)))
+	existsOut, _, existsCode, existsErr := tr.Run(ctx, fmt.Sprintf("test -e %s && echo yes || echo no", shellQuote(layout.MetaPath)))
 	if existsErr != nil || existsCode != 0 || strings.TrimSpace(existsOut) != "no" {
 		return
 	}
@@ -290,7 +294,7 @@ func mergeOriginalSwitchesIntoLiteMeta(ctx context.Context, tr Transport, host s
 		PreExistingSSH:   true,
 		OriginalSwitches: cloneStringMap(orig),
 	}
-	_ = writeLiteCompanionMeta(ctx, tr, host, meta)
+	_ = writeLiteCompanionMetaFor(ctx, tr, host, layout, meta)
 }
 
 // LockUpgradeSwitches disables the available silent-upgrade switches over SSH
@@ -343,21 +347,14 @@ func LockUpgradeSwitches(ctx context.Context, req Request, deps Deps, emit Progr
 		return nil, fmt.Errorf("workflow: 持久化原厂升级开关原值失败，已中止修改: %w", err)
 	}
 	if profile.SupportsLitePlatform() {
-		mergeOriginalSwitchesIntoLiteMeta(ctx, tr, host, savedOrig)
+		mergeOriginalSwitchesIntoLiteMetaForLayout(ctx, tr, host, liteLayoutFor(profile), savedOrig)
 	} else {
 		mergeOriginalSwitchesIntoSSHMetaForProfile(ctx, tr, host, profile, savedOrig)
 	}
 
 	totalCount := 0
 	alreadyClosed := 0
-	for _, sw := range UpgradeSwitches {
-		totalCount++
-		table, field, want := sw[0], sw[2], sw[3]
-		if cur, ok := before[table+"."+field]; ok && cur == want {
-			alreadyClosed++
-		}
-	}
-	for _, sw := range OptionalUpgradeSwitches {
+	for _, sw := range allUpgradeSwitches() {
 		table, field, want := sw[0], sw[2], sw[3]
 		if cur, ok := before[table+"."+field]; ok {
 			totalCount++

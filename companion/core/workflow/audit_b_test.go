@@ -25,7 +25,11 @@ func TestFlashBarrierRequiresPositiveEvidence(t *testing.T) {
 		{"be5100", "/Plugin rw\nREADY", 1, false},
 		{"be5100", "/Plugin rw", 0, false},
 		{"be5100", "/Plugin relatime\nREADY", 0, false},
-		{"", "", 0, false}, {"auto", "READY", 0, false}, {"auto", "/status rw\nREADY", 0, true},
+		{"e2633", "/tmpapp rw,relatime\nREADY", 0, true},
+		{"e2633", "/tmpapp ro,relatime\nREADY", 0, false},
+		{"e2633", "/status rw\nREADY", 0, false},
+		{"e2633", "NEED_BIN\n/tmpapp rw\n/owdptsplugin/bin ro\nREADY", 0, true},
+		{"", "", 0, false}, {"auto", "READY", 0, false}, {"auto", "/status rw\nREADY", 0, true}, {"auto", "/tmpapp rw\nREADY", 0, true},
 	} {
 		tr := newPWFakeTransport()
 		calls := 0

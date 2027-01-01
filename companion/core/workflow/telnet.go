@@ -290,12 +290,12 @@ func tryReuseOpenTelnetWithInfo(ctx context.Context, req Request, deps Deps, pre
 		return nil, false, triedCallerPW
 	}
 
-	var password string
+	var user, password string
 	if preBackup != nil && preBackup.ConfigPath != "" {
 		if blob, readErr := os.ReadFile(preBackup.ConfigPath); readErr == nil && len(blob) > 0 {
 			if container, decErr := ztecfg.DecodeAuto(blob); decErr == nil {
-				if _, pw, ok := ztecfg.ExtractTelnetCredentialsProfile(container.XML, profile); ok && pw != "" {
-					password = pw
+				if u, pw, ok := ztecfg.ExtractTelnetCredentialsProfile(container.XML, profile); ok && pw != "" {
+					user, password = u, pw
 				}
 			}
 		}
@@ -307,8 +307,8 @@ func tryReuseOpenTelnetWithInfo(ctx context.Context, req Request, deps Deps, pre
 			if web.Login(ctx, req.WebPassword) == nil {
 				if blob, dlErr := web.DownloadConfig(ctx); dlErr == nil && len(blob) > 0 {
 					if container, decErr := ztecfg.DecodeAuto(blob); decErr == nil {
-						if _, pw, ok := ztecfg.ExtractTelnetCredentialsProfile(container.XML, profile); ok && pw != "" {
-							password = pw
+						if u, pw, ok := ztecfg.ExtractTelnetCredentialsProfile(container.XML, profile); ok && pw != "" {
+							user, password = u, pw
 						}
 					}
 				}
@@ -316,11 +316,14 @@ func tryReuseOpenTelnetWithInfo(ctx context.Context, req Request, deps Deps, pre
 		}
 	}
 
-	if password == "" || (triedCallerPW && password == req.TelnetPassword) {
+	if password == "" || (triedCallerPW && password == req.TelnetPassword && (user == "" || user == req.TelnetUser)) {
 		return nil, false, triedCallerPW
 	}
 
 	telReq := req
+	if user != "" {
+		telReq.TelnetUser = user
+	}
 	telReq.TelnetPassword = password
 	if tr, err := deps.openTelnet(ctx, telReq); err == nil && tr != nil {
 		Emit(emit, StepTelnet, TotalSteps, "已直连现有 LAN Telnet（免重启）", host, LevelInfo, 25)
@@ -381,15 +384,32 @@ func applyTelnetSendcmd(ctx context.Context, tr Transport, enable bool, detached
 		servMode = "1"
 	}
 	// Discover the exact PortControl row whose ServName matches the profile
-	// (varies by firmware build; e.g. row 3 on BE5100 4B8). Never hardcode a row index.
+	// (varies by firmware build; e.g. row 3 on BE5100 4B8 / E2633). Never hardcode a row index.
 	if rowIdx, ok := findPortControlTelnetRowProfile(ctx, tr, profile); ok {
-		cmd := fmt.Sprintf("sendcmd 1 DB set %s %d ServIPMode %s", pcTbl, rowIdx, servMode)
-		if _, _, code, err := tr.Run(ctx, cmd); err != nil {
-			return applied, err
-		} else if code != 0 {
-			Emit(emit, StepTelnet, TotalSteps, pcTbl+" 行未更新", "已尝试，继续", LevelWarn, 45)
+		if profile.TelnetPortEnable {
+			updates := [][2]string{{"PortEnable", servMode}}
+			if enable {
+				updates = append(updates, [2]string{"PortLANEnable", "1"})
+			}
+			for _, u := range updates {
+				cmd := fmt.Sprintf("sendcmd 1 DB set %s %d %s %s", pcTbl, rowIdx, u[0], u[1])
+				if _, _, code, err := tr.Run(ctx, cmd); err != nil {
+					return applied, err
+				} else if code != 0 {
+					Emit(emit, StepTelnet, TotalSteps, pcTbl+" 行未更新", "已尝试，继续", LevelWarn, 45)
+				} else {
+					applied = append(applied, fmt.Sprintf("%s[%s].%s=%s", pcTbl, telnetSrv, u[0], u[1]))
+				}
+			}
 		} else {
-			applied = append(applied, fmt.Sprintf("%s[%s].ServIPMode=%s", pcTbl, telnetSrv, servMode))
+			cmd := fmt.Sprintf("sendcmd 1 DB set %s %d ServIPMode %s", pcTbl, rowIdx, servMode)
+			if _, _, code, err := tr.Run(ctx, cmd); err != nil {
+				return applied, err
+			} else if code != 0 {
+				Emit(emit, StepTelnet, TotalSteps, pcTbl+" 行未更新", "已尝试，继续", LevelWarn, 45)
+			} else {
+				applied = append(applied, fmt.Sprintf("%s[%s].ServIPMode=%s", pcTbl, telnetSrv, servMode))
+			}
 		}
 	}
 	if _, _, code, err := tr.Run(ctx, "sendcmd 1 DB save && sync"); err != nil {

@@ -1022,10 +1022,17 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 				{"关闭 LAN Telnet", fmt.Sprintf("sendcmd 1 DB set %s 0 Lan_Enable 0", telnetTbl)},
 			}
 			if rowIdx, ok := findPortControlTelnetRowProfile(ctx, tr, profile); ok {
-				telnetSteps = append(telnetSteps, struct{ label, cmd string }{
-					"关闭 PortControl Telnet",
-					fmt.Sprintf("sendcmd 1 DB set %s %d ServIPMode 0", pcTbl, rowIdx),
-				})
+				if profile.TelnetPortEnable {
+					telnetSteps = append(telnetSteps, struct{ label, cmd string }{
+						"关闭 PortControl Telnet",
+						fmt.Sprintf("sendcmd 1 DB set %s %d PortEnable 0", pcTbl, rowIdx),
+					})
+				} else {
+					telnetSteps = append(telnetSteps, struct{ label, cmd string }{
+						"关闭 PortControl Telnet",
+						fmt.Sprintf("sendcmd 1 DB set %s %d ServIPMode 0", pcTbl, rowIdx),
+					})
+				}
 			}
 			telnetSteps = append(telnetSteps, struct{ label, cmd string }{
 				"保存数据库", "sendcmd 1 DB save && sync",
@@ -1137,10 +1144,17 @@ func RestoreStock(ctx context.Context, req Request, deps Deps, opts RestoreOptio
 			{"关闭 LAN Telnet", fmt.Sprintf("sendcmd 1 DB set %s 0 Lan_Enable 0", telnetTbl)},
 		}
 		if rowIdx, ok := findPortControlTelnetRowProfile(ctx, tr, profile); ok {
-			telnetSteps = append(telnetSteps, struct{ label, cmd string }{
-				"关闭 PortControl Telnet",
-				fmt.Sprintf("sendcmd 1 DB set %s %d ServIPMode 0", pcTbl, rowIdx),
-			})
+			if profile.TelnetPortEnable {
+				telnetSteps = append(telnetSteps, struct{ label, cmd string }{
+					"关闭 PortControl Telnet",
+					fmt.Sprintf("sendcmd 1 DB set %s %d PortEnable 0", pcTbl, rowIdx),
+				})
+			} else {
+				telnetSteps = append(telnetSteps, struct{ label, cmd string }{
+					"关闭 PortControl Telnet",
+					fmt.Sprintf("sendcmd 1 DB set %s %d ServIPMode 0", pcTbl, rowIdx),
+				})
+			}
 		}
 		telnetSteps = append(telnetSteps, struct{ label, cmd string }{
 			"保存数据库", "sendcmd 1 DB save && sync",
@@ -1353,6 +1367,9 @@ func checkConfigBinTelnetClosed(xmlDoc []byte, profile ztecfg.DeviceProfile) err
 	}
 	if st.ServIPModeKnown && st.ServIPMode != 0 {
 		return fmt.Errorf("PortControl[%s].ServIPMode=%d 未关闭", profile.TelnetServerName(), st.ServIPMode)
+	}
+	if st.PortEnabled != nil && *st.PortEnabled {
+		return fmt.Errorf("PortControl[%s].PortEnable=1 未关闭", profile.TelnetServerName())
 	}
 	if tbl := extractXMLTable(xmlDoc, profile.TelnetTableName()); tbl != "" {
 		fields := parseDMFields(tbl)

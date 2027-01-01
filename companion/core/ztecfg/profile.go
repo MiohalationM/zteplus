@@ -79,11 +79,15 @@ type DeviceProfile struct {
 	// BusyBoxPath overrides the ROM BusyBox path (defaults to
 	// /lxc/lxclower/bin/busybox when empty; "/bin/busybox" on SR7011).
 	BusyBoxPath string
+	// TelnetPortEnable marks Venus firmware (such as ZXHN E2633) whose
+	// PortControl[TELNET] row uses PortEnable + PortLANEnable
+	// instead of ServIPMode to gate LAN Telnet access.
+	TelnetPortEnable bool
 }
 
 // EffectiveAutostartMode returns the normalized autostart mode ("owdpts" for
 // LitePlatform when unset, "plugininfo" otherwise, or lower-cased AutostartMode
-// such as "qduu").
+// such as "qduu" or "plugindaemon").
 func (p DeviceProfile) EffectiveAutostartMode() string {
 	if m := strings.ToLower(strings.TrimSpace(p.AutostartMode)); m != "" {
 		return m
@@ -92,6 +96,13 @@ func (p DeviceProfile) EffectiveAutostartMode() string {
 		return "owdpts"
 	}
 	return "plugininfo"
+}
+
+// UsesPluginDaemonAutostart reports whether this LitePlatform model persists
+// startup under /tmpapp/permanent/zteplus-lite via /tmpapp/net/pluginDaemon
+// instead of /status/zteplus-lite via /owdptsplugin/bin/owdpts.
+func (p DeviceProfile) UsesPluginDaemonAutostart() bool {
+	return p.LitePlatform && p.EffectiveAutostartMode() == "plugindaemon"
 }
 
 // UsesQDUUAutostart reports whether this model persists startup through
@@ -167,11 +178,15 @@ type ProfileCapabilities struct {
 // Capabilities returns the derived feature contract for this profile.
 func (p DeviceProfile) Capabilities() ProfileCapabilities {
 	if p.LitePlatform {
+		authPath := "/status/zteplus-lite/ssh/authorized_keys"
+		if p.UsesPluginDaemonAutostart() {
+			authPath = "/tmpapp/permanent/zteplus-lite/ssh/authorized_keys"
+		}
 		return ProfileCapabilities{
 			Tier:                  "lite_beta",
 			CanSSH:                true,
 			CanManageSSHKeys:      true,
-			SSHAuthorizedKeysPath: "/status/zteplus-lite/ssh/authorized_keys",
+			SSHAuthorizedKeysPath: authPath,
 			CanInstall:            true,
 			InstallProduct:        p.LiteArtifactKind(),
 			LiteArtifactName:      p.LiteArtifactName(),
@@ -462,6 +477,24 @@ var defaultProfiles = []DeviceProfile{
 		NoPluginPlatform: true,
 		LitePlatform:     true,
 		AutostartMode:    "owdpts",
+	},
+	{
+		ID:               "e2633",
+		DisplayName:      "中兴巡天 AX3000（ZXHN E2633）",
+		Model:            "AX3000 / ZXHN E2633",
+		BoardType:        "E2633",
+		Aliases:          []string{"ZXHN E2633", "E2633_YD_UBUS"},
+		SharedBoardTypes: []string{"E1630"},
+		Keys: []KeyPair{
+			{Key: "E2633Key0238002E", IV: "E2633Iv0238002E"},
+		},
+		DeclaredKeysOnly: true,
+		ChunkSize:        64 * 1024,
+		FirmwareMin:      "V1.0.9",
+		NoPluginPlatform: true,
+		LitePlatform:     true,
+		AutostartMode:    "plugindaemon",
+		TelnetPortEnable: true,
 	},
 }
 
@@ -918,46 +951,64 @@ func RegisterProfile(p DeviceProfile) error {
 	return nil
 }
 
-var firmwareRE = regexp.MustCompile(`^[vV]?(\d+)\.(\d+)\.(\d+)\.(\d+)([A-Za-z]*)(\d*)\.(\d+)$`)
+var (
+	firmwareRE      = regexp.MustCompile(`^[vV]?(\d+)\.(\d+)\.(\d+)\.(\d+)([A-Za-z]*)(\d*)\.(\d+)$`)
+	shortFirmwareRE = regexp.MustCompile(`^[vV]?(\d+)\.(\d+)\.(\d+)$`)
+)
 
 // ParseFirmware converts a stock version string into a comparable tuple.
+// Retail 4B8+ builds return a 7-element tuple; 3-segment Venus builds
+// (such as V1.0.9 on ZXHN E2633) return a 3-element tuple so the two families
+// never cross-compare as compatible.
 func ParseFirmware(value string) ([]int, bool) {
-	m := firmwareRE.FindStringSubmatch(strings.TrimSpace(value))
-	if m == nil {
-		return nil, false
-	}
-	out := make([]int, 0, 7)
-	for _, idx := range []int{1, 2, 3, 4} {
-		n, ok := atoi(m[idx])
+	trimmed := strings.TrimSpace(value)
+	if m := firmwareRE.FindStringSubmatch(trimmed); m != nil {
+		out := make([]int, 0, 7)
+		for _, idx := range []int{1, 2, 3, 4} {
+			n, ok := atoi(m[idx])
+			if !ok {
+				return nil, false
+			}
+			out = append(out, n)
+		}
+		letter := 0
+		if m[5] != "" {
+			letter = int(strings.ToUpper(m[5])[0])
+		}
+		out = append(out, letter)
+		build, ok := atoi(m[6])
 		if !ok {
 			return nil, false
 		}
-		out = append(out, n)
+		out = append(out, build)
+		patch, ok := atoi(m[7])
+		if !ok {
+			return nil, false
+		}
+		out = append(out, patch)
+		return out, true
 	}
-	letter := 0
-	if m[5] != "" {
-		letter = int(strings.ToUpper(m[5])[0])
+	if m := shortFirmwareRE.FindStringSubmatch(trimmed); m != nil {
+		out := make([]int, 0, 3)
+		for _, idx := range []int{1, 2, 3} {
+			n, ok := atoi(m[idx])
+			if !ok {
+				return nil, false
+			}
+			out = append(out, n)
+		}
+		return out, true
 	}
-	out = append(out, letter)
-	build, ok := atoi(m[6])
-	if !ok {
-		return nil, false
-	}
-	out = append(out, build)
-	patch, ok := atoi(m[7])
-	if !ok {
-		return nil, false
-	}
-	out = append(out, patch)
-	return out, true
+	return nil, false
 }
 
-// CompareFirmware returns -1, 0 or +1. Unparseable values fall back to a plain
-// case-insensitive string comparison so the caller never gets a silent "equal".
+// CompareFirmware returns -1, 0 or +1. Unparseable or cross-family values fall
+// back to a plain case-insensitive string comparison so the caller never gets
+// a silent "equal".
 func CompareFirmware(current, minimum string) int {
 	cur, okA := ParseFirmware(current)
 	req, okB := ParseFirmware(minimum)
-	if !okA || !okB {
+	if !okA || !okB || len(cur) != len(req) {
 		a := strings.ToLower(strings.TrimSpace(current))
 		b := strings.ToLower(strings.TrimSpace(minimum))
 		switch {
@@ -980,17 +1031,19 @@ func CompareFirmware(current, minimum string) int {
 	return 0
 }
 
-// FirmwareSupported reports whether version parses cleanly and is at or above
-// minimum (empty minimum defaults to FirmwareMin). Unparseable versions are
-// always rejected instead of falling back to lexicographic ordering.
+// FirmwareSupported reports whether version parses cleanly, matches the version
+// family of minimum, and is at or above minimum (empty minimum defaults to
+// FirmwareMin). Unparseable or cross-family versions are always rejected.
 func FirmwareSupported(version, minimum string) bool {
-	if _, ok := ParseFirmware(version); !ok {
+	cur, okA := ParseFirmware(version)
+	if !okA {
 		return false
 	}
 	if strings.TrimSpace(minimum) == "" {
 		minimum = FirmwareMin
 	}
-	if _, ok := ParseFirmware(minimum); !ok {
+	req, okB := ParseFirmware(minimum)
+	if !okB || len(cur) != len(req) {
 		return false
 	}
 	return CompareFirmware(version, minimum) >= 0

@@ -148,6 +148,8 @@ type Request struct {
 	Host string `json:"host"`
 	// WebPassword is the stock admin password. Never logged or returned.
 	WebPassword string `json:"web_password"`
+	// TelnetUser pins the LAN Telnet login username (default "root").
+	TelnetUser string `json:"telnet_user,omitempty"`
 	// TelnetPassword is the LAN Telnet password used during bootstrap. Never
 	// logged or returned.
 	TelnetPassword string `json:"telnet_password"`
