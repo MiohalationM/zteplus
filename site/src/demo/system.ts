@@ -23,7 +23,7 @@ declare const DEMO_TOOLS: {
   stock_tuning: boolean
   stock_web?: boolean
 }[]
-const updateNotes = '### 体验优化\n\n- 网速显示支持在「Mbps / MB/s / 自动」间自由切换，默认固定 Mbps 不再来回跳单位，曲线图与设备列表同步生效\n- 按设备累计流量新增手动「清空」入口，支持仅清空外网拆分或全部累计记录（感谢 @Chen1250734885，#89）\n- 流量监控 WAN 卡片补充时间口径说明（#88），Mesh 子路由支持区分「原厂离线」状态并附带恢复提示\n\n### 问题修复\n\n- 修复 BE5100、星云 MAX 等多款路由在拨号模式下下载网速与今日流量翻倍的问题\n- 修复热更新切换底层计数方式后，今日累计流量可能出现一次性跳变的问题'
+const updateNotes = '### 问题修复\n\n- 修复高负载测速时实时网速曲线每隔约 10 秒规律掉一半并伴随虚高锯齿的问题\n- 修复部分短弹窗被异常拉长至全屏高度，以及手机端弹窗底部按钮边缘被裁切的问题\n- 修复自动更新建议提示误用红色告警底色，以及清空流量弹窗间距异常等界面细节问题\n\n### 体验优化\n\n- 网速单位切换菜单改用面板统一下拉组件，重启弹窗与系统页布局更紧凑协调'
 const epoch = 'demo-session'
 const events: Body[] = []
 const automation: { rules: Body[]; history: Body[]; revision: number } = {

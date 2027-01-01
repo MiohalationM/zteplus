@@ -79,7 +79,7 @@ const groups: DocGroup[] = [
       { file: 'docs/PLUGIN-BETA.md', title: '插件安装与救援', summary: '通过市场或本地包安装插件，含 USB 外置存储、配置配方恢复与一键救援' },
       { file: 'skills/zteplus-router/SKILL.md', title: 'AI 运维与 MCP 接入', summary: '3 步接入 AI 客户端，只读诊断与授权调优路由器' },
       { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '9 款 MIT 官方插件、双开放公共底座（zteplus-box / zteplus-runtime）与社区市场发布指南' },
-      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.4.6 / v2.4.5 / v2.4.4 / v2.4.3 / v2.4.2 / v2.4.1 / v2.4.0 / v2.3.9 / v2.3.8 / v2.3.7 / v2.3.6 / v2.3.5 / v2.3.3 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
+      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.4.7 / v2.4.6 / v2.4.5 / v2.4.4 / v2.4.3 / v2.4.2 / v2.4.1 / v2.4.0 / v2.3.9 / v2.3.8 / v2.3.7 / v2.3.6 / v2.3.5 / v2.3.3 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
     ],
   },
   {
@@ -127,6 +127,7 @@ const groups: DocGroup[] = [
       { file: 'docs/design/PASSWORD-TOPOLOGY.md', title: '密码体系与防混淆', summary: '四套独立密码与三类令牌边界、防串填与找回指引' },
       { file: 'web/README.md', title: 'Web 控制台', summary: 'Preact + Vite 离线构建与体积预算规范' },
       { file: 'tools/README.md', title: '离线核验与只读巡检', summary: '零 pip 依赖 Python 校验脚本与静态 Dropbear 构建' },
+      { file: 'docs/versions/v2.4.7.md', title: 'v2.4.7 发行说明', summary: '修复高负载测速实时网速 2:1 拍频锯齿（直读机型切换纯 direct 模式、其余机型按原厂实际刷新周期归一化）、修复短弹窗拉长与移动端弹窗底栏裁切等全控制台 UI 巡检问题，网速单位切换改用统一下拉组件' },
       { file: 'docs/versions/v2.4.6.md', title: 'v2.4.6 发行说明', summary: '全机型硬件交换芯片测速适配（修复 BE5100、星云 MAX 等 PPPoE + FFE 下载与今日流量翻倍）、网速单位可选（默认固定 Mbps / MB/s / 自动）、按设备累计流量手动清空（#89）、WAN 统计起点说明（#88）与 Mesh 原厂离线区分' },
       { file: 'docs/versions/v2.4.5.md', title: 'v2.4.5 发行说明', summary: '外网流量拆分物理上限钳制（#86）、IPv6 放行 30 秒自愈、ZTEPlus-Lite 0.2.5-beta 冷启动自动拉取广告订阅、512M 插件内存池与日志轮转加固及工具箱带清单冷备 ZIP / 私钥迁移' },
       { file: 'docs/versions/v2.4.4.md', title: 'v2.4.4 发行说明', summary: '强烈推荐更新：修复开机阻塞原厂服务约 1 分钟与 APP 重启不拨号（#71）、面板重启服务/路由器、USB 插件执行缓存自动回收、今日 WAN 流量持久化、Mesh 子路由备注同步与 ZTEPlus-Lite 0.2.4-beta' },

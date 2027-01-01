@@ -48,7 +48,7 @@ for (const file of readdirSync('dist', { recursive: true, encoding: 'utf8' }).fi
     assert.ok(starCta, 'Missing post-download Star prompt dialog on /download/')
     assert.equal(starCta.href, github)
 
-    const full = { tag_name: 'v2.4.6', assets: downloads.map(link => ({ name: link.dataset.asset! })) }
+    const full = { tag_name: 'v2.4.7', assets: downloads.map(link => ({ name: link.dataset.asset! })) }
     const older = { tag_name: 'v2.3.3', assets: full.assets.filter(a => !a.name.endsWith('.ipa')) }
     for (const first of [full, older, { ...full, assets: full.assets.filter(a => a.name !== 'SHA256SUMS.txt') },
       { ...full, assets: [{ name: 'SHA256SUMS.txt' }] }, { ...full, tag_name: 'bad' }, { ...full, assets: null }]) {
