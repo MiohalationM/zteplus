@@ -16,6 +16,7 @@ public enum NavigationDecision: Equatable {
 public enum NavigationPolicy {
     public static let localDownloadPaths: Set<String> = [
         "/api/backups/download",
+        "/api/keys/download",
         "/api/migration/export",
         "/api/diagnostics",
     ]
@@ -109,7 +110,7 @@ public enum NavigationPolicy {
 
     public static func isExplicitDownloadURL(_ url: URL) -> Bool {
         let path = url.path
-        if path == "/api/backups/download" || path == "/api/migration/export" {
+        if path == "/api/backups/download" || path == "/api/keys/download" || path == "/api/migration/export" {
             return true
         }
         if path == "/api/diagnostics" {
@@ -120,6 +121,62 @@ public enum NavigationPolicy {
             }
         }
         return false
+    }
+
+    /// Validates a relative loopback export path passed from the embedded UI
+    /// bridge (e.g. `/api/migration/export?active_key_file=...`).
+    public static func isAllowedExportRelativePath(_ rawPath: String?) -> Bool {
+        guard let rawPath else { return false }
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"), !trimmed.hasPrefix("//") else { return false }
+        if trimmed.contains("\\") || trimmed.contains("\r") || trimmed.contains("\n") || trimmed.contains("\0") {
+            return false
+        }
+        let pathOnly = trimmed.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        let withoutHash = pathOnly.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        if withoutHash.contains("..") {
+            return false
+        }
+        guard let url = URL(string: "http://127.0.0.1:80\(trimmed)") else { return false }
+        return isAllowedDownloadPath(url) && isExplicitDownloadURL(url)
+    }
+
+    /// Suggests a clean fallback filename when initiating an export directly
+    /// from a validated relative loopback path.
+    public static func suggestExportFilename(fromRelativePath rawPath: String, utcCompactStamp: String) -> String {
+        guard let url = URL(string: "http://127.0.0.1:80\(rawPath.trimmingCharacters(in: .whitespacesAndNewlines))"),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return FilenameSanitizer.defaultFilename
+        }
+        let params: [String: String] = Dictionary(
+            (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        switch url.path {
+        case "/api/migration/export":
+            return "zteplus-migration-\(utcCompactStamp).zip"
+        case "/api/diagnostics":
+            return "zteplus-diagnostics-\(utcCompactStamp).md"
+        case "/api/keys/download":
+            return FilenameSanitizer.sanitize(params["name"], fallback: "zteplus_ed25519")
+        case "/api/backups/download":
+            let rel = (params["path"] ?? "")
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let format = (params["format"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if format == "zip" {
+                let base = FilenameSanitizer.sanitize(rel.replacingOccurrences(of: "/", with: "-"), fallback: "zteplus-backup")
+                return base.lowercased().hasSuffix(".zip") ? base : "\(base).zip"
+            }
+            guard !rel.isEmpty else { return "config.bin" }
+            let flat = FilenameSanitizer.sanitize(rel.replacingOccurrences(of: "/", with: "-"), fallback: "config.bin")
+            if flat.lowercased().hasSuffix(".bin") {
+                return flat
+            }
+            return flat.contains(".") ? flat : "\(flat)-config.bin"
+        default:
+            return FilenameSanitizer.defaultFilename
+        }
     }
 
     public static func hasAttachmentDisposition(_ header: String?) -> Bool {

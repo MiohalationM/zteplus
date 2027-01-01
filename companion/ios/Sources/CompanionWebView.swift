@@ -1,16 +1,37 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 import ZTEPlusToolCore
 
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 struct CompanionWebView: UIViewRepresentable {
+    private static let bridgeHandlerName = "zteplusMobile"
+
     let url: URL
     let allowedPort: Int
+    let sessionToken: String
     let resumeSequence: Int
     let onToast: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(allowedPort: allowedPort, resumeSequence: resumeSequence, onToast: onToast)
+        Coordinator(
+            allowedPort: allowedPort,
+            sessionToken: sessionToken,
+            resumeSequence: resumeSequence,
+            onToast: onToast
+        )
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -18,6 +39,16 @@ struct CompanionWebView: UIViewRepresentable {
         config.websiteDataStore = .default()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.allowsInlineMediaPlayback = true
+
+        let controller = config.userContentController
+        controller.add(WeakScriptMessageHandler(target: context.coordinator), name: Self.bridgeHandlerName)
+        let initialStateJSON = ExternalBackupManager.shared.stateJSONString()
+        let bridgeScript = WKUserScript(
+            source: Self.makeBridgeBootstrapScript(initialStateJSON: initialStateJSON),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        controller.addUserScript(bridgeScript)
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -37,6 +68,7 @@ struct CompanionWebView: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.allowedPort = allowedPort
+        context.coordinator.sessionToken = sessionToken
         context.coordinator.onToast = onToast
         context.coordinator.loadIfNeeded(url: url, allowedPort: allowedPort, into: webView)
         context.coordinator.notifyResumeIfNeeded(resumeSequence, in: webView)
@@ -44,14 +76,63 @@ struct CompanionWebView: UIViewRepresentable {
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
         webView.stopLoading()
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: bridgeHandlerName)
+        webView.configuration.userContentController.removeAllUserScripts()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         coordinator.teardown()
         coordinator.webView = nil
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    private static func makeBridgeBootstrapScript(initialStateJSON: String) -> String {
+        let quotedState = Self.jsStringLiteral(initialStateJSON)
+        return """
+        (function () {
+          var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(bridgeHandlerName);
+          if (!handler || typeof handler.postMessage !== "function") { return; }
+          var cachedState = \(quotedState);
+          window.__zteplusSetMobileExtState = function (nextJSON) {
+            if (typeof nextJSON === "string" && nextJSON) { cachedState = nextJSON; }
+          };
+          window.ZTEPlusMobile = {
+            getExternalBackupState: function () { return cachedState; },
+            saveExport: function (path) {
+              handler.postMessage({ action: "saveExport", path: String(path || "") });
+            },
+            pickExternalDir: function () {
+              handler.postMessage({ action: "pickExternalDir" });
+            },
+            clearExternalDir: function () {
+              handler.postMessage({ action: "clearExternalDir" });
+            },
+            setExternalAutoSync: function (enabled) {
+              try {
+                var parsed = JSON.parse(cachedState);
+                parsed.autoSync = !!enabled;
+                cachedState = JSON.stringify(parsed);
+              } catch (e) {}
+              handler.postMessage({ action: "setExternalAutoSync", enabled: !!enabled });
+            },
+            syncExternalBackup: function (path, isAuto) {
+              handler.postMessage({ action: "syncExternalBackup", path: String(path || ""), auto: !!isAuto });
+            }
+          };
+        })();
+        """
+    }
+
+    fileprivate static func jsStringLiteral(_ raw: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [raw], options: []),
+           let arr = String(data: data, encoding: .utf8),
+           arr.count >= 2 {
+            return String(arr.dropFirst().dropLast())
+        }
+        return "\"\""
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler, UIDocumentPickerDelegate {
         var allowedPort: Int
+        var sessionToken: String
         var onToast: (String) -> Void
         weak var webView: WKWebView?
 
@@ -60,10 +141,12 @@ struct CompanionWebView: UIViewRepresentable {
         private var lastResumeSequence: Int
         private var activeDownloads: [ObjectIdentifier: (download: WKDownload, dirURL: URL?, fileURL: URL?)] = [:]
         private var pendingCleanupDirs: Set<URL> = []
+        private var exportTask: Task<Void, Never>?
 
-        init(allowedPort: Int, resumeSequence: Int, onToast: @escaping (String) -> Void) {
+        init(allowedPort: Int, sessionToken: String, resumeSequence: Int, onToast: @escaping (String) -> Void) {
             self.lastResumeSequence = resumeSequence
             self.allowedPort = allowedPort
+            self.sessionToken = sessionToken
             self.onToast = onToast
         }
 
@@ -98,6 +181,8 @@ struct CompanionWebView: UIViewRepresentable {
         func teardown() {
             retryWorkItem?.cancel()
             retryWorkItem = nil
+            exportTask?.cancel()
+            exportTask = nil
             let entries = Array(activeDownloads.values)
             activeDownloads.removeAll()
             for entry in entries {
@@ -409,6 +494,224 @@ struct CompanionWebView: UIViewRepresentable {
             }
         }
 
+        // MARK: - WKScriptMessageHandler
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == CompanionWebView.bridgeHandlerName else { return }
+            guard message.frameInfo.isMainFrame,
+                  NavigationPolicy.isAllowedLoopbackURL(message.frameInfo.request.url, allowedPort: allowedPort),
+                  let currentURL = webView?.url,
+                  NavigationPolicy.isAllowedLoopbackURL(currentURL, allowedPort: allowedPort) else {
+                return
+            }
+            guard let body = message.body as? [String: Any],
+                  let action = body["action"] as? String else {
+                return
+            }
+
+            switch action {
+            case "saveExport":
+                let rawPath = (body["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard NavigationPolicy.isAllowedExportRelativePath(rawPath) else {
+                    onToast("仅允许从本地服务导出备份或私钥文件")
+                    return
+                }
+                startAuthenticatedExportSheet(rawPath: rawPath)
+
+            case "pickExternalDir":
+                presentFolderPicker()
+
+            case "clearExternalDir":
+                ExternalBackupManager.shared.clearFolder()
+                dispatchExternalBackupEvent(event: "cleared")
+
+            case "setExternalAutoSync":
+                let enabled = (body["enabled"] as? Bool) ?? false
+                ExternalBackupManager.shared.setAutoSync(enabled)
+                pushExternalBackupStateOnly()
+
+            case "syncExternalBackup":
+                let rawPath = (body["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let isAuto = (body["auto"] as? Bool) ?? false
+                guard NavigationPolicy.isAllowedExportRelativePath(rawPath) else {
+                    if !isAuto {
+                        onToast("仅允许从本地服务同步备份文件")
+                    }
+                    return
+                }
+                startExternalFolderSync(rawPath: rawPath, isAuto: isAuto)
+
+            default:
+                break
+            }
+        }
+
+        // MARK: - UIDocumentPickerDelegate
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let folderURL = urls.first else {
+                onToast("已取消选择目录")
+                return
+            }
+            do {
+                let label = try ExternalBackupManager.shared.bindFolder(folderURL)
+                dispatchExternalBackupEvent(event: "bound")
+                onToast("已绑定外置备份目录：\(label)")
+            } catch {
+                onToast("无法绑定该文件夹：\(error.localizedDescription)")
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onToast("已取消选择目录")
+        }
+
+        // MARK: - External Backup & Native Authenticated Export
+
+        private func presentFolderPicker() {
+            guard let presenter = presentableViewController() else {
+                onToast("当前无法打开系统文件夹选择器")
+                return
+            }
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+            picker.delegate = self
+            picker.allowsMultipleSelection = false
+            presenter.present(picker, animated: true)
+        }
+
+        private func startAuthenticatedExportSheet(rawPath: String) {
+            if exportTask != nil {
+                onToast("请先完成当前文件导出操作")
+                return
+            }
+            let port = allowedPort
+            let token = sessionToken
+            exportTask = Task { [weak self] in
+                defer {
+                    Task { @MainActor [weak self] in
+                        self?.exportTask = nil
+                    }
+                }
+                do {
+                    let (dirURL, fileURL) = try await ExternalBackupManager.shared.exportToTemporaryFile(
+                        rawPath: rawPath,
+                        allowedPort: port,
+                        sessionToken: token
+                    )
+                    await MainActor.run { [weak self] in
+                        guard let self else {
+                            try? FileManager.default.removeItem(at: dirURL)
+                            return
+                        }
+                        self.pendingCleanupDirs.insert(dirURL)
+                        self.presentExportSheet(for: fileURL, cleanupDir: dirURL)
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    await MainActor.run { [weak self] in
+                        self?.onToast("导出文件失败：\(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+
+        private func startExternalFolderSync(rawPath: String, isAuto: Bool) {
+            if exportTask != nil {
+                if !isAuto {
+                    onToast("请先完成当前文件操作")
+                }
+                return
+            }
+            let port = allowedPort
+            let token = sessionToken
+            exportTask = Task { [weak self] in
+                defer {
+                    Task { @MainActor [weak self] in
+                        self?.exportTask = nil
+                    }
+                }
+                do {
+                    let savedName = try await ExternalBackupManager.shared.syncToBoundFolder(
+                        rawPath: rawPath,
+                        allowedPort: port,
+                        sessionToken: token
+                    )
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.dispatchExternalBackupEvent(event: "synced", fileName: savedName, auto: isAuto)
+                        self.onToast(isAuto ? "已自动同步迁移包到外置目录并核验通过" : "已同步迁移包到外置目录并通过核验")
+                    }
+                } catch is CancellationError {
+                    return
+                } catch let extErr as ExternalBackupError where extErr == .permissionLost {
+                    await MainActor.run { [weak self] in
+                        self?.dispatchExternalBackupEvent(event: "permission_lost", auto: isAuto)
+                    }
+                } catch {
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.dispatchExternalBackupEvent(
+                            event: "sync_failed",
+                            error: error.localizedDescription,
+                            auto: isAuto
+                        )
+                        if !isAuto {
+                            self.onToast("外置目录同步失败：\(error.localizedDescription)")
+                        }
+                    }
+                }
+            }
+        }
+
+        private func pushExternalBackupStateOnly() {
+            let stateJSON = ExternalBackupManager.shared.stateJSONString()
+            let quotedState = CompanionWebView.jsStringLiteral(stateJSON)
+            DispatchQueue.main.async { [weak self] in
+                self?.webView?.evaluateJavaScript(
+                    "window.__zteplusSetMobileExtState && window.__zteplusSetMobileExtState(\(quotedState));",
+                    completionHandler: nil
+                )
+            }
+        }
+
+        private func dispatchExternalBackupEvent(
+            event: String,
+            fileName: String? = nil,
+            error: String? = nil,
+            auto: Bool = false
+        ) {
+            let stateJSON = ExternalBackupManager.shared.stateJSONString()
+            var payload: [String: Any] = [
+                "event": event,
+                "auto": auto,
+            ]
+            if let fileName, !fileName.isEmpty {
+                payload["fileName"] = fileName
+            }
+            if let error, !error.isEmpty {
+                payload["error"] = error
+            }
+            let payloadJSON: String
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+               let str = String(data: data, encoding: .utf8) {
+                payloadJSON = str
+            } else {
+                payloadJSON = #"{"event":""}"#
+            }
+            let quotedState = CompanionWebView.jsStringLiteral(stateJSON)
+            let quotedPayload = CompanionWebView.jsStringLiteral(payloadJSON)
+            DispatchQueue.main.async { [weak self] in
+                self?.webView?.evaluateJavaScript(
+                    """
+                    window.__zteplusSetMobileExtState && window.__zteplusSetMobileExtState(\(quotedState));
+                    window.__zteplusExternalBackupEvent && window.__zteplusExternalBackupEvent(\(quotedPayload));
+                    """,
+                    completionHandler: nil
+                )
+            }
+        }
+
         // MARK: - Helpers
 
         private func openExternal(_ url: URL) {
@@ -424,9 +727,16 @@ struct CompanionWebView: UIViewRepresentable {
                 return
             }
             let sheet = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
-            sheet.completionWithItemsHandler = { [weak self] _, _, _, _ in
+            sheet.completionWithItemsHandler = { [weak self] _, completed, _, error in
                 if let self {
                     self.cleanupExportDir(cleanupDir)
+                    if let error {
+                        self.onToast("导出失败：\(error.localizedDescription)")
+                    } else if completed {
+                        self.onToast("文件已导出并通过核验")
+                    } else {
+                        self.onToast("已取消导出")
+                    }
                 } else if let cleanupDir {
                     try? FileManager.default.removeItem(at: cleanupDir)
                 }

@@ -6,7 +6,7 @@ import ZTEPlusToolCore
 final class CompanionViewModel: ObservableObject {
     enum State: Equatable {
         case starting
-        case ready(url: URL, allowedPort: Int)
+        case ready(url: URL, allowedPort: Int, token: String)
         case failed(String)
     }
 
@@ -91,7 +91,7 @@ final class CompanionViewModel: ObservableObject {
                 )
                 await MainActor.run {
                     guard let self else { return }
-                    self.state = .ready(url: running.url, allowedPort: running.port)
+                    self.state = .ready(url: running.url, allowedPort: running.port, token: running.token)
                     self.startTask = nil
                 }
             } catch {

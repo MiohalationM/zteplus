@@ -170,9 +170,9 @@
     extBackup: null,
   };
 
-  function getAndroidBridge() {
+  function getMobileBridge() {
     if (typeof window === "undefined") { return null; }
-    var b = window.ZTEPlusAndroid;
+    var b = window.ZTEPlusMobile || window.ZTEPlusAndroid;
     return (b && typeof b === "object") ? b : null;
   }
 
@@ -249,7 +249,7 @@
   function refreshAndroidExternalBackup(eventPayload) {
     var block = $("android-ext-backup-block");
     if (!block) { return; }
-    var bridge = getAndroidBridge();
+    var bridge = getMobileBridge();
     if (!bridge || typeof bridge.getExternalBackupState !== "function") {
       block.hidden = true;
       state.extBackup = null;
@@ -283,6 +283,7 @@
         badge.className = "tag neutral";
       }
     }
+    var isIOSOS = String(state.capabilities.platform || "").toLowerCase() === "ios";
     var pathEl = $("ext-backup-path");
     if (pathEl) {
       if (st.bound && st.label) {
@@ -292,7 +293,9 @@
         pathEl.textContent = "上次绑定的外置目录读写权限已失效，请重新选择可见目录。";
         pathEl.classList.add("muted");
       } else {
-        pathEl.textContent = "尚未绑定；可选择 Download 下的自建子目录（如 ZTEPlus），卸载工具箱后备份仍保留。";
+        pathEl.textContent = isIOSOS
+          ? "尚未绑定；可选择「文件」App 中的「我的 iPhone」或 iCloud 云盘目录，卸载或重签工具箱后备份仍保留。"
+          : "尚未绑定；可选择 Download 下的自建子目录（如 ZTEPlus），卸载工具箱后备份仍保留。";
         pathEl.classList.add("muted");
       }
     }
@@ -344,7 +347,7 @@
   }
 
   function triggerExternalBackupSync(isAuto) {
-    var bridge = getAndroidBridge();
+    var bridge = getMobileBridge();
     if (!bridge || typeof bridge.syncExternalBackup !== "function") { return; }
     if (!state.extBackup || !state.extBackup.bound) {
       if (!isAuto) { showToast("请先选择并绑定外置备份目录", "warn"); }
@@ -1225,6 +1228,7 @@
     }
     var isAndroid = isSandboxStorage();
     var isAndroidOS = String(caps.platform || "").toLowerCase() === "android";
+    var isIOSOS = String(caps.platform || "").toLowerCase() === "ios";
     var writeSshCfgBtn = $("btn-write-ssh-cfg");
     if (writeSshCfgBtn) {
       var effCaps = resolveEffectiveCapabilities(state.lastInspect);
@@ -1240,7 +1244,9 @@
     }
     var mobileStorage = isAndroidOS
       ? "备份与私钥保存在应用内部沙盒目录（Android 11+ 系统文件管理器无法直接查看，卸载或清除应用数据会删除）。请点下方按钮导出 .zip 另存，或绑定外置目录自动留底。"
-      : "配置备份保存在软件内部存储中，无需额外权限；卸载或清除应用数据会删除备份和密钥，请提前导出另存。";
+      : isIOSOS
+        ? "备份与私钥保存在应用内部沙盒目录（系统「文件」App 无法直接查看，卸载或重签重装会清除）。请点下方按钮导出 .zip 另存，或绑定「文件」目录自动留底。"
+        : "配置备份保存在软件内部存储中，无需额外权限；卸载或清除应用数据会删除备份和密钥，请提前导出另存。";
     var vaultNotice = $("vault-storage-notice");
     if (vaultNotice) {
       vaultNotice.textContent = isAndroid
@@ -5899,15 +5905,15 @@
           href.indexOf("/api/diagnostics") !== 0) {
         return;
       }
-      var bridge = getAndroidBridge();
+      var bridge = getMobileBridge();
       if (bridge && typeof bridge.saveExport === "function") {
         ev.preventDefault();
         bridge.saveExport(href);
         return;
       }
-      if (String(state.capabilities.platform || "").toLowerCase() === "android") {
-        // Android WebView blocks blob: downloads in MainActivity; keep loopback href
-        // so WebView DownloadListener handles it natively with Bearer auth.
+      if (isSandboxStorage()) {
+        // Mobile sandbox WebViews (Android WebView & iOS WKWebView) block blob: downloads;
+        // keep the loopback href so the native download handler serves it directly.
         return;
       }
       if (state.cookieAuthOK || !sessionToken) { return; }
@@ -6347,7 +6353,7 @@
     }
     if ($("btn-ext-pick-dir")) {
       $("btn-ext-pick-dir").addEventListener("click", function () {
-        var bridge = getAndroidBridge();
+        var bridge = getMobileBridge();
         if (bridge && typeof bridge.pickExternalDir === "function") {
           bridge.pickExternalDir();
         }
@@ -6360,7 +6366,7 @@
     }
     if ($("btn-ext-clear-dir")) {
       $("btn-ext-clear-dir").addEventListener("click", function () {
-        var bridge = getAndroidBridge();
+        var bridge = getMobileBridge();
         if (bridge && typeof bridge.clearExternalDir === "function") {
           bridge.clearExternalDir();
         }
@@ -6368,7 +6374,7 @@
     }
     if ($("chk-ext-auto-sync")) {
       $("chk-ext-auto-sync").addEventListener("change", function () {
-        var bridge = getAndroidBridge();
+        var bridge = getMobileBridge();
         if (bridge && typeof bridge.setExternalAutoSync === "function") {
           bridge.setExternalAutoSync(!!$("chk-ext-auto-sync").checked);
         }

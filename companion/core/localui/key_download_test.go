@@ -383,3 +383,187 @@ for (const fn of docHandlers["DOMContentLoaded"] || []) fn();
 		t.Fatalf("node android export UI test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestIOSExportBridgeAndSandboxFallbackUI(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node unavailable")
+	}
+	script := `
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const js = fs.readFileSync("ui/app.js", "utf8");
+
+function makeEl(id, tag = "div") {
+  const attrs = {};
+  const handlers = {};
+  const classes = new Set();
+  const node = {
+    id, tag, tagName: tag.toUpperCase(),
+    hidden: false, disabled: false, checked: false, open: false,
+    value: "", textContent: "", className: "", href: "", style: {}, dataset: {}, children: [],
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, force) {
+        const next = force === undefined ? !classes.has(c) : !!force;
+        if (next) classes.add(c); else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); if (k === "href") node.href = String(v); },
+    getAttribute(k) { return k === "href" ? (attrs.href || node.href || "") : (attrs[k] || null); },
+    removeAttribute(k) { delete attrs[k]; },
+    appendChild(child) { child.parentNode = node; node.children.push(child); return child; },
+    removeChild(child) { node.children = node.children.filter(c => c !== child); },
+    addEventListener(type, fn) { (handlers[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { handlers[type] = (handlers[type] || []).filter(f => f !== fn); },
+    closest(sel) { return sel === "a[href]" && node.tagName === "A" && node.getAttribute("href") ? node : null; },
+    focus() {}, scrollIntoView() {},
+    fire(type, extra = {}) {
+      let prevented = false;
+      const ev = {
+        target: node,
+        get defaultPrevented() { return prevented; },
+        preventDefault() { prevented = true; },
+        stopPropagation() {},
+        ...extra,
+      };
+      for (const fn of handlers[type] || []) fn(ev);
+      return ev;
+    },
+  };
+  return node;
+}
+
+const byId = new Map();
+function el(id, tag) {
+  if (!byId.has(id)) byId.set(id, makeEl(id, tag));
+  return byId.get(id);
+}
+
+const docHandlers = {};
+let blobCalls = 0;
+let extState = {
+  supported: true,
+  bound: false,
+  permissionLost: false,
+  label: "",
+  autoSync: true,
+  lastSyncAt: "",
+  lastSyncName: "",
+};
+const calls = [];
+const iosBridge = {
+  getExternalBackupState() { return JSON.stringify(extState); },
+  saveExport(href) { calls.push(["saveExport", href]); },
+  pickExternalDir() { calls.push(["pickExternalDir"]); },
+  clearExternalDir() { calls.push(["clearExternalDir"]); },
+  setExternalAutoSync(v) { extState.autoSync = !!v; calls.push(["setExternalAutoSync", !!v]); },
+  syncExternalBackup(href, isAuto) { calls.push(["syncExternalBackup", href, !!isAuto]); },
+};
+
+const ctx = {
+  console,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  encodeURIComponent, decodeURIComponent, URLSearchParams,
+  URL: {
+    createObjectURL() { blobCalls++; return "blob:http://127.0.0.1/bad"; },
+    revokeObjectURL() {},
+  },
+  EventSource: class { addEventListener() {} close() {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  history: { replaceState() {} },
+  location: {
+    href: "http://127.0.0.1:41234/?token=tokios",
+    search: "?token=tokios",
+    pathname: "/", hash: "", origin: "http://127.0.0.1:41234",
+  },
+  ZTEPlusMobile: iosBridge,
+  addEventListener() {}, removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  fetch: async (url) => {
+    const path = String(url).split("?")[0];
+    if (path === "/api/status") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, running: false, cookie_auth: false, version: "2.4.8", platform: "ios", storage_mode: "app_internal" }) };
+    }
+    if (path === "/api/capabilities") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, platform: "ios", storage_mode: "app_internal", download_supported: true, upload_supported: true }) };
+    }
+    if (path === "/api/profile") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: { host: "192.168.5.1", profile_id: "auto", effective_work_dir: "/var/mobile/Containers/Data/Application/UUID/Library/Application Support/ZTEPlus" } }) };
+    }
+    if (path === "/api/discover") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: { work_dir: "/var/mobile/ZTEPlus", keys_dir: "/var/mobile/ZTEPlus/keys", ssh_keys: [{ name: "zteplus_ed25519", path: "/var/mobile/ZTEPlus/keys/zteplus_ed25519" }] } }) };
+    }
+    if (path === "/api/backups") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, platform: "ios", storage_mode: "app_internal", data: [{ dir_name: "20270102-be5100", clean_stock: true }] }) };
+    }
+    if (path === "/api/artifacts") {
+      return { ok: true, status: 200, json: async () => ({
+        ok: true,
+        work_dir: "/var/mobile/ZTEPlus",
+        profile_dir: "/var/mobile/ZTEPlus-Tool",
+        data: [
+          { kind: "key", name: "zteplus_ed25519", path: "/var/mobile/ZTEPlus/keys/zteplus_ed25519", download_url: "/api/keys/download?source=keys&name=zteplus_ed25519" },
+        ],
+      }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, data: {} }) };
+  },
+  document: {
+    body: makeEl("body", "body"),
+    documentElement: makeEl("html", "html"),
+    getElementById(id) { return el(id); },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    createElement(tag) { return makeEl("", tag); },
+    addEventListener(type, fn) { (docHandlers[type] ||= []).push(fn); },
+  },
+};
+ctx.window = ctx;
+ctx.globalThis = ctx;
+
+vm.runInNewContext(js, ctx);
+for (const fn of docHandlers["DOMContentLoaded"] || []) fn();
+
+(async () => {
+  for (let i = 0; i < 60; i++) await new Promise(r => setImmediate(r));
+
+  // 1. iOS displays iOS-specific Files app copy and shows external backup block.
+  assert.equal(el("android-ext-backup-block").hidden, false);
+  assert.ok(el("storage-note").textContent.includes("文件"), "iOS storage note should mention Files app");
+  assert.ok(el("ext-backup-path").textContent.includes("我的 iPhone"), "iOS unbound path hint should mention On My iPhone / iCloud");
+
+  // 2. Clicking export uses ZTEPlusMobile.saveExport (never blob:).
+  const keyLi = el("keys").children[0];
+  const exportLink = keyLi.children.find(c => c.tagName === "A");
+  assert.equal(exportLink.href, "/api/keys/download?source=keys&name=zteplus_ed25519");
+
+  let prevented = false;
+  for (const fn of docHandlers["click"] || []) {
+    fn({ target: exportLink, get defaultPrevented() { return prevented; }, preventDefault() { prevented = true; } });
+  }
+  assert.equal(prevented, true);
+  assert.deepEqual(calls.pop(), ["saveExport", "/api/keys/download?source=keys&name=zteplus_ed25519"]);
+  assert.equal(blobCalls, 0);
+
+  // 3. Even without ZTEPlusMobile bridge, iOS sandbox never converts to blob: URL.
+  delete ctx.ZTEPlusMobile;
+  let fallbackPrevented = false;
+  for (const fn of docHandlers["click"] || []) {
+    fn({ target: exportLink, get defaultPrevented() { return fallbackPrevented; }, preventDefault() { fallbackPrevented = true; } });
+  }
+  assert.equal(fallbackPrevented, false);
+  assert.equal(blobCalls, 0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(node, "-e", script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node iOS export UI test failed: %v\n%s", err, string(out))
+	}
+}

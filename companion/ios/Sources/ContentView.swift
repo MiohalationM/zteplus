@@ -65,10 +65,11 @@ struct ContentView: View {
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-        case .ready(let url, let allowedPort):
+        case .ready(let url, let allowedPort, let token):
             CompanionWebView(
                 url: url,
                 allowedPort: allowedPort,
+                sessionToken: token,
                 resumeSequence: viewModel.resumeSequence,
                 onToast: { msg in viewModel.showToast(msg) }
             )

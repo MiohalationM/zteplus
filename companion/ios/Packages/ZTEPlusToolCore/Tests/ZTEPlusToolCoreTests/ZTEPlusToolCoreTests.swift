@@ -157,4 +157,86 @@ final class ZTEPlusToolCoreTests: XCTestCase {
             "zteplus report.md"
         )
     }
+
+    func testKeyDownloadPolicyAndRelativeExportHelpers() {
+        let keyURL = URL(string: "http://127.0.0.1:41234/api/keys/download?source=keys&name=zteplus_ed25519")!
+        XCTAssertEqual(
+            NavigationPolicy.decideNavigation(url: keyURL, allowedPort: 41234, shouldPerformDownload: false, isTargetBlank: false),
+            .downloadLocal
+        )
+        XCTAssertTrue(
+            NavigationPolicy.isValidDownloadResponse(
+                url: keyURL,
+                allowedPort: 41234,
+                statusCode: 200,
+                contentDisposition: "attachment; filename=\"zteplus_ed25519\"",
+                mimeType: "application/octet-stream"
+            )
+        )
+
+        XCTAssertTrue(NavigationPolicy.isAllowedExportRelativePath("/api/migration/export?active_key_file="))
+        XCTAssertTrue(NavigationPolicy.isAllowedExportRelativePath("/api/keys/download?source=keys&name=zteplus_ed25519"))
+        XCTAssertTrue(NavigationPolicy.isAllowedExportRelativePath("/api/backups/download?path=20270102&format=zip"))
+        XCTAssertTrue(NavigationPolicy.isAllowedExportRelativePath("/api/diagnostics?download=1"))
+        XCTAssertFalse(NavigationPolicy.isAllowedExportRelativePath("/api/diagnostics"))
+        XCTAssertFalse(NavigationPolicy.isAllowedExportRelativePath("/api/profile"))
+        XCTAssertFalse(NavigationPolicy.isAllowedExportRelativePath("//evil.example/api/migration/export"))
+        XCTAssertFalse(NavigationPolicy.isAllowedExportRelativePath("https://evil.example/api/migration/export"))
+        XCTAssertFalse(NavigationPolicy.isAllowedExportRelativePath("/api/keys/download/../profile"))
+
+        XCTAssertEqual(
+            NavigationPolicy.suggestExportFilename(fromRelativePath: "/api/migration/export?active_key_file=", utcCompactStamp: "20270102-030000"),
+            "zteplus-migration-20270102-030000.zip"
+        )
+        XCTAssertEqual(
+            NavigationPolicy.suggestExportFilename(fromRelativePath: "/api/keys/download?source=keys&name=zteplus_ed25519", utcCompactStamp: "20270102-030000"),
+            "zteplus_ed25519"
+        )
+        XCTAssertEqual(
+            NavigationPolicy.suggestExportFilename(fromRelativePath: "/api/backups/download?path=20270102-be5100&format=zip", utcCompactStamp: "20270102-030000"),
+            "20270102-be5100.zip"
+        )
+        XCTAssertEqual(
+            NavigationPolicy.suggestExportFilename(fromRelativePath: "/api/backups/download?path=20270102-be5100", utcCompactStamp: "20270102-030000"),
+            "20270102-be5100-config.bin"
+        )
+        XCTAssertEqual(
+            NavigationPolicy.suggestExportFilename(fromRelativePath: "/api/diagnostics?download=1", utcCompactStamp: "20270102-030000"),
+            "zteplus-diagnostics-20270102-030000.md"
+        )
+    }
+
+    func testVerifiedFileExporterRoundTripCollisionAndFolderLabels() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zteplus-ios-export-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payload = Data((0..<4096).map { UInt8($0 & 0xff) })
+        let first = VerifiedFileExporter.uniqueDestinationURL(in: dir, preferredFilename: "backup.zip")
+        XCTAssertEqual(first.lastPathComponent, "backup.zip")
+
+        try VerifiedFileExporter.writeAndVerify(data: payload, expectedLength: Int64(payload.count), to: first)
+        XCTAssertEqual(try Data(contentsOf: first), payload)
+
+        // Second file with the same preferred name gets a unique suffix without clobbering.
+        let second = VerifiedFileExporter.uniqueDestinationURL(in: dir, preferredFilename: "backup.zip")
+        XCTAssertEqual(second.lastPathComponent, "backup (1).zip")
+
+        // Empty or wrong expected length fails without writing a file.
+        let badLen = dir.appendingPathComponent("bad.zip")
+        XCTAssertThrowsError(try VerifiedFileExporter.writeAndVerify(data: payload, expectedLength: 10, to: badLen))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badLen.path))
+        XCTAssertThrowsError(try VerifiedFileExporter.writeAndVerify(data: Data(), expectedLength: 0, to: badLen))
+
+        // Friendly iOS Files folder labels avoid leaking container UUIDs.
+        XCTAssertEqual(
+            VerifiedFileExporter.formatFolderLabel(for: URL(fileURLWithPath: "/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/ZTEPlus")),
+            "iCloud 云盘 / ZTEPlus"
+        )
+        XCTAssertEqual(
+            VerifiedFileExporter.formatFolderLabel(for: URL(fileURLWithPath: "/private/var/mobile/Containers/Shared/AppGroup/1234-5678/File Provider Storage/ZTEPlus")),
+            "我的 iPhone / ZTEPlus"
+        )
+    }
 }
