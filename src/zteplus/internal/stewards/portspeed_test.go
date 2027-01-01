@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"zteplus/internal/hwprofile"
 	"zteplus/internal/model"
 )
 
@@ -565,5 +566,252 @@ func TestMonitorRound3PrevDeltaSourceSwitchAndMidnightRollover(t *testing.T) {
 	sSwitch := p2.mon.Tick()
 	if sSwitch.PrevRxDelta == 0 || sSwitch.PrevTxDelta == 0 || !sSwitch.PrevDeltaTS.Equal(switchPrevTS) {
 		t.Fatalf("source switch did not export settled pending bytes: prev=%d/%d ts=%v want ts=%v", sSwitch.PrevRxDelta, sSwitch.PrevTxDelta, sSwitch.PrevDeltaTS, switchPrevTS)
+	}
+}
+
+func TestPortSpeedBeatFrequencyNormalized(t *testing.T) {
+	// Reproduce ZTE stock /proc/laninfo/portspeed refreshing every ~1.12 s
+	// while Monitor.Tick runs every 2.00 s and LinkMeter runs every 6.00 s.
+	// Without cadence normalization, 2 s ticks oscillate 2:1 between ~1100 Mbps
+	// (2 updates) and ~550 Mbps (1 update) on a steady 972 Mbps download.
+	const (
+		rxBytesPerSec = 121_500_000.0 // 972 Mbps
+		txBytesPerSec = 4_900_000.0   // 39.2 Mbps
+		fwPeriod      = 1120 * time.Millisecond
+		wantRxBps     = int64(rxBytesPerSec * 8)
+		wantTxBps     = int64(txBytesPerSec * 8)
+	)
+	now := time.Date(2027, 1, 1, 15, 42, 0, 0, time.UTC)
+	proc := &fakeProc{files: map[string]string{"/proc/net/dev": netdevLine(9_000_000, 200_000)}}
+	m := NewMonitor(proc, "", func() time.Time { return now }, nil)
+	s := testSwitch(nil)
+	s.cache = new(portCache)
+	hwStart := netCounters{Rx: 10_000_000_000, Tx: 1_000_000_000}
+	hwNow := hwStart
+	s.direct = func(byte) (netCounters, bool) { return hwNow, true }
+	m.Switch = s
+
+	links := LinkMeter{Switch: s}
+	clients := []model.Device{{Online: true, Interface: "eth3", MAC: "02:00:00:00:00:03"}}
+	ports := map[string]int{"eth3": 1}
+
+	var (
+		nextFW      = now
+		fwSeq       uint64
+		curDown     uint64
+		curUp       uint64
+		prevUpdates uint64
+		sawOne      int
+		sawTwo      int
+		checkedTick int
+		checkedLAN  int
+	)
+	for step := 0; step <= 120; step++ { // 60 s at 500 ms poll cadence
+		if step > 0 {
+			now = now.Add(portPoll)
+		}
+		elapsed := now.Sub(time.Date(2027, 1, 1, 15, 42, 0, 0, time.UTC))
+		hwNow = netCounters{
+			Rx: hwStart.Rx + uint64(rxBytesPerSec*elapsed.Seconds()),
+			Tx: hwStart.Tx + uint64(txBytesPerSec*elapsed.Seconds()),
+		}
+		for !now.Before(nextFW) {
+			// Add tiny deterministic +1/-1 byte variation across refreshes so
+			// identical firmware values never deduplicate away a refresh.
+			fwSeq++
+			curDown = uint64(rxBytesPerSec*fwPeriod.Seconds()) + (fwSeq % 3)
+			curUp = uint64(txBytesPerSec*fwPeriod.Seconds()) + (fwSeq % 2)
+			nextFW = nextFW.Add(fwPeriod)
+		}
+		proc.set(portSpeedPath, speedRows(curDown, curUp))
+		s.cache.poll(proc, now)
+
+		if step%4 == 0 { // 2.00 s Monitor.Tick
+			point := m.Tick()
+			curUpdates := m.cache.live.updates
+			if step >= 24 { // t >= 12 s (calibrated)
+				nUpd := curUpdates - prevUpdates
+				if nUpd == 1 {
+					sawOne++
+				} else if nUpd == 2 {
+					sawTwo++
+				}
+				checkedTick++
+				rxDiff := point.RxBps - wantRxBps
+				if rxDiff < 0 {
+					rxDiff = -rxDiff
+				}
+				txDiff := point.TxBps - wantTxBps
+				if txDiff < 0 {
+					txDiff = -txDiff
+				}
+				if rxDiff > wantRxBps*5/100 {
+					t.Fatalf("t=%v (nUpdates=%d, period=%v): RxBps=%d want %d ±5%%", elapsed, nUpd, m.cache.live.period, point.RxBps, wantRxBps)
+				}
+				if txDiff > wantTxBps*5/100 {
+					t.Fatalf("t=%v (nUpdates=%d, period=%v): TxBps=%d want %d ±5%%", elapsed, nUpd, m.cache.live.period, point.TxBps, wantTxBps)
+				}
+			}
+			prevUpdates = curUpdates
+		}
+		if step%12 == 0 { // 6.00 s LinkMeter sample
+			links.update(clients, ports, nil, nil, now)
+			if step >= 24 {
+				checkedLAN++
+				rxDiff := clients[0].RxBps - wantRxBps
+				if rxDiff < 0 {
+					rxDiff = -rxDiff
+				}
+				if rxDiff > wantRxBps*5/100 {
+					t.Fatalf("t=%v LAN RxBps=%d want %d ±5%%", elapsed, clients[0].RxBps, wantRxBps)
+				}
+			}
+		}
+	}
+	if sawOne < 3 || sawTwo < 15 || checkedTick < 20 || checkedLAN < 5 {
+		t.Fatalf("beat condition not exercised: sawOne=%d sawTwo=%d checkedTick=%d checkedLAN=%d", sawOne, sawTwo, checkedTick, checkedLAN)
+	}
+	if w := m.WAN(); w.RxBytesTotal != hwNow.Rx || w.TxBytesTotal != hwNow.Tx {
+		t.Fatalf("60s hardware reconciliation mismatch: got %d/%d want %d/%d", w.RxBytesTotal, w.TxBytesTotal, hwNow.Rx, hwNow.Tx)
+	}
+}
+
+func TestPortSpeedIdleGapFallsBackToWallDt(t *testing.T) {
+	// Calibrate a ~1.12 s cadence, go idle, then inject a single 1-interval
+	// burst inside a 6 s LinkMeter window and a 2 s Monitor window. Idle gaps
+	// and trailing silence must fall back to wall dt instead of inflating rates.
+	now := time.Date(2027, 1, 1, 16, 0, 0, 0, time.UTC)
+	proc := &fakeProc{files: map[string]string{"/proc/net/dev": netdevLine(1_000_000, 100_000)}}
+	m := NewMonitor(proc, "", func() time.Time { return now }, nil)
+	s := testSwitch(nil)
+	s.cache = new(portCache)
+	hw := netCounters{Rx: 500_000, Tx: 50_000}
+	s.direct = func(byte) (netCounters, bool) { return hw, true }
+	m.Switch = s
+	links := LinkMeter{Switch: s}
+	clients := []model.Device{{Online: true, Interface: "eth3", MAC: "02:00:00:00:00:03"}}
+	ports := map[string]int{"eth3": 1}
+
+	// Warm up cadence with 8 refreshes at 1.12 s.
+	nextFW := now
+	var seq uint64
+	var cur uint64
+	for step := 0; step < 20; step++ {
+		if step > 0 {
+			now = now.Add(portPoll)
+		}
+		if !now.Before(nextFW) {
+			seq++
+			cur = 10_000 + seq
+			nextFW = nextFW.Add(1120 * time.Millisecond)
+		}
+		proc.set(portSpeedPath, speedRows(cur, 100))
+		s.cache.poll(proc, now)
+		if step%4 == 0 {
+			m.Tick()
+		}
+		if step%12 == 0 {
+			links.update(clients, ports, nil, nil, now)
+		}
+	}
+	if p, ok := s.cached("eth0", now); !ok || p.period == 0 {
+		t.Fatalf("expected calibrated period, got %+v ok=%v", p, ok)
+	}
+
+	// Go idle for 6 s so both Monitor and LinkMeter baseline on (0,0).
+	for step := 0; step < 12; step++ {
+		now = now.Add(portPoll)
+		proc.set(portSpeedPath, speedRows(0, 0))
+		s.cache.poll(proc, now)
+		if step%4 == 3 {
+			m.Tick()
+		}
+	}
+	links.update(clients, ports, nil, nil, now)
+
+	// 4 s more idle, then one 60,000 B burst, then 1.5 s idle -> total LinkMeter dt = 6 s.
+	// Wall-dt rate = 60,000 * 8 / 6 = 80,000 bps (NOT 60,000 * 8 / 1.12 = ~428,571 bps).
+	for step := 0; step < 12; step++ {
+		now = now.Add(portPoll)
+		if step == 8 {
+			proc.set(portSpeedPath, speedRows(60_000, 0))
+		} else {
+			proc.set(portSpeedPath, speedRows(0, 0))
+		}
+		s.cache.poll(proc, now)
+		if step == 11 {
+			// 2 s Monitor tick (steps 8..11) containing the idle->active gap must use dt=2s -> 240,000 bps.
+			pt := m.Tick()
+			if pt.RxBps != 240_000 {
+				t.Fatalf("post-idle burst in 2s tick inflated: got %d want 240000", pt.RxBps)
+			}
+		} else if step%4 == 3 {
+			m.Tick()
+		}
+	}
+	links.update(clients, ports, nil, nil, now)
+	if clients[0].RxBps != 80_000 {
+		t.Fatalf("sparse burst in 6s LinkMeter window inflated: got %d want 80000", clients[0].RxBps)
+	}
+}
+
+func TestDirectSwitchBypassesPortSpeedBeat(t *testing.T) {
+	// Verified /dev/switch_dev ioctl models must run in mode=direct without
+	// attaching /proc/laninfo/portspeed, giving exact hardware rates on every
+	// 2 s Monitor.Tick and 6 s LinkMeter sample from the first tick onward.
+	now := time.Date(2027, 1, 1, 16, 10, 0, 0, time.UTC)
+	proc := &fakeProc{files: map[string]string{
+		"/proc/net/dev": netdevLine(1_000_000, 100_000),
+		portSpeedPath:   speedRows(999_999, 999_999),
+	}}
+	var hwWAN, hwLAN netCounters
+	reads := 0
+	direct := func(port byte) (netCounters, bool) {
+		reads++
+		if port == 0 {
+			return hwWAN, true
+		}
+		return hwLAN, true
+	}
+	hw := hwprofile.Profile{
+		BoardType:       "SR7100",
+		ExplicitWANPort: true,
+		Ports: []hwprofile.EthPort{
+			{Name: "eth0", Role: "wan"},
+			{Name: "eth3", Role: "lan"},
+		},
+	}
+	cmd := newCmdFake()
+	sw := newZTESwitchStats(hw, cmd, direct, proc, nil, now)
+	if sw == nil || sw.Mode() != "direct" || sw.cache != nil || len(cmd.calls) != 0 {
+		t.Fatalf("expected pure direct mode without portspeed cache, got sw=%+v mode=%q calls=%v", sw, sw.Mode(), cmd.calls)
+	}
+	m := NewMonitor(proc, "", func() time.Time { return now }, nil)
+	m.Switch = sw
+	links := LinkMeter{Switch: sw}
+	clients := []model.Device{{Online: true, Interface: "eth3", MAC: "02:00:00:00:00:03"}}
+	ports := map[string]int{"eth3": 1}
+
+	m.Tick()
+	links.update(clients, ports, nil, nil, now)
+	for i := 1; i <= 6; i++ {
+		now = now.Add(2 * time.Second)
+		hwWAN.Rx += 243_000_000 // 972 Mbps over 2 s
+		hwWAN.Tx += 9_800_000   // 39.2 Mbps over 2 s
+		hwLAN.Tx += 243_000_000 // AP TX = client RX
+		hwLAN.Rx += 9_800_000
+		pt := m.Tick()
+		if pt.RxBps != 972_000_000 || pt.TxBps != 39_200_000 {
+			t.Fatalf("tick %d: direct mode rate mismatch got %d/%d want 972000000/39200000", i, pt.RxBps, pt.TxBps)
+		}
+		if i%3 == 0 {
+			links.update(clients, ports, nil, nil, now)
+			if clients[0].RxBps != 972_000_000 || clients[0].TxBps != 39_200_000 {
+				t.Fatalf("tick %d: direct mode LAN rate mismatch got %d/%d", i, clients[0].RxBps, clients[0].TxBps)
+			}
+		}
+	}
+	if len(cmd.calls) != 0 || reads < 10 {
+		t.Fatalf("expected direct ioctl without subprocess calls, calls=%v reads=%d", cmd.calls, reads)
 	}
 }

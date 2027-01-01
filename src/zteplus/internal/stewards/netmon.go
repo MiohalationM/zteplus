@@ -262,6 +262,7 @@ func (m *Monitor) Tick() model.TrafficSample {
 			if samePort && cache.continuous(&m.cache) {
 				rx = cache.live.sum.Rx - m.cache.live.sum.Rx
 				tx = cache.live.sum.Tx - m.cache.live.sum.Tx
+				seconds = cache.live.rateSeconds(m.cache.live, dt)
 			} else if samePort && !m.cache.checked.IsZero() {
 				// A missed cache report can force an early hardware read.
 				rawSec := now.Sub(m.cache.checked).Seconds()

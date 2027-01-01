@@ -155,42 +155,36 @@ func newZTESwitchStats(hw hwprofile.Profile, cmd CommandRunner, direct portReade
 	if dynamic {
 		s.bridge = bridgeFS
 	}
-	// Check fast sources before running /bin/switchtst so hosts without
-	// /proc/laninfo/portspeed or a verified ioctl never spawn a subprocess.
+	if direct != nil {
+		s.direct = direct
+		if _, ok := s.read(s.wan); ok {
+			// Direct /dev/switch_dev ioctl is read-only, zero-subprocess, and
+			// exact at the sampling instant. Skip /proc/laninfo/portspeed so
+			// live rates do not inherit its ~1.1-1.2 s firmware refresh beat.
+			return s
+		}
+		s.direct = nil
+	}
+	// Check /proc/laninfo/portspeed before running /bin/switchtst so hosts
+	// without a verified ioctl or usable portspeed never fork subprocesses.
 	var cache *portCache
 	if ports != nil {
 		c := new(portCache)
 		if c.poll(ports, now) {
 			s.cache = c
-			if _, ok := s.cached(s.wan, now); ok || direct != nil {
+			if _, ok := s.cached(s.wan, now); ok {
 				cache = c
 			}
 			s.cache = nil
 		}
 	}
-	if direct == nil && cache == nil {
+	if cache == nil {
 		return fallback()
 	}
-	if direct != nil {
-		s.direct = direct
-		if _, ok := s.read(s.wan); !ok {
-			s.direct = nil
-		}
-	}
-	if s.direct == nil {
-		if cache == nil {
-			return fallback()
-		}
-		s.cache = cache
-		if _, ok := s.cached(s.wan, now); !ok {
-			return fallback()
-		}
-		if _, ok := s.read(s.wan); !ok {
-			return fallback()
-		}
-		return s
-	}
 	s.cache = cache
+	if _, ok := s.read(s.wan); !ok {
+		return fallback()
+	}
 	return s
 }
 

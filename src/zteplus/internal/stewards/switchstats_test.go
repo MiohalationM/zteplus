@@ -374,8 +374,8 @@ func TestSwitchScope(t *testing.T) {
 	directOK := func(byte) (netCounters, bool) { return netCounters{Rx: 1000, Tx: 500}, true }
 	directFail := func(byte) (netCounters, bool) { return netCounters{}, false }
 	directCmd := newCmdFake()
-	if sw := newZTESwitchStats(hwprofile.Profile{BoardType: "SR7100", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}}, directCmd, directOK, portsOK, nil, now); sw == nil || sw.Mode() != "direct+portspeed" || len(directCmd.calls) != 0 {
-		t.Fatalf("direct+portspeed failed: sw=%+v mode=%q calls=%v", sw, sw.Mode(), directCmd.calls)
+	if sw := newZTESwitchStats(hwprofile.Profile{BoardType: "SR7100", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}}, directCmd, directOK, portsOK, nil, now); sw == nil || sw.Mode() != "direct" || sw.cache != nil || len(directCmd.calls) != 0 {
+		t.Fatalf("direct mode failed: sw=%+v mode=%q cache=%v calls=%v", sw, sw.Mode(), sw.cache, directCmd.calls)
 	}
 	degradeCmd := fakeLinkCmd{out: map[string]string{"/bin/switchtst -gpstatics 0": switchOutput(0, 1234, 555)}}
 	if sw := newZTESwitchStats(hwprofile.Profile{BoardType: "SR1010", ExplicitWANPort: true, Ports: []hwprofile.EthPort{wan, lan}}, degradeCmd, directFail, portsOK, nil, now); sw == nil || sw.Mode() != "portspeed+switchtst" {

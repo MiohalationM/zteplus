@@ -20,17 +20,40 @@ const (
 // though the fields are named *_bps. Each port refreshes independently.
 type portSample struct {
 	sum, base netCounters
-	epoch     uint64 // first poll of this uninterrupted series, zero when invalid
+	epoch     uint64        // first poll of this uninterrupted series, zero when invalid
+	updates   uint64        // number of firmware refresh intervals accumulated into sum
+	gaps      uint64        // incremented on idle/irregular gaps so callers fall back to wall dt
+	period    time.Duration // observed firmware refresh cadence (0 until calibrated)
 }
 
 func (p portSample) estimate() netCounters {
 	return netCounters{Rx: p.sum.Rx - p.base.Rx, Tx: p.sum.Tx - p.base.Tx}
 }
 
+// rateSeconds returns the effective averaging span between prev and p.
+// Under continuous firmware refreshes (same epoch, no idle/irregular gaps,
+// calibrated cadence), dividing accumulated portspeed bytes by K*period
+// eliminates the 2:1 beat-frequency sawtooth between ZTE's ~1.02-1.15 s
+// kernel refresh timer and fixed 2 s / 6 s sampling loops.
+func (p portSample) rateSeconds(prev portSample, dt float64) float64 {
+	if p.epoch == 0 || p.epoch != prev.epoch || p.gaps != prev.gaps || p.period <= 0 || dt <= 0 || p.updates <= prev.updates {
+		return dt
+	}
+	est := float64(p.updates-prev.updates) * p.period.Seconds()
+	tol := p.period.Seconds() + portPoll.Seconds()
+	if est-dt > tol || dt-est > tol {
+		return dt
+	}
+	return est
+}
+
 type portWindow struct {
 	portSample
 	last               netCounters
 	changed, skipUntil time.Duration
+	hasEdge            bool
+	periodStart        time.Duration
+	periodCount        uint64
 	stuckZero          bool
 }
 
@@ -169,12 +192,35 @@ func (c *portCache) poll(r ProcReader, now time.Time) bool {
 				continue
 			}
 			if p.epoch == 0 || p.stalled(stamp) {
-				// The first snapshot may predate the start of observation.
+				// The first snapshot may predate the start of observation, so
+				// defer period anchoring until the first observed firmware edge.
 				*p = portWindow{}
 				p.epoch = c.seq
 			} else {
 				p.sum.Rx += delta.Rx
 				p.sum.Tx += delta.Tx
+				p.updates++
+				if !p.hasEdge {
+					p.hasEdge = true
+					p.periodStart = stamp
+					p.periodCount = 0
+				} else if gap := stamp - p.changed; gap >= portPoll && gap < 4*portPoll {
+					p.periodCount++
+					if elapsed := stamp - p.periodStart; p.periodCount >= 4 && elapsed > 0 {
+						est := elapsed / time.Duration(p.periodCount)
+						if est >= portPoll && est < 4*portPoll {
+							p.period = est
+						}
+					}
+					if p.periodCount >= 20 && p.period > 0 {
+						p.periodStart = stamp - p.period*10
+						p.periodCount = 10
+					}
+				} else {
+					p.gaps++
+					p.periodStart = stamp
+					p.periodCount = 0
+				}
 				// The first interval can overlap the hardware anchor. Use
 				// it for live rates only. After a long idle the interval
 				// starts entirely after the anchor.
