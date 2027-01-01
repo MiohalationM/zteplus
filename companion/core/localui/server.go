@@ -657,6 +657,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/api/backup", s.handleBackup)
 	mux.HandleFunc("/api/backups", s.handleBackups)
 	mux.HandleFunc("/api/backups/download", s.handleBackupDownload)
+	mux.HandleFunc("/api/keys/download", s.handleKeyDownload)
 	mux.HandleFunc("/api/upload", s.handleUpload)
 	mux.HandleFunc("/api/telnet", s.handleTelnet)
 	mux.HandleFunc("/api/ssh", s.handleSSH)
@@ -721,6 +722,7 @@ func isReadOnlyAPIPath(p string) bool {
 		"/api/artifacts",
 		"/api/discover",
 		"/api/backups/download",
+		"/api/keys/download",
 		"/api/ssh/keys",
 		"/api/migration/export",
 		"/api/diagnostics",
@@ -2714,6 +2716,7 @@ func (s *server) handleArtifacts(w http.ResponseWriter, r *http.Request) {
 		Kind         string `json:"kind"`
 		Legacy       bool   `json:"legacy,omitempty"`
 		DownloadPath string `json:"download_path,omitempty"`
+		DownloadURL  string `json:"download_url,omitempty"`
 	}
 	out := []artifact{}
 	scanDir := func(root string, isLegacy bool) {
@@ -2761,6 +2764,10 @@ func (s *server) handleArtifacts(w http.ResponseWriter, r *http.Request) {
 						if !isLegacy {
 							art.DownloadPath = item.Name()
 						}
+					}
+				} else if entry.kind == "key" && !isLegacy && isSafeSingleSegment(item.Name()) {
+					if lfi, lerr := os.Lstat(full); lerr == nil && lfi.Mode().IsRegular() && lfi.Size() > 0 && lfi.Size() <= maxPrivateKeyUploadBytes {
+						art.DownloadURL = "/api/keys/download?source=keys&name=" + url.QueryEscape(item.Name())
 					}
 				}
 				collected = append(collected, sortableArtifact{art: art, modTime: modTime})

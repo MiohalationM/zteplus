@@ -4,7 +4,7 @@
 
 ```sh
 out=$(mktemp -d)
-kotlinc app/src/main/java/io/zteplus/companion/VerifiedExport.kt offline/VerifiedExportTest.kt -include-runtime -d "$out/check.jar" &&
+kotlinc app/src/main/java/io/zteplus/companion/VerifiedExport.kt app/src/main/java/io/zteplus/companion/ExternalBackupHelper.kt offline/VerifiedExportTest.kt -include-runtime -d "$out/check.jar" &&
   java -jar "$out/check.jar"
 ```
 

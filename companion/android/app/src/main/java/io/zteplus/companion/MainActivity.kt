@@ -2,6 +2,7 @@ package io.zteplus.companion
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
@@ -15,12 +16,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.DocumentsContract
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -44,12 +47,16 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
@@ -69,7 +76,9 @@ class MainActivity : AppCompatActivity() {
     private var loadedUrl: String = ""
     private var lastWifiState = WifiNetworkBinder.State.Idle
     private var lastBusyState = false
+    @Volatile
     private var allowedLocalPort: Int = -1
+    @Volatile
     private var sessionToken: String = ""
 
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
@@ -78,15 +87,20 @@ class MainActivity : AppCompatActivity() {
     // Persist only the unfinished stage. A recreated Activity cannot reuse
     // callbacks, destination URIs, session tokens or previous requests.
     private val transfers by lazy { getSharedPreferences(TRANSFER_PREFS, MODE_PRIVATE) }
+    private val extBackupPrefs by lazy { getSharedPreferences(EXT_BACKUP_PREFS, MODE_PRIVATE) }
 
-    private fun beginTransfer(stage: String): Boolean {
+    private fun beginTransfer(stage: String, silentIfBusy: Boolean = false): Boolean {
         if (transfers.contains(FILE_STAGE)) {
-            Toast.makeText(this, R.string.toast_transfer_busy, Toast.LENGTH_SHORT).show()
+            if (!silentIfBusy) {
+                Toast.makeText(this, R.string.toast_transfer_busy, Toast.LENGTH_SHORT).show()
+            }
             return false
         }
         if (!transfers.edit().putString(FILE_STAGE, stage).commit()) {
             transfers.edit().remove(FILE_STAGE).apply()
-            Toast.makeText(this, R.string.toast_transfer_interrupted, Toast.LENGTH_LONG).show()
+            if (!silentIfBusy) {
+                Toast.makeText(this, R.string.toast_transfer_interrupted, Toast.LENGTH_LONG).show()
+            }
             return false
         }
         return true
@@ -118,10 +132,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val createDocumentLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/octet-stream"),
-    ) { destUri: Uri? ->
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
         val download = pendingDownload
         pendingDownload = null
+        val destUri = if (result.resultCode == Activity.RESULT_OK) result.data?.data else null
         if (download != null) {
             when {
                 destUri == null -> cancelTransfer()
@@ -131,6 +146,52 @@ class MainActivity : AppCompatActivity() {
                 }
                 else -> streamBackupToUri(download, destUri)
             }
+        }
+    }
+
+    private val openDocumentTreeLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        val treeUri = if (result.resultCode == Activity.RESULT_OK) data?.data else null
+        if (treeUri == null) {
+            cancelTransfer()
+            return@registerForActivityResult
+        }
+        endTransfer()
+        if (treeUri.scheme != "content" || !DocumentsContract.isTreeUri(treeUri)) {
+            Toast.makeText(this, R.string.toast_ext_dir_invalid, Toast.LENGTH_LONG).show()
+            return@registerForActivityResult
+        }
+        val grantedFlags = (data?.flags ?: 0) and
+            (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        val persistFlags = if (grantedFlags != 0) {
+            grantedFlags
+        } else {
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        }
+        try {
+            val previousRaw = extBackupPrefs.getString(EXT_TREE_URI, null)
+            contentResolver.takePersistableUriPermission(treeUri, persistFlags)
+            if (!previousRaw.isNullOrBlank() && previousRaw != treeUri.toString()) {
+                runCatching {
+                    contentResolver.releasePersistableUriPermission(
+                        Uri.parse(previousRaw),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                    )
+                }
+            }
+            extBackupPrefs.edit().apply {
+                putString(EXT_TREE_URI, treeUri.toString())
+                if (!extBackupPrefs.contains(EXT_AUTO_SYNC)) {
+                    putBoolean(EXT_AUTO_SYNC, true)
+                }
+            }.apply()
+            dispatchExternalBackupEvent("bound")
+            Toast.makeText(this, R.string.toast_ext_dir_bound, Toast.LENGTH_SHORT).show()
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Failed to persist document tree permission", e)
+            Toast.makeText(this, R.string.toast_ext_dir_invalid, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -234,6 +295,7 @@ class MainActivity : AppCompatActivity() {
         companionService = null
 
         webView.stopLoading()
+        webView.removeJavascriptInterface(JS_BRIDGE_NAME)
         webView.webChromeClient = null
         webView.setDownloadListener(null)
         (webView.parent as? ViewGroup)?.removeView(webView)
@@ -352,6 +414,8 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        webView.addJavascriptInterface(AndroidJsBridge(), JS_BRIDGE_NAME)
 
         webView.setDownloadListener(
             DownloadListener { url, _, contentDisposition, mimeType, _ ->
@@ -482,14 +546,294 @@ class MainActivity : AppCompatActivity() {
         }
 
         val suggestedName = resolveDownloadFilename(resolvedUrl, uri, contentDisposition, mimeType)
+        val createMime = resolveExportMimeType(suggestedName, mimeType)
         if (!beginTransfer("save")) return
         pendingDownload = PendingDownload(url = resolvedUrl)
         try {
-            createDocumentLauncher.launch(suggestedName)
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = createMime
+                putExtra(Intent.EXTRA_TITLE, suggestedName)
+            }
+            createDocumentLauncher.launch(intent)
         } catch (_: RuntimeException) {
             pendingDownload = null
             endTransfer()
             Toast.makeText(this, R.string.toast_no_file_picker, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun isAllowedLocalWebViewOrigin(): Boolean {
+        val current = webView.url?.trim().orEmpty()
+        if (current.isEmpty()) return false
+        val uri = runCatching { Uri.parse(current) }.getOrNull() ?: return false
+        return isAllowedLocalUri(uri)
+    }
+
+    private fun hasPersistedTreePermission(treeUri: Uri): Boolean {
+        return contentResolver.persistedUriPermissions.any { perm ->
+            perm.uri == treeUri && perm.isReadPermission && perm.isWritePermission
+        }
+    }
+
+    private fun getActiveExternalTreeUri(): Pair<Uri?, Boolean> {
+        val stored = extBackupPrefs.getString(EXT_TREE_URI, null)?.trim().orEmpty()
+        if (stored.isEmpty()) return Pair(null, false)
+        val uri = runCatching { Uri.parse(stored) }.getOrNull() ?: return Pair(null, true)
+        if (uri.scheme != "content" || !DocumentsContract.isTreeUri(uri)) {
+            return Pair(null, true)
+        }
+        if (!hasPersistedTreePermission(uri)) {
+            return Pair(null, true)
+        }
+        return Pair(uri, false)
+    }
+
+    private fun buildExternalBackupStateJson(): String {
+        val (treeUri, permissionLost) = getActiveExternalTreeUri()
+        val label = if (treeUri != null) {
+            val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            formatExternalTreeLabel(docId, treeUri.lastPathSegment)
+        } else {
+            ""
+        }
+        return JSONObject().apply {
+            put("supported", true)
+            put("bound", treeUri != null)
+            put("permissionLost", permissionLost)
+            put("label", label)
+            put("autoSync", extBackupPrefs.getBoolean(EXT_AUTO_SYNC, true))
+            put("lastSyncAt", extBackupPrefs.getString(EXT_LAST_SYNC_AT, "").orEmpty())
+            put("lastSyncName", extBackupPrefs.getString(EXT_LAST_SYNC_NAME, "").orEmpty())
+        }.toString()
+    }
+
+    private fun dispatchExternalBackupEvent(
+        event: String,
+        fileName: String? = null,
+        error: String? = null,
+        auto: Boolean = false,
+    ) {
+        val payload = JSONObject().apply {
+            put("event", event)
+            put("auto", auto)
+            if (!fileName.isNullOrEmpty()) put("fileName", fileName)
+            if (!error.isNullOrEmpty()) put("error", error)
+        }.toString()
+        val quoted = JSONObject.quote(payload)
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                webView.evaluateJavascript(
+                    "window.__zteplusExternalBackupEvent && window.__zteplusExternalBackupEvent($quoted);",
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun launchExternalDirPicker() {
+        if (!beginTransfer("pick_tree")) return
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
+                )
+            }
+            openDocumentTreeLauncher.launch(intent)
+        } catch (_: RuntimeException) {
+            endTransfer()
+            Toast.makeText(this, R.string.toast_no_file_picker, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun clearExternalDirBinding() {
+        val stored = extBackupPrefs.getString(EXT_TREE_URI, null)?.trim().orEmpty()
+        if (stored.isNotEmpty()) {
+            runCatching {
+                contentResolver.releasePersistableUriPermission(
+                    Uri.parse(stored),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }
+        }
+        extBackupPrefs.edit()
+            .remove(EXT_TREE_URI)
+            .apply()
+        dispatchExternalBackupEvent("cleared")
+    }
+
+    private fun syncBackupToExternalTree(rawPath: String, isAuto: Boolean) {
+        val (treeUri, permissionLost) = getActiveExternalTreeUri()
+        if (treeUri == null) {
+            if (permissionLost) {
+                dispatchExternalBackupEvent("permission_lost", auto = isAuto)
+            } else if (!isAuto) {
+                Toast.makeText(this, R.string.toast_ext_dir_unbound, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        val port = allowedLocalPort
+        if (port <= 0 || !isAllowedExportRelativePath(rawPath)) {
+            if (!isAuto) {
+                Toast.makeText(this, R.string.toast_download_blocked, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        val resolvedUrl = "http://$LOOPBACK_HOST:$port${rawPath.trim()}"
+        val parsedUri = runCatching { Uri.parse(resolvedUrl) }.getOrNull()
+        if (parsedUri == null || !isAllowedLocalUri(parsedUri)) {
+            return
+        }
+        if (!beginTransfer("ext_sync", silentIfBusy = isAuto)) return
+
+        val tokenSnapshot = sessionToken
+        val cookieSnapshot = CookieManager.getInstance().getCookie(resolvedUrl).orEmpty()
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            var createdUri: Uri? = null
+            var savedFilename = ""
+            val result = runCatching {
+                val connection = (URL(resolvedUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                    setRequestProperty("Accept-Encoding", "identity")
+                    connectTimeout = 10_000
+                    readTimeout = 60_000
+                    if (cookieSnapshot.isNotEmpty()) {
+                        setRequestProperty("Cookie", cookieSnapshot)
+                    }
+                    if (tokenSnapshot.isNotEmpty()) {
+                        setRequestProperty("Authorization", "Bearer $tokenSnapshot")
+                    }
+                }
+                try {
+                    val disposition = connection.getHeaderField("Content-Disposition").orEmpty()
+                    if (connection.responseCode != HttpURLConnection.HTTP_OK ||
+                        !disposition.startsWith("attachment", ignoreCase = true)
+                    ) {
+                        throw IOException("导出接口未返回完整附件")
+                    }
+                    val fileName = sanitizeExportFilename(
+                        extractDispositionFilename(disposition)
+                            ?: suggestExportFilenameFromPath(rawPath, currentUtcCompactStamp()),
+                        "zteplus-migration-${currentUtcCompactStamp()}.zip",
+                    )
+                    savedFilename = fileName
+                    val mime = resolveExportMimeType(fileName, connection.contentType)
+                    val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                    val destUri = DocumentsContract.createDocument(
+                        contentResolver,
+                        parentDocUri,
+                        mime,
+                        fileName,
+                    ) ?: throw IOException("无法在外置目录创建文件")
+                    createdUri = destUri
+
+                    connection.inputStream.use { input ->
+                        exportVerified(
+                            connection.contentLengthLong,
+                            input,
+                            { contentResolver.openOutputStream(destUri, "wt") },
+                            { contentResolver.openInputStream(destUri) },
+                            { ensureActive() },
+                        )
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+            }
+
+            if (result.isFailure) {
+                createdUri?.let { orphan ->
+                    runCatching { DocumentsContract.deleteDocument(contentResolver, orphan) }
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                endTransfer()
+                if (result.isSuccess) {
+                    val nowIso = currentUtcIsoTimestamp()
+                    extBackupPrefs.edit()
+                        .putString(EXT_LAST_SYNC_AT, nowIso)
+                        .putString(EXT_LAST_SYNC_NAME, savedFilename)
+                        .apply()
+                    dispatchExternalBackupEvent("synced", fileName = savedFilename, auto = isAuto)
+                    val toastRes = if (isAuto) {
+                        R.string.toast_ext_sync_auto_saved
+                    } else {
+                        R.string.toast_ext_sync_saved
+                    }
+                    Toast.makeText(this@MainActivity, toastRes, Toast.LENGTH_LONG).show()
+                } else {
+                    val errMsg = result.exceptionOrNull()?.message?.take(120) ?: "写入或回读核验失败"
+                    Log.w(TAG, "External tree sync failed", result.exceptionOrNull())
+                    dispatchExternalBackupEvent("sync_failed", error = errMsg, auto = isAuto)
+                    if (!isAuto) {
+                        Toast.makeText(this@MainActivity, R.string.toast_download_failed, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private inner class AndroidJsBridge {
+        @JavascriptInterface
+        fun getExternalBackupState(): String {
+            return if (allowedLocalPort > 0) buildExternalBackupStateJson() else """{"supported":false}"""
+        }
+
+        @JavascriptInterface
+        fun saveExport(rawPath: String?) {
+            val candidate = rawPath?.trim().orEmpty()
+            runOnUiThread {
+                if (!isAllowedLocalWebViewOrigin() || !isAllowedExportRelativePath(candidate)) {
+                    Toast.makeText(this@MainActivity, R.string.toast_download_blocked, Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                handleLocalDownload(candidate, null, null)
+            }
+        }
+
+        @JavascriptInterface
+        fun pickExternalDir() {
+            runOnUiThread {
+                if (!isAllowedLocalWebViewOrigin()) return@runOnUiThread
+                launchExternalDirPicker()
+            }
+        }
+
+        @JavascriptInterface
+        fun clearExternalDir() {
+            runOnUiThread {
+                if (!isAllowedLocalWebViewOrigin()) return@runOnUiThread
+                clearExternalDirBinding()
+            }
+        }
+
+        @JavascriptInterface
+        fun setExternalAutoSync(enabled: Boolean) {
+            runOnUiThread {
+                if (!isAllowedLocalWebViewOrigin()) return@runOnUiThread
+                extBackupPrefs.edit().putBoolean(EXT_AUTO_SYNC, enabled).apply()
+            }
+        }
+
+        @JavascriptInterface
+        fun syncExternalBackup(rawPath: String?, isAuto: Boolean) {
+            val candidate = rawPath?.trim().orEmpty()
+            runOnUiThread {
+                if (!isAllowedLocalWebViewOrigin() || !isAllowedExportRelativePath(candidate)) {
+                    if (!isAuto) {
+                        Toast.makeText(this@MainActivity, R.string.toast_download_blocked, Toast.LENGTH_SHORT).show()
+                    }
+                    return@runOnUiThread
+                }
+                syncBackupToExternalTree(candidate, isAuto)
+            }
         }
     }
 
@@ -551,25 +895,36 @@ class MainActivity : AppCompatActivity() {
         mimeType: String?,
     ): String {
         val fromHeader = extractDispositionFilename(contentDisposition)
-        val fromQuery = uri.getQueryParameter("path")
-            ?.replace('\\', '/')
-            ?.trim('/')
-            ?.takeIf { it.isNotEmpty() }
-            ?.let { rel ->
-                val flat = rel.replace('/', '-')
-                if (flat.endsWith(".bin", ignoreCase = true)) flat else "$flat-config.bin"
+        if (!fromHeader.isNullOrBlank()) {
+            return sanitizeExportFilename(fromHeader, DEFAULT_BACKUP_FILENAME)
+        }
+        val relPathWithQuery = buildString {
+            append(uri.path.orEmpty())
+            uri.encodedQuery?.takeIf { it.isNotEmpty() }?.let {
+                append('?')
+                append(it)
             }
+        }
+        if (isAllowedExportRelativePath(relPathWithQuery)) {
+            return suggestExportFilenameFromPath(relPathWithQuery, currentUtcCompactStamp())
+        }
         val guessed = runCatching {
             URLUtil.guessFileName(url, contentDisposition, mimeType)
         }.getOrNull()?.takeIf { it.isNotBlank() && !it.equals("download", ignoreCase = true) }
 
-        val raw = fromHeader ?: fromQuery ?: guessed ?: DEFAULT_BACKUP_FILENAME
-        val safe = sanitizeFilename(raw)
-        return if (uri.path == "/api/backups/download" && !safe.contains('.')) {
-            "$safe.bin"
-        } else {
-            safe
-        }
+        return sanitizeExportFilename(guessed ?: DEFAULT_BACKUP_FILENAME, DEFAULT_BACKUP_FILENAME)
+    }
+
+    private fun currentUtcCompactStamp(): String {
+        val fmt = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("UTC")
+        return fmt.format(Date())
+    }
+
+    private fun currentUtcIsoTimestamp(): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("UTC")
+        return fmt.format(Date())
     }
 
     private fun extractDispositionFilename(contentDisposition: String?): String? {
@@ -591,19 +946,15 @@ class MainActivity : AppCompatActivity() {
         return plain?.trim()?.takeIf { it.isNotEmpty() }
     }
 
-    private fun sanitizeFilename(name: String): String {
-        val cleaned = name
-            .substringAfterLast('/')
-            .substringAfterLast('\\')
-            .replace("\u0000", "")
-            .trim()
-            .trimStart('.')
-        return cleaned.ifEmpty { DEFAULT_BACKUP_FILENAME }
-    }
-
     companion object {
         internal const val TRANSFER_PREFS = "transfer_status"
         internal const val INSTALL_VERSION = "installer_previous_version"
+        private const val EXT_BACKUP_PREFS = "external_backup_prefs"
+        private const val EXT_TREE_URI = "tree_uri"
+        private const val EXT_AUTO_SYNC = "auto_sync"
+        private const val EXT_LAST_SYNC_AT = "last_sync_at"
+        private const val EXT_LAST_SYNC_NAME = "last_sync_name"
+        private const val JS_BRIDGE_NAME = "ZTEPlusAndroid"
         private const val FILE_STAGE = "file_stage"
         private const val TAG = "MainActivity"
         private const val LOOPBACK_HOST = "127.0.0.1"

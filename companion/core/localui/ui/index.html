@@ -658,6 +658,29 @@
 
       <p id="storage-note" class="storage-note">备份与私钥保存在本机应用数据目录，卸载前请确认已额外导出留底。</p>
 
+      <div id="files-export-bar" class="row tight files-export-bar">
+        <a id="btn-files-export-migration" class="btn-link primary small" href="/api/migration/export" download title="打包导出纯净原厂备份与本机 ZTEPlus 私钥到自选位置">另存备份与私钥 (.zip)</a>
+        <button id="btn-files-import-migration" type="button" class="ghost small" title="导入其他设备或外置目录保存的 ZTEPlus 迁移包 (.zip)">导入迁移包</button>
+      </div>
+
+      <div id="android-ext-backup-block" class="storage-block ext-backup-block" hidden>
+        <div class="storage-label">
+          <span>外置备份目录（系统可见目录）</span>
+          <span id="ext-backup-badge" class="tag neutral">未绑定</span>
+        </div>
+        <div id="ext-backup-path" class="storage-path muted">尚未绑定；可选择 Download 下的自建子目录（如 ZTEPlus），卸载工具箱后备份仍保留。</div>
+        <div id="ext-backup-meta" class="muted ext-backup-meta" hidden></div>
+        <div class="row tight ext-backup-actions">
+          <button id="btn-ext-pick-dir" type="button" class="ghost tiny">选择保存目录</button>
+          <button id="btn-ext-sync-now" type="button" class="primary tiny" hidden>立即同步 .zip</button>
+          <button id="btn-ext-clear-dir" type="button" class="ghost tiny" hidden>解除绑定</button>
+        </div>
+        <label id="ext-backup-auto-wrap" class="inline-check ext-backup-auto" hidden>
+          <input id="chk-ext-auto-sync" type="checkbox">
+          <span>备份配置或固化 SSH 后自动同步一份 .zip 到此目录</span>
+        </label>
+      </div>
+
       <div class="files-stack">
         <div class="section-head">
           <h3>原厂备份</h3>

@@ -1264,7 +1264,7 @@ button.tiny, .btn-link.tiny { padding: 3px 8px; font-size: 11.5px; }
 }
 
 .storage-note {
-  margin: 0 0 12px;
+  margin: 0 0 10px;
   padding: 8px 10px;
   border-radius: 8px;
   background: var(--surface-2);
@@ -1272,6 +1272,35 @@ button.tiny, .btn-link.tiny { padding: 3px 8px; font-size: 11.5px; }
   font-size: 12px;
   color: var(--text-dim);
   line-height: 1.5;
+}
+
+.files-export-bar {
+  margin: 0 0 12px;
+  flex-wrap: wrap;
+}
+
+.ext-backup-block {
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  gap: 6px;
+}
+
+.ext-backup-meta {
+  font-size: 11.5px;
+  line-height: 1.4;
+  word-break: break-all;
+}
+
+.ext-backup-actions {
+  flex-wrap: wrap;
+}
+
+.ext-backup-auto {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 2px;
 }
 
 .files-stack {
@@ -1306,6 +1335,26 @@ button.tiny, .btn-link.tiny { padding: 3px 8px; font-size: 11.5px; }
 }
 
 .filelist li { word-break: break-all; }
+
+.filelist li.key-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.filelist li.key-item .key-item-main {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.filelist li.key-item .key-export-btn {
+  flex: 0 0 auto;
+  font-family: var(--sans);
+}
 
 .filelist .legacy-tag {
   font-family: inherit;

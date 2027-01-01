@@ -27,4 +27,9 @@
     <string name="toast_transfer_cancelled">已取消文件操作</string>
     <string name="toast_transfer_busy">请先完成当前文件操作</string>
     <string name="toast_install_unconfirmed">尚未确认版本升级，请检查工具箱版本。取消安装不会自动重试。</string>
+    <string name="toast_ext_dir_bound">已绑定外置备份目录</string>
+    <string name="toast_ext_dir_invalid">无法获取该目录的持久读写权限，请重新选择 Download 等可见文件夹</string>
+    <string name="toast_ext_dir_unbound">请先选择并绑定外置备份目录</string>
+    <string name="toast_ext_sync_saved">已同步迁移包到外置目录并通过回读核验</string>
+    <string name="toast_ext_sync_auto_saved">已自动同步迁移包到外置目录并核验通过</string>
 </resources>
