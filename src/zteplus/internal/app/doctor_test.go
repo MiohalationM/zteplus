@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 
 	"zteplus/internal/clock"
 	"zteplus/internal/config"
+	"zteplus/internal/dnsguard"
 	"zteplus/internal/model"
 	"zteplus/internal/server"
 )
@@ -177,7 +179,7 @@ func TestDoctorOfflineAllChecks(t *testing.T) {
 // touch the network.
 func TestDoctorInjection(t *testing.T) {
 	dir := t.TempDir()
-	var dialed, dnsProbed, coreProbed bool
+	var dialed, dnsProbed bool
 	a, err := New(Options{
 		ConfigPath: filepath.Join(dir, "config", "config.json"),
 		RuntimeDir: filepath.Join(dir, "run"),
@@ -197,11 +199,9 @@ func TestDoctorInjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = a.Close(context.Background()) })
-	if err := a.Store().Update(func(c *config.Config) error {
-		c.Adblock.Enabled = false
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	a.dns = dnsguard.New(dnsguard.Config{Listen: "127.0.0.1:0", Upstream: "127.0.0.1:53"})
+	if err := a.dns.Start(); err != nil {
+		t.Fatalf("start ephemeral dns listener: %v", err)
 	}
 	report, err := a.Doctor(context.Background())
 	if err != nil {
@@ -210,11 +210,117 @@ func TestDoctorInjection(t *testing.T) {
 	if !dialed || !dnsProbed {
 		t.Fatalf("injected probes not used: dial=%v dns=%v", dialed, dnsProbed)
 	}
-	_ = coreProbed
 	for _, c := range report.Checks {
 		if c.ID == "dns" && c.Status != "ok" {
 			t.Fatalf("injected DNS probe should be ok: %+v", c)
 		}
+	}
+}
+
+// TestDoctorDNSPassthroughSkipsProbeInBridgeMode verifies issue #95: when
+// ZTEPlus local DNS capture is disabled (!localDNSNeeded), checkDNS must not
+// invoke liveDNSProbe (or DoctorDNS) against a potentially non-listening stock
+// :53 in bridge/AP mode, and must not pollute stock upstream error counters.
+func TestDoctorDNSPassthroughSkipsProbeInBridgeMode(t *testing.T) {
+	// Reserve and immediately close a loopback UDP port so forwarding to it
+	// deterministically fails with connection refused / SERVFAIL like a router
+	// in AP/bridge mode whose stock :53 is not listening.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedStockAddr := pc.LocalAddr().String()
+	_ = pc.Close()
+
+	dir := t.TempDir()
+	a, err := New(Options{
+		ConfigPath:         filepath.Join(dir, "config", "config.json"),
+		RuntimeDir:         filepath.Join(dir, "run"),
+		Plane:              &fakePlane{guard: true},
+		PluginDir:          filepath.Join(dir, "plugins"),
+		PluginConfigDir:    filepath.Join(dir, "plugin-config"),
+		PluginDecompressor: fakeXZ{},
+		FreeSpace:          func(string) (int64, error) { return 50 * 1024 * 1024, nil },
+		DoctorDial:         func(context.Context, string, time.Duration) error { return nil },
+		// Leave DoctorDNS nil to exercise the real checkDNS -> liveDNSProbe path.
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Close(context.Background()) })
+
+	a.dns = dnsguard.New(dnsguard.Config{
+		Listen:   "127.0.0.1:0",
+		Upstream: closedStockAddr,
+	})
+	if err := a.Store().Update(func(c *config.Config) error {
+		c.Adblock.Enabled = false
+		c.Adblock.Lists = nil
+		c.DNS.Upstreams = nil
+		c.DNS.Hosts = nil
+		c.DNS.StockFallback = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.dns.ReloadLists(nil)
+
+	report, err := a.Doctor(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Overall != "ok" {
+		t.Fatalf("bridge passthrough overall=%q, checks=%+v, want ok", report.Overall, report.Checks)
+	}
+	var dnsCheck *server.Check
+	for i := range report.Checks {
+		if report.Checks[i].ID == "dns" {
+			dnsCheck = &report.Checks[i]
+			break
+		}
+	}
+	if dnsCheck == nil || dnsCheck.Status != "ok" || dnsCheck.Summary != "原厂 DNS 直通" {
+		t.Fatalf("unexpected dns check in passthrough mode: %+v", dnsCheck)
+	}
+	if !strings.Contains(dnsCheck.Detail, "未启用本地 DNS 接管") {
+		t.Fatalf("expected clear passthrough detail, got: %+v", dnsCheck)
+	}
+	for _, h := range a.dns.UpstreamHealth() {
+		if h.Errors > 0 {
+			t.Fatalf("passthrough checkDNS polluted upstream health: %+v", h)
+		}
+	}
+
+	// Even when an injected DoctorDNS would fail, passthrough must skip it.
+	called := false
+	a.opts.DoctorDNS = func(context.Context) ([]string, error) {
+		called = true
+		return nil, errors.New("must not be called in passthrough mode")
+	}
+	if chk := a.checkDNS(context.Background()); chk.Status != "ok" || called {
+		t.Fatalf("passthrough invoked DoctorDNS=%v or failed: %+v", called, chk)
+	}
+
+	// When local DNS IS needed and running, liveDNSProbe against the dead
+	// stock port still fails accurately.
+	a.opts.DoctorDNS = nil
+	if err := a.Store().Update(func(c *config.Config) error {
+		c.Adblock.Enabled = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.dns.Start(); err != nil {
+		t.Fatalf("start ephemeral dns listener: %v", err)
+	}
+	if chk := a.checkDNS(context.Background()); chk.Status != "fail" {
+		t.Fatalf("active local DNS with dead upstream reported %+v, want fail", chk)
+	}
+
+	// In safe mode, checkDNS warns without probing dead stock :53.
+	a.safeMode.Store(true)
+	if chk := a.checkDNS(context.Background()); chk.Status != "warn" || !strings.Contains(chk.Summary, "安全模式") {
+		t.Fatalf("safe mode checkDNS=%+v, want warn/安全模式", chk)
 	}
 }
 

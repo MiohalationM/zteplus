@@ -178,11 +178,35 @@ func (a *App) checkDNS(ctx context.Context) server.Check {
 	cfg := a.store.Get()
 	start := a.now()
 	needLocal := a.localDNSNeeded(cfg)
-	real := a.dns.Running()
 	if !needLocal {
-		c.Detail = "原厂 DNS 直通"
-	} else {
-		c.Detail = fmt.Sprintf(":%d %s（独立本地解析）", cfg.DNS.EffectiveRealDNSPort(), runningText(real))
+		// In stock DNS passthrough mode (including bridge/AP mode where the
+		// router's own stock :53 is not listening), ZTEPlus does not intercept
+		// LAN DNS. Probing through a.dns.Process() would forward to an
+		// unreachable LAN_IP:53, producing a false SERVFAIL and polluting the
+		// stock upstream error counter.
+		c.LatencyMS = a.now().Sub(start).Milliseconds()
+		c.Status = "ok"
+		c.Summary = "原厂 DNS 直通"
+		c.Detail = "原厂 DNS 直通 · 未启用本地 DNS 接管（由原厂或上游主路由解析）"
+		return c
+	}
+	if a.safeMode.Load() {
+		c.LatencyMS = a.now().Sub(start).Milliseconds()
+		c.Status = "warn"
+		c.Summary = "安全模式 · 已回退原厂 DNS 直通"
+		c.Detail = "安全模式已暂停本地 DNS 接管"
+		c.Suggestion = "排查完成后退出安全模式即可恢复本地 DNS 接管"
+		return c
+	}
+
+	real := a.dns.Running()
+	c.Detail = fmt.Sprintf(":%d %s（独立本地解析）", cfg.DNS.EffectiveRealDNSPort(), runningText(real))
+	if !real {
+		c.LatencyMS = a.now().Sub(start).Milliseconds()
+		c.Status = "fail"
+		c.Summary = "本地 DNS 服务未运行"
+		c.Suggestion = "在「DNS 与去广告」页确认配置已开启，或重启 ZTEPlus 服务"
+		return c
 	}
 
 	var answers []string
@@ -205,12 +229,7 @@ func (a *App) checkDNS(ctx context.Context) server.Check {
 	if tripped > 0 {
 		c.Detail += fmt.Sprintf(" · %d 个上游异常冷却", tripped)
 	}
-	localMissing := needLocal && !a.safeMode.Load() && !real
 	switch {
-	case localMissing:
-		c.Status = "fail"
-		c.Summary = "本地 DNS 服务未运行"
-		c.Suggestion = "在「DNS 与去广告」页确认配置已开启，或重启 ZTEPlus 服务"
 	case err != nil:
 		c.Status = "fail"
 		c.Summary = "DNS 解析失败"
@@ -220,12 +239,6 @@ func (a *App) checkDNS(ctx context.Context) server.Check {
 		c.Status = "warn"
 		c.Summary = "DNS 可用，但部分上游异常冷却"
 		c.Suggestion = "在「DNS 优选」中测速并套用最快组合"
-	case !needLocal:
-		c.Status = "ok"
-		c.Summary = "原厂 DNS 直通"
-		if len(answers) > 0 {
-			c.Detail += " · " + strings.Join(answers[:min(len(answers), 2)], ", ")
-		}
 	default:
 		c.Status = "ok"
 		c.Summary = "DNS 解析正常"
