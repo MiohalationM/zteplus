@@ -147,13 +147,13 @@ class DeviceProfileRegistryTests(unittest.TestCase):
 
     def test_unknown_variants_do_not_fall_back_to_shorter_tokens(self):
         for model, board in (
-            ("BE5100Pro+", ""), ("SR7100A", ""), ("BE5100", "SR7115"),
-            ("BE5100 Pro+ / ZXSLC SR7115", ""), ("", "SR7100A"), ("XBE5100", ""),
+            ("BE5100Pro+", ""), ("SR7100A", ""), ("BE5100", "SR7999"),
+            ("BE5100 Pro+ / ZXSLC SR7999", ""), ("", "SR7100A"), ("XBE5100", ""),
             ("ZXHN E1630", ""), ("ZXHN E1630", "E1630"), ("ZXHN E1630", "type : E1630\n"),
             ("ZXHN E3630", ""), ("ZXHN E2633", ""),
             ("ZXSLC SR1000", ""), ("BE3600 Pro+", ""), ("BE3600Pro+", ""),
             ("星云 BE3600 Pro+", ""), ("中兴 AX3000 Pro", ""),
-            ("中兴晴天 BE5100", ""), ("中兴晴天 BE5100 Pro+", ""),
+            ("中兴晴天 BE5100", ""),
         ):
             with self.subTest(model=model, board=board):
                 self.assertIsNone(zte_cfg.profile_by_board_or_model(model, board))
@@ -1148,6 +1148,63 @@ class E2631TContainerRoundTripTests(unittest.TestCase):
             "e2631t\tE2631T\tV1.0.0.8B6.8000\t巡天 AX3000T / ZXHN E2631_T\ttier1_config",
             buf.getvalue(),
         )
+
+    def test_sr7115_shared_e3710p_and_synthetic_roundtrip(self):
+        sr7115 = zte_cfg.profile_by_id("sr7115")
+        be5100 = zte_cfg.profile_by_id("be5100")
+        sr7110 = zte_cfg.profile_by_id("sr7110")
+        self.assertIsNotNone(sr7115)
+        self.assertEqual(sr7115["board_type"], "SR7115")
+        self.assertEqual(sr7115["shared_board_types"], ["E3710P"])
+        self.assertTrue(sr7115["declared_keys_only"])
+        self.assertEqual(sr7115["keys"], [be5100["keys"][0]])
+        self.assertEqual(zte_cfg._support_tier(sr7115), "full")
+        self.assertEqual(zte_cfg._autostart_mode(sr7115), "plugininfo")
+
+        cases = [
+            ("ZXSLC SR7115", "", "sr7115"),
+            ("晴天 BE5100 Pro+", "", "sr7115"),
+            ("晴天 BE5100 Pro+ / ZXSLC SR7115", "", "sr7115"),
+            ("ZXSLC SR7115", "type : E3710P\n", "sr7115"),
+            ("ZXSLC SR7110", "type : E3710P\n", "sr7110"),
+            ("", "E3710P", "sr7110"),
+            ("", "SR7115", "sr7115"),
+            ("巡天 BE5100 Pro+", "", "sr7110"),
+        ]
+        for model, board, want_id in cases:
+            with self.subTest(model=model, board=board):
+                got = zte_cfg.profile_by_board_or_model(model, board)
+                self.assertIsNotNone(got)
+                self.assertEqual(got["id"], want_id)
+        self.assertIsNone(zte_cfg.profile_by_board_or_model("中兴晴天 BE5100", ""))
+
+        self.assertTrue(zte_cfg.profile_accepts_key(sr7115, be5100["keys"][0][0]))
+        self.assertTrue(zte_cfg.profile_accepts_shared_board_type(sr7115, "type : E3710P\n"))
+        self.assertFalse(zte_cfg.profile_accepts_shared_board_type(sr7115, "E3710P / SR7100"))
+        for kp in be5100["keys"][1:]:
+            self.assertFalse(zte_cfg.profile_accepts_key(sr7115, kp[0]), kp)
+        self.assertEqual(zte_cfg.profile_by_key(be5100["keys"][0][0])["id"], "be5100")
+        self.assertTrue(zte_cfg.firmware_supported("V1.0.0.4B8.8000", sr7115["firmware_min"]))
+        self.assertFalse(zte_cfg.firmware_supported("V1.0.0.3B7.8000", sr7115["firmware_min"]))
+        self.assertEqual(sr7110["id"], "sr7110")
+
+        xml = (
+            b'<DB><Tbl name="DevInfo" RowCount="1"><Row No="0">'
+            b'<DM name="ModelName" val="ZXSLC SR7115"/><DM name="HostName" val="ZXSLC SR7115-000000"/>'
+            b'</Row></Tbl><Tbl name="TelnetCfg" RowCount="1"><Row No="0">'
+            b'<DM name="TS_Enable" val="0"/><DM name="Lan_Enable" val="0"/><DM name="Wan_Enable" val="0"/>'
+            b'<DM name="TS_UPwd" val=""/>'
+            b'</Row></Tbl></DB>'
+        )
+        k, iv = sr7115["keys"][0]
+        blob = zte_cfg.encode(xml, k, iv, sr7115["chunk_size"])
+        rep, dec = zte_cfg.roundtrip_report(blob, profile_id="auto")
+        self.assertTrue(rep["byte_identical"])
+        self.assertEqual(rep["profile_id"], "sr7115")
+        self.assertEqual(rep["support_tier"], "full")
+        self.assertEqual(dec, xml)
+        rep_pin, _ = zte_cfg.roundtrip_report(blob, profile_id="sr7115")
+        self.assertEqual(rep_pin["profile_id"], "sr7115")
 
     def test_sr6105_profile_shared_key_and_e1630_disambiguation(self):
         sr6105 = zte_cfg.profile_by_id("sr6105")

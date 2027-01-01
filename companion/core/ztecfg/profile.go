@@ -301,7 +301,20 @@ var defaultProfiles = []DeviceProfile{
 		DisplayName: "中兴巡天 BE5100 Pro+（ZXSLC SR7110）",
 		Model:       "BE5100 Pro+ / ZXSLC SR7110",
 		BoardType:   "E3710P",
-		Aliases:     []string{"SR7110"},
+		Aliases:     []string{"SR7110", "E3710P"},
+		Keys: []KeyPair{
+			{Key: "SR7110Key80718010", IV: "SR7110Iv80718010"},
+		},
+		ChunkSize:   64 * 1024,
+		FirmwareMin: "V1.0.0.4B8.8000",
+	},
+	{
+		ID:               "sr7115",
+		DisplayName:      "中兴晴天 BE5100 Pro+（ZXSLC SR7115）",
+		Model:            "晴天 BE5100 Pro+ / ZXSLC SR7115",
+		BoardType:        "SR7115",
+		SharedBoardTypes: []string{"E3710P"},
+		DeclaredKeysOnly: true,
 		Keys: []KeyPair{
 			{Key: "SR7110Key80718010", IV: "SR7110Iv80718010"},
 		},
@@ -476,13 +489,13 @@ var trailingTierModifierRE = regexp.MustCompile(`^(?:\+|(?:PRO|MAX|PLUS|ULTRA|LI
 var zteSeriesPrefixes = []string{"巡天", "问天", "晴天", "星云"}
 
 // HasExplicitBoardCode reports whether s contains an explicit ZTE board/model
-// code such as SR1000, SR7115, E3630, or E2631_T.
+// code such as SR1000, SR7999, E3630, or E2631_T.
 func HasExplicitBoardCode(s string) bool {
 	return explicitBoardCodeRE.MatchString(strings.ToUpper(strings.TrimSpace(s)))
 }
 
 // HasModelIdentifier reports whether s contains an explicit ZTE board code or
-// marketing model code (such as BE3600 Pro+, AX3000 Pro, SR7115, or E3630).
+// marketing model code (such as BE3600 Pro+, AX3000 Pro, SR7999, or E3630).
 func HasModelIdentifier(s string) bool {
 	u := strings.ToUpper(strings.TrimSpace(s))
 	return explicitBoardCodeRE.MatchString(u) || marketingModelCodeRE.MatchString(u)
@@ -704,7 +717,7 @@ func (p DeviceProfile) AcceptsBoardType(boardType string) bool {
 // or "BE5100 Pro+"). BoardType and Aliases are checked before loose model tokens
 // using boundary-aware matching, and within each tier the longest matching token
 // wins so sibling/unregistered models such as "BE5100 Pro+", "BE5100Pro+",
-// "SR7115", or "SR7100A" are never falsely shadowed by shorter prefixes.
+// "SR7999", or "SR7100A" are never falsely shadowed by shorter prefixes.
 func ProfileByBoardOrModel(model, boardType string) (DeviceProfile, bool) {
 	boardUpper := strings.ToUpper(strings.TrimSpace(boardType))
 	modelUpper := strings.ToUpper(strings.TrimSpace(model))

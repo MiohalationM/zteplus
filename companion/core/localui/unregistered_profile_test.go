@@ -389,7 +389,7 @@ getEl("gateProfile").value = "auto";
 	}
 }
 
-func TestConnectAutoBackupUnregisteredBE3600ProPlusAndEmptyWebSR7115(t *testing.T) {
+func TestConnectAutoBackupUnregisteredBE3600ProPlusAndEmptyWebSR7999(t *testing.T) {
 	be, _ := ztecfg.ProfileByID("be5100")
 	for _, tc := range []struct {
 		name  string
@@ -402,9 +402,9 @@ func TestConnectAutoBackupUnregisteredBE3600ProPlusAndEmptyWebSR7115(t *testing.
 			xml:   `<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="BE3600 Pro+"/></Row></Tbl><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/></Row></Tbl></DB>`,
 		},
 		{
-			name:  "Empty web model with SR7115 DevInfo and shared be5100 key",
+			name:  "Empty web model with SR7999 DevInfo and shared be5100 key",
 			model: "",
-			xml:   `<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="ZXSLC SR7115"/></Row></Tbl><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/></Row></Tbl></DB>`,
+			xml:   `<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="ZXSLC SR7999"/></Row></Tbl><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/></Row></Tbl></DB>`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -465,7 +465,7 @@ func TestUnregisteredAutoAndPinnedForceTryHeaderEnforcement(t *testing.T) {
 	srv.enableProfileStore(t.TempDir())
 	web := &unregCountingWeb{
 		wantPassword: "test-pw",
-		model:        "ZXSLC SR7115",
+		model:        "ZXSLC SR7999",
 		firmware:     "V1.0.0.4B8.8000",
 		configBlob:   blob,
 	}
@@ -473,7 +473,7 @@ func TestUnregisteredAutoAndPinnedForceTryHeaderEnforcement(t *testing.T) {
 	srv.deps.NewWeb = func(workflow.Request) workflow.WebAPI { return web }
 
 	headers := map[string]string{"X-ZTEPlus-Token": srv.token, "Content-Type": "application/json"}
-	// 1) Auto mode on SR7115 blocks /api/ssh/keys/remove.
+	// 1) Auto mode on SR7999 blocks /api/ssh/keys/remove.
 	rec := do(t, srv.routes(), http.MethodPost, "/api/connect",
 		strings.NewReader(`{"host":"192.168.5.1","profile_id":"auto","web_password":"test-pw","auto_backup":false}`),
 		headers)
@@ -486,7 +486,7 @@ func TestUnregisteredAutoAndPinnedForceTryHeaderEnforcement(t *testing.T) {
 		t.Fatalf("POST /api/ssh/keys/remove (auto unreg) = %d: %s, want 400", rmAuto.Code, rmAuto.Body.String())
 	}
 
-	// 2) Pinned force-try (be5100 on SR7115): direct writes without X-ZTEPlus-Force-Try: 1 must fail with 400.
+	// 2) Pinned force-try (be5100 on SR7999): direct writes without X-ZTEPlus-Force-Try: 1 must fail with 400.
 	recPinned := do(t, srv.routes(), http.MethodPost, "/api/connect",
 		strings.NewReader(`{"host":"192.168.5.1","profile_id":"be5100","web_password":"test-pw","auto_backup":false}`),
 		headers)

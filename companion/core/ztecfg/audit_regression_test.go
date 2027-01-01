@@ -22,13 +22,13 @@ func TestAuditProfileMetadataAndBoundaries(t *testing.T) {
 		boardType string
 	}{
 		{"BE5100Pro+", ""},
-		{"SR7115", ""},
-		{"BE5100 Pro+ / ZXSLC SR7115", ""},
+		{"SR7999", ""},
+		{"BE5100 Pro+ / ZXSLC SR7999", ""},
 		{"SR7100A", ""},
 		{"ZXSLC SR7100A", ""},
-		{"BE5100", "SR7115"},
+		{"BE5100", "SR7999"},
 		{"", "SR7100A"},
-		{"", "SR7115"},
+		{"", "SR7999"},
 		{"ZXHN E1630", ""},
 		{"ZXHN E1630", "E1630"},
 		{"ZXHN E1630", "type : E1630\n"},
@@ -42,7 +42,6 @@ func TestAuditProfileMetadataAndBoundaries(t *testing.T) {
 		{"BE3600 Pro+ 领航版", ""},
 		{"中兴 AX3000 Pro", ""},
 		{"中兴晴天 BE5100", ""},
-		{"中兴晴天 BE5100 Pro+", ""},
 	} {
 		if got, found := ProfileByBoardOrModel(tc.model, tc.boardType); found {
 			t.Errorf("ProfileByBoardOrModel(%q, %q) matched %q, want no match", tc.model, tc.boardType, got.ID)
@@ -73,6 +72,10 @@ func TestAuditProfileMetadataAndBoundaries(t *testing.T) {
 		{"", "E1630", "e2631"},
 		{"ZXSLC SR7310", "", "sr7310"},
 		{"ZXSLC SR7410", "", "sr7410"},
+		{"SR7115", "", "sr7115"},
+		{"ZXSLC SR7115", "", "sr7115"},
+		{"", "SR7115", "sr7115"},
+		{"中兴晴天 BE5100 Pro+", "", "sr7115"},
 	} {
 		got, found := ProfileByBoardOrModel(tc.model, tc.boardType)
 		if !found || got.ID != tc.wantID {

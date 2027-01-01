@@ -125,10 +125,10 @@ func TestBackupStockAutoRejectsExplicitUnregisteredBoardCode(t *testing.T) {
 	if !ok {
 		t.Fatal("be5100 profile missing")
 	}
-	// Even if an unregistered model like ZXSLC SR7115 uses a key present in
+	// Even if an unregistered model like ZXSLC SR7999 uses a key present in
 	// be5100's legacy fallback key pool, auto BackupStock must not mislabel it.
-	blob, err := ztecfg.Encode([]byte(`<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="ZXSLC SR7115"/></Row></Tbl></DB>`),
-		ztecfg.KeyPair{Key: "SR7115Key80718010", IV: "SR7115Iv80718010"}, be.DefaultChunkSize())
+	blob, err := ztecfg.Encode([]byte(`<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="ZXSLC SR7999"/></Row></Tbl></DB>`),
+		be.Keys[4], be.DefaultChunkSize())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestBackupStockAutoRejectsExplicitUnregisteredBoardCode(t *testing.T) {
 			return &fakeWeb{
 				password:   "test-pw",
 				configBlob: blob,
-				deviceInfo: WebDeviceInfo{Model: "ZXSLC SR7115", Firmware: "V1.0.0.4B8.8000"},
+				deviceInfo: WebDeviceInfo{Model: "ZXSLC SR7999", Firmware: "V1.0.0.4B8.8000"},
 			}
 		},
 		Probe: func(context.Context, string, int, time.Duration) bool { return false },
@@ -148,7 +148,7 @@ func TestBackupStockAutoRejectsExplicitUnregisteredBoardCode(t *testing.T) {
 		WorkDir:     t.TempDir(),
 		ProfileID:   "auto",
 	}, deps, nil); err == nil || !strings.Contains(err.Error(), "未登记机型") {
-		t.Fatalf("BackupStock(auto SR7115) err = %v, want unregistered rejection", err)
+		t.Fatalf("BackupStock(auto SR7999) err = %v, want unregistered rejection", err)
 	}
 }
 
@@ -175,14 +175,14 @@ func TestBackupStockAndPopulateAutoRejectUnregisteredSharedKey(t *testing.T) {
 			xml:      `<DB><Tbl name="TelnetCfg" RowCount="1"><Row No="0"><DM name="TS_Enable" val="0"/></Row></Tbl></DB>`,
 		},
 		{
-			name:     "Empty web with explicit SR7115 DevInfo and shared key",
+			name:     "Empty web with explicit SR7999 DevInfo and shared key",
 			webModel: "",
-			xml:      `<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="ZXSLC SR7115"/></Row></Tbl></DB>`,
+			xml:      `<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="ZXSLC SR7999"/></Row></Tbl></DB>`,
 		},
 		{
-			name:     "Empty web with SR7115 ModelName and shared SR7110 HostName",
+			name:     "Empty web with SR7999 ModelName and shared SR7110 HostName",
 			webModel: "",
-			xml:      `<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="ZXSLC SR7115"/><DM name="HostName" val="ZXSLC SR7110-000000"/></Row></Tbl></DB>`,
+			xml:      `<DB><Tbl name="DevInfo" RowCount="1"><Row No="0"><DM name="ModelName" val="ZXSLC SR7999"/><DM name="HostName" val="ZXSLC SR7110-000000"/></Row></Tbl></DB>`,
 		},
 	}
 
@@ -349,7 +349,7 @@ func TestSetTelnetAutoRejectsUnregisteredSSHBoard(t *testing.T) {
 		boardType string
 		devInfo   string
 	}{
-		{"unregistered SR7115 board", "type : SR7115\n", ""},
+		{"unregistered SR7999 board", "type : SR7999\n", ""},
 		{"shared E1630 with ZXHN E1630 DevInfo", "type : E1630\n", `<Tbl name="DevInfo"><Row No="0"><DM name="ModelName" val="ZXHN E1630"/></Row></Tbl>`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -313,8 +313,10 @@ func Inspect(ctx context.Context, req Request, deps Deps, emit ProgressFunc) (*I
 					sshBoardType = liveBT
 				}
 				matched, ok := ztecfg.ProfileByBoardOrModel(modelHint, liveBT)
-				if !ok && !(res.WebOK && ztecfg.HasExplicitBoardCode(webReportedModel)) {
-					matched, ok = probeTransportProfile(ctx, tr, liveBT)
+				if (isSharedBoardType(liveBT) || !ok) && !(res.WebOK && ztecfg.HasExplicitBoardCode(webReportedModel)) {
+					if probed, ok2 := probeTransportProfile(ctx, tr, liveBT); ok2 {
+						matched, ok = probed, true
+					}
 				}
 				if ok {
 					profile = matched
@@ -456,7 +458,7 @@ func PopulateInspectFromConfigBin(res *InspectResult, configBinPath, profileID s
 		if res.WebOK && ztecfg.HasExplicitBoardCode(res.Model) {
 			if _, ok := ztecfg.ProfileByBoardOrModel(res.Model, ""); !ok {
 				// Never let a generic fallback key re-label an explicitly
-				// reported unregistered board code (such as ZXSLC SR7115 or
+				// reported unregistered board code (such as ZXSLC SR7999 or
 				// ZXHN E3630) in automatic detection mode.
 				collectConfigBinFacts(container.XML, profile, res)
 				return true
