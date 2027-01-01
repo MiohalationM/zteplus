@@ -29,8 +29,17 @@
       "id": "sr7110",
       "board": "E3710P",
       "aliases": [
-        "SR7110"
+        "SR7110",
+        "E3710P"
       ],
+      "min_firmware": "V1.0.0.4B8.8000",
+      "support_tier": "full",
+      "autostart": "plugininfo"
+    },
+    {
+      "id": "sr7115",
+      "board": "SR7115",
+      "aliases": [],
       "min_firmware": "V1.0.0.4B8.8000",
       "support_tier": "full",
       "autostart": "plugininfo"

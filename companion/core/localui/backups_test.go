@@ -846,6 +846,10 @@ func TestUIContainsSR7310FallbackProfileOptions(t *testing.T) {
 	if got := strings.Count(html, wantOpt7110); got != 1 {
 		t.Fatalf("expected 1 sr7110 fallback option in index.html, got %d", got)
 	}
+	const wantOpt7115 = `<option value="sr7115">中兴晴天 BE5100 Pro+（ZXSLC SR7115）</option>`
+	if got := strings.Count(html, wantOpt7115); got != 1 {
+		t.Fatalf("expected 1 sr7115 fallback option in index.html, got %d", got)
+	}
 	const wantOptE2631 = `<option value="e2631">中兴巡天 AX3000（ZXHN E2631 · Beta 轻量增强）</option>`
 	if got := strings.Count(html, wantOptE2631); got != 1 {
 		t.Fatalf("expected 1 e2631 fallback option in index.html, got %d", got)
@@ -882,7 +886,7 @@ func TestUIContainsSR7310FallbackProfileOptions(t *testing.T) {
 	if got := strings.Count(html, wantOptSR6105); got != 1 {
 		t.Fatalf("expected 1 sr6105 fallback option in index.html, got %d", got)
 	}
-	const wantAuto = `<option value="auto">自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000 / 晴天 AX3000 / AX3000 Pro+ / AX5400 Pro+ / 巡天青春版 AX1500 / 巡天 AX3000T）</option>`
+	const wantAuto = `<option value="auto">自动识别（推荐 · 支持 BE3600 Pro / BE5100 / BE5100 Pro+ / 晴天 BE5100 Pro+ / BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX / AX3000 / 晴天 AX3000 / AX3000 Pro+ / AX5400 Pro+ / 巡天青春版 AX1500 / 巡天 AX3000T）</option>`
 	if got := strings.Count(html, wantAuto); got != 1 {
 		t.Fatalf("expected 1 updated auto option in index.html, got %d", got)
 	}

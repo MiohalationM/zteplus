@@ -172,7 +172,7 @@
 
 ## 支持机型
 
-已覆盖中兴 **问天、巡天、星云** 等主流系列（按硬件自动匹配完整版 / 紧凑版 / 256M 轻量版 Lite Beta / 仅工具箱四类档位），连接后由工具箱自动识别板号与适用档位，无需手填参数：
+已覆盖中兴 **问天、巡天、晴天、星云** 等主流系列（按硬件自动匹配完整版 / 紧凑版 / 256M 轻量版 Lite Beta / 仅工具箱四类档位），连接后由工具箱自动识别板号与适用档位，无需手填参数：
 
 - 查看完整支持型号、最低固件版本与各机型说明 → [**兼容性矩阵**](docs/COMPATIBILITY.md) · [**真机硬件档案**](docs/devices/README.md)（实测性能基线见 [`DEVICE-VALIDATION.md`](docs/design/DEVICE-VALIDATION.md)）
 - 暂未收录的型号 → [**提交新机型适配申请**](https://github.com/MiohalationM/zteplus/issues/new?template=device_adaptation.yml) 或按 [**AI 适配指南**](skills/zteplus-device-adapt/SKILL.md) 参与适配 PR

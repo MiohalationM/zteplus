@@ -94,7 +94,7 @@ func TestCLIProfiles(t *testing.T) {
 	for _, p := range env.Data {
 		byID[p.ID] = profileSnap{p.Model, p.BoardType, p.NoPluginPlatform, p.LitePlatform, p.SupportTier, p.Capabilities}
 	}
-	for _, id := range []string{"be5100", "sr7410", "sr7310", "sr7110", "e2631", "sr7011", "sr7420", "sr1010", "sr6110", "sr6211", "sr6001t", "e2631t", "sr6105"} {
+	for _, id := range []string{"be5100", "sr7410", "sr7310", "sr7110", "sr7115", "e2631", "sr7011", "sr7420", "sr1010", "sr6110", "sr6211", "sr6001t", "e2631t", "sr6105"} {
 		if _, ok := byID[id]; !ok {
 			t.Fatalf("missing profile %q in %s", id, out.String())
 		}
@@ -140,6 +140,9 @@ func TestCLIProfiles(t *testing.T) {
 	}
 	if caps := byID["e2631"].Capabilities; caps.Tier != "lite_beta" || caps.InstallProduct != "zteplus-lite" || caps.CanStockTuning || caps.CanResetPanelPassword || caps.SSHAuthorizedKeysPath != "/status/zteplus-lite/ssh/authorized_keys" {
 		t.Fatalf("e2631 capabilities = %+v", caps)
+	}
+	if got := byID["sr7115"]; got.BoardType != "SR7115" || got.NoPluginPlatform || got.LitePlatform || got.SupportTier != "full" || got.Model != "晴天 BE5100 Pro+ / ZXSLC SR7115" || !got.Capabilities.CanSSH || got.Capabilities.InstallProduct != "zteplus" {
+		t.Fatalf("sr7115 profile = %+v", got)
 	}
 	if got := byID["be5100"]; got.NoPluginPlatform || got.LitePlatform || got.SupportTier != "full" || got.Model == "" {
 		t.Fatalf("be5100 profile = %+v, want full", got)
