@@ -1225,6 +1225,7 @@ export function PluginCard({
   }
 
   const updateAvailable = hasPluginUpdate(item)
+  const updateDelisted = !!item.market_repo && item.update_status === 'delisted'
   const latestTag = item.latest_version?.trim()
   const updateLabel = latestTag
     ? `有更新 ${/^v/i.test(latestTag) ? latestTag : `v${latestTag}`}`
@@ -1247,6 +1248,11 @@ export function PluginCard({
               >
                 {updateLabel}
               </button>
+            )}
+            {updateDelisted && (
+              <Badge tone="muted" title="该仓库已从插件市场下架，已跳过市场更新检查，本地管理不受影响">
+                市场已下架
+              </Badge>
             )}
           </div>
         </div>
@@ -1804,13 +1810,21 @@ export default function PluginsPage() {
     void checkUpdateAction.run(async () => {
       const res = await checkPluginUpdates()
       await source.reload()
+      const delisted = (res.items ?? []).filter((x) => x.status === 'delisted').length
+      const suffixParts: string[] = []
+      if (res.failed > 0) suffixParts.push(`另有 ${res.failed} 个检查失败`)
+      if (delisted > 0) suffixParts.push(`${delisted} 个仓库已下架跳过`)
+      const suffix = suffixParts.length ? `，${suffixParts.join('，')}` : ''
       if (res.available > 0) {
-        const found = `发现 ${res.available} 个插件有新版本`
-        notify(res.failed ? `${found}（另有 ${res.failed} 个检查失败）` : found)
-      } else if (res.failed > 0 && res.failed >= res.checked) {
-        notify('检查插件更新失败，请检查联网后重试', 'warn')
+        notify(`发现 ${res.available} 个插件有新版本${suffix}`)
+      } else if (res.failed > 0 && res.failed >= res.checked - delisted) {
+        notify(`检查插件更新失败${delisted > 0 ? `（${delisted} 个已下架跳过）` : ''}，请检查联网后重试`, 'warn')
       } else if (res.failed > 0) {
-        notify(`已检查 ${res.checked - res.failed} 个插件（${res.failed} 个失败），暂无新版本`, 'warn')
+        notify(`已检查 ${Math.max(0, res.checked - res.failed - delisted)} 个插件${suffix}，暂无新版本`, 'warn')
+      } else if (delisted > 0 && delisted >= res.checked) {
+        notify('已安装的市场插件仓库均已下架，已跳过更新检查')
+      } else if (delisted > 0) {
+        notify(`其余已从市场安装的插件均为最新版本（${delisted} 个已下架跳过）`)
       } else {
         notify('已从市场安装的插件均为最新版本')
       }

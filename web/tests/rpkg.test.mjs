@@ -4027,3 +4027,22 @@ test('market update pill bypasses cached release and summary scopes results to m
   assert.ok(page.includes('另有 ${res.failed} 个检查失败'))
   assert.ok(page.includes('已从市场安装的插件均为最新版本'))
 })
+
+test('delisted marketplace plugins stay neutral and never show update pill', () => {
+  assert.equal(
+    hasPluginUpdate({
+      market_repo: 'alice/removed-plugin',
+      update_status: 'delisted',
+      latest_version: 'v9.9.9',
+      manifest: { version: '1.0.0' },
+    }),
+    false,
+  )
+  const page = readFileSync(new URL('../src/plugins.tsx', import.meta.url), 'utf8')
+  const modal = readFileSync(new URL('../src/plugin-market.tsx', import.meta.url), 'utf8')
+  assert.ok(page.includes("item.update_status === 'delisted'"), 'PluginCard should render neutral delisted badge')
+  assert.ok(page.includes('市场已下架'), 'PluginCard should use neutral delisted wording')
+  assert.ok(page.includes('已安装的市场插件仓库均已下架，已跳过更新检查'))
+  assert.ok(modal.includes('market_delisted'), 'ReleaseModal should handle HTTP 410 market_delisted cleanly')
+  assert.ok(modal.includes('onRepoDelisted'), 'ReleaseModal should notify list to prune stale delisted repo')
+})

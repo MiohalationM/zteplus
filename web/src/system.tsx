@@ -65,8 +65,18 @@ import { HealthCenter } from './health-center'
 import { DiagnosticsCard, UpdateCard } from './maintenance'
 import { detectHomeScreenPlatform, homeScreenHint, isStandaloneDisplay } from './webapp'
 import { detectActiveHiddenFeatures } from './view-prefs'
+import {
+  SKIN_PRESETS,
+  getAppearance,
+  getWallpaperMeta,
+  subscribeAppearance,
+  subscribeWallpaperMeta,
+  type AppearanceConfig,
+  type WallpaperMeta,
+} from './appearance'
 
 const Notifications = lazy(() => import('./notifications'))
+const AppearanceModal = lazy(() => import('./appearance-modal'))
 
 function CPUDetails() {
   const { status: { cpu } } = useConsole()
@@ -964,7 +974,33 @@ export function buildSilentUpgradeRows(
 function DisplayPrefsCard() {
   const { status, notify } = useConsole()
   const [minimalView, setMinimalView] = useMinimalView()
+  const [appearance, setAppearanceState] = useState<AppearanceConfig>(getAppearance)
+  const [wpMeta, setWpMeta] = useState<WallpaperMeta>(getWallpaperMeta)
+  const [appearanceOpen, setAppearanceOpen] = useState(false)
   const activeHidden = detectActiveHiddenFeatures(status)
+
+  useEffect(() => {
+    const unsubA = subscribeAppearance(() => setAppearanceState(getAppearance()))
+    const unsubW = subscribeWallpaperMeta(() => setWpMeta(getWallpaperMeta()))
+    return () => {
+      unsubA()
+      unsubW()
+    }
+  }, [])
+
+  const skinLabel =
+    appearance.skin === 'custom'
+      ? '自定义配色'
+      : SKIN_PRESETS.find((p) => p.id === appearance.skin)?.label || '默认蓝'
+  const surfaceSummary = [
+    skinLabel,
+    appearance.radius === 'sharp' ? '利落圆角' : appearance.radius === 'round' ? '圆润圆角' : '',
+    appearance.density === 'compact' ? '紧凑密度' : '',
+    appearance.surface === 'glass' ? '磨砂玻璃' : '',
+    wpMeta.enabled ? '本地背景图' : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
 
   return (
     <Card
@@ -972,12 +1008,24 @@ function DisplayPrefsCard() {
       title={
         <>
           <LayoutDashboard class="blue" />
-          界面显示
+          界面显示与外观
         </>
       }
       side={<Badge tone="muted">仅本机生效</Badge>}
     >
       <div class="display-pref-row">
+        <div class="display-pref-copy">
+          <b>主题皮肤与本地背景</b>
+          <small class="muted">
+            当前：{surfaceSummary}。配色、圆角、排布密度、本地背景图及 .ztheme.json 导入导出均保存在当前浏览器，零占用路由器存储。
+          </small>
+        </div>
+        <Button onClick={() => setAppearanceOpen(true)}>
+          <LayoutDashboard />
+          自定义外观
+        </Button>
+      </div>
+      <div class="display-pref-row display-pref-divider">
         <div class="display-pref-copy">
           <b>精简视图</b>
           <small class="muted">
@@ -1009,6 +1057,11 @@ function DisplayPrefsCard() {
             </span>
           </div>
         </div>
+      )}
+      {appearanceOpen && (
+        <Suspense fallback={null}>
+          <AppearanceModal close={() => setAppearanceOpen(false)} />
+        </Suspense>
       )}
     </Card>
   )

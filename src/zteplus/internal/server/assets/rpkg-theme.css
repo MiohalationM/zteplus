@@ -41,6 +41,21 @@
     --shadow-card: 0 1px 2px #00000040, 0 16px 36px -28px #000000b3;
   }
 }
+/* Opt-in host appearance token inheritance for embedded plugin pages. */
+:root[data-zp-follow],
+:root[data-theme="dark"][data-zp-follow] {
+  --primary: var(--zp-primary, #1663ed);
+  --primary-text: var(--zp-primary-text, #2252c4);
+  --primary-soft: var(--zp-primary-soft, #eaf1ff);
+  --on-primary: var(--zp-on-primary, #ffffff);
+  --radius: var(--zp-radius-card, 16px);
+}
+:root[data-theme="dark"][data-zp-follow] {
+  --primary: var(--zp-primary, #409cff);
+  --primary-text: var(--zp-primary-text, #79b9ff);
+  --primary-soft: var(--zp-primary-soft, #193459);
+  --on-primary: var(--zp-on-primary, #061526);
+}
 *, *::before, *::after { box-sizing: border-box; }
 body, h1, h2, h3, p, ul, ol, dl, dd { margin: 0; }
 body { background: var(--bg); color: var(--text); padding: 20px; max-width: 1120px; margin: 0 auto; overflow-wrap: anywhere; }

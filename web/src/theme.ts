@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'preact/hooks'
+import { applyAppearanceToDocument, getAppearance } from './appearance'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 
@@ -39,7 +40,9 @@ function syncColorMeta() {
 
 function applyTheme(value: ThemeMode) {
   mode = value
-  document.documentElement.dataset.theme = resolvedTheme()
+  const resolved = resolvedTheme()
+  document.documentElement.dataset.theme = resolved
+  applyAppearanceToDocument(getAppearance(), resolved)
   syncColorMeta()
   listeners.forEach((listener) => listener())
 }
@@ -55,6 +58,18 @@ function themeState() {
   if (mode === 'system') next = system === 'dark' ? 'light' : 'dark'
   else if (mode === system) next = 'system'
   return { mode, current: resolvedTheme(), next }
+}
+
+export function setThemeMode(next: ThemeMode) {
+  if (next !== 'system' && next !== 'light' && next !== 'dark') return
+  mode = next
+  try {
+    if (mode === 'system') localStorage.removeItem(storageKey)
+    else localStorage.setItem(storageKey, mode)
+  } catch {
+    /* ignore storage restrictions */
+  }
+  applyTheme(mode)
 }
 
 export function cycleTheme(button: HTMLElement) {
@@ -88,7 +103,7 @@ function renderTheme(button: HTMLElement) {
     const y = rect.top + rect.height / 2
     const radius = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y))
     root.style.setProperty('--origin', `${x}px ${y}px`)
-    root.style.setProperty('--radius', `${Math.ceil(radius)}px`)
+    root.style.setProperty('--reveal-radius', `${Math.ceil(radius)}px`)
     transition = document.startViewTransition(() => {
       // Taps before capture already contribute to this snapshot.
       pendingButton = undefined

@@ -1,7 +1,10 @@
 package server_test
 
 import (
+	"bytes"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -25,6 +28,8 @@ func TestRPKGSDKEndpoints(t *testing.T) {
 				"--bg:",
 				"--panel:",
 				"--shadow-card:",
+				"data-zp-follow",
+				"--zp-primary",
 			},
 		},
 		{
@@ -34,6 +39,9 @@ func TestRPKGSDKEndpoints(t *testing.T) {
 				"zteplus-rpkg-height",
 				"zteplus-rpkg-toast",
 				"dataset.embedded",
+				"zpSkin",
+				"--zp-",
+				"data-accent",
 				"ZTEPlusSDK",
 				"apiBase",
 				"syncHeight",
@@ -91,5 +99,21 @@ func TestRPKGSDKEndpoints(t *testing.T) {
 	}
 	if br, _ := bodyMap["lan_bridge"].(string); br == "" {
 		t.Fatalf("expected non-empty lan_bridge in sdk context: %+v", bodyMap)
+	}
+}
+
+func TestRPKGSDKAssetParityWithCmdRPKG(t *testing.T) {
+	for _, name := range []string{"rpkg-theme.css", "rpkg-bridge.js"} {
+		serverBytes, err := os.ReadFile(filepath.Join("assets", name))
+		if err != nil {
+			t.Fatalf("read server asset %s: %v", name, err)
+		}
+		cliBytes, err := os.ReadFile(filepath.Join("..", "..", "cmd", "rpkg", "assets", name))
+		if err != nil {
+			t.Fatalf("read cmd/rpkg asset %s: %v", name, err)
+		}
+		if !bytes.Equal(serverBytes, cliBytes) {
+			t.Fatalf("SDK asset %s diverged between internal/server/assets and cmd/rpkg/assets", name)
+		}
 	}
 }

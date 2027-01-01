@@ -131,6 +131,7 @@ export function ReleaseModal({
   onOpenImport,
   onReleaseLoaded,
   onSwitchRepo,
+  onRepoDelisted,
 }: {
   repo: string
   repoMeta?: MarketRepo
@@ -143,12 +144,15 @@ export function ReleaseModal({
   onOpenImport: () => void
   onReleaseLoaded?: (repo: string, rel: MarketRelease) => void
   onSwitchRepo?: (repo: string) => void
+  onRepoDelisted?: (repo: string) => void
 }) {
   const { notify } = useConsole()
   const dismissRef = useRef(close)
   dismissRef.current = close
   const onReleaseLoadedRef = useRef(onReleaseLoaded)
   onReleaseLoadedRef.current = onReleaseLoaded
+  const onRepoDelistedRef = useRef(onRepoDelisted)
+  onRepoDelistedRef.current = onRepoDelisted
   const reqIdRef = useRef(0)
   const releaseAbortRef = useRef<AbortController | null>(null)
   const installAbortRef = useRef<AbortController | null>(null)
@@ -159,6 +163,7 @@ export function ReleaseModal({
   const [release, setRelease] = useState<MarketRelease>()
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
+  const [loadDelisted, setLoadDelisted] = useState(false)
   const [pkgId, setPkgId] = useState(0)
   const [keyId, setKeyId] = useState(0)
   const [storageTarget, setStorageTarget] = useState<StorageTarget>('internal')
@@ -322,6 +327,7 @@ export function ReleaseModal({
     setPollTarget(null)
     setLoading(true)
     setLoadError('')
+    setLoadDelisted(false)
     setInstallError('')
     setRuntimeOutdated(undefined)
     setRelease(undefined)
@@ -374,6 +380,13 @@ export function ReleaseModal({
     } catch (e) {
       if (isRequestAborted(e)) return
       if (reqIdRef.current === reqId) {
+        if (e instanceof ApiError && e.code === 'market_delisted') {
+          setRelease(undefined)
+          setLoadDelisted(true)
+          setLoadError(e.message)
+          onRepoDelistedRef.current?.(repo)
+          return
+        }
         setLoadError(
           e instanceof ApiError && e.code === 'request_canceled'
             ? '当前读取已被同会话的新操作替代，请点击重试'
@@ -691,6 +704,11 @@ export function ReleaseModal({
         } else {
           setInstallError(outcome.error)
         }
+      } else if (e instanceof ApiError && e.code === 'market_delisted') {
+        setRelease(undefined)
+        setLoadDelisted(true)
+        setLoadError(e.message)
+        onRepoDelistedRef.current?.(repo)
       } else {
         const outdated = parseRuntimeOutdatedError(e)
         if (outdated) setRuntimeOutdated(outdated)
@@ -741,7 +759,13 @@ export function ReleaseModal({
 
         {!loading && loadError && (
           <div class="stack">
-            <Failure error={loadError} retry={() => void fetchRelease(true)} />
+            {loadDelisted ? (
+              <div class="hint" role="status">
+                <small>{loadError}</small>
+              </div>
+            ) : (
+              <Failure error={loadError} retry={() => void fetchRelease(true)} />
+            )}
             <div class="modal-foot">
               <Button onClick={() => dismissRef.current()}>关闭</Button>
             </div>
@@ -1477,6 +1501,10 @@ export function Marketplace({
           onOpenImport={onOpenImport}
           onReleaseLoaded={handleReleaseLoaded}
           onSwitchRepo={(nextRepo) => setSelected({ repo: nextRepo, preferredVariant: 'shared' })}
+          onRepoDelisted={(delistedRepo) => {
+            const key = delistedRepo.toLowerCase()
+            setRepos((prev) => (prev ? prev.filter((r) => r.full_name.toLowerCase() !== key) : prev))
+          }}
         />
       )}
     </div>

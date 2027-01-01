@@ -10,7 +10,7 @@ async function loadSystemHelpers() {
   const stubPlugin = {
     name: 'stub-system-deps',
     setup(build) {
-      build.onResolve({ filter: /^(preact|lucide-preact|\.\/api|\.\/ui|\.\/maintenance|\.\/notifications|\.\/ai)$/ }, (args) => ({
+      build.onResolve({ filter: /^(preact|lucide-preact|\.\/api|\.\/ui|\.\/maintenance|\.\/notifications|\.\/appearance-modal|\.\/ai)$/ }, (args) => ({
         path: args.path,
         namespace: 'stub',
       }))
@@ -282,7 +282,7 @@ test('USB backup helpers build distinct API path vs download URL and BackupCard 
     name: 'stub-system-usb-backup',
     setup(build) {
       build.onResolve(
-        { filter: /^(preact|preact\/.*|lucide-preact|\.\/api|\.\/ui|\.\/maintenance|\.\/notifications|\.\/health-center)$/ },
+        { filter: /^(preact|preact\/.*|lucide-preact|\.\/api|\.\/ui|\.\/maintenance|\.\/notifications|\.\/appearance-modal|\.\/health-center)$/ },
         (args) => ({ path: args.path, namespace: 'stub' }),
       )
       build.onLoad({ filter: /^preact\/hooks$/, namespace: 'stub' }, () => ({

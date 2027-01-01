@@ -5,12 +5,22 @@
   if (emb) r.dataset.embedded = '1';
   function theme() {
     var t = '';
-    if (emb) try { t = p.document.documentElement.dataset.theme || ''; } catch (_) {}
+    if (emb) try {
+      var h = p.document.documentElement;
+      t = h.dataset.theme || '';
+      r.dataset.zpSkin = h.dataset.skin || 'default';
+      var css = p.getComputedStyle(h);
+      ['primary', 'primary-text', 'primary-soft', 'on-primary', 'radius-card'].forEach(function (k) {
+        var v = css.getPropertyValue('--' + k).trim();
+        if (v) r.style.setProperty('--zp-' + k, v);
+        else r.style.removeProperty('--zp-' + k);
+      });
+    } catch (_) {}
     if (!t && mq) t = mq.matches ? 'dark' : 'light';
     if (t) r.dataset.theme = t;
   }
   theme();
-  if (emb) try { new MutationObserver(theme).observe(p.document.documentElement, { attributes: true, attributeFilter: ['data-theme'] }); } catch (_) {}
+  if (emb) try { new MutationObserver(theme).observe(p.document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-skin', 'data-radius', 'data-accent'] }); } catch (_) {}
   if (mq) (mq.addEventListener ? mq.addEventListener('change', theme) : mq.addListener && mq.addListener(theme));
   var raf = 0, last = 0;
   function send() {

@@ -28,6 +28,7 @@ import {
 } from 'lucide-preact'
 import { api, ApiError, setSession, useRemote, useTelemetry, waitAndReload } from './api'
 import { detectHomeScreenPlatform, homeScreenHint, isStandaloneDisplay, type InstallPromptEvent } from './webapp'
+import { getWallpaperMeta, subscribeWallpaperMeta, type WallpaperMeta } from './appearance'
 import { resolveMobilePages, resolveMorePages, resolveNavGroups } from './view-prefs'
 import { formatRecoveryAction, t } from './i18n'
 import {
@@ -688,6 +689,71 @@ function NavPluginIcon({ src }: { src?: string }) {
   return <img class="nav-plugin-icon" src={src} alt="" onError={() => setBroken(true)} />
 }
 
+function ShellWallpaper() {
+  const [meta, setMeta] = useState<WallpaperMeta>(getWallpaperMeta)
+  const [dataUrl, setDataUrl] = useState<string>('')
+  const [ready, setReady] = useState(false)
+
+  useEffect(() => subscribeWallpaperMeta(() => setMeta(getWallpaperMeta())), [])
+
+  useEffect(() => {
+    let active = true
+    if (!meta.enabled) {
+      setDataUrl('')
+      setReady(false)
+      delete document.documentElement.dataset.wallpaper
+      return
+    }
+    void import('./wallpaper').then((m) => m.loadWallpaperDataUrl()).then((url) => {
+      if (!active) return
+      if (url) {
+        setDataUrl(url)
+      } else {
+        setDataUrl('')
+        setReady(false)
+        delete document.documentElement.dataset.wallpaper
+      }
+    }).catch(() => {
+      if (!active) return
+      setDataUrl('')
+      setReady(false)
+      delete document.documentElement.dataset.wallpaper
+    })
+    return () => {
+      active = false
+    }
+  }, [meta.enabled, meta.rev])
+
+  useEffect(() => {
+    if (ready && dataUrl) document.documentElement.dataset.wallpaper = '1'
+    else delete document.documentElement.dataset.wallpaper
+    return () => {
+      delete document.documentElement.dataset.wallpaper
+    }
+  }, [ready, dataUrl])
+
+  if (!meta.enabled || !dataUrl) return null
+  return (
+    <div
+      class={`shell-bg ${ready ? 'ready' : ''}`}
+      aria-hidden="true"
+      style={{ '--wp-dim': `${meta.dim / 100}`, '--wp-blur': `${meta.blur}px` } as JSX.CSSProperties}
+    >
+      <img
+        src={dataUrl}
+        alt=""
+        decoding="async"
+        onLoad={() => setReady(true)}
+        onError={() => {
+          setReady(false)
+          setDataUrl('')
+        }}
+      />
+      <div class="shell-bg-scrim" />
+    </div>
+  )
+}
+
 function Console({ leave }: { leave: () => void }) {
   const [page, setPage] = useState<Page>(currentPage)
   const [tab, setTab] = useState<string | undefined>(currentTab)
@@ -975,6 +1041,7 @@ function Console({ leave }: { leave: () => void }) {
       ...telemetry,
     }}>
       <div class={standalone ? 'shell rpkg-standalone' : 'shell'}>
+        <ShellWallpaper />
         <aside>
           <a class="logo-row" href="/">
             <Brand />
