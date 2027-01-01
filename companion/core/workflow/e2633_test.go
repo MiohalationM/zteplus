@@ -399,3 +399,71 @@ func TestE2633InspectRestorePlanAndFullCleanup(t *testing.T) {
 		t.Fatal("expected /tmpapp/permanent/zteplus-lite removed on full restore")
 	}
 }
+
+func TestBE5100EmptyDBAllNeverSkipsTimeUpgrade(t *testing.T) {
+	tr := scriptedRescue{run: func(cmd string) (string, int) {
+		switch {
+		case strings.Contains(cmd, "sendcmd 1 DB p CloudServer"):
+			return `<Tbl name="CloudServer" RowCount="1"><Row No="0"><DM name="AutoUpgrade" val="1"/><DM name="ScheduledUpgrade" val="1"/></Row></Tbl>`, 0
+		case strings.Contains(cmd, "sendcmd 1 DB p Upgrade"):
+			return `<Tbl name="Upgrade" RowCount="1"><Row No="0"><DM name="UpgradeUserCfgEn" val="1"/></Row></Tbl>`, 0
+		case strings.Contains(cmd, "sendcmd 1 DB p TimeUpgrade"):
+			return "", 0
+		case strings.Contains(cmd, "sendcmd 1 DB all"):
+			return "", 0
+		case strings.Contains(cmd, "/proc/zte/verinfo/softVersion"):
+			return "V1.0.0.4B8.8000\n", 0
+		default:
+			return "", 0
+		}
+	}}
+	if _, err := readUpgradeSwitches(context.Background(), tr); err == nil || !strings.Contains(err.Error(), "TimeUpgrade") {
+		t.Fatalf("readUpgradeSwitches(BE5100 empty DB all) = %v, want TimeUpgrade failure", err)
+	}
+}
+
+func TestE2633RescueDirectChecksLayoutStartPath(t *testing.T) {
+	p, ok := ztecfg.ProfileByID("e2633")
+	if !ok {
+		t.Fatal("missing e2633 profile")
+	}
+	layout := liteLayoutFor(p)
+	directLatched := false
+	pluginLatched := false
+	tr := scriptedRescue{run: func(cmd string) (string, int) {
+		switch {
+		case strings.Contains(cmd, "grep -q -F '.direct' "+layout.BinStartPath):
+			return "", 0
+		case strings.Contains(cmd, "grep -q -F '.direct' "+liteBinStartPath):
+			t.Fatalf("E2633 rescueDirect checked legacy /status start path: %s", cmd)
+			return "", 1
+		case strings.HasPrefix(cmd, "df -k "):
+			return "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/mtdblock12 10240 2048 8192 20% /tmpapp\n", 0
+		case strings.Contains(cmd, ".direct") && strings.Contains(cmd, "echo present"):
+			if directLatched {
+				return "present\n", 0
+			}
+			return "absent\n", 0
+		case strings.Contains(cmd, ".plugins-disabled") && strings.Contains(cmd, "echo present"):
+			if pluginLatched {
+				return "present\n", 0
+			}
+			return "absent\n", 0
+		case strings.Contains(cmd, ".direct") && strings.Contains(cmd, "sync"):
+			directLatched = true
+			return "", 0
+		case strings.Contains(cmd, ".plugins-disabled") && strings.Contains(cmd, "sync"):
+			pluginLatched = true
+			return "", 0
+		default:
+			return "", 0
+		}
+	}}
+	res, err := rescueDirect(context.Background(), tr, p, PluginDirect, false)
+	if err != nil {
+		t.Fatalf("rescueDirect(e2633): %v", err)
+	}
+	if res.Partial {
+		t.Fatalf("rescueDirect(e2633) returned Partial=true: %+v", res)
+	}
+}

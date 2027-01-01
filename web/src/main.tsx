@@ -693,18 +693,24 @@ function ShellWallpaper() {
   const [meta, setMeta] = useState<WallpaperMeta>(getWallpaperMeta)
   const [dataUrl, setDataUrl] = useState<string>('')
   const [ready, setReady] = useState(false)
+  const forceStoredRef = useRef(false)
 
-  useEffect(() => subscribeWallpaperMeta(() => setMeta(getWallpaperMeta())), [])
+  useEffect(() => subscribeWallpaperMeta((remote) => {
+    if (remote) forceStoredRef.current = true
+    setMeta(getWallpaperMeta())
+  }), [])
 
   useEffect(() => {
     let active = true
+    const forceStored = forceStoredRef.current
+    forceStoredRef.current = false
     if (!meta.enabled) {
       setDataUrl('')
       setReady(false)
       delete document.documentElement.dataset.wallpaper
       return
     }
-    void import('./wallpaper').then((m) => m.loadWallpaperDataUrl()).then((url) => {
+    void import('./wallpaper').then((m) => m.loadWallpaperDataUrl(forceStored)).then((url) => {
       if (!active) return
       if (url) {
         setDataUrl(url)

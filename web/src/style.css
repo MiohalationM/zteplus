@@ -172,20 +172,17 @@
 :root[data-radius="sharp"] { --radius-card: 10px; --radius-control: 7px; --radius-inset: 8px; }
 :root[data-radius="round"] { --radius-card: 24px; --radius-control: 14px; --radius-inset: 16px; }
 :root[data-density="compact"] { --gap: 13px; --pad: 16px; }
-:root[data-surface="glass"],
-:root[data-wallpaper="1"] {
+:root[data-surface="glass"] {
   --card-bg: color-mix(in srgb, var(--panel) 84%, transparent);
   --sidebar-bg: color-mix(in srgb, var(--sidebar) 86%, transparent);
   --card-blur: 9px;
 }
-:root[data-theme="dark"][data-surface="glass"],
-:root[data-theme="dark"][data-wallpaper="1"] {
+:root[data-theme="dark"][data-surface="glass"] {
   --card-bg: color-mix(in srgb, var(--panel) 80%, transparent);
   --sidebar-bg: color-mix(in srgb, var(--sidebar) 84%, transparent);
 }
 @media (max-width: 805px) {
-  :root[data-surface="glass"],
-  :root[data-wallpaper="1"] { --card-blur: 5px; }
+  :root[data-surface="glass"] { --card-blur: 5px; }
 }
 
 * { box-sizing: border-box; }
@@ -1104,9 +1101,7 @@ aside {
 }
 @supports (backdrop-filter: blur(1px)) {
   :root[data-surface="glass"] .card,
-  :root[data-wallpaper="1"] .card,
-  :root[data-surface="glass"] aside,
-  :root[data-wallpaper="1"] aside {
+  :root[data-surface="glass"] aside {
     backdrop-filter: blur(var(--card-blur));
     -webkit-backdrop-filter: blur(var(--card-blur));
   }

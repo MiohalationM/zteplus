@@ -301,7 +301,7 @@
     }
     var metaEl = $("ext-backup-meta");
     if (metaEl) {
-      if (st.lastSyncName) {
+      if (st.bound && st.lastSyncName) {
         var when = formatShortLocalTime(st.lastSyncAt);
         metaEl.textContent = "最近已核验同步：" + st.lastSyncName + (when ? " · " + when : "");
         metaEl.hidden = false;
@@ -3480,6 +3480,14 @@
           state.lastRunActive = false;
           setRunBadge("就绪", "ok");
         }
+        var createdStockBackup = !!(
+          res.backup &&
+          res.backup.dir &&
+          (res.backup.clean_stock !== false ||
+            (Array.isArray(res.backup.config_flags) &&
+              res.backup.config_flags.length === 1 &&
+              res.backup.config_flags[0] === "qduu_ssh"))
+        );
         if (res.backup && res.backup.dir) {
           if (res.backup.clean_stock === false) {
             appendLog("已自动保存当前配置快照：" + res.backup.dir);
@@ -3490,7 +3498,11 @@
           appendLog("本机已有已校验配置备份：" + res.existing_backup);
         }
         checkForUpdatesQuiet("inspect");
-        return Promise.all([refreshFiles(), refreshBackups(), discoverLocal(false)]);
+        return Promise.all([refreshFiles(), refreshBackups(), discoverLocal(false)]).then(function () {
+          if (createdStockBackup && state.extBackup && state.extBackup.bound && state.extBackup.autoSync) {
+            triggerExternalBackupSync(true);
+          }
+        });
       })
       .catch(function (err) {
         if (mySeq !== autoConnectSeq) { return; }

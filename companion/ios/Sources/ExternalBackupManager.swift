@@ -103,6 +103,8 @@ final class ExternalBackupManager {
         guard values.isDirectory == true else {
             throw ExternalBackupError.notDirectory
         }
+        let previousURL = resolveBookmark(checkAccessibility: false).url
+        let changedFolder = previousURL?.standardizedFileURL != folderURL.standardizedFileURL
         let bookmark = try folderURL.bookmarkData(
             options: .minimalBookmark,
             includingResourceValuesForKeys: nil,
@@ -112,6 +114,10 @@ final class ExternalBackupManager {
         lock.lock()
         defaults.set(bookmark, forKey: Keys.bookmark)
         defaults.set(label, forKey: Keys.label)
+        if changedFolder {
+            defaults.removeObject(forKey: Keys.lastSyncAt)
+            defaults.removeObject(forKey: Keys.lastSyncName)
+        }
         if defaults.object(forKey: Keys.autoSync) == nil {
             defaults.set(true, forKey: Keys.autoSync)
         }
@@ -123,6 +129,8 @@ final class ExternalBackupManager {
         lock.lock()
         defaults.removeObject(forKey: Keys.bookmark)
         defaults.removeObject(forKey: Keys.label)
+        defaults.removeObject(forKey: Keys.lastSyncAt)
+        defaults.removeObject(forKey: Keys.lastSyncName)
         lock.unlock()
     }
 

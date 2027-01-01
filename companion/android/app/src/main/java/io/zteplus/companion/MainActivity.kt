@@ -181,8 +181,13 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             }
+            val changedTree = previousRaw != treeUri.toString()
             extBackupPrefs.edit().apply {
                 putString(EXT_TREE_URI, treeUri.toString())
+                if (changedTree) {
+                    remove(EXT_LAST_SYNC_AT)
+                    remove(EXT_LAST_SYNC_NAME)
+                }
                 if (!extBackupPrefs.contains(EXT_AUTO_SYNC)) {
                     putBoolean(EXT_AUTO_SYNC, true)
                 }
@@ -661,6 +666,8 @@ class MainActivity : AppCompatActivity() {
         }
         extBackupPrefs.edit()
             .remove(EXT_TREE_URI)
+            .remove(EXT_LAST_SYNC_AT)
+            .remove(EXT_LAST_SYNC_NAME)
             .apply()
         dispatchExternalBackupEvent("cleared")
     }

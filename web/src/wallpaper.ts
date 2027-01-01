@@ -12,6 +12,7 @@ const STORE_NAME = 'assets'
 const WALLPAPER_KEY = 'wallpaper'
 
 let volatileDataUrl: string | null = null
+let preferVolatile = false
 
 export interface PreparedWallpaper {
   blob: Blob
@@ -260,18 +261,23 @@ export async function saveWallpaperFile(file: File): Promise<PreparedWallpaper> 
     const dataUrl = await blobToDataUrl(blob)
     const persisted = await idbPut(blob)
     volatileDataUrl = dataUrl
+    preferVolatile = !persisted
     return { blob, dataUrl, width, height, bytes: blob.size, persisted }
   } finally {
     decoded.close()
   }
 }
 
-export async function loadWallpaperDataUrl(): Promise<string | null> {
+export async function loadWallpaperDataUrl(forceStored = false): Promise<string | null> {
+  if (!forceStored && preferVolatile && volatileDataUrl) {
+    return volatileDataUrl
+  }
   const blob = await idbGet()
   if (blob && blob.size > 0 && blob.size <= WALLPAPER_MAX_OUTPUT_BYTES * 2) {
     try {
       const url = await blobToDataUrl(blob)
       volatileDataUrl = url
+      preferVolatile = false
       return url
     } catch {
       return null
@@ -282,5 +288,6 @@ export async function loadWallpaperDataUrl(): Promise<string | null> {
 
 export async function clearWallpaperStorage(): Promise<void> {
   volatileDataUrl = null
+  preferVolatile = false
   await idbDelete()
 }

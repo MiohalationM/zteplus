@@ -227,3 +227,107 @@ test('applyAppearanceToDocument and first-paint public/theme.js apply clean toke
     globalThis.document = prevDoc
   }
 })
+
+test('wallpaper does not force glass card surface when solid surface is selected', () => {
+  const css = fs.readFileSync(path.resolve(import.meta.dirname, '../src/style.css'), 'utf8')
+  assert.ok(css.includes('[data-wallpaper="1"] .shell'), 'wallpaper still keeps shell backdrop transparent')
+  assert.ok(
+    !css.includes(':root[data-wallpaper="1"] {') && !css.includes(':root[data-wallpaper="1"] .card'),
+    'card translucency and blur must be controlled solely by data-surface="glass"',
+  )
+})
+
+test('wallpaper prefers in-memory volatile preview after IndexedDB write failure until cleared or forced', async () => {
+  const wallpaperMod = await import('../src/wallpaper.ts')
+  const oldBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])], { type: 'image/png' })
+  const newBlob = new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 8, 7, 6])], { type: 'image/jpeg' })
+  const pngHeader = new Uint8Array(24)
+  pngHeader.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 16, 0, 0, 0, 16])
+  const fakeFile = new File([pngHeader], 'b.png', { type: 'image/png' })
+
+  const prevIDB = globalThis.indexedDB
+  const prevCreateImageBitmap = globalThis.createImageBitmap
+  const prevDocument = globalThis.document
+  const prevFileReader = globalThis.FileReader
+
+  globalThis.indexedDB = {
+    open() {
+      const req = {}
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction(_store, mode) {
+            const tx = {
+              objectStore() {
+                if (mode === 'readonly') {
+                  return {
+                    get() {
+                      const getReq = {}
+                      queueMicrotask(() => {
+                        getReq.result = oldBlob
+                        getReq.onsuccess?.()
+                      })
+                      return getReq
+                    },
+                  }
+                }
+                return {
+                  put() {
+                    queueMicrotask(() => tx.onabort?.())
+                  },
+                  delete() {
+                    queueMicrotask(() => tx.oncomplete?.())
+                  },
+                }
+              },
+            }
+            return tx
+          },
+        }
+        req.onsuccess?.()
+      })
+      return req
+    },
+  }
+  globalThis.createImageBitmap = async () => ({ width: 16, height: 16, close() {} })
+  globalThis.document = {
+    createElement() {
+      return {
+        width: 0,
+        height: 0,
+        getContext() {
+          return { imageSmoothingEnabled: true, imageSmoothingQuality: 'high', clearRect() {}, drawImage() {} }
+        },
+        toBlob(cb) {
+          cb(newBlob)
+        },
+      }
+    },
+  }
+  globalThis.FileReader = class {
+    readAsDataURL(blob) {
+      blob.arrayBuffer().then((buf) => {
+        this.result = `data:${blob.type};base64,${Buffer.from(buf).toString('base64')}`
+        this.onload?.()
+      })
+    }
+  }
+
+  try {
+    const saved = await wallpaperMod.saveWallpaperFile(fakeFile)
+    assert.equal(saved.persisted, false)
+    const loadedVolatile = await wallpaperMod.loadWallpaperDataUrl()
+    assert.equal(loadedVolatile, saved.dataUrl, 'local reload must show volatile B instead of stale IDB A')
+
+    const loadedForced = await wallpaperMod.loadWallpaperDataUrl(true)
+    assert.ok(loadedForced && loadedForced.startsWith('data:image/png;base64,'), 'cross-tab reload reads IDB A')
+
+    await wallpaperMod.clearWallpaperStorage()
+  } finally {
+    globalThis.indexedDB = prevIDB
+    globalThis.createImageBitmap = prevCreateImageBitmap
+    globalThis.document = prevDocument
+    globalThis.FileReader = prevFileReader
+  }
+})

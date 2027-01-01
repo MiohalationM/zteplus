@@ -349,13 +349,36 @@ func (c *Client) uploadConfigVenus(ctx context.Context, blob []byte) error {
 	// window (first 3 polls) when upgrDesc is empty while immediately rejecting
 	// any non-empty error description.
 	deadline := time.Now().Add(30 * time.Second)
+	sawProcessing := false
+	queryErrs := 0
 	for poll := 0; poll < 15; poll++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		qResp, qErr := c.do(ctx, http.MethodGet, "/common_page/Upgrade_Query_lua.lua", nil, "", nil)
 		if qErr != nil {
-			// If the router already dropped HTTP while entering reboot right
-			// after accepting pid=100, let WaitForReboot confirm the reboot cycle.
-			return nil
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			queryErrs++
+			// Only infer reboot from dropped HTTP after Venus has already
+			// confirmed it is actively applying the uploaded config.
+			if sawProcessing && queryErrs >= 2 {
+				return nil
+			}
+			if queryErrs >= 3 || time.Now().After(deadline) {
+				return fmt.Errorf("webclient: 无法确认原厂配置恢复状态（查询失败）: %w", qErr)
+			}
+			timer := time.NewTimer(venusQueryErrWait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			continue
 		}
+		queryErrs = 0
 		if qResp.status != http.StatusOK {
 			return fmt.Errorf("%w: Upgrade_Query returned HTTP %d", ErrRestoreRejected, qResp.status)
 		}
@@ -371,6 +394,9 @@ func (c *Client) uploadConfigVenus(ctx context.Context, blob []byte) error {
 		upgrDesc := strings.TrimSpace(fields["upgrDesc"])
 		if willReboot || strings.Contains(upgrDesc, "正在重启") || strings.Contains(upgrDesc, "上传成功") {
 			return nil
+		}
+		if needRefresh {
+			sawProcessing = true
 		}
 		if !needRefresh {
 			if upgrDesc != "" {
@@ -400,6 +426,8 @@ func (c *Client) uploadConfigVenus(ctx context.Context, blob []byte) error {
 	}
 	return fmt.Errorf("%w: 等待原厂配置校验超时", ErrRestoreRejected)
 }
+
+var venusQueryErrWait = 800 * time.Millisecond
 
 func parseVenusParaPairs(body []byte) map[string]string {
 	out := map[string]string{}

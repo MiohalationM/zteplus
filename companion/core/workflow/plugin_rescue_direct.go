@@ -144,7 +144,7 @@ rm -f ` + config + `.direct && sync || exit 3
 	marker = marker && e == nil && observed
 	script := AppDir + "/init.sh"
 	if lite {
-		script = liteBinStartPath
+		script = layout.BinStartPath
 	}
 	_, _, code, err = tr.Run(ctx, "grep -q -F '.direct' "+script+" 2>/dev/null")
 	protected := direct && marker && code == 0 && err == nil

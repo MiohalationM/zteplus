@@ -1180,8 +1180,13 @@ func absentUpgradeTable(ctx context.Context, tr Transport, table string) bool {
 	if hasRequiredCatalog {
 		return true
 	}
-	// Legacy builds can lack both the table and DB all output; require a known
-	// non-3B6 firmware when the catalog itself is empty.
+	// TimeUpgrade is required on non-Venus routers; never infer its absence
+	// from an empty DB catalog on builds like BE5100.
+	if table == "TimeUpgrade" {
+		return false
+	}
+	// Legacy builds can lack both optional tables and DB all output; require a
+	// known non-3B6 firmware when the catalog itself is empty.
 	return fw != ""
 }
 

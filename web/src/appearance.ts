@@ -176,7 +176,7 @@ export function readStoredWallpaperMeta(): WallpaperMeta {
 let currentAppearance: AppearanceConfig = readStoredAppearance()
 let currentWallpaperMeta: WallpaperMeta = readStoredWallpaperMeta()
 const appearanceListeners = new Set<() => void>()
-const wallpaperMetaListeners = new Set<() => void>()
+const wallpaperMetaListeners = new Set<(remote: boolean) => void>()
 
 export function getAppearance(): AppearanceConfig {
   return currentAppearance
@@ -235,7 +235,7 @@ export function setWallpaperMeta(next: WallpaperMeta, persist = true) {
       /* ignore */
     }
   }
-  wallpaperMetaListeners.forEach((fn) => fn())
+  wallpaperMetaListeners.forEach((fn) => fn(false))
 }
 
 export function subscribeAppearance(listener: () => void): () => void {
@@ -245,7 +245,7 @@ export function subscribeAppearance(listener: () => void): () => void {
   }
 }
 
-export function subscribeWallpaperMeta(listener: () => void): () => void {
+export function subscribeWallpaperMeta(listener: (remote: boolean) => void): () => void {
   wallpaperMetaListeners.add(listener)
   return () => {
     wallpaperMetaListeners.delete(listener)
@@ -261,7 +261,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     }
     if (event.key === WALLPAPER_META_KEY || event.key === null) {
       currentWallpaperMeta = readStoredWallpaperMeta()
-      wallpaperMetaListeners.forEach((fn) => fn())
+      wallpaperMetaListeners.forEach((fn) => fn(true))
     }
   })
 }

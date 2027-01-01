@@ -185,6 +185,45 @@ func newFakeVenusRouter(t *testing.T, wantPass string, cfgBlob []byte, uploadMod
 					`<ParaName>refreshInterval</ParaName><ParaValue>2000</ParaValue>` +
 					`<ParaName>willReboot</ParaName><ParaValue>false</ParaValue>` +
 					`</Instance></OBJ_FAKE_UPGR_ID></ajax_response_xml_root>`))
+			case "query_drop":
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			case "query_drop_then_corrupt":
+				if queryPoll == 1 {
+					if hj, ok := w.(http.Hijacker); ok {
+						if conn, _, err := hj.Hijack(); err == nil {
+							_ = conn.Close()
+							return
+						}
+					}
+				}
+				_, _ = w.Write([]byte(`<ajax_response_xml_root><IF_ERRORID>0</IF_ERRORID><OBJ_FAKE_UPGR_ID><Instance>` +
+					`<ParaName>upgrDesc</ParaName><ParaValue>完整性校验失败。</ParaValue>` +
+					`<ParaName>needRefresh</ParaName><ParaValue>false</ParaValue>` +
+					`<ParaName>willReboot</ParaName><ParaValue>false</ParaValue>` +
+					`</Instance></OBJ_FAKE_UPGR_ID></ajax_response_xml_root>`))
+			case "query_processing_then_drop":
+				if queryPoll == 1 {
+					_, _ = w.Write([]byte(`<ajax_response_xml_root><IF_ERRORID>0</IF_ERRORID><OBJ_FAKE_UPGR_ID><Instance>` +
+						`<ParaName>upgrDesc</ParaName><ParaValue>处理中，请稍候……</ParaValue>` +
+						`<ParaName>needRefresh</ParaName><ParaValue>true</ParaValue>` +
+						`<ParaName>refreshInterval</ParaName><ParaValue>10</ParaValue>` +
+						`<ParaName>willReboot</ParaName><ParaValue>false</ParaValue>` +
+						`</Instance></OBJ_FAKE_UPGR_ID></ajax_response_xml_root>`))
+					return
+				}
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(http.StatusInternalServerError)
 			default:
 				_, _ = w.Write([]byte(`<ajax_response_xml_root><IF_ERRORID>-1</IF_ERRORID></ajax_response_xml_root>`))
 			}
@@ -281,6 +320,55 @@ func TestVenusUploadRejectsFailureEvenWhenErrorIDIsZero(t *testing.T) {
 		}
 		if err := cli.UploadConfig(context.Background(), cfgBlob); err != nil {
 			t.Fatalf("UploadConfig(delayed_start) err = %v, want nil", err)
+		}
+	})
+}
+
+func TestVenusUploadConfigQueryErrorHandling(t *testing.T) {
+	prevWait := venusQueryErrWait
+	venusQueryErrWait = 5 * time.Millisecond
+	defer func() { venusQueryErrWait = prevWait }()
+
+	cfgBlob := append([]byte{0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x04}, bytes.Repeat([]byte{0xAA}, 64)...)
+
+	t.Run("persistent_query_error_never_reports_success", func(t *testing.T) {
+		srv := newFakeVenusRouter(t, "secret-pass", cfgBlob, "query_drop")
+		defer srv.Close()
+		u, _ := url.Parse(srv.URL)
+		cli, _ := New(Config{Host: u.Host, HTTPClient: srv.Client()})
+		if err := cli.Login(context.Background(), "secret-pass"); err != nil {
+			t.Fatalf("Login: %v", err)
+		}
+		err := cli.UploadConfig(context.Background(), cfgBlob)
+		if err == nil || !strings.Contains(err.Error(), "无法确认原厂配置恢复状态") {
+			t.Fatalf("UploadConfig(query_drop) = %v, want unknown-status error", err)
+		}
+	})
+
+	t.Run("transient_query_error_then_corrupt_rejects", func(t *testing.T) {
+		srv := newFakeVenusRouter(t, "secret-pass", cfgBlob, "query_drop_then_corrupt")
+		defer srv.Close()
+		u, _ := url.Parse(srv.URL)
+		cli, _ := New(Config{Host: u.Host, HTTPClient: srv.Client()})
+		if err := cli.Login(context.Background(), "secret-pass"); err != nil {
+			t.Fatalf("Login: %v", err)
+		}
+		err := cli.UploadConfig(context.Background(), cfgBlob)
+		if !errors.Is(err, ErrRestoreRejected) || !strings.Contains(err.Error(), "完整性校验失败") {
+			t.Fatalf("UploadConfig(query_drop_then_corrupt) = %v, want ErrRestoreRejected", err)
+		}
+	})
+
+	t.Run("drop_after_processing_confirmed_allows_reboot_wait", func(t *testing.T) {
+		srv := newFakeVenusRouter(t, "secret-pass", cfgBlob, "query_processing_then_drop")
+		defer srv.Close()
+		u, _ := url.Parse(srv.URL)
+		cli, _ := New(Config{Host: u.Host, HTTPClient: srv.Client()})
+		if err := cli.Login(context.Background(), "secret-pass"); err != nil {
+			t.Fatalf("Login: %v", err)
+		}
+		if err := cli.UploadConfig(context.Background(), cfgBlob); err != nil {
+			t.Fatalf("UploadConfig(query_processing_then_drop) = %v, want nil", err)
 		}
 	})
 }
