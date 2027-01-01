@@ -5,6 +5,10 @@ import {
   deviceTrafficBytes,
   formatDeviceUploadRatio,
   formatScopeUploadRatio,
+  initialDeviceAliasDraft,
+  initialMeshAliasDraft,
+  isMeshAliasDirty,
+  resolveDeviceAliasPatch,
   resolveDeviceName,
   sortDeviceTrafficItems,
   trafficSourceLabel,
@@ -127,4 +131,173 @@ test('device traffic card wires the WAN breakdown toggle and both scope descript
   assert.match(trafficSrc, /nf_conntrack/)
   assert.match(trafficSrc, /内网流量 ≈ 设备总量 − 外网/)
   assert.match(i18nSrc, /外网与内网流量拆分见「流量监控 → 按设备累计流量」/)
+})
+
+test('initialDeviceAliasDraft prefills alias, stock_alias, mesh_name, or hostname while skipping raw IP/MAC/wildcard', () => {
+  assert.equal(
+    initialDeviceAliasDraft({
+      mac: '02:11:22:33:44:01',
+      ip: '192.168.5.11',
+      hostname: 'iPhone-15',
+      stock_alias: '原厂客厅手机',
+      alias: '本地备注',
+    }),
+    '本地备注',
+  )
+  assert.equal(
+    initialDeviceAliasDraft({
+      mac: '02:11:22:33:44:01',
+      ip: '192.168.5.11',
+      hostname: 'MiTV-65',
+      stock_alias: '客厅电视',
+      alias: '',
+    }),
+    '客厅电视',
+  )
+  assert.equal(
+    initialDeviceAliasDraft({
+      mac: '02:11:22:33:44:01',
+      ip: '192.168.5.11',
+      mesh_name: '书房路由',
+      hostname: 'BE3600',
+    }),
+    '书房路由',
+  )
+  assert.equal(
+    initialDeviceAliasDraft({
+      mac: '02:11:22:33:44:01',
+      ip: '192.168.5.11',
+      hostname: 'iPhone-15',
+    }),
+    'iPhone-15',
+  )
+  assert.equal(
+    initialDeviceAliasDraft({
+      mac: '02:11:22:33:44:01',
+      ip: '192.168.5.11',
+      hostname: '*',
+    }),
+    '',
+  )
+  assert.equal(
+    initialDeviceAliasDraft({
+      mac: '02:11:22:33:44:01',
+      ip: '192.168.5.11',
+      hostname: '192.168.5.11',
+    }),
+    '',
+  )
+  assert.equal(
+    initialDeviceAliasDraft({
+      mac: '02:11:22:33:44:01',
+      ip: '192.168.5.11',
+      hostname: '02:11:22:33:44:01',
+    }),
+    '',
+  )
+  // An explicitly saved local alias is always preserved even if it matches IP
+  assert.equal(
+    initialDeviceAliasDraft({
+      mac: '02:11:22:33:44:01',
+      ip: '192.168.5.11',
+      alias: '192.168.5.11',
+    }),
+    '192.168.5.11',
+  )
+})
+
+test('resolveDeviceAliasPatch avoids dirty writes on untouched prefilled names while supporting edit, clear, and stock sync', () => {
+  const stockOnly = {
+    mac: '02:11:22:33:44:01',
+    ip: '192.168.5.11',
+    hostname: 'MiTV-65',
+    stock_alias: '客厅电视',
+    alias: '',
+  }
+  // Untouched prefilled stock_alias should not patch alias or sync to stock
+  assert.deepEqual(
+    resolveDeviceAliasPatch(stockOnly, '客厅电视', { stockWebReady: true, syncStock: true }),
+    {},
+  )
+  // Editing prefilled stock_alias writes new alias and syncs when enabled
+  assert.deepEqual(
+    resolveDeviceAliasPatch(stockOnly, '客厅电视 Pro', { stockWebReady: true, syncStock: true }),
+    { alias: '客厅电视 Pro', sync_stock: true },
+  )
+  // Clearing when no local alias exists is a no-op
+  assert.deepEqual(
+    resolveDeviceAliasPatch(stockOnly, '   ', { stockWebReady: true, syncStock: true }),
+    {},
+  )
+
+  const hostOnly = {
+    mac: '02:11:22:33:44:02',
+    ip: '192.168.5.12',
+    hostname: 'NAS-Main',
+    alias: '',
+  }
+  // Untouched prefilled hostname must NOT trigger stock sync even when stockWebReady + syncStock are true
+  assert.deepEqual(
+    resolveDeviceAliasPatch(hostOnly, 'NAS-Main', { stockWebReady: true, syncStock: true }),
+    {},
+  )
+  // Editing prefilled hostname saves and syncs
+  assert.deepEqual(
+    resolveDeviceAliasPatch(hostOnly, 'NAS-Main-客厅', { stockWebReady: true, syncStock: true }),
+    { alias: 'NAS-Main-客厅', sync_stock: true },
+  )
+
+  const withLocal = {
+    mac: '02:11:22:33:44:03',
+    ip: '192.168.5.13',
+    hostname: 'iPhone',
+    stock_alias: '旧原厂名',
+    alias: '我的手机',
+  }
+  // Clearing an existing local alias resets it to empty without stock sync
+  assert.deepEqual(
+    resolveDeviceAliasPatch(withLocal, '', { stockWebReady: true, syncStock: true }),
+    { alias: '' },
+  )
+  // Re-saving an existing local alias that differs from stock_alias preserves stock sync workflow
+  assert.deepEqual(
+    resolveDeviceAliasPatch(withLocal, '我的手机', { stockWebReady: true, syncStock: true }),
+    { alias: '我的手机', sync_stock: true },
+  )
+  // When local alias already matches stock_alias and is untouched, no patch is emitted
+  assert.deepEqual(
+    resolveDeviceAliasPatch({ ...withLocal, stock_alias: '我的手机' }, '我的手机', { stockWebReady: true, syncStock: true }),
+    {},
+  )
+  // Mesh nodes never emit sync_stock
+  assert.deepEqual(
+    resolveDeviceAliasPatch({ ...withLocal, is_mesh_node: true }, '客厅子路由', { stockWebReady: true, syncStock: true }),
+    { alias: '客厅子路由' },
+  )
+})
+
+test('mesh alias helpers prefill existing name and compute dirty state accurately', () => {
+  const stockNode = { id: 'm1', name: '书房路由', stock_alias: '书房路由', stock_name: 'BE3600', ip: '192.168.5.2', mac: '02:aa:bb:cc:dd:01' }
+  assert.equal(initialMeshAliasDraft(stockNode), '书房路由')
+  assert.equal(isMeshAliasDirty(stockNode, '书房路由'), false)
+  assert.equal(isMeshAliasDirty(stockNode, ''), false)
+  assert.equal(isMeshAliasDirty(stockNode, '书房路由 2F'), true)
+
+  const aliasedNode = { ...stockNode, alias: '我的书房' }
+  assert.equal(initialMeshAliasDraft(aliasedNode), '我的书房')
+  assert.equal(isMeshAliasDirty(aliasedNode, '我的书房'), false)
+  assert.equal(isMeshAliasDirty(aliasedNode, ''), true)
+  assert.equal(isMeshAliasDirty(aliasedNode, '次卧路由'), true)
+
+  const ipNamedNode = { id: 'm2', name: '192.168.5.9', ip: '192.168.5.9', mac: '02:aa:bb:cc:dd:02' }
+  assert.equal(initialMeshAliasDraft(ipNamedNode), '')
+})
+
+test('devices and mesh modal editors wire prefill alias helpers', () => {
+  const devicesSrc = readFileSync(new URL('../src/devices.tsx', import.meta.url), 'utf8')
+  const meshModalSrc = readFileSync(new URL('../src/mesh-modal.tsx', import.meta.url), 'utf8')
+  assert.match(devicesSrc, /initialDeviceAliasDraft/)
+  assert.match(devicesSrc, /resolveDeviceAliasPatch/)
+  assert.match(meshModalSrc, /initialMeshAliasDraft/)
+  assert.match(meshModalSrc, /isMeshAliasDirty/)
 })

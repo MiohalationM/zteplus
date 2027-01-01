@@ -1,6 +1,7 @@
 import { ArrowUpRight, Router } from 'lucide-preact'
 import { useEffect, useState } from 'preact/hooks'
 import { api } from './api'
+import { initialMeshAliasDraft, isMeshAliasDirty } from './device-traffic'
 import { formatMeshBackhaul, meshAdminURL } from './mesh'
 import type { MeshNode } from './model'
 import { Badge, Button, CopyButton, count, Facts, Failure, Modal, uptime, useAction, useConsole, type Child } from './ui'
@@ -8,16 +9,19 @@ import { Badge, Button, CopyButton, count, Facts, Failure, Modal, uptime, useAct
 export function MeshNodeModal({ node, close }: { node: MeshNode; close: () => void }) {
   const { reload, notify } = useConsole()
   const action = useAction()
-  const currentAlias = node.alias || ''
-  const [draft, setDraft] = useState(currentAlias)
+  const currentAlias = (node.alias || '').trim()
+  const [initialDraft, setInitialDraft] = useState(() => initialMeshAliasDraft(node))
+  const [draft, setDraft] = useState(initialDraft)
   useEffect(() => {
-    setDraft(node.alias || '')
+    const nextInitial = initialMeshAliasDraft(node)
+    setInitialDraft(nextInitial)
+    setDraft(nextInitial)
     action.clear()
   }, [node.id, node.alias])
 
   const nextAlias = draft.trim()
-  const dirty = nextAlias !== currentAlias
-  const fallbackName = node.stock_name || node.model || node.name
+  const dirty = isMeshAliasDirty(node, draft, initialDraft)
+  const fallbackName = node.stock_alias || node.stock_name || node.model || node.name
   const adminURL = node.online ? meshAdminURL(node.ip) : ''
   const ifaceLabel =
     node.port_label && node.interface && node.port_label !== node.interface
@@ -102,10 +106,12 @@ export function MeshNodeModal({ node, close }: { node: MeshNode; close: () => vo
             </div>
             <small class="muted">
               {currentAlias
-                ? `仅在 ZTEPlus 内显示并同步更新下挂设备上级标签；留空保存恢复「${fallbackName}」。`
+                ? `仅在 ZTEPlus 内显示并同步更新下挂设备上级标签；清空保存恢复「${fallbackName}」。`
                 : node.stock_alias
-                  ? `当前沿用原厂名称「${node.stock_alias}」；自定义名称仅在 ZTEPlus 内生效，不改写原厂。`
-                  : '仅在 ZTEPlus 内自定义显示并同步下挂设备上级标签；原厂名称会自动只读同步。'}
+                  ? `已带出原厂名称「${node.stock_alias}」，可直接修改；自定义名称仅在 ZTEPlus 内生效，不改写原厂。`
+                  : initialDraft
+                    ? '已带出当前名称，可直接修改；自定义名称仅在 ZTEPlus 内生效并同步下挂设备上级标签。'
+                    : '仅在 ZTEPlus 内自定义显示并同步下挂设备上级标签；原厂名称会自动只读同步。'}
             </small>
           </label>
           <Failure error={action.error} />

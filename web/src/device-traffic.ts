@@ -1,7 +1,15 @@
-import type { Device, DeviceTrafficItem } from './model'
+import type { Device, DeviceTrafficItem, MeshNode } from './model'
 
 export type DeviceTrafficSort = 'total' | 'up' | 'down' | 'ratio'
 export type DeviceTrafficScope = 'total' | 'wan'
+
+function cleanEditableName(value: string | undefined, identity: { ip?: string; mac?: string }): string {
+  const s = (value || '').trim()
+  if (!s || s === '*') return ''
+  if (identity.ip && s === identity.ip.trim()) return ''
+  if (identity.mac && s.toLowerCase() === identity.mac.trim().toLowerCase()) return ''
+  return s
+}
 
 export function resolveDeviceName(device: Pick<Device, 'alias' | 'stock_alias' | 'mesh_name' | 'hostname' | 'vendor' | 'ip' | 'mac'>): string {
   return (
@@ -13,6 +21,74 @@ export function resolveDeviceName(device: Pick<Device, 'alias' | 'stock_alias' |
     device.ip ||
     device.mac
   )
+}
+
+export function initialDeviceAliasDraft(
+  device: Pick<Device, 'alias' | 'stock_alias' | 'mesh_name' | 'hostname' | 'ip' | 'mac'>,
+): string {
+  return (
+    (device.alias || '').trim() ||
+    cleanEditableName(device.stock_alias, device) ||
+    cleanEditableName(device.mesh_name, device) ||
+    cleanEditableName(device.hostname, device)
+  )
+}
+
+export function resolveDeviceAliasPatch(
+  device: Pick<Device, 'alias' | 'stock_alias' | 'mesh_name' | 'hostname' | 'ip' | 'mac' | 'is_mesh_node'>,
+  draft: string,
+  opts: { initialAlias?: string; stockWebReady: boolean; syncStock: boolean },
+): { alias?: string; sync_stock?: boolean } {
+  const savedAlias = (device.alias || '').trim()
+  const stockAlias = (device.stock_alias || '').trim()
+  const initialAlias = (opts.initialAlias ?? initialDeviceAliasDraft(device)).trim()
+  const nextAlias = draft.trim()
+  const edited = nextAlias !== initialAlias
+
+  if (!edited) {
+    if (!device.is_mesh_node && opts.stockWebReady && opts.syncStock && savedAlias && savedAlias !== stockAlias) {
+      return { alias: savedAlias, sync_stock: true }
+    }
+    return {}
+  }
+
+  if (!nextAlias) {
+    return savedAlias ? { alias: '' } : {}
+  }
+
+  const patch: { alias?: string; sync_stock?: boolean } = {}
+  if (nextAlias !== savedAlias) {
+    patch.alias = nextAlias
+  }
+  if (!device.is_mesh_node && opts.stockWebReady && opts.syncStock && (nextAlias !== savedAlias || nextAlias !== stockAlias)) {
+    patch.alias = nextAlias
+    patch.sync_stock = true
+  }
+  return patch
+}
+
+export function initialMeshAliasDraft(
+  node: Pick<MeshNode, 'alias' | 'stock_alias' | 'stock_name' | 'model' | 'name' | 'ip' | 'mac'>,
+): string {
+  return (
+    (node.alias || '').trim() ||
+    cleanEditableName(node.stock_alias, node) ||
+    cleanEditableName(node.stock_name, node) ||
+    cleanEditableName(node.model, node) ||
+    cleanEditableName(node.name, node)
+  )
+}
+
+export function isMeshAliasDirty(
+  node: Pick<MeshNode, 'alias' | 'stock_alias' | 'stock_name' | 'model' | 'name' | 'ip' | 'mac'>,
+  draft: string,
+  initialDraft?: string,
+): boolean {
+  const savedAlias = (node.alias || '').trim()
+  const base = (initialDraft ?? initialMeshAliasDraft(node)).trim()
+  const nextAlias = draft.trim()
+  if (savedAlias) return nextAlias !== savedAlias
+  return nextAlias !== '' && nextAlias !== base
 }
 
 export function formatDeviceUploadRatio(item: Pick<DeviceTrafficItem, 'rx_bytes' | 'tx_bytes' | 'upload_ratio' | 'upload_ratio_inf'>): string {

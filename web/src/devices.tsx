@@ -30,7 +30,7 @@ import {
 import { api, useRemote } from './api'
 import { DeviceLimitsDialog, DeviceMetrics, DevicePluginActionDialog, useDeviceQoS } from './device-limits'
 import { hasLimits, rateRule, type DevicePluginAction } from './deviceLimits'
-import { resolveDeviceName } from './device-traffic'
+import { initialDeviceAliasDraft, resolveDeviceAliasPatch, resolveDeviceName } from './device-traffic'
 import { accessResult, isDNSCaptureActive, type Device, type Role, type StockAliasSyncResult } from './model'
 import { deviceConnectionType, formatDeviceLinkLabel, formatMeshSpeed } from './mesh'
 import { formatHookLabel } from './rpkg-nav'
@@ -233,7 +233,8 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
   const { status, reload: reloadStatus, notify } = useConsole()
   const hooks = status?.plugins?.active_hooks ?? []
   const pHooks = device.internal ? [] : devicePluginBadges(device, hooks)
-  const [alias, setAlias] = useState(device.alias || '')
+  const [initialAlias] = useState(() => initialDeviceAliasDraft(device))
+  const [alias, setAlias] = useState(initialAlias)
   const [syncStock, setSyncStock] = useState(stockWebReady && !device.is_mesh_node)
   const [icon, setIcon] = useState(device.icon || '')
   const [role, setRole] = useState<Role>(device.role)
@@ -269,8 +270,9 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
       undefined,
       close,
     )
-  const previewDevice: Device = { ...device, alias: alias.trim(), icon }
-  const AutoIcon = inferDeviceIcon({ ...device, alias: alias.trim(), icon: '' })
+  const aliasPreview = alias.trim() !== initialAlias ? alias.trim() : (device.alias || '')
+  const previewDevice: Device = { ...device, alias: aliasPreview, icon }
+  const AutoIcon = inferDeviceIcon({ ...device, alias: aliasPreview, icon: '' })
   return (
     <Modal title={deviceName(device)} close={close} busy={action.busy || pauseAction.busy}>
       <div class="device-identity">
@@ -452,10 +454,8 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
       <form
         onSubmit={(e) => {
           e.preventDefault()
-          const nextAlias = alias.trim()
           const values = {
             role,
-            alias: nextAlias,
             icon,
             uu_coexist: role === 'direct_clean' ? uu : false,
             adblock_bypass: allowsBypassToggle ? adblockBypass : false,
@@ -465,10 +465,14 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
           if (ignoreHighUpload !== !!device.ignore_high_upload) {
             patch.ignore_high_upload = ignoreHighUpload
           }
-          if (!device.is_mesh_node && stockWebReady && syncStock && nextAlias && (changed.includes('alias') || nextAlias !== (device.stock_alias || ''))) {
-            patch.alias = nextAlias
-            patch.sync_stock = true
-          }
+          Object.assign(
+            patch,
+            resolveDeviceAliasPatch(device, alias, {
+              initialAlias,
+              stockWebReady,
+              syncStock,
+            }),
+          )
           void save(patch)
         }}
       >
@@ -480,9 +484,11 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
             onInput={(e) => setAlias(e.currentTarget.value)}
             placeholder={device.stock_alias || device.mesh_name || device.hostname}
           />
-          {!device.alias && device.stock_alias && (
-            <small class="muted">当前默认显示原厂备注「{device.stock_alias}」，留空即沿用原厂备注。</small>
-          )}
+          {!device.alias && device.stock_alias ? (
+            <small class="muted">已带出原厂备注「{device.stock_alias}」，可直接修改；清空保存仍沿用原厂备注。</small>
+          ) : device.alias && (device.stock_alias || device.mesh_name || device.hostname) ? (
+            <small class="muted">清空保存可恢复默认名称「{device.stock_alias || device.mesh_name || device.hostname}」。</small>
+          ) : null}
         </label>
         {device.is_mesh_node ? (
           <small class="muted">
@@ -911,6 +917,7 @@ export function DeviceList({ view = 'full', maxRows = 5 }: { view?: 'full' | 'mi
       )}
       {selected && (
         <DeviceEditor
+          key={selected.mac}
           device={devices.find((d) => d.mac === selected.mac) || selected}
           close={() => edit(undefined)}
           reload={source.reload}
