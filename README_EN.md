@@ -78,6 +78,16 @@ Takes **3–5 minutes** while preserving existing WAN/PPPoE and Wi-Fi settings. 
    - **SSH-Only Mode (Toolbox Only)**: Skip the web console and only use `ZTEPlus-Tool` for cold backup, persistent key-based SSH, closing plaintext Telnet, and OTA protection.
    - **One-Click Full Suite**: Persist SSH and launch the web console at **`http://192.168.5.1:9099`**.
 
+<details>
+<summary><b>First-run system prompts &amp; where your backups are saved</b></summary>
+
+- **Windows warning**: if Windows blocks the app, choose **More info → Run anyway**. Newer versions can update from inside the toolbox.
+- **macOS "not notarized" warning**: first check the file's checksum against `SHA256SUMS.txt` on the Release page. Then choose **Open Anyway** in **System Settings → Privacy & Security**, and allow local network access when asked.
+- **Backup location**: on desktop, cold backups and SSH private keys are saved in `Documents/ZTEPlus` and remain if you delete the toolbox. On Android and iOS, you can choose a backup folder in system storage, and copies sync there after a cold backup or SSH setup. You can also export the private key or a `.zip` archive at any time.
+- **Wi-Fi only setup**: when temporary Telnet is first enabled, the router reboots for about 1 minute. **Do not cut the power.** When it is back, check that your device has reconnected to the router's Wi-Fi. The wizard then continues automatically.
+
+</details>
+
 ---
 
 ## Screenshots
@@ -144,10 +154,12 @@ Covers mainstream ZTE **Wentian (问天), Xuntian (巡天), Qingtian (晴天), a
 
 ## Restore & Maintenance
 
+Everyday maintenance and recovery can be done in one click from `ZTEPlus-Tool`. For full troubleshooting, see the [`Installation and Restore Guide`](docs/INSTALL-AND-RESTORE.md) (Chinese).
+
 - **Forgot console password**: Click **Reset Console Password** inside `ZTEPlus-Tool`.
 - **Online or Offline Upgrade & Config Recipes**: Use one-click online updates in **System & Maintenance**, **drag-and-drop a signed `.xz` package for offline upgrades**, or upgrade in-place via `ZTEPlus-Tool`. `.zteplus` backups include secret-free plugin configuration recipes for on-demand restore after migrating or resetting.
-- **Upgrade stock ZTE firmware**: Run **Standard Uninstall (Keep SSH)** first → upgrade in stock admin UI → save a fresh `config.bin` backup → reinstall ZTEPlus.
-- **Multiple ZTE routers & EasyMesh**: Installing on the primary router covers the whole home; secondary routers can also run as extra ARM64 plugin hosts with AdBlock and custom DNS upstreams disabled (zero conflict).
+- **Upgrade stock ZTE firmware**: **Do not run Full Factory Restore (彻底还原) first.** We recommend running **Standard Uninstall, Keep SSH (标准卸载，保留 SSH)** in `ZTEPlus-Tool` → upgrade in stock admin UI → save a fresh `config.bin` backup → reinstall ZTEPlus.
+- **Multiple ZTE routers & EasyMesh**: For normal use, install only on the primary router; this covers the whole home. To use a secondary router as an extra plugin host (to share flash and memory load), install on it while it is standalone, then add it back to the Mesh. Disable AdBlock and custom DNS upstreams on the secondary router to avoid conflicts. See [`Multiple routers and EasyMesh`](docs/INSTALL-AND-RESTORE.md#36-多台中兴路由器与-easymesh-组网) (Chinese).
 - **Two-tier rollback**: Choose **Standard Uninstall** (keeps SSH, instant return to stock forwarding) or **Full Factory Restore** (removes SSH while preserving WAN & Wi-Fi settings).
 
 <details>
