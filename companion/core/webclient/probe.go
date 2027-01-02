@@ -105,7 +105,24 @@ func probeZTERouterWithClient(ctx context.Context, hc *http.Client, host string)
 	if resp.StatusCode != http.StatusNotFound {
 		return false
 	}
-	// Fallback for ZTE Venus Lua firmware (e.g. ZXHN E2633).
+	// Fallback 1: Legacy ThinkLua firmware (e.g. g_isThinklua="1" without
+	// login_token_json) serves a plain numeric challenge token at
+	// /?_type=loginData&_tag=login_token.
+	tTarget := "http://" + hostPort + "/?_type=loginData&_tag=login_token"
+	tReq, err := http.NewRequestWithContext(ctx, http.MethodGet, tTarget, nil)
+	if err == nil {
+		tReq.Header.Set("User-Agent", UserAgent)
+		tReq.Header.Set("Accept", "text/plain, application/xml, text/xml, */*")
+		tReq.Header.Set("Connection", "close")
+		if tResp, err := hc.Do(tReq); err == nil {
+			tBody, readErr := io.ReadAll(io.LimitReader(tResp.Body, maxProbeBodyBytes))
+			tResp.Body.Close()
+			if readErr == nil && tResp.StatusCode == http.StatusOK && extractLegacyThinkLuaLoginToken(tBody) != "" {
+				return true
+			}
+		}
+	}
+	// Fallback 2: ZTE Venus Lua firmware (e.g. ZXHN E2633).
 	vTarget := "http://" + hostPort + "/function_module/login_module/login_page/logintoken_lua.lua"
 	vReq, err := http.NewRequestWithContext(ctx, http.MethodGet, vTarget, nil)
 	if err != nil {
@@ -141,4 +158,42 @@ func isZTELoginTokenReply(body []byte) bool {
 		return false
 	}
 	return strings.TrimSpace(info.LoginToken) != ""
+}
+
+// extractLegacyThinkLuaLoginToken extracts the 6..16-digit challenge token
+// returned by older ZTE ThinkLua firmware at /?_type=loginData&_tag=login_token
+// (either plain digits or wrapped cleanly in <ajax_response_xml_root>).
+func extractLegacyThinkLuaLoginToken(body []byte) string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	lower := bytes.ToLower(trimmed)
+	if bytes.Contains(lower, []byte("<html")) || bytes.Contains(lower, []byte("<!doctype")) {
+		return ""
+	}
+	rest := trimmed
+	if bytes.HasPrefix(rest, []byte("<?xml")) {
+		end := bytes.Index(rest, []byte("?>"))
+		if end < 0 {
+			return ""
+		}
+		rest = bytes.TrimSpace(rest[end+2:])
+	}
+	tok := string(rest)
+	if m := venusAjaxRootRE.FindSubmatch(rest); m != nil {
+		if !bytes.Equal(bytes.TrimSpace(m[0]), rest) {
+			return ""
+		}
+		tok = strings.TrimSpace(string(m[1]))
+	}
+	if len(tok) < 6 || len(tok) > 16 {
+		return ""
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < '0' || tok[i] > '9' {
+			return ""
+		}
+	}
+	return tok
 }

@@ -469,3 +469,83 @@ func TestVenusTransportErrorsRedactSessionTokenQuery(t *testing.T) {
 		t.Fatalf("UploadConfig transport error leaked session query: %v", err)
 	}
 }
+
+func TestLegacyThinkLuaNotMisclassifiedAsVenus(t *testing.T) {
+	const (
+		landingTok = "9988776655"
+		loginSalt  = "13572468"
+		wantPass   = "router-pass"
+	)
+
+	landingHTML := `<!doctype html><html><head><title>中兴智能路由器</title>` +
+		`<script>var g_isThinklua = "1"; var g_sessionTmpToken = "\x39\x39\x38\x38\x37\x37\x36\x36\x35\x35";</script>` +
+		`</head></html>`
+
+	if isVenusLandingPage([]byte(landingHTML)) {
+		t.Fatal("isVenusLandingPage returned true for g_isThinklua=\"1\" page, want false")
+	}
+
+	venusTokenHit := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/" && r.URL.RawQuery == "" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(landingHTML))
+		case r.URL.Query().Get("_type") == "loginsceneData" && r.URL.Query().Get("_tag") == "login_token_json":
+			http.NotFound(w, r)
+		case r.URL.Path == "/function_module/login_module/login_page/logintoken_lua.lua":
+			venusTokenHit = true
+			_, _ = w.Write([]byte(`<ajax_response_xml_root>SessionTimeout</ajax_response_xml_root><html>404</html>`))
+		case r.URL.Query().Get("_type") == "loginData" && r.URL.Query().Get("_tag") == "login_token":
+			_, _ = w.Write([]byte(loginSalt))
+		case r.URL.Query().Get("_type") == "loginData" && r.URL.Query().Get("_tag") == "login_entry" && r.Method == http.MethodPost:
+			raw, _ := io.ReadAll(r.Body)
+			vals, _ := url.ParseQuery(string(raw))
+			if vals.Get("_sessionTOKEN") != landingTok {
+				t.Errorf("_sessionTOKEN = %q, want %q", vals.Get("_sessionTOKEN"), landingTok)
+			}
+			sum := sha256.Sum256([]byte(wantPass + loginSalt))
+			if vals.Get("Username") == "admin" && vals.Get("Password") == hex.EncodeToString(sum[:]) {
+				_, _ = w.Write([]byte(`{"sess_token":"authed-tok-e1630","login_need_refresh":false}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"lockingTime":60,"loginErrMsg":"","promptMsg":"您已连续{0}次登录失败。 "}`))
+		case r.URL.Query().Get("_type") == "hiddenData" && r.URL.Query().Get("_tag") == "vue_dev_info_data":
+			_, _ = w.Write([]byte(`<ajax_response_xml_root><OBJ_DEVINFO_ID><Instance>` +
+				`<ParaName>ModelName</ParaName><ParaValue>ZXHN E1630</ParaValue>` +
+				`<ParaName>SoftwareVer</ParaName><ParaValue>V1.0.0.3B1.8000</ParaValue>` +
+				`</Instance></OBJ_DEVINFO_ID></ajax_response_xml_root>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ProbeZTERouter(context.Background(), u.Host, 2*time.Second) {
+		t.Fatal("ProbeZTERouter = false for legacy ThinkLua router, want true")
+	}
+
+	cli, err := New(Config{Host: u.Host, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Login(context.Background(), "wrong-pass"); !errors.Is(err, ErrLoginRejected) || !strings.Contains(err.Error(), "锁定 60 秒") {
+		t.Fatalf("Login(wrong-pass) = %v, want ErrLoginRejected with lockout", err)
+	}
+	if err := cli.Login(context.Background(), wantPass); err != nil {
+		t.Fatalf("Login(valid) = %v, want nil", err)
+	}
+	if venusTokenHit {
+		t.Fatal("legacy ThinkLua login unexpectedly hit Venus logintoken_lua.lua")
+	}
+	info, err := cli.DeviceInfo(context.Background())
+	if err != nil {
+		t.Fatalf("DeviceInfo: %v", err)
+	}
+	if info.Model != "ZXHN E1630" || info.Firmware != "V1.0.0.3B1.8000" {
+		t.Fatalf("DeviceInfo = (%q, %q), want (ZXHN E1630, V1.0.0.3B1.8000)", info.Model, info.Firmware)
+	}
+}

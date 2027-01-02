@@ -75,6 +75,55 @@ func TestProbeZTERouter(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("matches legacy ThinkLua login_token (plain digits and XML)", func(t *testing.T) {
+		for _, payload := range []string{
+			"12345678",
+			"  87654321\n",
+			"<ajax_response_xml_root>24681357</ajax_response_xml_root>",
+			`<?xml version="1.0" encoding="utf-8"?><ajax_response_xml_root>13572468</ajax_response_xml_root>`,
+		} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("_type") == "loginData" && r.URL.Query().Get("_tag") == "login_token" {
+					w.Header().Set("Content-Type", "text/plain")
+					_, _ = w.Write([]byte(payload))
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			host := strings.TrimPrefix(srv.URL, "http://")
+			got := ProbeZTERouter(context.Background(), host, time.Second)
+			srv.Close()
+			if !got {
+				t.Fatalf("ProbeZTERouter = false for legacy ThinkLua payload %q, want true", payload)
+			}
+		}
+	})
+
+	t.Run("rejects SessionTimeout HTML on logintoken_lua.lua and invalid legacy tokens", func(t *testing.T) {
+		for _, bad := range []string{
+			`<ajax_response_xml_root>SessionTimeout</ajax_response_xml_root><html>404</html>`,
+			`<ajax_response_xml_root>SessionTimeout</ajax_response_xml_root>`,
+			`<ajax_response_xml_root><IF_ERRORSTR>SessionTimeout</IF_ERRORSTR></ajax_response_xml_root>`,
+			`<html><body>12345678</body></html>`,
+			`12345`,
+		} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/function_module/login_module/login_page/logintoken_lua.lua" ||
+					(r.URL.Query().Get("_type") == "loginData" && r.URL.Query().Get("_tag") == "login_token") {
+					_, _ = w.Write([]byte(bad))
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			host := strings.TrimPrefix(srv.URL, "http://")
+			got := ProbeZTERouter(context.Background(), host, time.Second)
+			srv.Close()
+			if got {
+				t.Fatalf("ProbeZTERouter returned true for %q, want false", bad)
+			}
+		}
+	})
 }
 
 func TestDeviceInfoExtractsLANManagerInfo(t *testing.T) {

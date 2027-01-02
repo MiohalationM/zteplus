@@ -19,6 +19,7 @@ var (
 	venusSessionTokenRE   = regexp.MustCompile(`g_sessionTmpToken\s*=\s*"([^"]+)"`)
 	venusDefaultUserRE    = regexp.MustCompile(`g_defaultuser\s*=\s*"([^"]+)"`)
 	venusIsThinkluaRE     = regexp.MustCompile(`g_isThinklua\s*=\s*"0"`)
+	thinkluaTrueRE        = regexp.MustCompile(`g_isThinklua\s*=\s*"1"`)
 	venusHexEscapeRE      = regexp.MustCompile(`\\x([0-9a-fA-F]{2})`)
 	venusAjaxRootRE       = regexp.MustCompile(`(?s)<ajax_response_xml_root>\s*([^<\s]+)\s*</ajax_response_xml_root>`)
 	venusParaTokenRE      = regexp.MustCompile(`(?s)<ParaName>\s*sessionTmpToken\s*</ParaName>\s*<ParaValue>\s*([^<\s]+)\s*</ParaValue>`)
@@ -38,17 +39,24 @@ func isVenusSessionTimeout(body []byte) bool {
 }
 
 func isVenusLandingPage(body []byte) bool {
-	return venusSessionTokenRE.Match(body) || venusIsThinkluaRE.Match(body) ||
-		bytes.Contains(body, []byte("logintoken_lua.lua"))
+	if thinkluaTrueRE.Match(body) {
+		return false
+	}
+	return venusIsThinkluaRE.Match(body) ||
+		bytes.Contains(body, []byte("logintoken_lua.lua")) ||
+		venusSessionTokenRE.Match(body)
 }
 
 func isVenusLoginTokenReply(body []byte) bool {
+	if isVenusSessionTimeout(body) {
+		return false
+	}
 	m := venusAjaxRootRE.FindSubmatch(body)
 	if m == nil {
 		return false
 	}
 	tok := strings.TrimSpace(string(m[1]))
-	if len(tok) < 4 || len(tok) > 128 {
+	if len(tok) < 4 || len(tok) > 128 || strings.EqualFold(tok, "SessionTimeout") {
 		return false
 	}
 	for i := 0; i < len(tok); i++ {
@@ -110,10 +118,10 @@ func (c *Client) loginVenus(ctx context.Context, landingBody []byte, password st
 	if ltResp.status != http.StatusOK {
 		return fmt.Errorf("webclient: venus login token returned HTTP %d", ltResp.status)
 	}
-	ltMatch := venusAjaxRootRE.FindSubmatch(ltResp.body)
-	if ltMatch == nil || strings.TrimSpace(string(ltMatch[1])) == "" {
+	if !isVenusLoginTokenReply(ltResp.body) {
 		return fmt.Errorf("%w: 原厂登录挑战令牌无效", ErrLoginRejected)
 	}
+	ltMatch := venusAjaxRootRE.FindSubmatch(ltResp.body)
 	loginToken := strings.TrimSpace(string(ltMatch[1]))
 
 	digest := sha256.Sum256([]byte(password + loginToken))

@@ -326,29 +326,53 @@ func (c *Client) Login(ctx context.Context, password string) error {
 	if err != nil {
 		return fmt.Errorf("webclient: login token request failed: %w", err)
 	}
-	if resp.status == http.StatusNotFound && isVenusLandingPage(rootResp.body) {
-		return c.loginVenus(ctx, rootResp.body, password)
-	}
-	if resp.status != http.StatusOK {
-		return fmt.Errorf("webclient: login token request returned HTTP %d", resp.status)
-	}
-	var info struct {
-		SessionToken string `json:"_sessionToken"`
-		LoginToken   string `json:"logintoken"`
-	}
-	trimmed := bytes.TrimSpace(resp.body)
-	if len(trimmed) > 0 && trimmed[0] == '{' {
-		if err := json.Unmarshal(trimmed, &info); err != nil {
-			return fmt.Errorf("webclient: malformed login token reply: %w", err)
+	var loginToken string
+	loginUser := c.user
+	if resp.status == http.StatusNotFound {
+		switch {
+		case thinkluaTrueRE.Match(rootResp.body):
+			tok, user, ltErr := c.fetchLegacyThinkLuaToken(ctx, rootResp.body)
+			if ltErr != nil {
+				return ltErr
+			}
+			loginToken = tok
+			if user != "" {
+				loginUser = user
+			}
+		case isVenusLandingPage(rootResp.body):
+			return c.loginVenus(ctx, rootResp.body, password)
+		default:
+			if tok, user, ltErr := c.fetchLegacyThinkLuaToken(ctx, rootResp.body); ltErr == nil {
+				loginToken = tok
+				if user != "" {
+					loginUser = user
+				}
+			} else {
+				return fmt.Errorf("webclient: login token request returned HTTP %d", resp.status)
+			}
 		}
+	} else if resp.status != http.StatusOK {
+		return fmt.Errorf("webclient: login token request returned HTTP %d", resp.status)
+	} else {
+		var info struct {
+			SessionToken string `json:"_sessionToken"`
+			LoginToken   string `json:"logintoken"`
+		}
+		trimmed := bytes.TrimSpace(resp.body)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			if err := json.Unmarshal(trimmed, &info); err != nil {
+				return fmt.Errorf("webclient: malformed login token reply: %w", err)
+			}
+		}
+		if info.SessionToken != "" {
+			c.token = info.SessionToken
+		}
+		loginToken = info.LoginToken
 	}
-	if info.SessionToken != "" {
-		c.token = info.SessionToken
-	}
-	digest := sha256.Sum256([]byte(password + info.LoginToken))
+	digest := sha256.Sum256([]byte(password + loginToken))
 
 	form := url.Values{}
-	form.Set("Username", c.user)
+	form.Set("Username", loginUser)
 	form.Set("Password", hex.EncodeToString(digest[:]))
 	form.Set("action", "login")
 	form.Set("Frm_Logintoken", "")
@@ -396,6 +420,9 @@ func (c *Client) Login(ctx context.Context, password string) error {
 		return fmt.Errorf("%w: %s", ErrLoginRejected, reason)
 	}
 	if issued == "" && !needRefresh {
+		if prompt, _ := reply["promptMsg"].(string); strings.TrimSpace(prompt) != "" {
+			return fmt.Errorf("%w: %s", ErrLoginRejected, strings.TrimSpace(prompt))
+		}
 		return fmt.Errorf("%w: no session token issued", ErrLoginRejected)
 	}
 	if needRefresh {
@@ -406,6 +433,35 @@ func (c *Client) Login(ctx context.Context, password string) error {
 	}
 	c.logged = true
 	return nil
+}
+
+// fetchLegacyThinkLuaToken handles older ThinkLua firmware (g_isThinklua="1")
+// where login_token_json returns HTTP 404 and the challenge token is served at
+// /?_type=loginData&_tag=login_token alongside g_sessionTmpToken on GET /.
+func (c *Client) fetchLegacyThinkLuaToken(ctx context.Context, landingBody []byte) (string, string, error) {
+	ltResp, err := c.do(ctx, http.MethodGet, "/?_type=loginData&_tag=login_token", nil, "", nil)
+	if err != nil {
+		return "", "", fmt.Errorf("webclient: legacy ThinkLua login token request failed: %w", err)
+	}
+	if ltResp.status != http.StatusOK {
+		return "", "", fmt.Errorf("webclient: 原厂登录协议不匹配（ThinkLua login_token 返回 HTTP %d）", ltResp.status)
+	}
+	tok := extractLegacyThinkLuaLoginToken(ltResp.body)
+	if tok == "" {
+		return "", "", fmt.Errorf("%w: 原厂登录协议不匹配（ThinkLua 挑战令牌格式不受支持）", ErrLoginRejected)
+	}
+	if tokMatch := venusSessionTokenRE.FindSubmatch(landingBody); tokMatch != nil {
+		if sess := strings.TrimSpace(decodeJSHexEscapes(string(tokMatch[1]))); sess != "" {
+			c.token = sess
+		}
+	}
+	user := ""
+	if um := venusDefaultUserRE.FindSubmatch(landingBody); um != nil {
+		if u := strings.TrimSpace(decodeJSHexEscapes(string(um[1]))); u != "" {
+			user = u
+		}
+	}
+	return tok, user, nil
 }
 
 func loginReplyError(reply map[string]any, errMsg, errType string) string {

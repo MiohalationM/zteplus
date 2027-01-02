@@ -3638,6 +3638,9 @@ func TestSR6110IdentityTempMemUUAndUI(t *testing.T) {
 	if strings.Contains(string(appJS), "可上传 armv5 / any") {
 		t.Fatal("app.js still hardcodes armv5 in empty slot prompt")
 	}
+	if !strings.Contains(htmlStr, `id="ax"`) || !strings.Contains(string(appJS), `$("ax").onclick`) {
+		t.Fatal("Lite UI should expose one-click clear subscription button (#ax)")
+	}
 }
 
 func TestArchAwareHeadroomCapsAndVersion(t *testing.T) {
