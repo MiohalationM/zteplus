@@ -549,3 +549,69 @@ func TestLegacyThinkLuaNotMisclassifiedAsVenus(t *testing.T) {
 		t.Fatalf("DeviceInfo = (%q, %q), want (ZXHN E1630, V1.0.0.3B1.8000)", info.Model, info.Firmware)
 	}
 }
+
+func TestUncorroboratedNumericGatewayDoesNotReceivePasswordDigest(t *testing.T) {
+	postSent := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			postSent = true
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/" && r.URL.RawQuery == "":
+			_, _ = w.Write([]byte(`<!doctype html><html><title>Unrelated Gateway</title></html>`))
+		case r.URL.Query().Get("_type") == "loginData" && r.URL.Query().Get("_tag") == "login_token":
+			_, _ = w.Write([]byte("12345678"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := New(Config{Host: u.Host, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Login(context.Background(), "secret-pass"); err == nil {
+		t.Fatal("Login succeeded on unrelated gateway, want error")
+	}
+	if postSent {
+		t.Fatal("Login sent password digest POST to uncorroborated non-ZTE gateway")
+	}
+}
+
+func TestLoginDoesNotLeakRawPromptMsgInErrors(t *testing.T) {
+	const echoedSecret = "SECRET_SESSION_ECHO_99887766"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/" && r.URL.RawQuery == "":
+			_, _ = w.Write([]byte(`<html><script>var g_isThinklua = "1"; var g_sessionTmpToken = "` + echoedSecret + `";</script></html>`))
+		case r.URL.Query().Get("_type") == "loginData" && r.URL.Query().Get("_tag") == "login_token":
+			_, _ = w.Write([]byte("12345678"))
+		case r.URL.Query().Get("_type") == "loginData" && r.URL.Query().Get("_tag") == "login_entry" && r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"lockingTime":0,"loginErrMsg":"","promptMsg":"echo ` + echoedSecret + `"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := New(Config{Host: u.Host, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = cli.Login(context.Background(), "any-pass")
+	if !errors.Is(err, ErrLoginRejected) {
+		t.Fatalf("Login err = %v, want ErrLoginRejected", err)
+	}
+	if strings.Contains(err.Error(), echoedSecret) {
+		t.Fatalf("Login error leaked raw promptMsg secret: %v", err)
+	}
+}

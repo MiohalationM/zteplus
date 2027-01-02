@@ -59,9 +59,9 @@ $("af").onsubmit=async e=>{e.preventDefault();T("ae","");const p=V("ap");if(!S.p
 K("lb",async()=>{await po("/api/auth/logout").catch(()=>{});showA(1)});K("rb",()=>load(1));
 $("cp").onchange=()=>H("cw",V("cp")!="custom");
 ["cu","cl","wl","bl","sfd","sfu","bm","pm","hd","hi","wn","wm","op","np","np2"].forEach(i=>{$(i).onfocus=()=>S.ed=1;$(i).onblur=()=>S.ed=0});
-$("sd").onclick=()=>sv({dns_hijack:$("ch").checked,ipv6_dns_guard:$("c6").checked,adblock_enabled:$("ca").checked,adblock_refresh_hours:+V("cr")||0,allow_udp_fallback:$("cf").checked,upstream_preset:V("cp"),custom_upstream:V("cu").trim(),block_mode:V("cm"),adblock_url:V("cl").trim(),whitelist:lines(V("wl")),blacklist:lines(V("bl"))},"已保存并生效",1,null,$("sd"));
+$("sd").onclick=()=>sv(()=>({dns_hijack:$("ch").checked,ipv6_dns_guard:$("c6").checked,adblock_enabled:$("ca").checked,adblock_refresh_hours:+V("cr")||0,allow_udp_fallback:$("cf").checked,upstream_preset:V("cp"),custom_upstream:V("cu").trim(),block_mode:V("cm"),adblock_url:V("cl").trim(),whitelist:lines(V("wl")),blacklist:lines(V("bl"))}),"已保存并生效",1,null,$("sd"));
 K("ar",async()=>{try{const d=await po("/api/adblock/refresh",{url:V("cl").trim()});msg("刷新成功："+d.rules+" 条("+d.elapsed_ms+"ms)");load(0)}catch(e){msg(e.message,1)}});
-$("ax").onclick=()=>sv({adblock_url:""},"已清空订阅",1,()=>C("cl"),$("ax"));
+$("ax").onclick=()=>sv({adblock_url:""},"已清空订阅",0,()=>C("cl"),$("ax"));
 $("sfa").onclick=()=>{const d=V("sfd").trim().toLowerCase().replace(/^\.+|\.+$/g,""),u=V("sfu").trim();if(!d||!u)return msg("请输入域名后缀和上游 DNS",1);const i=S.sd.findIndex(x=>x.domain==d);if(i>=0)S.sd[i].upstream=u;else S.sd.push({domain:d,upstream:u});S.sdDirty=1;C("sfd","sfu");rSD()};
 $("sfs").onclick=()=>sv({split_dns:S.sd},"域名规则已保存",1,()=>{S.sdDirty=0},$("sfs"));
 const addM=(k,f,id,bt,ok)=>{const m=V(id).trim();if(!m)return msg("请输入 MAC 地址",1);sv(()=>({[k]:S[f].concat([m])}),ok,1,()=>C(id),$(bt))};

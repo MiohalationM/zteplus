@@ -342,14 +342,7 @@ func (c *Client) Login(ctx context.Context, password string) error {
 		case isVenusLandingPage(rootResp.body):
 			return c.loginVenus(ctx, rootResp.body, password)
 		default:
-			if tok, user, ltErr := c.fetchLegacyThinkLuaToken(ctx, rootResp.body); ltErr == nil {
-				loginToken = tok
-				if user != "" {
-					loginUser = user
-				}
-			} else {
-				return fmt.Errorf("webclient: login token request returned HTTP %d", resp.status)
-			}
+			return fmt.Errorf("webclient: login token request returned HTTP %d", resp.status)
 		}
 	} else if resp.status != http.StatusOK {
 		return fmt.Errorf("webclient: login token request returned HTTP %d", resp.status)
@@ -420,9 +413,6 @@ func (c *Client) Login(ctx context.Context, password string) error {
 		return fmt.Errorf("%w: %s", ErrLoginRejected, reason)
 	}
 	if issued == "" && !needRefresh {
-		if prompt, _ := reply["promptMsg"].(string); strings.TrimSpace(prompt) != "" {
-			return fmt.Errorf("%w: %s", ErrLoginRejected, strings.TrimSpace(prompt))
-		}
 		return fmt.Errorf("%w: no session token issued", ErrLoginRejected)
 	}
 	if needRefresh {

@@ -3638,8 +3638,11 @@ func TestSR6110IdentityTempMemUUAndUI(t *testing.T) {
 	if strings.Contains(string(appJS), "可上传 armv5 / any") {
 		t.Fatal("app.js still hardcodes armv5 in empty slot prompt")
 	}
-	if !strings.Contains(htmlStr, `id="ax"`) || !strings.Contains(string(appJS), `$("ax").onclick`) {
-		t.Fatal("Lite UI should expose one-click clear subscription button (#ax)")
+	if !strings.Contains(htmlStr, `id="ax"`) || !strings.Contains(string(appJS), `$("ax").onclick=()=>sv({adblock_url:""},"已清空订阅",0,`) {
+		t.Fatal("Lite UI should expose one-click clear subscription button (#ax) without overwriting unsaved drafts")
+	}
+	if !strings.Contains(string(appJS), `$("sd").onclick=()=>sv(()=>({`) {
+		t.Fatal("Lite UI Save button (#sd) must read form values lazily inside serialized save queue")
 	}
 }
 
@@ -3648,7 +3651,7 @@ func TestArchAwareHeadroomCapsAndVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read VERSION: %v", err)
 	}
-	if strings.TrimSpace(string(rawVer)) != "0.2.5-beta" || Version != "0.2.5-beta" {
+	if strings.TrimSpace(string(rawVer)) != "0.2.6-beta" || Version != "0.2.6-beta" {
 		t.Fatalf("version mismatch: file=%q var=%q", strings.TrimSpace(string(rawVer)), Version)
 	}
 	// Verify readable Chinese download error classification preserves raw detail.

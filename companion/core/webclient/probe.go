@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	defaultProbeTimeout = 700 * time.Millisecond
-	maxProbeBodyBytes   = 4096
+	defaultProbeTimeout  = 700 * time.Millisecond
+	maxProbeBodyBytes    = 4096
+	maxLandingProbeBytes = 64 * 1024
 )
 
 // ProbeZTERouter checks whether host serves the unauthenticated stock ZTE web
@@ -105,9 +106,12 @@ func probeZTERouterWithClient(ctx context.Context, hc *http.Client, host string)
 	if resp.StatusCode != http.StatusNotFound {
 		return false
 	}
-	// Fallback 1: Legacy ThinkLua firmware (e.g. g_isThinklua="1" without
+	// Fallback 1: Legacy ThinkLua firmware (g_isThinklua="1" without
 	// login_token_json) serves a plain numeric challenge token at
-	// /?_type=loginData&_tag=login_token.
+	// /?_type=loginData&_tag=login_token. Check HTTP 200 before consuming the
+	// body so slow 404 replies cannot eat into the Venus probe deadline, and
+	// corroborate with g_isThinklua="1" on GET / so unrelated numeric endpoints
+	// can never false-positive as a ZTE router.
 	tTarget := "http://" + hostPort + "/?_type=loginData&_tag=login_token"
 	tReq, err := http.NewRequestWithContext(ctx, http.MethodGet, tTarget, nil)
 	if err == nil {
@@ -115,9 +119,15 @@ func probeZTERouterWithClient(ctx context.Context, hc *http.Client, host string)
 		tReq.Header.Set("Accept", "text/plain, application/xml, text/xml, */*")
 		tReq.Header.Set("Connection", "close")
 		if tResp, err := hc.Do(tReq); err == nil {
-			tBody, readErr := io.ReadAll(io.LimitReader(tResp.Body, maxProbeBodyBytes))
+			statusOK := tResp.StatusCode == http.StatusOK
+			var tBody []byte
+			var readErr error
+			if statusOK {
+				tBody, readErr = io.ReadAll(io.LimitReader(tResp.Body, maxProbeBodyBytes))
+			}
 			tResp.Body.Close()
-			if readErr == nil && tResp.StatusCode == http.StatusOK && extractLegacyThinkLuaLoginToken(tBody) != "" {
+			if statusOK && readErr == nil && extractLegacyThinkLuaLoginToken(tBody) != "" &&
+				probeLegacyThinkLuaLanding(ctx, hc, hostPort) {
 				return true
 			}
 		}
@@ -144,6 +154,29 @@ func probeZTERouterWithClient(ctx context.Context, hc *http.Client, host string)
 		return false
 	}
 	return isVenusLoginTokenReply(vBody)
+}
+
+func probeLegacyThinkLuaLanding(ctx context.Context, hc *http.Client, hostPort string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+hostPort+"/", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("Accept", "text/html, */*")
+	req.Header.Set("Connection", "close")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLandingProbeBytes))
+	if err != nil {
+		return false
+	}
+	return thinkluaTrueRE.Match(body)
 }
 
 func isZTELoginTokenReply(body []byte) bool {
