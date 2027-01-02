@@ -62,7 +62,7 @@ A **standalone cross-platform SSH toolbox** and a **zero-flash web dashboard** f
 
 Includes a built-in LAN **MCP (Model Context Protocol)** server and ready-to-use AI guides — whether you want to manage your router, build a new plugin, or add support for another ZTE model, you can hand the heavy lifting to your AI assistant:
 
-- **Manage & Tune Your Router**: 32 built-in LAN MCP tools for diagnostics, stock `:80` admin controls, and backup-verified Wi-Fi/hardware tuning; installed plugins plug in automatically with pre-write snapshots and one-click rollback ([`Router Ops Guide`](skills/zteplus-router/SKILL.md) · [`API & MCP Docs`](docs/design/API-CONTRACT.md)).
+- **Manage & Tune Your Router**: 33 built-in LAN MCP tools for diagnostics, stock `:80` admin controls, and backup-verified Wi-Fi/hardware tuning; installed plugins plug in automatically with pre-write snapshots and one-click rollback ([`Router Ops Guide`](skills/zteplus-router/SKILL.md) · [`API & MCP Docs`](docs/design/API-CONTRACT.md)).
 - **Build New Plugins**: Hand the [`Plugin Guide`](skills/zteplus-plugin-adapt/SKILL.md) and MIT starter templates ([`plugins/README.md`](plugins/README.md)) to your AI assistant to generate lightweight Lua 5.1 (`3–20 KiB`) or static binary `.rpkg` apps and test them locally with `rpkg dev`.
 - **Adapt New ZTE Models**: Have an unlisted retail or carrier `ZXHN` router? Share sanitized hardware probe output and follow [`Device Adapt Guide`](skills/zteplus-device-adapt/SKILL.md) + [`AGENTS.md`](AGENTS.md) so AI can help draft an isolated adaptation PR.
 
@@ -135,7 +135,7 @@ All 9 official plugins and the official shared runtime ([`zteplus-box`](https://
 
 ## Supported Models
 
-Covers mainstream ZTE **Wentian (问天), Xuntian (巡天), and Xingyun (星云)** router series across Full / Compact, 256 MiB Lite (Beta), and Toolbox-only tiers — `ZTEPlus-Tool` detects board IDs and capabilities automatically:
+Covers mainstream ZTE **Wentian (问天), Xuntian (巡天), Qingtian (晴天), and Xingyun (星云)** router series across Full / Compact, 256 MiB Lite (Beta), and Toolbox-only tiers — `ZTEPlus-Tool` detects board IDs and capabilities automatically:
 
 - Full model list, minimum firmware requirements & hardware notes → [**Compatibility Matrix**](docs/COMPATIBILITY.md) · [**Hardware Profiles**](docs/devices/README.md) (benchmarks in [`DEVICE-VALIDATION.md`](docs/design/DEVICE-VALIDATION.md))
 - Own another retail or carrier `ZXHN` ZTE router? → Open a [**Device Adaptation Request**](https://github.com/MiohalationM/zteplus/issues/new?template=device_adaptation.yml) or submit a sanitized PR using [`AGENTS.md`](AGENTS.md) & [`docs/DEVICE-ADAPTATION.md`](docs/DEVICE-ADAPTATION.md)

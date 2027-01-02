@@ -43,6 +43,7 @@ docs/
 │   ├── README.md                      # 真机硬件横评与架构分层速查表
 │   ├── SR7100.md                      # 中兴巡天 BE5100（ZXSLC SR7100）
 │   ├── SR7110.md                      # 中兴巡天 BE5100 Pro+（ZXSLC SR7110 / E3710P）
+│   ├── SR7115.md                      # 中兴晴天 BE5100 Pro+（ZXSLC SR7115 / E3710P）
 │   ├── SR7011.md                      # 中兴巡天 BE3600 Pro（ZXSLC SR7011 · 紧凑档 256M）
 │   ├── SR7310.md                      # 中兴问天 BE6800 Pro+（ZXSLC SR7310）
 │   ├── SR7410.md                      # 中兴问天 BE7200 Pro+（ZXSLC SR7410）
@@ -52,6 +53,7 @@ docs/
 │   ├── SR6211.md                      # 中兴 AX5400 Pro+（ZXSLC SR6211 · ZTEPlus-Lite ARM64 Beta）
 │   ├── E2631.md                       # 中兴巡天 AX3000（ZXHN E2631 · ZTEPlus-Lite Beta）
 │   ├── E2633.md                       # 中兴巡天 AX3000（ZXHN E2633 · ZTEPlus-Lite Beta）
+│   ├── SR6105.md                      # 中兴晴天墙面路由 AX3000（ZXSLC SR6105 · ZTEPlus-Lite Beta）
 │   ├── SR6001T.md                     # 中兴巡天青春版 AX1500（ZXSLC SR6001_T · Tier 1 仅基础工具箱）
 │   ├── E2631T.md                      # 中兴巡天 AX3000T（ZXHN E2631_T · Tier 1 仅基础工具箱）
 │   ├── CASE-STUDY-SR7410.md           # 问天 BE7200 Pro+ 双阶段适配与三层架构实战案例

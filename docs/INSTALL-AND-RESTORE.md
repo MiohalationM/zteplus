@@ -1,7 +1,7 @@
 # 安装与恢复指南
 
 > 面向 **普通社区用户**。全程 **不刷机、不拆机、不替换内核**，只使用原厂插件机制。
-> 适用机型：覆盖 **12 款**已登记中兴原厂机型（含 BE7200 Max / BE7200 Pro+ / BE6800 Pro+ / 星云 MAX / BE5100 Pro+ / BE5100 / BE3600 Pro 完整版，AX5400 Pro+ / AX3000 Pro+ / AX3000 Lite Beta，以及 AX3000T / AX1500 基础工具箱），完整列表与最低固件见 [`兼容性矩阵`](COMPATIBILITY.md)。
+> 适用机型：覆盖全部已登记中兴原厂机型（问天 / 星云 / 巡天 / 晴天全系，含完整版、紧凑版、Lite Beta 与基础工具箱），完整列表、支持级别与最低固件见 [`兼容性矩阵`](COMPATIBILITY.md)。
 >
 > **问天 BE7200 Max（`SR7420`）** 请使用 **`v2.0.1` 及以上**内置 `sr7420` 档案的工具箱（`v2.0.0` 工具箱不含此档案），安装前请核对[实测版本与验收范围](devices/SR7420.md)。
 >
@@ -170,7 +170,7 @@ ZTEPlus-Tool mcp
 | [`companion/README.md`](../companion/README.md) | 五端工具箱 `ZTEPlus-Tool`（Win / macOS / Linux / Android / iOS）使用与构建说明 |
 | [`tools/README.md`](../tools/README.md) | 离线核验、只读巡检与静态 Dropbear 可复现构建脚本 |
 | [`docs/COMPATIBILITY.md`](COMPATIBILITY.md) | 机型、固件与宿主机兼容性矩阵 |
-| [`docs/devices/README.md`](devices/README.md) | 12 款支持机型硬件档案索引（11 款全链路验证，BE7200 Max 卸载待验） |
+| [`docs/devices/README.md`](devices/README.md) | 已登记支持机型硬件档案、实测固件与验收范围索引 |
 | [`SOURCE-OFFER.md`](../SOURCE-OFFER.md) | GPL-3.0 对应源码与可复现构建命令 |
 | [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) | 第三方许可证声明与 2.0 正式发行的 15 个文件清单 |
 | [`docs/design/API-CONTRACT.md`](design/API-CONTRACT.md) | HTTP API v1 与 Streamable HTTP MCP 契约 |

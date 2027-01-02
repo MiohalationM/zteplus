@@ -61,7 +61,7 @@
 
 内置局域网 MCP 服务和配套 AI 指南——日常管路由、自己写插件，甚至适配手里的中兴新机型，都能直接交给 AI 帮忙做：
 
-- **日常管路由与调优**：内置 32 项 MCP 工具，直接用自然语言查网速、排障、管原厂 `:80` 网页设置，或在冷备二次确认后调优无线与硬件加速；装好的插件也会自动接入（修改前自动快照、随时可回滚）。详见 [`AI 运维指南`](skills/zteplus-router/SKILL.md) · [`API 与 MCP 说明`](docs/design/API-CONTRACT.md)。
+- **日常管路由与调优**：内置 33 项 MCP 工具，直接用自然语言查网速、排障、管原厂 `:80` 网页设置，或在冷备二次确认后调优无线与硬件加速；装好的插件也会自动接入（修改前自动快照、随时可回滚）。详见 [`AI 运维指南`](skills/zteplus-router/SKILL.md) · [`API 与 MCP 说明`](docs/design/API-CONTRACT.md)。
 - **帮写新插件**：把 [`插件开发指南`](skills/zteplus-plugin-adapt/SKILL.md) 和 MIT 起步模板喂给 AI，几分钟就能做出轻量 Lua 或静态二进制 `.rpkg` 应用，支持免真机本地联调（模板见 [`plugins/README.md`](plugins/README.md)）。
 - **帮适配新机型**：手里的中兴型号还没支持？贴出脱敏后的硬件探测信息，照着 [`机型适配指南`](skills/zteplus-device-adapt/SKILL.md) 和 [`AGENTS.md`](AGENTS.md) 就能让 AI 协助起草适配 PR。
 
@@ -82,7 +82,7 @@
 
 - **Windows 拦截提示**：点「更多信息 → 仍要运行」；后续新版支持在工具箱内直接更新。
 - **macOS 未公证提示**：先对照 Release 页面 `SHA256SUMS.txt` 核对校验和，再在「系统设置 → 隐私与安全性」点「仍要打开」，并在弹窗允许本地网络权限。
-- **备份位置**：桌面端冷备与 SSH 私钥保存在 `Documents/ZTEPlus`（删工具箱不丢）；手机端（Android / iOS）请在冷备完成后点「导出」另存到下载目录、文件 App 或网盘。
+- **备份位置**：桌面端冷备与 SSH 私钥保存在 `Documents/ZTEPlus`（删工具箱不丢）；手机端（Android / iOS）支持直接绑定系统外置备份目录在冷备或固化 SSH 后自动同步留底，也可随时单独导出私钥或打包 `.zip` 另存。
 - **纯 Wi-Fi 提示**：首次开临时 Telnet 时路由器会重启约 1 分钟，期间切勿断电；恢复后确认设备回连该路由器 Wi-Fi，向导会自动续跑。
 
 </details>

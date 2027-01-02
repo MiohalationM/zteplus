@@ -1,8 +1,8 @@
-# ZTEPlus HTTP API 契约（`v2.3.7` 基线 · `API v1`）
+# ZTEPlus HTTP API 契约（`API v1`）
 
 > **文档状态**：持续维护中。本文件是 [`web/`](../../web/README.md) 前端与后端之间**唯一的接口契约**。
 > 后端实现：`src/zteplus/internal/server/`（路由与处理器）、`internal/model/`（响应结构体，JSON tag 即契约）。
-> 当前发行基线：**`v2.3.7`**；API 版本：`v1`；支持固件族：`4B8+` / `7B4+` / `2B4+` / `2B7+` 等（见 [`docs/COMPATIBILITY.md`](../COMPATIBILITY.md)）。
+> 当前发行版本见 [`docs/versions/README.md`](../versions/README.md)；API 版本：`v1`；支持机型与固件族见 [`docs/COMPATIBILITY.md`](../COMPATIBILITY.md)。
 >
 > **纯净合规边界**：公开基线仅覆盖全屋加密 DNS（DoT/DoH）、本地隐私/恶意/追踪域名通用过滤、内网 Hosts、按设备策略、家庭实用工具、快照/备份、验签自升级、三级 AI MCP 与原厂底层联合调优，**不包含任何第三方转发核心、规则分流订阅或节点管理接口**。
 >

@@ -2,15 +2,15 @@
 
 **ZTEPlus 是面向自有中兴零售路由器的零刷机本地管理与扩展平台。** 家庭用户在不替换原厂固件的前提下，完整保留原厂 Wi-Fi 驱动与 FFE/NPU 硬件加速，获得严格可逆的安装与恢复、全屋加密 DNS（DoT/DoH）与本地隐私/恶意/追踪域名过滤、设备管控、`.rpkg` 常驻插件生态与 AI MCP 运维能力。
 
-> **当前版本与机型基线**：线上公开发行基线为 **`v2.4.0`**（主程序正式版，插件生态与 USB 外置存储标注 Beta），已完成 **12 款**中兴零售机型登记（其中 **11 款**完成全链路真机闭环验收）与 `ZTEPlus-Lite 0.2.3-beta` ARM64/ARMv5 双架构演进。
+> **当前版本与机型基线**：最新公开发行版本见 [`docs/versions/README.md`](versions/README.md)（主程序正式版，插件生态与 USB 外置存储标注 Beta），最新已登记机型与真机闭环状态统一以 [`docs/COMPATIBILITY.md`](COMPATIBILITY.md) 与 [`docs/devices/README.md`](devices/README.md) 为准。
 
 | 阅读目的 | 入口 |
 | :--- | :--- |
-| 确认机型支持级别与最低固件 | [兼容性矩阵](COMPATIBILITY.md) · [12 机型真机档案](devices/README.md) |
+| 确认机型支持级别与最低固件 | [兼容性矩阵](COMPATIBILITY.md) · [真机硬件档案](devices/README.md) |
 | 安装、卸载与紧急救援 | [安装与恢复指南](INSTALL-AND-RESTORE.md) · [ZTEPlus 工具箱](../companion/README.md) |
 | 了解控制面与工具箱设计 | [总体架构设计](design/ARCHITECTURE-DESIGN.md) · [五端工具箱架构](design/COMPANION-ARCHITECTURE.md) |
 | 查阅插件包格式、权限与救援 | [插件 Beta 操作手册](PLUGIN-BETA.md) · [RPKG v1/v1.1/v1.2](design/RPKG-V1.md) · [插件生态与长期兼容](design/PLUGIN-ECOSYSTEM.md) |
-| 查阅历史版本变更与验收记录 | [发行说明（v2.0.0–v2.4.0）](versions/README.md) · [机主复验回执](design/DEVICE-VALIDATION.md) |
+| 查阅历史版本变更与验收记录 | [版本发行说明](versions/README.md) · [机主复验回执](design/DEVICE-VALIDATION.md) |
 | 本机诊断、自动化与 AI 运维 | [健康中心与自动化](AUTOMATION.md) · [面板、事件时间线与 MCP](design/CONSOLE-AND-TIMELINE.md) |
 
 ---
@@ -48,7 +48,7 @@
 2. **现有机型体验补强**：
    - 补齐带 USB 机型（如星云 MAX、问天 BE7200 系列）的 USB 外置存储长稳实机验证（多日挂载、热插拔与冷重启恢复）；
    - 持续观察 512M + 大闪存主路由（如星云 MAX）多插件并发场景，如有需要仅微调默认单插件/插件池配额上限，不改 4 档结构；
-   - 持续吸收社区机主复验回执（含 BE7200 Max 卸载复验、紧凑档 `SR7011` 与 Lite `E2631` 插件单槽长稳补测）。
+   - 持续吸收社区机主复验回执（含 BE7200 Max 彻底还原与复装复验、晴天墙面路由 AX3000 闭环复验、紧凑档 `SR7011` 与 Lite `E2631` 插件单槽长稳补测）。
 
 ---
 
@@ -86,7 +86,7 @@
 
 ## 5. 当前控制面、工具箱与已发布里程碑
 
-### 5.1 已发布版本演进（`v2.0.0` → `v2.4.0`）
+### 5.1 已发布版本演进（`v2.0.0` → `v2.4.8`）
 
 | 里程碑 | 核心交付 | 状态 |
 | :--- | :--- | :---: |
@@ -104,6 +104,8 @@
 | **`v2.3.8` 设备流量账本、原厂备注同步与多源容灾** | 新增原厂设备备注一键同步/回写与 30 天分 MAC 流量账本/导出、GitLab 与 CNB 官方多源自动同步及全端无感容灾、星云 MAX PoE 识别与 BE7200 Max 3B6 适配（PR #50 @WSJAAS）、`ZTEPlus-Lite 0.2.2-beta` 时区与拦截记录渲染修复、Lite 面板清理死锁与 Telnet 缓冲修复（#47）、SSH 多 IP 绑定与 `/proc/net/tcp` 诊断兜底（#36）及高信噪比脱敏诊断升级 | ✅ 已发布 |
 | **`v2.3.9` 纯内存遥测、只读 MCP 体检与工具箱发现** | 新增纯内存分档遥测环与异常快照、33 工具只读 MCP 扩展（`router_digest` 一键体检、Conntrack/内核/启动日志/进程/路由深度只读、DNS 聚合与隐私分层）、工具箱默认网关探测/局域网扫描/AP 接错口提示与跨主机密码隔离、NAS 局域网互传防 PCDN 误报、SR7410 硬件计数/多 IPv6/冷启动时钟护栏及 RPKG 只读 `traffic/dns/system:read` 与按需 `$RPKG_USB_DATA_DIR` | ✅ 已发布 |
 | **`v2.4.0` 全栈体积内存瘦身、密码体系防混淆与社区修复** | Full/Lite/Web 全栈瘦身（切回系统字体、`Full .xz` 减 260 KiB、`ZTEPlus-Lite 0.2.3-beta` ARMv5 `.xz` 净减 50.5 KiB 覆盖双坏块 `/status`、启动堆 `-1.33 MiB` 与 conntrack 分配 `-99.66%`）、PR #58 修复 BE6800 Pro+ 4B8 同源底包冷备冲突（#52）、PR #57 多端密码边界防混淆引导/`stock-web` 仅保存模式/一次性 Telnet 密码条与 Lite 双框确认、PR #56 DoH 失效重连与告警、PR #55 本地时区跨天、PR #54 历史窗口加权均速与累计、PR #53 网页 OTA 版本同步及在线设备策略同步修复 | ✅ 已发布 |
+| **`v2.4.1`–`v2.4.7` 定时自升级、全机型硬件测速与稳定性收口** | 定时自动升级与更新三档整合、DNS 拦截排行、按设备外网拆分与手动清空累计流量（#89）、开机解除原厂阻塞与 APP 重启不拨号修复（#71）、USB 插件执行缓存自动回收、IPv6 放行 30s 自愈、全机型交换芯片直读硬件计数与高负载 2:1 拍频锯齿修复、网速单位切换（Mbps / MB/s / 自动）、BE7200 Max 3B6 卸载复验与换口跟随（#66 / #68）、晴天墙面路由 AX3000（`SR6105`）初步适配、`ZTEPlus-Lite 0.2.5-beta` 冷启动自动拉取广告订阅及全控制台 UI 巡检 | ✅ 已发布 |
+| **`v2.4.8` 新机型扩充、外观解耦底座与移动端外置备份** | 新增晴天 BE5100 Pro+（`SR7115`）完整版与巡天 AX3000（`E2633`）Lite Beta 全链路实机验证；新增纯前端外观自定义与浏览器本地壁纸（`ztheme v1` 底座）、系统页「精简视图」开关（#96）、内置插件市场下架过滤清单；Android / iOS 工具箱新增单私钥导出与外置备份目录绑定自动同步；修复 AP/桥接关本地 DNS 体检误报（#95）与 DNS 日志悬停跳动（#98） | ✅ 已发布 |
 
 ### 5.2 当前能力基线摘要
 
@@ -117,7 +119,7 @@
 
 每次正式版本（含 `v2.3.0` 及后续版本）放行均须满足以下离线与真机门禁（早期 `v2.0.0` 逐项验证归档见 [`versions/v2.0.0-validation.md`](versions/v2.0.0-validation.md)）：
 
-- **全量离线 CI 零告警**：`src/zteplus`、`companion` 均须 `gofmt` 零差异、`go vet` 与 `go test -race` 全绿；`web/` 满足零外链且总 gzip `≤ 250 KiB`、单 JS `≤ 100 KiB`；`tools/`（含 `REQUIRE_RPKG_INTEROP=1` 与 12 机型公开契约校验）与 `site/` 全站链接/锚点校验全绿。
+- **全量离线 CI 零告警**：`src/zteplus`、`companion` 均须 `gofmt` 零差异、`go vet` 与 `go test -race` 全绿；`web/` 满足零外链且总 gzip `≤ 250 KiB`、单 JS `≤ 100 KiB`；`tools/`（含 `REQUIRE_RPKG_INTEROP=1` 与全量已登记机型公开契约校验）与 `site/` 全站链接/锚点校验全绿。
 - **体积、闪存与可逆性守卫**：`src/zteplus/go.mod` 零第三方依赖；Lite ARMv5 严守零 VFP/NEON 与签名后 `≤ 1,730,150 B` 压缩上限；完整版 `/Plugin` 与 Lite `/status` 安装及原地升级后严格保持 `≥ 2.50 MiB` 余量；恢复路径零残留且不破坏原厂固件、Wi-Fi 与 FFE。
 - **构建、签名与隐私合规**：先经 [release-dry-run.yml](../.github/workflows/release-dry-run.yml) 预演再打正式 `v*` tag；逐项核对 `manifest.json`、Ed25519 签名、`SHA256SUMS.txt`、[`SOURCE-OFFER.md`](../SOURCE-OFFER.md) 与 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)；严禁任何真实 `config.bin`、原始 XML、MAC/SN、密码或本地归档入库。
 - **证据分层披露**：严格区分离线回归通过、历史真机记录与本版实机验收，未覆盖的机型或长稳场景（如 USB 长稳、Lite 单槽带载、Android 多机型后台保活）继续如实标明 Beta 或待社区补验。

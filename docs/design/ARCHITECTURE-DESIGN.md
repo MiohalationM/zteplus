@@ -1,12 +1,12 @@
 # ZTEPlus 总体架构设计
 
-> **文档状态**：面向 **`v2.3.7` 公开发版基线**（涵盖三层多机型架构、12 款已登记机型［含 `SR7011` `紧凑档 · 256M` + Layout 2 Direct-ELF 与 `E2631`/`SR6110`/`SR6211` `ZTEPlus-Lite (Beta)`］、32 个路由器内置 MCP 工具、工具箱人工救援与 `hwprofile` / `stocktune` / `platform`，开源 GPL-3.0）。
+> **文档状态**：面向 **`v2.4.x` 公开发版基线**（涵盖三层多机型架构［全部已登记机型详见 [`docs/COMPATIBILITY.md`](../COMPATIBILITY.md)］、33 个路由器内置 MCP 工具、工具箱人工救援与 `hwprofile` / `stocktune` / `platform`，开源 GPL-3.0）。
 >
 > **核心架构原则**：
 > 1. **开源零依赖与纯净边界**：项目整体以 **GPL-3.0** 开源发布，路由器控制面与 `ZTEPlus-Lite` 均严格零第三方 Go 依赖，仅面向用户合法拥有的自有零售中兴路由器（局域网本机管理员密码操作）；不分发原厂固件镜像、闭源二进制或任何第三方转发核心，不挂返利链接。
 > 2. **三层支持分级与多机型统一架构**：面向 ARM64 `/Plugin` 系机型提供完整 Tier 2 套件（`full`：已真机验证 **巡天 BE5100 / `ZXSLC SR7100` `V1.0.0.4B8.8000+`**、**巡天 BE5100 Pro+ / `ZXSLC SR7110` (`E3710P`) `V1.0.0.4B8.8000+`**、**巡天 BE3600 Pro / `ZXSLC SR7011` `V1.0.0.2B4.8000+`（`紧凑档 · 256M` + Direct-ELF + `QDCfg` 自启）**、**问天 BE6800 Pro+ / `ZXSLC SR7310` `V1.0.0.4B8.8000+`**、**问天 BE7200 Pro+ / `ZXSLC SR7410` `V1.0.0.7B4.8000+` / `8B4`**）；面向无 `/Plugin` 的 32 位 ARMv5/v6 软浮点机型提供隔离驻留 `/status/zteplus-lite` 的 **`ZTEPlus-Lite (Beta)`**（`lite_beta`：已真机验证 **巡天 AX3000 / `ZXHN E2631` `V1.0.0.7B6` / `8B8`**）；其余无 `/Plugin` 机型仅开放 `tier1_config`（冷备 / Telnet / 还原）。
 > 3. **全屋加密 DNS（DoT/DoH）与通用隐私域名过滤**：控制面内建 `dnsguard` 零指针压缩引擎（`compact` 250k / `standard` 800k / `pro` 1.5M / `ultra` 2M）、多组公共加密 DNS 上游测速优选与内网 Hosts，保留原厂 `ip_forward=0` 与 FFE/NPU 硬件直连，并挂载 IPv6 DNS 防逃逸护栏（`ZTEPLUS_DNS6_GUARD`）。
-> 4. **全屋管控、实用工具与 AI MCP**：内建按设备策略、实时流量与异常上传预警、防蹭网推送、Home Assistant 桥接、原厂 UU/玩辰共存、SideStore `10.7.0.1` 局域网反射器、`stocktune` Level-3 凭证与两阶段自动回滚底层调优、以及原生 **30 工具** Streamable HTTP MCP 服务端（工具箱 `zteplus-tool mcp` 仅转接路由器权限）。
+> 4. **全屋管控、实用工具与 AI MCP**：内建按设备策略、实时流量与异常上传预警、防蹭网推送、Home Assistant 桥接、原厂 UU/玩辰共存、SideStore `10.7.0.1` 局域网反射器、`stocktune` Level-3 凭证与两阶段自动回滚底层调优、以及原生 **33 工具** Streamable HTTP MCP 服务端（工具箱 `zteplus-tool mcp` 仅转接路由器权限）。
 > 5. **通用扩展平台（`v2.0.0` 正式版同发，插件标注 Beta）**。完整版多插件、Lite 单槽均支持本地常驻、冷启动与独立恢复。首版支持 RPKG v1（`v2.0.1` 扩展无环路宿主 DNS 桥 `RPKG_UPSTREAM_DNS` 与可选 `network.redirect_cidrs`，`v2.0.2` 扩展插件通知回环桥 `RPKG_NOTIFY_URL` / `RPKG_NOTIFY_TOKEN`），按发布者与插件 ID 区分身份，宿主独立管理安装、授权和运行。参见[长期兼容设计](PLUGIN-ECOSYSTEM.md)、[宿主与风险授权](PLUGIN-DESIGN.md)、[包格式](RPKG-V1.md)和[面板与时间线](CONSOLE-AND-TIMELINE.md)。BE5100 已完成多插件与 5 款官方插件实机验证，其余机型按验证记录持续补测。
 > 6. **硬件与固件证据**。固件归档提供静态线索，实机记录确定已验证的条件，执行前回读当前设备状态。参见[六机型性能基线与复测范围](DEVICE-VALIDATION.md)。
 >
