@@ -791,7 +791,7 @@ aside .theme-auto { display: inline; padding: 2px 7px; border-radius: 6px; backg
 ::view-transition-old(root), ::view-transition-new(root) { mix-blend-mode: normal; animation: none; }
 ::view-transition-new(root) { animation: reveal .45s var(--ease) both; }
 @keyframes reveal {
-  from { clip-path: circle(0 at var(--origin)); }
+  from { clip-path: circle(0px at var(--origin)); }
   to { clip-path: circle(var(--reveal-radius) at var(--origin)); }
 }
 

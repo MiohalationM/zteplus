@@ -441,8 +441,12 @@ try {
   assert.equal(await body.evaluate(() => innerWidth), 390)
   await page.getByLabel('桌面视口').click()
   const before = await f.locator('html').getAttribute('data-theme')
+  const flipped = before === 'light' ? 'dark' : 'light'
   await f.locator('.theme-toggle:visible').first().click()
-  await f.locator('html[data-theme="' + (before === 'light' ? 'dark' : 'light') + '"]').waitFor()
+  await f.locator(`html[data-theme="${flipped}"]`).waitFor()
+  await page.waitForTimeout(550)
+  await f.locator('.theme-toggle:visible').first().click()
+  await f.locator(`html[data-theme="${before}"]`).waitFor()
   await page.locator('#reset').click()
   await f
     .getByText(/巡天 BE5100/)

@@ -17,6 +17,15 @@ function stored(): ThemeMode {
   return 'system'
 }
 
+function persistMode(value: ThemeMode) {
+  try {
+    if (value === 'system') localStorage.removeItem(storageKey)
+    else localStorage.setItem(storageKey, value)
+  } catch {
+    /* The in-memory preference still works when storage is disabled. */
+  }
+}
+
 let mode = stored()
 const listeners = new Set<() => void>()
 
@@ -48,47 +57,60 @@ function applyTheme(value: ThemeMode) {
 }
 
 let transition: ViewTransition | undefined
-let pendingButton: HTMLElement | undefined
+let transitionTimer = 0
 let fadeTimer = 0
 
+function clearTransition(active?: ViewTransition) {
+  if (active && transition !== active) return
+  clearTimeout(transitionTimer)
+  transitionTimer = 0
+  transition = undefined
+}
+
+function cancelActiveTransition() {
+  if (!transition) return
+  const active = transition
+  clearTransition(active)
+  try {
+    active.skipTransition?.()
+  } catch {
+    /* ignore */
+  }
+}
+
+function finishTransition(active: ViewTransition) {
+  if (transition !== active) return
+  clearTransition(active)
+  if (document.documentElement.dataset.theme !== resolvedTheme()) {
+    applyTheme(mode)
+  }
+}
+
 function themeState() {
+  const current = resolvedTheme()
   const system = resolvedTheme('system')
-  // From automatic mode, the first tap should always change the visible theme.
-  let next: ThemeMode = system
-  if (mode === 'system') next = system === 'dark' ? 'light' : 'dark'
-  else if (mode === system) next = 'system'
-  return { mode, current: resolvedTheme(), next }
+  // Every click on the quick toggle visibly flips between light and dark;
+  // matching the OS preference returns cleanly to automatic system tracking.
+  const target: keyof typeof colors = current === 'dark' ? 'light' : 'dark'
+  const next: ThemeMode = target === system ? 'system' : target
+  return { mode, current, next, target }
 }
 
 export function setThemeMode(next: ThemeMode) {
   if (next !== 'system' && next !== 'light' && next !== 'dark') return
+  cancelActiveTransition()
   mode = next
-  try {
-    if (mode === 'system') localStorage.removeItem(storageKey)
-    else localStorage.setItem(storageKey, mode)
-  } catch {
-    /* ignore storage restrictions */
-  }
+  persistMode(mode)
   applyTheme(mode)
 }
 
 export function cycleTheme(button: HTMLElement) {
   mode = themeState().next
-  try {
-    localStorage.setItem(storageKey, mode)
-  } catch {
-    // The in-memory preference still works when storage is disabled.
-  }
+  persistMode(mode)
   if (transition) {
-    // Let the reveal finish instead of exposing its entire destination in one frame.
-    const rerender = document.documentElement.dataset.theme !== resolvedTheme()
-    pendingButton = rerender ? button : undefined
-    if (rerender) {
-      void transition.ready.then(() => {
-        const reveal = document.getAnimations().find(a => a instanceof CSSAnimation && a.animationName === 'reveal')
-        reveal?.updatePlaybackRate(3)
-      }, () => {})
-    }
+    // Immediately cancel any still-running reveal so rapid clicks always switch right away.
+    cancelActiveTransition()
+    applyTheme(mode)
     return
   }
   renderTheme(button)
@@ -97,28 +119,37 @@ export function cycleTheme(button: HTMLElement) {
 function renderTheme(button: HTMLElement) {
   const root = document.documentElement
   const animate = root.dataset.theme !== resolvedTheme() && !matchMedia('(prefers-reduced-motion: reduce)').matches
-  if (animate && document.startViewTransition) {
+  if (animate && typeof document.startViewTransition === 'function') {
     const rect = button.getBoundingClientRect()
     const x = rect.left + rect.width / 2
     const y = rect.top + rect.height / 2
     const radius = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y))
     root.style.setProperty('--origin', `${x}px ${y}px`)
     root.style.setProperty('--reveal-radius', `${Math.ceil(radius)}px`)
-    transition = document.startViewTransition(() => {
-      // Taps before capture already contribute to this snapshot.
-      pendingButton = undefined
+    let active: ViewTransition
+    try {
+      active = document.startViewTransition(() => {
+        applyTheme(mode)
+      })
+    } catch {
       applyTheme(mode)
-    })
-    void transition.ready.catch(() => {})
-    void transition.finished.then(() => {
-      transition = undefined
-      const pending = pendingButton
-      pendingButton = undefined
-      if (pending) {
-        if (root.dataset.theme !== resolvedTheme()) renderTheme(pending)
-        else applyTheme(mode)
+      return
+    }
+    transition = active
+    transitionTimer = window.setTimeout(() => {
+      if (transition !== active) return
+      try {
+        active.skipTransition?.()
+      } catch {
+        /* ignore */
       }
-    })
+      finishTransition(active)
+    }, 900)
+    void active.ready.catch(() => {})
+    void active.finished.then(
+      () => finishTransition(active),
+      () => finishTransition(active),
+    )
     return
   }
   if (animate) {

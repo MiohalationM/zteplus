@@ -131,9 +131,9 @@ export function Selection({ value }: { value: string }) {
 }
 
 export function ThemeToggle({ class: classes = '' }: { class?: string }) {
-  const { mode, current, next } = useTheme()
+  const { mode, current, target } = useTheme()
   const auto = mode === 'system'
-  const label = t.switchTheme(t.themes[current], auto, t.themes[next])
+  const label = t.switchTheme(t.themes[current], auto, t.themes[target])
   return (
     <button
       type="button"

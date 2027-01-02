@@ -46,10 +46,8 @@ addEventListener('message', (e) => {
       const sys = darkMQ.matches ? 'dark' : 'light'
       if (next === sys) {
         localStorage.removeItem('site-theme')
-        localStorage.removeItem('zteplus-theme')
       } else {
         localStorage.setItem('site-theme', next)
-        localStorage.setItem('zteplus-theme', next)
       }
     } catch {}
   }

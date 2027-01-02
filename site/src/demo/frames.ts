@@ -145,14 +145,6 @@ export function framesSetup() {
     attributeFilter: ['data-theme'],
   })
   addEventListener('DOMContentLoaded', sync)
-  const darkMQ = matchMedia('(prefers-color-scheme: dark)')
-  darkMQ.addEventListener('change', (e) => {
-    try {
-      localStorage.removeItem('zteplus-theme')
-    } catch {}
-    document.documentElement.dataset.theme = e.matches ? 'dark' : 'light'
-    sync()
-  })
   addEventListener('message', (e) => {
     if (e.origin === location.origin && ['dark', 'light'].includes(e.data?.hostTheme)) {
       if (e.data.followSystem) {
