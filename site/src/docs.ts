@@ -79,7 +79,7 @@ const groups: DocGroup[] = [
       { file: 'docs/PLUGIN-BETA.md', title: '插件安装与救援', summary: '通过市场或本地包安装插件，含 USB 外置存储、配置配方恢复与一键救援' },
       { file: 'skills/zteplus-router/SKILL.md', title: 'AI 运维与 MCP 接入', summary: '3 步接入 AI 客户端，只读诊断与授权调优路由器' },
       { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '9 款 MIT 官方插件、官方统一公共底座（zteplus-box）与社区市场发布指南' },
-      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.4.7 / v2.4.6 / v2.4.5 / v2.4.4 / v2.4.3 / v2.4.2 / v2.4.1 / v2.4.0 / v2.3.9 / v2.3.8 / v2.3.7 / v2.3.6 / v2.3.5 / v2.3.3 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
+      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.4.8 / v2.4.7 / v2.4.6 / v2.4.5 / v2.4.4 / v2.4.3 / v2.4.2 / v2.4.1 / v2.4.0 / v2.3.9 / v2.3.8 / v2.3.7 / v2.3.6 / v2.3.5 / v2.3.3 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
     ],
   },
   {
