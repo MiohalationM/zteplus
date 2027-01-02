@@ -23,7 +23,7 @@ declare const DEMO_TOOLS: {
   stock_tuning: boolean
   stock_web?: boolean
 }[]
-const updateNotes = '### 新功能\n\n- 新增晴天 BE5100 Pro+ 完整版与巡天 AX3000 E2633 轻量增强支持，已验证机型增至 13 款\n- 面板新增外观自定义与浏览器本地壁纸，支持多套皮肤、主题色、毛玻璃与配置导入导出\n- 系统与维护新增精简视图开关，可隐藏用不到的网络增强菜单与总览快捷卡片\n- 手机版工具箱新增单私钥导出及外置备份目录绑定，备份或固化 SSH 后可自动同步留底\n- 插件市场新增内嵌下架过滤清单，可屏蔽问题仓库搜索且不影响本地已安装插件\n\n### 问题修复\n\n- 修复桥接或 AP 模式下关闭本地 DNS 优选后，系统体检误报 DNS 解析失败的问题\n- 修复鼠标移到 DNS 查询日志顶部域名时，列表反复上下跳动的问题'
+const updateNotes = '### 体验优化\n\n- ZTEPlus-Lite 面板新增一键「清空订阅」按钮，点一下即可清空广告规则\n- 优化旧版 ThinkLua 固件识别与登录提示，未登记机型不再误报密码错误\n- 补全英文 README 首次使用提示、备份路径与多机 EasyMesh 安装说明\n\n### 问题修复\n\n- 修复面板与官网在线演示切换深色模式后，偶发切不回浅色模式的问题\n- 修复深色系统下顶部主题按钮需要多点一次、过渡动画中断后点击失灵的问题'
 const epoch = 'demo-session'
 const events: Body[] = []
 const automation: { rules: Body[]; history: Body[]; revision: number } = {

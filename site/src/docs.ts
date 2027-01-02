@@ -127,6 +127,7 @@ const groups: DocGroup[] = [
       { file: 'docs/design/PASSWORD-TOPOLOGY.md', title: '密码体系与防混淆', summary: '四套独立密码与三类令牌边界、防串填与找回指引' },
       { file: 'web/README.md', title: 'Web 控制台', summary: 'Preact + Vite 离线构建与体积预算规范' },
       { file: 'tools/README.md', title: '离线核验与只读巡检', summary: '零 pip 依赖 Python 校验脚本与静态 Dropbear 构建' },
+      { file: 'docs/versions/v2.4.9.md', title: 'v2.4.9 发行说明', summary: '修复面板与官网在线演示深色模式切不回浅色、ZTEPlus-Lite 0.2.6-beta 新增一键清空订阅（#82）、修复工具箱旧版 ThinkLua 识别与登录分支误判（#102）并补全英文 README（PR #103）' },
       { file: 'docs/versions/v2.4.8.md', title: 'v2.4.8 发行说明', summary: '新增晴天 BE5100 Pro+ 完整版与巡天 AX3000 E2633 轻量增强实机验证、解耦版前端外观/壁纸底座与精简视图（#96）、插件市场内嵌下架清单、手机端工具箱单私钥导出与外置持久备份目录，修复桥接体检误报（#95）与 DNS 日志悬停抖动（#98）' },
       { file: 'docs/versions/v2.4.7.md', title: 'v2.4.7 发行说明', summary: '修复高负载测速实时网速 2:1 拍频锯齿（直读机型切换纯 direct 模式、其余机型按原厂实际刷新周期归一化）、修复短弹窗拉长与移动端弹窗底栏裁切等全控制台 UI 巡检问题，网速单位切换改用统一下拉组件' },
       { file: 'docs/versions/v2.4.6.md', title: 'v2.4.6 发行说明', summary: '全机型硬件交换芯片测速适配（修复 BE5100、星云 MAX 等 PPPoE + FFE 下载与今日流量翻倍）、网速单位可选（默认固定 Mbps / MB/s / 自动）、按设备累计流量手动清空（#89）、WAN 统计起点说明（#88）与 Mesh 原厂离线区分' },
