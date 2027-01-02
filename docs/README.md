@@ -37,7 +37,7 @@ docs/
 ├── DEVICE-ADAPTATION.md               # 新机型分级适配规范与脱敏采集命令
 ├── PLUGIN-BETA.md                     # 插件 Beta 安装、配置、市场与救援手册
 ├── AUTOMATION.md                      # 健康中心与事件自动化规则说明
-├── ROADMAP.md                         # 长期架构原则与演进路线图（v2.3.0 / v2.4.x / 远期实验）
+├── ROADMAP.md                         # 长期架构原则与演进路线图（v2.4.x / v2.5 .ko / v2.6 ZWRT·OpenWrt）
 │
 ├── devices/                           # 真机硬件档案与适配实战案例（按型号独立归档）
 │   ├── README.md                      # 真机硬件横评与架构分层速查表
