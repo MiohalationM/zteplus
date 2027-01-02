@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import * as esbuild from 'esbuild'
@@ -158,4 +159,13 @@ test('default adblock budgets, refresh options, and feed presets cover all 17 bu
   for (const warned of ['adblockdnslite', 'peterlowe', 'hagezi_normal', 'hagezi_pro', 'adrules_dns']) {
     assert.ok(adPresets[warned].warning, `expected FP warning for preset ${warned}`)
   }
+})
+
+test('DNS log hover pause hint stays mounted with fixed single-line height to prevent #98 jitter loop', () => {
+  const adblockSrc = readFileSync(new URL('../src/adblock.tsx', import.meta.url), 'utf8')
+  const styleSrc = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8')
+
+  assert.equal(adblockSrc.includes('class={`dns-log-hint '), true)
+  assert.equal(adblockSrc.includes(') : interacting ? (\n        <small class="muted">'), false)
+  assert.match(styleSrc, /\.dns-log-hint\s*\{[^}]*min-height:\s*18px;[^}]*white-space:\s*nowrap;/)
 })

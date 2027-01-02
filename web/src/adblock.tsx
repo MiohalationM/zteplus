@@ -616,11 +616,13 @@ function DNSLog({ rules, changed }: { rules: Remote<Manual>; changed: () => Prom
           />
         </div>
       )}
-      {!livePoll ? (
-        <small class="amber">已暂停日志自动刷新，方便核对或加白/拉黑域名。</small>
-      ) : interacting ? (
-        <small class="muted">指针停留或焦点在日志列表内，已临时暂停自动刷新。</small>
-      ) : null}
+      <small class={`dns-log-hint ${!livePoll ? 'amber' : 'muted'}`} aria-live="polite">
+        {!livePoll
+          ? '已暂停自动刷新，方便核对或加白/拉黑域名。'
+          : interacting
+            ? '指针停留或焦点在列表内，已临时暂停自动刷新。'
+            : '自动刷新中（指针移入列表时自动暂停，方便加白或拉黑）。'}
+      </small>
       <Failure error={action.error} />
       <Read source={source}>
         {() => (

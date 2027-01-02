@@ -1854,6 +1854,7 @@ button.device-metrics > span { display: grid; gap: 1px; }
   .dev-traffic-row > :first-child { grid-column: 1 / -1; }
   .dev-traffic-row.row-label { display: none; }
 }
+.dns-log-hint { display: block; min-height: 18px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .query-list { max-height: 65vh; overflow-y: auto; }
 .query { display: grid; align-items: center; gap: 12px; grid-template-columns: 1.65fr 1fr auto; padding: 13px 0; }
 .query small { margin-top: 3px; }
