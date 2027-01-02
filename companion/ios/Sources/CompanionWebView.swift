@@ -142,6 +142,7 @@ struct CompanionWebView: UIViewRepresentable {
         private var activeDownloads: [ObjectIdentifier: (download: WKDownload, dirURL: URL?, fileURL: URL?)] = [:]
         private var pendingCleanupDirs: Set<URL> = []
         private var exportTask: Task<Void, Never>?
+        private var pendingAutoSyncPath: String?
 
         init(allowedPort: Int, sessionToken: String, resumeSequence: Int, onToast: @escaping (String) -> Void) {
             self.lastResumeSequence = resumeSequence
@@ -183,6 +184,7 @@ struct CompanionWebView: UIViewRepresentable {
             retryWorkItem = nil
             exportTask?.cancel()
             exportTask = nil
+            pendingAutoSyncPath = nil
             let entries = Array(activeDownloads.values)
             activeDownloads.removeAll()
             for entry in entries {
@@ -522,6 +524,7 @@ struct CompanionWebView: UIViewRepresentable {
                 presentFolderPicker()
 
             case "clearExternalDir":
+                pendingAutoSyncPath = nil
                 ExternalBackupManager.shared.clearFolder()
                 dispatchExternalBackupEvent(event: "cleared")
 
@@ -579,6 +582,14 @@ struct CompanionWebView: UIViewRepresentable {
             presenter.present(picker, animated: true)
         }
 
+        private func drainPendingAutoSync() {
+            guard exportTask == nil, let nextPath = pendingAutoSyncPath else { return }
+            pendingAutoSyncPath = nil
+            let state = ExternalBackupManager.shared.stateObject()
+            guard (state["bound"] as? Bool) == true, (state["autoSync"] as? Bool) == true else { return }
+            startExternalFolderSync(rawPath: nextPath, isAuto: true)
+        }
+
         private func startAuthenticatedExportSheet(rawPath: String) {
             if exportTask != nil {
                 onToast("请先完成当前文件导出操作")
@@ -590,6 +601,7 @@ struct CompanionWebView: UIViewRepresentable {
                 defer {
                     Task { @MainActor [weak self] in
                         self?.exportTask = nil
+                        self?.drainPendingAutoSync()
                     }
                 }
                 do {
@@ -618,7 +630,9 @@ struct CompanionWebView: UIViewRepresentable {
 
         private func startExternalFolderSync(rawPath: String, isAuto: Bool) {
             if exportTask != nil {
-                if !isAuto {
+                if isAuto {
+                    pendingAutoSyncPath = rawPath
+                } else {
                     onToast("请先完成当前文件操作")
                 }
                 return
@@ -629,17 +643,19 @@ struct CompanionWebView: UIViewRepresentable {
                 defer {
                     Task { @MainActor [weak self] in
                         self?.exportTask = nil
+                        self?.drainPendingAutoSync()
                     }
                 }
                 do {
-                    let savedName = try await ExternalBackupManager.shared.syncToBoundFolder(
+                    let syncResult = try await ExternalBackupManager.shared.syncToBoundFolder(
                         rawPath: rawPath,
                         allowedPort: port,
                         sessionToken: token
                     )
                     await MainActor.run { [weak self] in
                         guard let self else { return }
-                        self.dispatchExternalBackupEvent(event: "synced", fileName: savedName, auto: isAuto)
+                        guard syncResult.recorded else { return }
+                        self.dispatchExternalBackupEvent(event: "synced", fileName: syncResult.filename, auto: isAuto)
                         self.onToast(isAuto ? "已自动同步迁移包到外置目录并核验通过" : "已同步迁移包到外置目录并通过核验")
                     }
                 } catch is CancellationError {

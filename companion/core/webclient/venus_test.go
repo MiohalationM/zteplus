@@ -408,3 +408,64 @@ func TestVenusLoginDetectsDiaplayLockTimeAndPreemptPage(t *testing.T) {
 		})
 	}
 }
+
+func TestVenusTransportErrorsRedactSessionTokenQuery(t *testing.T) {
+	const secretTok = "VENUS_SECRET_SESSION_TOKEN_987654321"
+	cfgBlob := append([]byte{0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x04}, bytes.Repeat([]byte{0xCC}, 32)...)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/" && r.URL.RawQuery == "" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`<html><script>var g_isThinklua="0";var g_defaultuser="user";var g_sessionTmpToken="` + secretTok + `";</script></html>`))
+		case strings.Contains(r.URL.RawQuery, "login_token_json"):
+			http.NotFound(w, r)
+		case r.URL.Path == "/function_module/login_module/login_page/logintoken_lua.lua":
+			_, _ = w.Write([]byte(`<ajax_response_xml_root>87654321</ajax_response_xml_root>`))
+		case r.URL.Path == "/" && r.Method == http.MethodPost:
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "sid-redact-test", Path: "/"})
+			w.Header().Set("Location", "/")
+			w.WriteHeader(http.StatusFound)
+		case r.URL.Path == "/common_page/vue_dev_info_lua.lua":
+			_, _ = w.Write([]byte(`<ajax_response_xml_root><IF_ERRORID>0</IF_ERRORID><OBJ_DEVINFO_ID><Instance><ParaName>ModelName</ParaName><ParaValue>ZXHN&#32;E2633</ParaValue></Instance></OBJ_DEVINFO_ID></ajax_response_xml_root>`))
+		case r.URL.Path == "/common_page/vue_manage_lua.lua":
+			_, _ = w.Write([]byte(`<ajax_response_xml_root><IF_ERRORID>0</IF_ERRORID><LUA_SESSION_TOKEN><Instance><ParaName>sessionTmpToken</ParaName><ParaValue>` + secretTok + `</ParaValue></Instance></LUA_SESSION_TOKEN></ajax_response_xml_root>`))
+		case r.URL.Path == "/common_page/UpDownLoad_Prevent_Ctl.lua":
+			_, _ = w.Write([]byte(`<ajax_response_xml_root><IF_ERRORID>0</IF_ERRORID><LUA_SESSION_TOKEN><Instance><ParaName>sessionTmpToken</ParaName><ParaValue>` + secretTok + `</ParaValue></Instance></LUA_SESSION_TOKEN></ajax_response_xml_root>`))
+		case r.URL.Path == "/getpage.lua":
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := New(Config{Host: u.Host, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Login(context.Background(), "secret-pass"); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+
+	if _, err := cli.DownloadConfig(context.Background()); err == nil {
+		t.Fatal("DownloadConfig succeeded on closed connection, want error")
+	} else if strings.Contains(err.Error(), secretTok) || strings.Contains(err.Error(), "?") {
+		t.Fatalf("DownloadConfig transport error leaked session query: %v", err)
+	}
+
+	if err := cli.UploadConfig(context.Background(), cfgBlob); err == nil {
+		t.Fatal("UploadConfig succeeded on closed connection, want error")
+	} else if strings.Contains(err.Error(), secretTok) || strings.Contains(err.Error(), "?") {
+		t.Fatalf("UploadConfig transport error leaked session query: %v", err)
+	}
+}

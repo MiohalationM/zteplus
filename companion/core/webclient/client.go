@@ -223,15 +223,30 @@ func (c *Client) absorbHeaders(h http.Header) {
 	}
 }
 
+func sanitizeTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var uErr *url.Error
+	if errors.As(err, &uErr) && uErr.URL != "" {
+		if idx := strings.IndexAny(uErr.URL, "?#"); idx >= 0 {
+			clone := *uErr
+			clone.URL = uErr.URL[:idx]
+			return &clone
+		}
+	}
+	return err
+}
+
 func (c *Client) doInternal(ctx context.Context, method, path string, body io.Reader, contentType string, extra map[string]string, followRedirects bool) (*response, error) {
 	full := strings.TrimRight(c.origin, "/") + path
 	parsed, err := url.Parse(full)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeTransportError(err)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, parsed.String(), body)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeTransportError(err)
 	}
 	req.Header.Set("User-Agent", UserAgent)
 	req.Header.Set("Origin", c.origin)
@@ -268,7 +283,7 @@ func (c *Client) doInternal(ctx context.Context, method, path string, body io.Re
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeTransportError(err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxBody))

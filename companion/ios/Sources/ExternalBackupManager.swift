@@ -54,6 +54,7 @@ final class ExternalBackupManager {
 
     private let defaults = UserDefaults.standard
     private let lock = NSLock()
+    private var bindingGeneration: Int = 0
     private let sessionDelegate = NoRedirectSessionDelegate()
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -115,6 +116,7 @@ final class ExternalBackupManager {
         defaults.set(bookmark, forKey: Keys.bookmark)
         defaults.set(label, forKey: Keys.label)
         if changedFolder {
+            bindingGeneration &+= 1
             defaults.removeObject(forKey: Keys.lastSyncAt)
             defaults.removeObject(forKey: Keys.lastSyncName)
         }
@@ -127,6 +129,7 @@ final class ExternalBackupManager {
 
     func clearFolder() {
         lock.lock()
+        bindingGeneration &+= 1
         defaults.removeObject(forKey: Keys.bookmark)
         defaults.removeObject(forKey: Keys.label)
         defaults.removeObject(forKey: Keys.lastSyncAt)
@@ -236,11 +239,12 @@ final class ExternalBackupManager {
         rawPath: String,
         allowedPort: Int,
         sessionToken: String
-    ) async throws -> String {
+    ) async throws -> (filename: String, recorded: Bool) {
         let resolution = resolveBookmark(checkAccessibility: false)
         guard let folderURL = resolution.url else {
             throw resolution.permissionLost ? ExternalBackupError.permissionLost : ExternalBackupError.unbound
         }
+        let expectedGeneration = resolution.generation
 
         let fetched = try await fetchLoopbackAttachment(
             rawPath: rawPath,
@@ -287,25 +291,30 @@ final class ExternalBackupManager {
         }.value
 
         let iso = Self.utcIsoTimestamp()
-        recordLastSync(iso: iso, filename: savedName)
-        return savedName
+        let recorded = recordLastSync(iso: iso, filename: savedName, expectedGeneration: expectedGeneration)
+        return (savedName, recorded)
     }
 
-    private func recordLastSync(iso: String, filename: String) {
+    private func recordLastSync(iso: String, filename: String, expectedGeneration: Int) -> Bool {
         lock.withLock {
+            guard bindingGeneration == expectedGeneration, defaults.data(forKey: Keys.bookmark) != nil else {
+                return false
+            }
             defaults.set(iso, forKey: Keys.lastSyncAt)
             defaults.set(filename, forKey: Keys.lastSyncName)
+            return true
         }
     }
 
-    private func resolveBookmark(checkAccessibility: Bool) -> (url: URL?, label: String, permissionLost: Bool) {
+    private func resolveBookmark(checkAccessibility: Bool) -> (url: URL?, label: String, permissionLost: Bool, generation: Int) {
         lock.lock()
         let bookmarkData = defaults.data(forKey: Keys.bookmark)
         let cachedLabel = defaults.string(forKey: Keys.label) ?? ""
+        let generation = bindingGeneration
         lock.unlock()
 
         guard let bookmarkData, !bookmarkData.isEmpty else {
-            return (nil, "", false)
+            return (nil, "", false, generation)
         }
         var isStale = false
         guard let url = try? URL(
@@ -314,7 +323,7 @@ final class ExternalBackupManager {
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
         ) else {
-            return (nil, "", true)
+            return (nil, "", true, generation)
         }
 
         let accessed = url.startAccessingSecurityScopedResource()
@@ -326,7 +335,7 @@ final class ExternalBackupManager {
         if checkAccessibility {
             let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
             guard values?.isDirectory == true else {
-                return (nil, "", true)
+                return (nil, "", true, generation)
             }
         }
         if isStale, let refreshed = try? url.bookmarkData(
@@ -335,11 +344,13 @@ final class ExternalBackupManager {
             relativeTo: nil
         ) {
             lock.lock()
-            defaults.set(refreshed, forKey: Keys.bookmark)
+            if bindingGeneration == generation {
+                defaults.set(refreshed, forKey: Keys.bookmark)
+            }
             lock.unlock()
         }
         let label = cachedLabel.isEmpty ? VerifiedFileExporter.formatFolderLabel(for: url) : cachedLabel
-        return (url, label, false)
+        return (url, label, false, generation)
     }
 
     private static func utcCompactStamp() -> String {

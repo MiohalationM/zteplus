@@ -83,6 +83,8 @@ class MainActivity : AppCompatActivity() {
 
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
     private var pendingDownload: PendingDownload? = null
+    private var extBindingGen: Long = 0
+    private var pendingAutoSyncPath: String? = null
 
     // Persist only the unfinished stage. A recreated Activity cannot reuse
     // callbacks, destination URIs, session tokens or previous requests.
@@ -113,6 +115,7 @@ class MainActivity : AppCompatActivity() {
     private fun cancelTransfer() {
         endTransfer()
         Toast.makeText(this, R.string.toast_transfer_cancelled, Toast.LENGTH_SHORT).show()
+        drainPendingAutoSync()
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -182,6 +185,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             val changedTree = previousRaw != treeUri.toString()
+            if (changedTree) {
+                extBindingGen++
+            }
             extBackupPrefs.edit().apply {
                 putString(EXT_TREE_URI, treeUri.toString())
                 if (changedTree) {
@@ -194,6 +200,7 @@ class MainActivity : AppCompatActivity() {
             }.apply()
             dispatchExternalBackupEvent("bound")
             Toast.makeText(this, R.string.toast_ext_dir_bound, Toast.LENGTH_SHORT).show()
+            drainPendingAutoSync()
         } catch (e: SecurityException) {
             Log.w(TAG, "Failed to persist document tree permission", e)
             Toast.makeText(this, R.string.toast_ext_dir_invalid, Toast.LENGTH_LONG).show()
@@ -286,6 +293,7 @@ class MainActivity : AppCompatActivity() {
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null
         pendingDownload = null
+        pendingAutoSyncPath = null
         serviceStateJob?.cancel()
         serviceStateJob = null
 
@@ -526,7 +534,12 @@ class MainActivity : AppCompatActivity() {
     private fun deliverFileChooserResult(uris: Array<Uri>?) {
         val callback = pendingFileCallback ?: return
         pendingFileCallback = null
-        if (uris == null) cancelTransfer() else endTransfer()
+        if (uris == null) {
+            cancelTransfer()
+        } else {
+            endTransfer()
+            drainPendingAutoSync()
+        }
         callback.onReceiveValue(uris)
     }
 
@@ -655,6 +668,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearExternalDirBinding() {
+        extBindingGen++
+        pendingAutoSyncPath = null
         val stored = extBackupPrefs.getString(EXT_TREE_URI, null)?.trim().orEmpty()
         if (stored.isNotEmpty()) {
             runCatching {
@@ -694,8 +709,14 @@ class MainActivity : AppCompatActivity() {
         if (parsedUri == null || !isAllowedLocalUri(parsedUri)) {
             return
         }
-        if (!beginTransfer("ext_sync", silentIfBusy = isAuto)) return
+        if (!beginTransfer("ext_sync", silentIfBusy = isAuto)) {
+            if (isAuto) {
+                pendingAutoSyncPath = rawPath
+            }
+            return
+        }
 
+        val bindingGenSnapshot = extBindingGen
         val tokenSnapshot = sessionToken
         val cookieSnapshot = CookieManager.getInstance().getCookie(resolvedUrl).orEmpty()
 
@@ -762,28 +783,45 @@ class MainActivity : AppCompatActivity() {
 
             withContext(Dispatchers.Main) {
                 endTransfer()
+                val bindingUnchanged = bindingGenSnapshot == extBindingGen &&
+                    !extBackupPrefs.getString(EXT_TREE_URI, null).isNullOrBlank()
                 if (result.isSuccess) {
-                    val nowIso = currentUtcIsoTimestamp()
-                    extBackupPrefs.edit()
-                        .putString(EXT_LAST_SYNC_AT, nowIso)
-                        .putString(EXT_LAST_SYNC_NAME, savedFilename)
-                        .apply()
-                    dispatchExternalBackupEvent("synced", fileName = savedFilename, auto = isAuto)
-                    val toastRes = if (isAuto) {
-                        R.string.toast_ext_sync_auto_saved
-                    } else {
-                        R.string.toast_ext_sync_saved
+                    if (bindingUnchanged) {
+                        val nowIso = currentUtcIsoTimestamp()
+                        extBackupPrefs.edit()
+                            .putString(EXT_LAST_SYNC_AT, nowIso)
+                            .putString(EXT_LAST_SYNC_NAME, savedFilename)
+                            .apply()
+                        dispatchExternalBackupEvent("synced", fileName = savedFilename, auto = isAuto)
+                        val toastRes = if (isAuto) {
+                            R.string.toast_ext_sync_auto_saved
+                        } else {
+                            R.string.toast_ext_sync_saved
+                        }
+                        Toast.makeText(this@MainActivity, toastRes, Toast.LENGTH_LONG).show()
                     }
-                    Toast.makeText(this@MainActivity, toastRes, Toast.LENGTH_LONG).show()
                 } else {
                     val errMsg = result.exceptionOrNull()?.message?.take(120) ?: "写入或回读核验失败"
                     Log.w(TAG, "External tree sync failed", result.exceptionOrNull())
-                    dispatchExternalBackupEvent("sync_failed", error = errMsg, auto = isAuto)
-                    if (!isAuto) {
-                        Toast.makeText(this@MainActivity, R.string.toast_download_failed, Toast.LENGTH_LONG).show()
+                    if (bindingUnchanged) {
+                        dispatchExternalBackupEvent("sync_failed", error = errMsg, auto = isAuto)
+                        if (!isAuto) {
+                            Toast.makeText(this@MainActivity, R.string.toast_download_failed, Toast.LENGTH_LONG).show()
+                        }
                     }
                 }
+                drainPendingAutoSync()
             }
+        }
+    }
+
+    private fun drainPendingAutoSync() {
+        val nextPath = pendingAutoSyncPath ?: return
+        if (transfers.contains(FILE_STAGE)) return
+        pendingAutoSyncPath = null
+        val (treeUri, _) = getActiveExternalTreeUri()
+        if (treeUri != null && extBackupPrefs.getBoolean(EXT_AUTO_SYNC, true)) {
+            syncBackupToExternalTree(nextPath, isAuto = true)
         }
     }
 
@@ -891,6 +929,7 @@ class MainActivity : AppCompatActivity() {
                     R.string.toast_download_failed
                 }
                 Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                drainPendingAutoSync()
             }
         }
     }
